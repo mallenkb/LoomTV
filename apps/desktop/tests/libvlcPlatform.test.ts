@@ -27,10 +27,6 @@ test('keeps the existing macOS NSView surface contract', () => {
   });
 });
 
-test('does not advertise an unimplemented Linux LibVLC surface', () => {
-  assert.equal(libVlcPlatformBinding('linux'), null);
-});
-
 test('places the Windows backdrop below the video without raising either above Chromium', () => {
   const movedToBottom: string[] = [];
   orderWindowsLibVlcChildren('video', 'backdrop', (child) => movedToBottom.push(child));

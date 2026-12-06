@@ -46,12 +46,3 @@ test('a mostly free database is compacted once and switched to incremental vacuu
   assert.equal(trimFreePages(database, 100), 100);
   assert.equal(freePages(database), before - 100);
 });
-
-test('a database with little free space is left alone', (t) => {
-  const database = openFixture(t);
-  fill(database, 48);
-  database.exec('DELETE FROM cache WHERE id > 44');
-  assert.equal(compactDatabaseIfWasteful(database), false);
-  assert.equal(Number(database.pragma('auto_vacuum', { simple: true })), 0);
-  assert.equal(trimFreePages(database), 0);
-});

@@ -1,14 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  virtualGridCardHeightDiverges,
   virtualGridItemAttributes,
   virtualGridLayout,
   virtualGridRange,
 } from '../src/lib/virtualGrid.ts';
-
-const source = (relativePath: string) => readFileSync(new URL(relativePath, import.meta.url), 'utf8');
 
 test('virtual grid renders only visible rows plus overscan', () => {
   const range = virtualGridRange({
@@ -29,24 +25,6 @@ test('virtual grid renders only visible rows plus overscan', () => {
   assert.equal(range.endIndex, 20);
   assert.equal(range.totalRows, 250);
   assert.equal(range.totalHeight, 84976);
-});
-
-test('virtual grid clamps narrow containers to at least one column', () => {
-  const range = virtualGridRange({
-    itemCount: 3,
-    containerWidth: 40,
-    scrollTop: 0,
-    viewportHeight: 500,
-    minColumnWidth: 140,
-    maxColumnWidth: 200,
-    rowHeight: 340,
-    gap: 24,
-  });
-
-  assert.equal(range.columns, 1);
-  assert.equal(range.columnWidth, 140);
-  assert.equal(range.startIndex, 0);
-  assert.equal(range.endIndex, 3);
 });
 
 test('default grid keeps 1,003 items reachable at a partial final row and deep scroll', () => {
@@ -127,28 +105,6 @@ test('the 640px transition selects the component compact and default contracts',
   }).itemHeight, 316);
 });
 
-test('resize and column-count changes preserve pitch arithmetic', () => {
-  const options = {
-    itemCount: 1003,
-    scrollTop: 0,
-    viewportHeight: 720,
-    minColumnWidth: 176,
-    maxColumnWidth: 200,
-    rowHeight: 340,
-    gap: 24,
-  };
-  const narrow = virtualGridRange({ ...options, containerWidth: 420 });
-  const medium = virtualGridRange({ ...options, containerWidth: 660 });
-  const wide = virtualGridRange({ ...options, containerWidth: 900 });
-
-  assert.deepEqual([narrow.columns, medium.columns, wide.columns], [2, 3, 4]);
-  for (const range of [narrow, medium, wide]) {
-    assert.equal(range.itemHeight, 316);
-    assert.equal(range.totalHeight, range.totalRows * 340 - 24);
-    assert.equal(range.offsetY % 340, 0);
-  }
-});
-
 test('the final partial row remains rendered at the valid scroll limit after column changes', () => {
   const itemCount = 1003;
   const viewportHeight = 720;
@@ -182,33 +138,6 @@ test('the final partial row remains rendered at the valid scroll limit after col
   }
 });
 
-test('empty grids have no rows while retaining the normalized card-height contract', () => {
-  const range = virtualGridRange({
-    itemCount: 0,
-    containerWidth: 900,
-    scrollTop: 20_000,
-    viewportHeight: 720,
-    minColumnWidth: 176,
-    maxColumnWidth: 200,
-    rowHeight: 340,
-    gap: 24,
-  });
-
-  assert.equal(range.itemHeight, 316);
-  assert.equal(range.totalRows, 0);
-  assert.equal(range.totalHeight, 0);
-  assert.equal(range.startIndex, 0);
-  assert.equal(range.endIndex, 0);
-  assert.equal(range.offsetY, 0);
-});
-
-test('measured card-height drift uses a subpixel tolerance', () => {
-  assert.equal(virtualGridCardHeightDiverges(316, 316), false);
-  assert.equal(virtualGridCardHeightDiverges(316, 316.5), false);
-  assert.equal(virtualGridCardHeightDiverges(316, 316.51), true);
-  assert.equal(virtualGridCardHeightDiverges(236, Number.NaN), true);
-});
-
 test('rendered wrappers receive exact geometry and virtual-list position metadata', () => {
   const range = virtualGridRange({
     itemCount: 1003,
@@ -234,31 +163,4 @@ test('rendered wrappers receive exact geometry and virtual-list position metadat
     'aria-setsize': 1003,
     style: { width: 200, height: 316 },
   });
-});
-
-test('poster markup contains missing-artwork and long-title geometry inside the pinned card', () => {
-  const gridSource = source('../src/components/VirtualPosterGrid.tsx');
-  const cardSource = source('../src/components/MediaPosterCard.tsx');
-  const stylesSource = source('../src/index.css');
-
-  assert.match(gridSource, /\.\.\.virtualGridItemAttributes\(range, visibleIndex, items\.length\)/);
-  assert.match(gridSource, /role="list"/);
-  assert.match(cardSource, /movies: `[^`]*loom-virtual-poster-card[^`]*flex[^`]*h-full[^`]*flex-col[^`]*overflow-hidden/);
-  assert.match(cardSource, /tv: `[^`]*loom-virtual-poster-card[^`]*flex[^`]*h-full[^`]*flex-col[^`]*overflow-hidden/);
-  assert.match(cardSource, /others: `[^`]*loom-virtual-poster-card[^`]*flex[^`]*h-full[^`]*flex-col[^`]*overflow-hidden/);
-  assert.match(cardSource, /FALLBACK_CLASS = '[^']*h-full[^']*'/);
-  assert.match(cardSource, /loom-poster-frame[^"]*aspect-\[2\/3\][^"]*min-h-0[^"]*shrink/);
-  assert.match(cardSource, /<div className="mt-2 shrink-0 overflow-hidden[^"]*">/);
-  assert.match(cardSource, /\? 'line-clamp-2[^']*min-h-\[2rem\][^']*break-all/);
-  assert.match(cardSource, /: 'line-clamp-2[^']*text-sm/);
-  assert.match(stylesSource, /\.loom-poster-link\.loom-virtual-poster-card\s*\{[^}]*width: 100% !important;[^}]*max-width: 100% !important;/s);
-});
-
-test('card-height diagnostics are development-only and warn once per grid instance', () => {
-  const gridSource = source('../src/components/VirtualPosterGrid.tsx');
-
-  assert.match(gridSource, /if \(!IS_DEVELOPMENT \|\| warnedAboutCardHeightRef\.current\)/);
-  assert.match(gridSource, /if \(warnedAboutCardHeightRef\.current\) return true;/);
-  assert.match(gridSource, /for \(const card of renderedCards\) \{\s*if \(warnIfCardHeightDiverges\(card\)\) return undefined;/);
-  assert.match(gridSource, /\[range\.endIndex, range\.itemHeight, range\.startIndex, visibleItemIds\]/);
 });

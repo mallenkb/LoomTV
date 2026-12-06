@@ -405,6 +405,8 @@ for (const mode of ['success', 'cancel', 'eof', 'move', 'copy', 'open', 'plist',
         .replace(/^SOURCE_APP=.*$/m, `SOURCE_APP=${quote(source)}`)
         .replace(/^TARGET_APP=.*$/m, `TARGET_APP=${quote(target)}`)
         .replace(/^BACKUP_APP=.*$/m, `BACKUP_APP=${quote(backup)}`);
+      assert.ok(script.includes('sleep 0.5'), 'expected launch retry delay');
+      script = script.replace('sleep 0.5', ':');
       for (const [index, [command, body]] of Object.entries(commands).entries()) {
         const mockPath = path.join(directory, `command-${index}`);
         await fs.promises.writeFile(mockPath, `#!/bin/sh\n${body}\n`, { mode: 0o700 });

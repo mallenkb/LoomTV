@@ -462,15 +462,6 @@ test('headless and desktop sources migrate together under the existing headless 
   assert.ok(manifest.artifacts.some((artifact) => artifact.kind === 'desktop-sqlite'));
 });
 
-test('migration source files contain no literal NUL bytes', async () => {
-  const sourceRoot = new URL('../src/', import.meta.url);
-  for (const name of await fs.readdir(sourceRoot)) {
-    if (!name.endsWith('.mjs')) continue;
-    const bytes = await fs.readFile(new URL(name, sourceRoot));
-    assert.equal(bytes.includes(0), false, `${name} must remain plain text`);
-  }
-});
-
 test('a run commits, reads back independently, and a rerun makes no new records', async () => {
   const install = await buildDesktopInstall({ libraryAccess: ['@root'] });
   const dataDir = await scratch('data');

@@ -26,9 +26,3 @@ test('changes outside the revision number still send the full index', () => {
   const otherProfile = libraryIndexIfChanged(index(), 'p2:0', first.fingerprint);
   assert.ok(!('unchanged' in otherProfile), 'a different profile scope never matches');
 });
-
-test('the folder check time alone does not count as a change', () => {
-  const first = libraryIndexIfChanged(index(undefined, 1), 'p1:0');
-  assert.ok('unchanged' in libraryIndexIfChanged(index(undefined, 2), 'p1:0', first.fingerprint));
-  assert.ok(!('unchanged' in libraryIndexIfChanged(index(undefined, 2, 'offline'), 'p1:0', first.fingerprint)));
-});

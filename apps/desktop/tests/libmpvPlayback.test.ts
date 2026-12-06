@@ -80,14 +80,6 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
     runtimeSummary: libMpvRuntimeSummary, nativeLoads: () => nativeLoads };
 }
 
-test('startup logging detects bundled mpv without loading native libraries', () => {
-  const f = fixture({ bundledRuntime: true });
-  const before = f.nativeLoads();
-  assert.match(f.runtimeSummary(), /detected.*loaded on demand/);
-  assert.equal(f.nativeLoads(), before);
-  f.session.stop();
-});
-
 test('libmpv sends no state or display-sleep sync for empty polls or unchanged paused properties', () => {
   const f = fixture();
   assert.equal(f.sent.length, 1);

@@ -50,6 +50,8 @@
     "build:production": "eas build --platform all --profile production",
     "submit:production": "eas submit --platform all --profile production",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/*.test.mjs",
+    "test:transport:android": "node --test tests/mobileSecureTransportAndroidSessions.integration.mjs",
+    "test:transport:ios": "node --test tests/mobileSecureTransportBackpressure.integration.mjs tests/mobileSecureTransportSessions.integration.mjs",
     "lint": "oxlint",
     "typecheck": "node ../../scripts/compile-typescript.cjs --noEmit"
   },

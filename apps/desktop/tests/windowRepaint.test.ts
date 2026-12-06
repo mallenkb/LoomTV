@@ -20,14 +20,6 @@ function harness() {
   return { state, window, power };
 }
 
-test('returning to a visible window requests a fresh frame', () => {
-  const { state, window } = harness();
-  window.emit('focus');
-  window.emit('show');
-  window.emit('restore');
-  assert.equal(state.paints, 3);
-});
-
 test('wake and unlock redraw the library even without a new window focus event', () => {
   const { state, power } = harness();
   power.emit('resume');

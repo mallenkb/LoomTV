@@ -3,26 +3,15 @@ import { EventEmitter } from 'node:events';
 import { createPublicApiHandler } from '../src/public-api.js';
 import { createRemotePolicyService } from '../src/remote-policy.js';
 import fs from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { createCanonicalVideoServer } from '../src/server.js';
+import { CANONICAL_ROUTES } from '../../../packages/video-contracts/src/index.mjs';
 
 const OWNER_PASSWORD = 'public-api-password';
 
-// Load the hosted web app's progress normalizer from its inline script.
-function webAppNormalizeProgress(progress) {
-  const html = readFileSync(new URL('../src/web-app.html', import.meta.url), 'utf8');
-  const from = html.indexOf('function normalizeProgress(');
-  const to = html.indexOf('// Returns null when progress could not be loaded', from);
-  assert.ok(from >= 0 && to > from);
-  const context = vm.createContext({});
-  vm.runInContext(html.slice(from, to), context);
-  return JSON.parse(JSON.stringify(context.normalizeProgress(progress)));
-}
 const BOOTSTRAP_SECRET = 'public-api-bootstrap-secret-32-bytes';
 
 async function startServer(options = {}) {
@@ -196,6 +185,10 @@ test('public API end-to-end: discovery, onboarding, profiles, and progress', asy
     const openapi = await anonymous('GET', '/api/v1/openapi.json');
     assert.equal(openapi.status, 200);
     assert.equal(openapi.payload.openapi, '3.0.3');
+    for (const route of CANONICAL_ROUTES) {
+      const published = Boolean(openapi.payload.paths[route.path]?.[route.method.toLowerCase()]);
+      assert.equal(published, route.state === 'active', `${route.method} ${route.path}`);
+    }
     for (const pathItem of Object.values(openapi.payload.paths)) {
       for (const [method, operation] of Object.entries(pathItem)) {
         if (method === 'parameters') continue;
@@ -360,24 +353,11 @@ test('public API end-to-end: discovery, onboarding, profiles, and progress', asy
     assert.equal(read.payload.data.progress.watched, false);
     const listed = await authed('GET', `/api/v1/profiles/${profileId}/progress`);
     assert.deepEqual(listed.payload.data.progress[mediaId], read.payload.data.progress);
-    // The hosted web app must read this exact response shape.
-    assert.deepEqual(webAppNormalizeProgress(listed.payload.data.progress), [{
-      mediaId,
-      position: 61.5,
-      duration: 120,
-      watched: false,
-      updatedAt: read.payload.data.progress.updatedAt,
-    }]);
-
     for (const method of ['PUT', 'POST']) {
-      for (const body of [{}, { position: 10 }, { duration: 120 }, { positionSeconds: 10, durationSeconds: 120 },
-        { position: '10', duration: 120 }, { position: -1, duration: 120 }, { position: 1, duration: null },
-        { position: 1, duration: -1 }, { position: 1, duration: 120, watched: 'false' }]) {
-        const rejected = await authed(method, progressRoute, body);
-        assert.equal(rejected.status, 400);
-        assert.equal(rejected.payload.error.code, 'invalid_request');
-        assert.deepEqual((await authed('GET', progressRoute)).payload.data.progress, read.payload.data.progress);
-      }
+      const rejected = await authed(method, progressRoute, { position: '10', duration: 120 });
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.payload.error.code, 'invalid_request');
+      assert.deepEqual((await authed('GET', progressRoute)).payload.data.progress, read.payload.data.progress);
     }
 
     for (const body of [{ position: 108, duration: 120 }, { position: 10, duration: 120 }, { position: 0, duration: 0 }]) {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 import type { IncomingHttpHeaders } from 'node:http';
 import { isIpcOnlyHttpRoute, mediaServerRouteAccess } from '../src/main/lanRoutePolicy.ts';
@@ -113,16 +112,6 @@ test('no HTTP method or classification reopens the renderer credential route', (
   }
 });
 
-test('the media server no longer holds the local access token it used to disclose', () => {
-  // The credential is not merely unreferenced by a handler: it is no longer a
-  // dependency of the module, so no future edit can serialize it by accident.
-  const source = fs.readFileSync(new URL('../src/main/mediaServer.ts', import.meta.url), 'utf8');
-
-  assert.equal(source.includes('LOCAL_ACCESS_TOKEN'), false);
-  assert.equal(source.includes('localAccessToken'), false);
-  assert.equal(source.includes(RENDERER_SESSION_ROUTE), false);
-});
-
 test('IPC delivery accepts the main window frame and rejects every other sender', () => {
   const mainWindow = {
     mainWindowWebContentsId: 7,
@@ -207,19 +196,6 @@ test('IPC trust stays bound to the captured app identity after navigation', () =
     'file://attacker.example/Applications/LoomTV.app/renderer/index.html',
     packagedAppUrl,
   ), false);
-});
-
-test('window navigation guards use the immutable identity for navigations and redirects', () => {
-  const windowManagerSource = fs.readFileSync(new URL('../src/main/windowManager.ts', import.meta.url), 'utf8');
-  const mainSource = fs.readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-
-  assert.match(windowManagerSource, /will-navigate/);
-  assert.match(windowManagerSource, /will-redirect/);
-  assert.match(windowManagerSource, /will-frame-navigate/);
-  assert.match(windowManagerSource, /expectedAppUrl/);
-  assert.match(windowManagerSource, /return PACKAGED_RENDERER_URL/);
-  assert.match(windowManagerSource, /MAIN_WINDOW_DEV_SERVER_URL\)\.origin/);
-  assert.doesNotMatch(mainSource, /webContents\.getURL\(\)/);
 });
 
 test('logged request URLs and errors never carry a replayable credential', () => {

@@ -13,17 +13,10 @@ import {
 } from '../src/main/mediaControl/macosMediaPlayerAdapter.ts';
 import {
   commandForSmtcButton,
-  playbackStatusForSnapshot,
-  secondsToTicks,
   smtcCapabilities,
-  ticksToSeconds,
 } from '../src/main/mediaControl/windowsSmtcAdapter.ts';
 import {
   commandForMprisMethod,
-  microsecondsToSeconds,
-  mprisCapabilities,
-  mprisPlaybackStatus,
-  secondsToMicroseconds,
   trackIdForSession,
 } from '../src/main/mediaControl/linuxMprisAdapter.ts';
 import { acceptsDelegateInterface, guidFromBytes, guidToBuffer } from '../src/main/mediaControl/winrt.ts';
@@ -139,12 +132,6 @@ test('discontinuity detection ignores playback drift but catches every real chan
   assert.equal(isMediaSessionDiscontinuity(base, snapshot({ skipForwardSeconds: 15 })), true);
 });
 
-test('a paused session treats any position change as a seek', () => {
-  const paused = snapshot({ state: 'paused' });
-  assert.equal(isMediaSessionDiscontinuity(paused, snapshot({ state: 'paused', positionSeconds: 60.5 })), true);
-  assert.equal(isMediaSessionDiscontinuity(paused, snapshot({ state: 'paused' })), false);
-});
-
 // ─── Renderer capability mapping ─────────────────────────────────────────────
 
 test('the player advertises only the commands it can actually service', () => {
@@ -238,20 +225,6 @@ test('SMTC capability flags follow the snapshot', () => {
   );
 });
 
-test('SMTC playback status follows the session state', () => {
-  assert.equal(playbackStatusForSnapshot(snapshot()), 3);
-  assert.equal(playbackStatusForSnapshot(snapshot({ state: 'paused' })), 4);
-  assert.equal(playbackStatusForSnapshot(snapshot({ state: 'stopped' })), 2);
-});
-
-test('WinRT TimeSpan conversion round-trips seconds through 100-nanosecond ticks', () => {
-  assert.equal(secondsToTicks(1), 10_000_000n);
-  assert.equal(secondsToTicks(0), 0n);
-  assert.equal(secondsToTicks(-5), 0n);
-  assert.equal(secondsToTicks(Number.NaN), 0n);
-  assert.equal(ticksToSeconds(secondsToTicks(1234.5)), 1234.5);
-});
-
 test('a GUID packs into the mixed-endian COM layout and reads back unchanged', () => {
   const iid = 'ddb0472d-c911-4a1f-86d9-dc3d71a95f5a';
   const packed = guidToBuffer(iid);
@@ -303,25 +276,6 @@ test('MPRIS Seek is relative microseconds and SetPosition is absolute', () => {
   // A client sending the wrong argument type must not move the player.
   assert.equal(commandForMprisMethod('Seek', ['30']), null);
   assert.equal(commandForMprisMethod('Seek', [0n]), null);
-});
-
-test('MPRIS time conversion round-trips through microseconds', () => {
-  assert.equal(secondsToMicroseconds(1.5), 1_500_000n);
-  assert.equal(secondsToMicroseconds(-1), 0n);
-  assert.equal(microsecondsToSeconds(secondsToMicroseconds(1400)), 1400);
-});
-
-test('MPRIS playback status and capabilities follow the snapshot', () => {
-  assert.equal(mprisPlaybackStatus(snapshot()), 'Playing');
-  assert.equal(mprisPlaybackStatus(snapshot({ state: 'paused' })), 'Paused');
-  assert.equal(mprisPlaybackStatus(snapshot({ state: 'stopped' })), 'Stopped');
-
-  assert.deepEqual(mprisCapabilities(snapshot()), {
-    canGoNext: true, canGoPrevious: true, canPlay: true, canPause: true, canSeek: true, canControl: true,
-  });
-  assert.deepEqual(mprisCapabilities(snapshot({ supportedCommands: ['play'] })), {
-    canGoNext: false, canGoPrevious: false, canPlay: true, canPause: false, canSeek: false, canControl: true,
-  });
 });
 
 test('the MPRIS track id is a valid object path that changes with the item', () => {

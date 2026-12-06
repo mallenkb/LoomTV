@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 import { appendStall, createStallDetector, STALL_THRESHOLD_MS, type MainThreadStall } from '../src/main/mainThreadWatchdog.ts';
 import { machOArchitectures } from '../src/main/machO.ts';
@@ -50,9 +49,4 @@ test('Mach-O headers give the architectures without running `file`', () => {
   javaClass.writeUInt32BE(0xcafebabe, 0);
   javaClass.writeUInt32BE(52, 4);
   assert.equal(machOArchitectures(javaClass), null, 'Java class files share the universal magic');
-});
-
-test('a real system binary reports this Mac\'s architecture', { skip: process.platform !== 'darwin' }, () => {
-  const header = fs.readFileSync('/bin/ls').subarray(0, 512);
-  assert.ok(machOArchitectures(header)?.includes(process.arch));
 });

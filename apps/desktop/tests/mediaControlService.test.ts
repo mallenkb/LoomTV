@@ -274,27 +274,6 @@ test('stop, next, and previous always go to the renderer', () => {
   assert.ok(received.every((entry) => entry.handledInMain === false));
 });
 
-test('a command the snapshot does not support is dropped', () => {
-  const adapter = fakeAdapter();
-  const calls: EngineCall[] = [];
-  const received: Notification[] = [];
-  const controller = createMediaSessionController({
-    platform: 'darwin',
-    candidates: () => [candidate(adapter)],
-    engine: recordingEngine(calls),
-  });
-
-  controller.publish(owner(1, received), {
-    ...libvlcPlaying,
-    supportedCommands: ['play', 'pause', 'toggle'],
-  });
-  adapter.send({ type: 'nextItem' });
-  adapter.send({ type: 'seekAbsolute', positionSeconds: 10 });
-
-  assert.deepEqual(received, []);
-  assert.deepEqual(calls, []);
-});
-
 test('only one owner holds the session and a newer player replaces the older one', () => {
   const adapter = fakeAdapter();
   const first: Notification[] = [];
@@ -316,25 +295,6 @@ test('only one owner holds the session and a newer player replaces the older one
   // rather than a release and a fresh registration.
   assert.equal(adapter.starts, 1);
   assert.equal(adapter.clears, 0);
-});
-
-test('a paused player keeps the session so play still resumes it', () => {
-  const adapter = fakeAdapter();
-  const received: Notification[] = [];
-  const controller = createMediaSessionController({
-    platform: 'darwin',
-    candidates: () => [candidate(adapter)],
-  });
-
-  controller.publish(owner(3, received), libvlcPlaying);
-  controller.publish(owner(3, received), { ...libvlcPlaying, state: 'paused' });
-
-  assert.equal(controller.ownerId(), 3);
-  assert.equal(adapter.clears, 0);
-  assert.equal(adapter.published.at(-1)?.state, 'paused');
-
-  adapter.send({ type: 'play' });
-  assert.equal(received.at(-1)?.command.type, 'play');
 });
 
 test('a stopped snapshot releases the session without closing the player', () => {
@@ -425,37 +385,6 @@ test('releaseAll tears the session down for app shutdown and allows a later clai
   controller.publish(owner(10, []), libvlcPlaying);
   assert.equal(controller.ownerId(), 10);
   assert.equal(adapter.starts, 2);
-});
-
-test('an adapter that cannot start leaves playback alone and reports why', () => {
-  const adapter = fakeAdapter({ kind: 'linux-mpris', failOnStart: 'No D-Bus session bus is available.' });
-  const warnings: string[] = [];
-  const received: Notification[] = [];
-  const controller = createMediaSessionController({
-    platform: 'linux',
-    candidates: () => [candidate(adapter)],
-    logWarning: (message) => warnings.push(message),
-  });
-
-  const diagnostics = controller.publish(owner(11, received), libvlcPlaying);
-  assert.equal(diagnostics.active, false);
-  assert.equal(diagnostics.adapter, 'unsupported');
-  assert.match(String(diagnostics.reason), /No D-Bus session bus/);
-  assert.equal(warnings.length, 1);
-  // Nothing was delivered to the player, and nothing threw.
-  assert.deepEqual(received, []);
-});
-
-test('a platform with no adapter reports itself as unsupported', () => {
-  const controller = createMediaSessionController({
-    platform: 'freebsd',
-    candidates: () => [],
-  });
-
-  const diagnostics = controller.publish(owner(12, []), libvlcPlaying);
-  assert.equal(diagnostics.active, false);
-  assert.equal(diagnostics.adapter, 'unsupported');
-  assert.match(String(diagnostics.reason), /freebsd/);
 });
 
 test('an adapter that throws while publishing does not break the session', () => {

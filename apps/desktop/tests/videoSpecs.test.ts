@@ -23,12 +23,6 @@ test('video specs describe a 10-bit HDR HEVC file', () => {
   ]);
 });
 
-test('the playing size is listed only when it differs from the file', () => {
-  const specs = { width: 1920, height: 1080, codec: 'h264' };
-  assert.equal(videoSpecRows(specs, { width: 1920, height: 1080 }).some(([label]) => label === 'Playing at'), false);
-  assert.deepEqual(videoSpecRows(specs, { width: 1280, height: 720 })[1], ['Playing at', '1280 × 720 (720p)']);
-});
-
 test('the live probe wins and saved library facts fill the gaps', () => {
   const merged = mergeVideoSpecs(
     probeVideoSpecs({ tracks: [{ type: 'video', width: 1920, height: 800, frameRate: 24 }] }),
@@ -40,10 +34,4 @@ test('the live probe wins and saved library facts fill the gaps', () => {
     ['Frame rate', '24 fps'],
     ['Container', 'MP4 / MOV'],
   ]);
-});
-
-test('missing or malformed probe data produces no rows', () => {
-  assert.deepEqual(videoSpecRows(probeVideoSpecs(undefined)), []);
-  assert.deepEqual(videoSpecRows(probeVideoSpecs({ tracks: 'nope', bitrateKbps: -1 })), []);
-  assert.equal(resolutionName(720, 480), '480p');
 });

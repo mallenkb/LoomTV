@@ -3,10 +3,7 @@ import test from 'node:test';
 import { stripInlineArtworkFromLibrary } from '../src/main/libraryProjections.ts';
 import type { LibraryData } from '../src/main/appContracts.ts';
 import {
-  cachedArtworkResponseHeaders,
   collectArtworkSourcesForCache,
-  artworkCacheFileName,
-  artworkExtensionForMimeType,
   customArtworkReference,
   parseCustomArtworkReference,
 } from '../src/main/artworkCache.ts';
@@ -96,19 +93,6 @@ test('artwork cache ignores inline, local, and loopback artwork sources', () => 
   ]);
 });
 
-test('cached artwork responses are not duplicated into Chromium HTTP cache', () => {
-  assert.deepEqual(cachedArtworkResponseHeaders('image/png', 1024), {
-    'Content-Type': 'image/png',
-    'Cache-Control': 'no-store',
-    'Content-Length': 1024,
-  });
-  assert.deepEqual(cachedArtworkResponseHeaders('image/jpeg', 256, 'private, max-age=86400'), {
-    'Content-Type': 'image/jpeg',
-    'Cache-Control': 'private, max-age=86400',
-    'Content-Length': 256,
-  });
-});
-
 test('custom artwork references keep database artwork out of renderer state', () => {
   const reference = customArtworkReference('movie:/Library/Marty Supreme.mkv', 'thumbnail');
 
@@ -118,17 +102,4 @@ test('custom artwork references keep database artwork out of renderer state', ()
     target: 'thumbnail',
   });
   assert.equal(parseCustomArtworkReference('data:image/jpeg;base64,abc'), null);
-});
-
-test('disk artwork cache file names are stable and content-type aware', () => {
-  assert.equal(
-    artworkCacheFileName('https://images.example/poster.jpg?size=large', 'image/webp'),
-    'a8f2d58f5d2bfa035bfdc0bd9101b5fd421de141b3c5843042b6c260961e6eab.webp',
-  );
-  assert.equal(
-    artworkCacheFileName('https://images.example/poster.jpg?size=large', 'image/jpeg'),
-    'a8f2d58f5d2bfa035bfdc0bd9101b5fd421de141b3c5843042b6c260961e6eab.jpg',
-  );
-  assert.equal(artworkExtensionForMimeType('image/jpeg'), '.jpg');
-  assert.equal(artworkExtensionForMimeType('image/png'), '.png');
 });

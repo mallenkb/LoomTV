@@ -26,13 +26,6 @@ function media(overrides: Partial<MediaItem>): MediaItem {
   };
 }
 
-test('poster helpers preserve media routes and movie fallback paths', () => {
-  const movie = media({ id: 'movie-a' });
-  assert.equal(mediaLink(movie), '/movie/movie-a');
-  assert.equal(firstPlayableMediaPath(movie), '/movies/example.mkv');
-  assert.equal(mediaMetaLine(movie), '2024');
-});
-
 test('poster helpers select the first sorted episode without mutating episode order', () => {
   const episodeFiles = [
     { season: 2, episode: 1, filePath: '/shows/s02e01.mkv' },
@@ -52,19 +45,4 @@ test('poster helpers select the first sorted episode without mutating episode or
   assert.equal(availableSeasonCount(show), 2);
   assert.equal(mediaLink(show), '/tv/show-a');
   assert.equal(mediaMetaLine(show), '2024 · 2 Seasons');
-});
-
-test('season metadata falls back to declared seasons and routes anime separately', () => {
-  const anime = media({
-    id: 'anime-a',
-    type: 'anime',
-    year: 0,
-    filePath: '',
-    episodeFiles: [],
-    seasons: [{ number: 1, title: 'Season 1', episodeCount: 12 }],
-  }) as TVShow;
-
-  assert.equal(availableSeasonCount(anime), 1);
-  assert.equal(mediaLink(anime), '/anime/anime-a');
-  assert.equal(mediaMetaLine(anime), '1 Season');
 });

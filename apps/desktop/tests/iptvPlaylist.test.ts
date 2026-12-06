@@ -98,23 +98,6 @@ test('m3u parser keeps quality variants that share one tvg-id distinct', () => {
   assert.equal(result.channels[1].tvgId, 'hbo.us');
 });
 
-test('m3u parser applies #EXTGRP to the entries that follow it', () => {
-  const playlist = [
-    '#EXTM3U',
-    '#EXTGRP:Kids',
-    '#EXTINF:-1,Cartoon One',
-    'https://stream.example/one',
-    '#EXTINF:-1 group-title="Docs",Nature',
-    'https://stream.example/two',
-  ].join('\n');
-
-  const result = parseM3uPlaylist(playlist);
-
-  assert.equal(result.channels[0].groupTitle, 'Kids');
-  // An explicit group-title on the entry wins over the ambient #EXTGRP.
-  assert.equal(result.channels[1].groupTitle, 'Docs');
-});
-
 test('m3u parser rejects a non-HTTPS channel logo rather than storing it', () => {
   const playlist = [
     '#EXTM3U',

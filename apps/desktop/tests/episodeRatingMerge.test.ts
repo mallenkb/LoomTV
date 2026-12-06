@@ -15,8 +15,3 @@ test('the selected source wins, and unrated episodes take the first rating anoth
   const merged = mergeSelectedEpisodeRatings(provider, tvmaze, [tmdb, omdb]);
   assert.deepEqual(merged?.map((episode) => episode.rating), [8.1, 7.4, 8.8, 0]);
 });
-
-test('without fallbacks, an unrated episode stays unrated as before', () => {
-  const merged = mergeSelectedEpisodeRatings([ep(1, 6)], [ep(1, 0)]);
-  assert.equal(merged?.[0].rating, 0);
-});

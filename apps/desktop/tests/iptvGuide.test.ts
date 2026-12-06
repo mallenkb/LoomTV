@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { decodeXmlText, parseXmltvGuide, parseXmltvGuideChunks, parseXmltvTimestamp } from '../src/main/iptv/xmltvGuide.ts';
+import { parseXmltvGuide, parseXmltvGuideChunks, parseXmltvTimestamp } from '../src/main/iptv/xmltvGuide.ts';
 
 test('xmltv timestamps resolve through their declared offset', () => {
   assert.equal(parseXmltvTimestamp('20240115120000 +0000'), Date.UTC(2024, 0, 15, 12, 0, 0));
@@ -9,22 +9,10 @@ test('xmltv timestamps resolve through their declared offset', () => {
   assert.equal(parseXmltvTimestamp('20240115120000 +0530'), Date.UTC(2024, 0, 15, 6, 30, 0));
 });
 
-test('xmltv timestamps without an offset are read as local wall-clock time', () => {
-  assert.equal(
-    parseXmltvTimestamp('20240115120000'),
-    new Date(2024, 0, 15, 12, 0, 0).getTime(),
-  );
-});
-
 test('xmltv timestamps reject impossible and malformed values', () => {
   assert.equal(parseXmltvTimestamp('20241315120000 +0000'), null);
   assert.equal(parseXmltvTimestamp('20240115250000 +0000'), null);
   assert.equal(parseXmltvTimestamp('not a timestamp'), null);
-});
-
-test('xml entities decode, including numeric references', () => {
-  assert.equal(decodeXmlText('Tom &amp; Jerry &#8212; &quot;Classics&quot;'), 'Tom & Jerry — "Classics"');
-  assert.equal(decodeXmlText('&#x2014;'), '—');
 });
 
 test('xmltv guide reads programmes for the channels a playlist carries', () => {

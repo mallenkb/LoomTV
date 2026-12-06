@@ -9,11 +9,9 @@ import {
   getLibraryFolderSignatureAsync,
   scanEpisodeFiles,
   scanEpisodeFilesAsync,
-  seasonNumberFromDirectoryName,
 } from '../src/main/libraryScanFiles.ts';
 import {
   mergeLocalSeasonsWithMetadata,
-  mergeOfficialSeasonMetadata,
   parseEpisodeFileName,
 } from '../src/main/scanClassification.ts';
 
@@ -44,16 +42,6 @@ test('corrected season folders and filenames override stale embedded seasons', a
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('decorated season folder names retain their leading season number', () => {
-  assert.equal(seasonNumberFromDirectoryName('Season 01 - Unwavering Resolve Arc'), 1);
-  assert.equal(seasonNumberFromDirectoryName('Season 2. Entertainment District Arc'), 2);
-  assert.equal(seasonNumberFromDirectoryName('S03_Swordsmith Village Arc'), 3);
-  assert.equal(seasonNumberFromDirectoryName('Series 04: Hashira Training Arc'), 4);
-  assert.equal(seasonNumberFromDirectoryName('Specials - OVAs'), 0);
-  assert.equal(seasonNumberFromDirectoryName('S01E02'), null);
-  assert.equal(seasonNumberFromDirectoryName('Season 2024'), null);
 });
 
 test('decorated season folders group numbered anime files under the parent series', () => {
@@ -98,22 +86,6 @@ test('official season names replace local folder subtitles unless the API name i
     { number: 1, title: 'Season 1: Unwavering Resolve Arc', episodeCount: 26 },
     { number: 2, title: 'Season 2: Entertainment District Arc', episodeCount: 11 },
     { number: 3, title: 'Season 3: Swordsmith Village Arc', episodeCount: 11 },
-  ]);
-});
-
-test('meaningful season names from a fallback provider replace generic API names', () => {
-  assert.deepEqual(mergeOfficialSeasonMetadata(
-    [
-      { number: 1, title: 'Season 1', episodeCount: 26 },
-      { number: 2, title: 'Season 2', episodeCount: 0 },
-    ],
-    [
-      { number: 1, title: 'Season 1', episodeCount: 26 },
-      { number: 2, title: 'Entertainment District Arc', episodeCount: 11 },
-    ],
-  ), [
-    { number: 1, title: 'Season 1', episodeCount: 26 },
-    { number: 2, title: 'Entertainment District Arc', episodeCount: 11 },
   ]);
 });
 

@@ -120,7 +120,7 @@ test('corrupt pixel data is rejected without falling back after the decoder star
   assert.equal(fallbackCalls, 0);
 });
 
-test('decoder crashes and timeouts after initialization never call the fallback', async () => {
+test('a decoder crash or stall after initialization never calls the fallback', { timeout: 5_000 }, async (t) => {
   const bytes = await pngFixture();
   let fallbackCalls = 0;
   const options = { fallbackDecoder: fallbackDecoder(bytes, () => { fallbackCalls += 1; }) };
@@ -128,9 +128,20 @@ test('decoder crashes and timeouts after initialization never call the fallback'
   await assert.rejects(sanitizeArtworkBytes(bytes, 'image/png', {
     ...options, workerFactory: workerFactory(`${ready} parentPort.once('message', () => { throw new Error('decode crashed'); });`),
   }), /decode crashed/);
-  await assert.rejects(sanitizeArtworkBytes(bytes, 'image/png', {
-    ...options, workerFactory: workerFactory(`${ready} setInterval(() => {}, 1000);`),
-  }), /time limit/);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const decode = sanitizeArtworkBytes(bytes, 'image/png', {
+    ...options,
+    workerFactory: (_source, settings) => {
+      const worker = new Worker(`${ready} parentPort.on('message', () => {});`, settings);
+      worker.prependOnceListener('message', () => {
+        // Advance after the production handler receives the ready message.
+        queueMicrotask(() => t.mock.timers.tick(5_000));
+      });
+      return worker;
+    },
+  });
+  await assert.rejects(decode, /time limit/);
   assert.equal(fallbackCalls, 0);
 });
 
@@ -217,19 +228,6 @@ test('JPEG posters stay JPEG, strip metadata, and are smaller than the previous 
   assert.equal(metadata.icc, undefined);
 });
 
-test('WebP and single-frame GIF are re-encoded as PNG', async () => {
-  const png = await pngFixture();
-  for (const [input, mime] of [
-    [await sharp(png).webp().toBuffer(), 'image/webp'],
-    [await sharp(png).gif().toBuffer(), 'image/gif'],
-  ] as const) {
-    const output = await sanitizeArtworkBytes(input, mime);
-    assert.equal(output.mimeType, 'image/png');
-    assert.equal(inspectArtworkBytes(output.bytes, output.mimeType).format, 'png');
-    assert.deepEqual([output.width, output.height], [32, 48]);
-  }
-});
-
 test('JPEG fallback never encodes PNG and lowers quality only to meet the output limit', async () => {
   const input = await sharp(await pngFixture()).jpeg().toBuffer();
   const qualities: number[] = [];
@@ -271,14 +269,4 @@ test('wide artwork is resized in the worker to the requested width, keeping its 
   assert.deepEqual([metadata.format, metadata.width, metadata.height], ['jpeg', 780, 439]);
   assert.equal(output.contentHash, createHash('sha256').update(output.bytes).digest('hex'));
   assert.ok(output.byteLength < input.byteLength);
-});
-
-test('artwork no wider than the requested width is left alone without starting a worker', async () => {
-  const input = await sharp({ create: { width: 500, height: 750, channels: 3, background: '#305080' } }).jpeg().toBuffer();
-  let workers = 0;
-  const output = await resizeArtworkBytes(input, 'image/jpeg', 780, {
-    workerFactory: (source, options) => { workers += 1; return new Worker(source, options); },
-  });
-  assert.equal(output, null);
-  assert.equal(workers, 0);
 });

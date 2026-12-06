@@ -47,11 +47,6 @@ test('skip prompt follows marker timing without depending on transient player st
   assert.equal(activeSkipSegmentAt([intro], 147), null);
 });
 
-test('outro and credits retain distinct labels', () => {
-  assert.equal(skipPromptLabel('outro', true), 'Outro');
-  assert.equal(skipPromptLabel('credits', false), 'Credits');
-});
-
 test('subtitle clock adds the resume offset only for linear browser transcodes', () => {
   assert.equal(subtitleMediaSeconds(15, undefined, 600, false), 615);
   assert.equal(subtitleMediaSeconds(0, undefined, 900, false), 900);

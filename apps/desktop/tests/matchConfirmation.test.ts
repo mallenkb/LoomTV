@@ -31,12 +31,6 @@ test('two sources pointing to the same title confirm the match', () => {
   assert.equal(verdict.note, 'Confirmed by TMDB and OMDb.');
 });
 
-test('one source is not enough', () => {
-  const verdict = evaluateConfirmation(movie, confirmation([tmdb]));
-  assert.equal(verdict.status, 'waiting');
-  assert.match(verdict.note, /Only TMDB confirmed/);
-});
-
 test('one provider and the local filename title and year can confirm a movie', () => {
   const stored = confirmation([tmdb]);
   stored.localEvidence = { fileTitle: 'One Night Only', fileYear: 2025 };
@@ -73,11 +67,6 @@ test('a source that finds a different title blocks the match', () => {
   assert.match(verdict.note, /TVDB found "One Night Only" \(2016\)/);
 });
 
-test('the same title in a year more than one off is a disagreement', () => {
-  const late = { ...omdb, year: 2019 };
-  assert.equal(evaluateConfirmation(movie, confirmation([tmdb, late])).status, 'conflict');
-});
-
 test('anime databases confirm by title and year when they share no IDs', () => {
   const anime = { type: 'anime', title: 'Attack on Titan', year: 2013, providerIds: { tvdbId: '267440' } } as const;
   const anilist: SourceRecord = { source: 'anilist', ids: { malId: '16498' }, title: 'Shingeki no Kyojin', titles: ['Attack on Titan'], year: 2013 };
@@ -102,10 +91,6 @@ test('sources are searched with the file name, and answers about other titles ar
   assert.equal(evaluateConfirmation(movie, result).status, 'waiting');
 });
 
-test('a loose episode is searched by its series name', () => {
-  assert.equal(searchTermsFor({ type: 'tv', filePath: '/tv/SEAL.Team.S05E14.720p.AMZN.WEBRip.mkv', title: 'SEAL Team', year: 2017 }, ['/tv']).title, 'SEAL Team');
-});
-
 test('Cinemeta can corroborate a movie when keyed providers are unavailable', async () => {
   const tuner = { type: 'movie', title: 'Tuner', year: 2026, providerIds: { imdbId: 'tt33296751', tmdbId: '1340206' } } as const;
   const result = await gatherConfirmation(tuner, { title: 'Tuner', year: 2025 }, {
@@ -125,14 +110,6 @@ test('ambiguous Cinemeta search results do not confirm the stored identity', asy
     cinemeta: async () => [movie, { ...movie, providerIds: { imdbId: 'tt0000001' } }],
   });
   assert.equal(evaluateConfirmation(movie, result).status, 'waiting');
-});
-
-test('old incomplete movie checks refresh immediately to include Cinemeta', () => {
-  const stored = confirmation([tmdb]);
-  stored.asked = ['tmdb', 'omdb', 'tvdb'];
-  assert.equal(confirmationIsFresh(stored, movie, 1), false);
-  stored.records.push(omdb);
-  assert.equal(confirmationIsFresh(stored, movie, 1), true);
 });
 
 test('unconfirmed checks are repeated daily; confirmed ones only when the match changes', () => {

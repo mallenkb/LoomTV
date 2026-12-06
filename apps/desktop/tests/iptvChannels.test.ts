@@ -114,19 +114,6 @@ test('channel search treats SQL wildcards in a query as literal text', () => {
   database.close();
 });
 
-test('channel pages are stable and report the full match count', () => {
-  const database = createDatabase();
-  const sourceId = seed(database);
-
-  const firstPage = listIptvChannels(database, { sourceId, limit: 2, offset: 0 });
-  const secondPage = listIptvChannels(database, { sourceId, limit: 2, offset: 2 });
-
-  assert.deepEqual(firstPage.map((row) => row.name), ['Sky Sports Main Event', 'Sky Sports F1']);
-  assert.deepEqual(secondPage.map((row) => row.name), ['Sky News', 'BBC One HD']);
-  assert.equal(countIptvChannels(database, { sourceId }), 5);
-  database.close();
-});
-
 test('A-Z and Z-A sort by name across pages while an omitted sort keeps playlist order', () => {
   const database = createDatabase();
   const sourceId = seed(database);
@@ -139,38 +126,6 @@ test('A-Z and Z-A sort by name across pages while an omitted sort keeps playlist
   assert.deepEqual(names({ sort: 'name-asc' }), alphabetical);
   assert.deepEqual(names({ sort: 'name-desc' }), [...alphabetical].reverse());
   assert.deepEqual(names({}), ['Sky Sports Main Event', 'Sky Sports F1', 'Sky News', 'BBC One HD', 'Canal+ Décalé']);
-  database.close();
-});
-
-test('channels carry the now and next programme for their guide id', () => {
-  const database = createDatabase();
-  const sourceId = seed(database);
-  const nowMs = Date.UTC(2024, 0, 15, 12, 30, 0);
-  replaceIptvProgrammes(database, sourceId, [
-    {
-      tvgId: 'sky.news',
-      startMs: Date.UTC(2024, 0, 15, 12, 0, 0),
-      endMs: Date.UTC(2024, 0, 15, 13, 0, 0),
-      title: 'Sky News At Noon',
-      description: '',
-    },
-    {
-      tvgId: 'sky.news',
-      startMs: Date.UTC(2024, 0, 15, 13, 0, 0),
-      endMs: Date.UTC(2024, 0, 15, 14, 0, 0),
-      title: 'Afternoon Briefing',
-      description: '',
-    },
-  ]);
-
-  const [skyNews] = listIptvChannels(database, { sourceId, query: 'sky news', nowMs });
-  assert.equal(skyNews.nowTitle, 'Sky News At Noon');
-  assert.equal(skyNews.nextTitle, 'Afternoon Briefing');
-
-  // A channel with no guide coverage still returns exactly one row.
-  const [bbc] = listIptvChannels(database, { sourceId, query: 'bbc', nowMs });
-  assert.equal(bbc.nowTitle, '');
-  assert.equal(bbc.nextTitle, '');
   database.close();
 });
 

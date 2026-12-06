@@ -129,16 +129,20 @@ test('SkipDB 429 retries with Retry-After seconds', async () => {
   }
 });
 
-test('SkipDB timeout and malformed JSON degrade to error', async () => {
+test('SkipDB timeout and malformed JSON degrade to error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const originalFetch = globalThis.fetch;
   try {
+    let requestStarted!: () => void;
+    const started = new Promise<void>((resolve) => { requestStarted = resolve; });
     globalThis.fetch = async (_input, init) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      requestStarted();
     });
-    assert.equal(
-      (await fetchSkipDBSegments({ ...providerNetwork, ids: { imdbId: 'tt1234567' }, season: 1, episode: 1, durationMs: 1_400_000 })).kind,
-      'error',
-    );
+    const pending = fetchSkipDBSegments({ ...providerNetwork, ids: { imdbId: 'tt1234567' }, season: 1, episode: 1, durationMs: 1_400_000 });
+    await started;
+    t.mock.timers.tick(3_000);
+    assert.equal((await pending).kind, 'error');
     globalThis.fetch = async () => new Response('{bad json', { status: 200 });
     assert.equal(
       (await fetchSkipDBSegments({ ...providerNetwork, ids: { imdbId: 'tt1234567' }, season: 1, episode: 1, durationMs: 1_400_000 })).kind,
