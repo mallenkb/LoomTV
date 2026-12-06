@@ -14,6 +14,7 @@ import { desktopApi, isBrowserLocalApp } from '@/lib/desktopApi';
 import SafeArtwork from '@/components/SafeArtwork';
 import { backdropSources, logoSources, posterSources, RouteArtworkState, uniqueArtworkSources } from '@/lib/artwork';
 import { artworkVariant } from '@/lib/artworkVariants';
+import { formatShortMinutes, formatThumbnailTime, normalizeRouteYear } from '@/lib/detailPageFormatting';
 import { addonProgressKey, readAddonWatchHistory } from '@/lib/addonWatchHistory';
 import { getPlayableStartPosition, getProgressState, resetProgress, useProgressRefreshRevision } from '@/lib/progress';
 import { EXPLORE_ITEM_UPDATED_EVENT, getCachedDiscoverReturnRoute, getCachedExploreItem } from '@/lib/discoverNavigation';
@@ -92,25 +93,6 @@ function resolveMovieArtwork(
     heroKey: effectiveCover || heroArtwork[0] || 'hero-fallback',
     posterKey: effectivePoster || posterArtwork[0] || 'poster-fallback',
   };
-}
-
-function formatShortMinutes(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '0m';
-  return `${Math.max(1, Math.round(seconds / 60))}m`;
-}
-
-function formatThumbnailTime(seconds: number, duration = 0): string {
-  const upperBound = duration > 30 ? duration - 10 : seconds;
-  const safeSeconds = Math.max(10, Math.min(Math.floor(seconds || 180), Math.floor(upperBound || seconds || 180)));
-  const hours = Math.floor(safeSeconds / 3600);
-  const minutes = Math.floor((safeSeconds % 3600) / 60);
-  const secs = safeSeconds % 60;
-  return [hours, minutes, secs].map((part) => String(part).padStart(2, '0')).join(':');
-}
-
-function normalizeRouteYear(releaseInfo?: string, released?: string): number {
-  const match = `${releaseInfo || ''} ${released || ''}`.match(/\b(19|20)\d{2}\b/);
-  return match ? Number(match[0]) : 0;
 }
 
 function mediaFromStremioCatalogItem(item: StremioPluginCatalogItem | null | undefined): MediaItem | null {

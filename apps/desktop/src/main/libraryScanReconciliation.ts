@@ -3,13 +3,9 @@ import { mergeProviderIds } from './mediaTags';
 import type { LibraryData } from './appContracts.ts';
 import { createMediaItemId } from './libraryItemHelpers.ts';
 import { isExcludedLibraryAuxiliaryPath, seasonNumberFromDirectoryName } from './libraryScanFiles.ts';
-import { cleanMediaTitle, isGenericGroupingFolderTitle } from './metadata/helpers.ts';
+import { cleanMediaTitle, episodeKey, isGenericGroupingFolderTitle } from './metadata/helpers.ts';
 import type { EpisodeFile, EpisodeMeta, MediaItem } from './metadata/types';
 import { normalizeAnimeCast } from '../shared/animeCast';
-
-function episodeKey(episode: Pick<EpisodeMeta, 'season' | 'number'>): string {
-  return `${episode.season}-${episode.number}`;
-}
 
 function episodeFileKey(episodeFile: Pick<EpisodeFile, 'season' | 'episode'>): string {
   return `${episodeFile.season}-${episodeFile.episode}`;

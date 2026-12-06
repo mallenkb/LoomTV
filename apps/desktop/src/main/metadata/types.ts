@@ -1,4 +1,4 @@
-import type { LanContentRating, LanOriginPlatform, LanProviderRatings, LanStreamingProvider } from '@loom-media-server/lan-protocol';
+import type { LanContentRating, LanOriginPlatform, LanStreamingProvider } from '@loom-media-server/lan-protocol';
 import type {
   WireEpisodeFile,
   WireEpisodeMeta,
@@ -12,7 +12,6 @@ export type LocalMediaDetails = WireLocalMediaDetails;
 export type EpisodeMeta = WireEpisodeMeta;
 export type EpisodeFile = WireEpisodeFile;
 export type ContentRating = LanContentRating;
-export type ProviderRatings = LanProviderRatings;
 export type StreamingOfferType = NonNullable<LanStreamingProvider['offerTypes']>[number];
 export type StreamingProvider = LanStreamingProvider;
 export type OriginPlatform = LanOriginPlatform;

@@ -12,7 +12,6 @@ type UpdatePlaybackSnapshot = (
 
 type EpisodeNavigationOptions = {
   saveProgress?: typeof savePlaybackProgress;
-  autoplayNextEnabled: boolean;
   /** Asked before an episode that ended on its own starts the next; false holds it. */
   allowAutomaticNext?: () => boolean;
   currentEpisode: number;
@@ -38,7 +37,6 @@ type EpisodeNavigationOptions = {
 
 export function useEpisodeNavigation({
   saveProgress = savePlaybackProgress,
-  autoplayNextEnabled,
   allowAutomaticNext,
   currentEpisode,
   currentSeason,
@@ -141,7 +139,6 @@ export function useEpisodeNavigation({
   }, [allowAutomaticNext, scheduleNextEpisode]);
 
   const latestPlaybackRef = useRef({
-    autoplayNextEnabled,
     nextEpisodeFile: nextEpisode,
     markCurrentEpisodeComplete,
     scheduleNextEpisode,
@@ -150,13 +147,12 @@ export function useEpisodeNavigation({
 
   useEffect(() => {
     latestPlaybackRef.current = {
-      autoplayNextEnabled,
       nextEpisodeFile: nextEpisode,
       markCurrentEpisodeComplete,
       scheduleNextEpisode,
       autoAdvance,
     };
-  }, [autoAdvance, autoplayNextEnabled, markCurrentEpisodeComplete, nextEpisode, scheduleNextEpisode]);
+  }, [autoAdvance, markCurrentEpisodeComplete, nextEpisode, scheduleNextEpisode]);
 
   return {
     goToEpisode,

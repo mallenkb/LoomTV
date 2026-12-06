@@ -8,7 +8,7 @@ import {
   setSharedProbeResult,
 } from './sharedProbeCache';
 import type { MediaTrack, ProbeResult } from './mediaTypes';
-import { parseFfprobeOutput } from './ffprobeValidation.ts';
+import { ffprobeStreamType, parseFfprobeOutput } from './ffprobeValidation.ts';
 
 const execFileAsync = promisify(execFile);
 const pendingProbes = new Map<string, Promise<ProbeResult>>();
@@ -41,11 +41,6 @@ function parseFrameRate(value?: string): number | undefined {
   if (!Number.isFinite(top) || !Number.isFinite(bottom) || bottom === 0 || top <= 0) return undefined;
   const fps = top / bottom;
   return Number.isFinite(fps) && fps > 0 ? fps : undefined;
-}
-
-function streamType(value?: string): MediaTrack['type'] {
-  if (value === 'video' || value === 'audio' || value === 'subtitle' || value === 'data') return value;
-  return 'unknown';
 }
 
 export function assertLocalMediaPath(filePath: string): string {
@@ -92,7 +87,7 @@ async function probeUncachedMedia(filePath: string, cacheKey: string): Promise<P
 
   const tracks: MediaTrack[] = (parsed.streams || []).map((stream) => ({
     index: stream.index || 0,
-    type: streamType(stream.codec_type),
+    type: ffprobeStreamType(stream.codec_type),
     codec: stream.codec_name,
     language: stream.tags?.language,
     title: stream.tags?.title,

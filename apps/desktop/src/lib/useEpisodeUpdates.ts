@@ -56,16 +56,3 @@ export function useEpisodeUpdates(enabled = true): LibraryEpisodeUpdates {
   }, [enabled]);
   return updates;
 }
-
-export { episodeCode } from './episodeCode.ts';
-
-/** "Airs Sun, Sep 27" for an ISO air date; "Airs today" when it is today. */
-export function airsLabel(airDate: string, now = new Date()): string {
-  const date = new Date(`${airDate}T12:00:00`);
-  if (Number.isNaN(date.getTime())) return '';
-  const sameDay = date.toDateString() === now.toDateString();
-  if (sameDay) return 'Airs today';
-  const tomorrow = new Date(now.getTime() + 86_400_000);
-  if (date.toDateString() === tomorrow.toDateString()) return 'Airs tomorrow';
-  return `Airs ${date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}`;
-}

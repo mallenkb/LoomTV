@@ -605,7 +605,6 @@ export default function VideoPlayer({
   const [selectedSubtitleTrackIndex, setSelectedSubtitleTrackIndex] = useState(-1);
   const [selectedSecondarySubtitleTrackIndex, setSelectedSecondarySubtitleTrackIndex] = useState(-1);
   const [subtitlesDefaultEnabled, setSubtitlesDefaultEnabled] = useState(subtitlesDefaultEnabledRef.current);
-  const autoplayNextEnabled = true;
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleSettings>(() => subtitleStyleRef.current);
   const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
   const onlinePlaybackKey = JSON.stringify([filePath, currentSeason, currentEpisode, playbackRequestId, activeProfile?.id]);
@@ -1390,7 +1389,6 @@ export default function VideoPlayer({
   } = useEpisodeNavigation({
     saveProgress: savePlaybackProgress,
     allowAutomaticNext,
-    autoplayNextEnabled,
     currentEpisode,
     currentSeason,
     duration,
@@ -1983,7 +1981,7 @@ export default function VideoPlayer({
       setStatusMessage('');
       setErrorMessage(null);
       setPaused(true);
-      if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+      if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
         latestEpisodePlaybackRef.current.autoAdvance();
       }
     } else if (state.status === 'closed') {
@@ -2821,9 +2819,8 @@ export default function VideoPlayer({
       if (creditsCompletionRequested) {
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
         setPaused(true);
-        // Pressing Skip Credits is an explicit request to finish this episode,
-        // so advance even when the optional end-of-episode autoplay toggle is
-        // disabled. Normal, unprompted endings still respect that toggle.
+        // Skip Credits explicitly requests the next episode, bypassing the
+        // still-watching prompt used for natural endings.
         if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
           latestEpisodePlaybackRef.current.scheduleNextEpisode();
         }
@@ -2834,7 +2831,7 @@ export default function VideoPlayer({
       if (nearEnoughToComplete) {
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
         setPaused(true);
-        if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+        if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
           latestEpisodePlaybackRef.current.autoAdvance();
         }
         return;
@@ -2848,7 +2845,7 @@ export default function VideoPlayer({
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
       }
       setPaused(true);
-      if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+      if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
         latestEpisodePlaybackRef.current.autoAdvance();
       }
     };

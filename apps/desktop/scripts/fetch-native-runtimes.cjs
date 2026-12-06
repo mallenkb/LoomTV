@@ -28,10 +28,11 @@
 //   LOOMTV_NATIVE_RUNTIME_ARCH           comma-separated architectures to fetch (arm64, x64)
 //   LOOMTV_NATIVE_RUNTIME_CACHE          archive cache directory
 
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { sha256File } = require('./file-digest.cjs');
 const { fetchReleaseAsset } = require('./github-release-asset.cjs');
 const { spawnSync } = require('node:child_process');
 const { ensureBridge } = require('./libmpv-bridge.cjs');
@@ -78,22 +79,6 @@ function readManifest() {
   return manifest;
 }
 
-function sha256File(file) {
-  const hash = crypto.createHash('sha256');
-  const descriptor = fs.openSync(file, 'r');
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  try {
-    let bytesRead;
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  return hash.digest('hex');
-}
-
 function stampPath(runtime) {
   return path.join(STAMP_ROOT, `${runtime.id}.json`);
 }
@@ -107,10 +92,6 @@ function isInstalled(runtime) {
   }
   const destination = path.join(RESOURCES_ROOT, runtime.destination);
   return runtime.requiredFiles.every((file) => fs.existsSync(path.join(destination, file)));
-}
-
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 async function download(url, target, label) {

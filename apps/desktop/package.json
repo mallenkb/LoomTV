@@ -80,8 +80,7 @@
     "vite-plus": "catalog:",
     "oxlint": "catalog:",
     "sucrase": "3.35.1",
-    "typescript": "catalog:",
-    "tsrs": "catalog:"
+    "typescript": "catalog:"
   },
   "dependencies": {
     "@loom-media-server/lan-protocol": "workspace:*",

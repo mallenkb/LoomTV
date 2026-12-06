@@ -1,9 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const asar = require('@electron/asar');
+const { sha256File } = require('./file-digest.cjs');
 const { bridgeProblems } = require('./libmpv-bridge.cjs');
 const { packagedDependencyProblems } = require('./verify-packaged-module-dependencies.cjs');
 
@@ -183,22 +183,6 @@ function filesUnder(rootPath) {
 
 function findNamedFile(rootPath, name) {
   return filesUnder(rootPath).find((candidate) => path.basename(candidate) === name);
-}
-
-function sha256File(candidate) {
-  const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(candidate, 'r');
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  try {
-    let bytesRead = 0;
-    do {
-      bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  return hash.digest('hex');
 }
 
 function safeManifestPath(payloadRoot, relativePath, label) {

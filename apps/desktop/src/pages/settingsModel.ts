@@ -1,6 +1,7 @@
 import type { SettingsSection } from './Settings.helpers';
+import { folderDisplayName } from '../lib/folderDisplayName.ts';
 
-export type SettingsPageId = 'overview' | SettingsSection;
+export { folderDisplayName };
 
 export const SETTINGS_PAGES: Record<SettingsSection, { label: string; description: string }> = {
   library: { label: 'Library', description: 'Folders Loom watches, how it syncs them, and how files are named.' },
@@ -121,10 +122,6 @@ export type SettingsAttentionInput = {
   analysisState: string | null;
   analysisError?: string;
 };
-
-export function folderDisplayName(folderPath: string): string {
-  return folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || folderPath;
-}
 
 export function buildAttentionItems(input: SettingsAttentionInput): SettingsAttentionItem[] {
   const items: SettingsAttentionItem[] = [];

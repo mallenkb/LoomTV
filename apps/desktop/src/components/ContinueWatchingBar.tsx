@@ -6,9 +6,9 @@ import type { StoredProgress } from '@/lib/desktopApi';
 import { artworkVariant } from '@/lib/artworkVariants';
 import { useProgressSnapshot } from '@/lib/progress';
 import { useProfiles } from '@/contexts/ProfileContext';
+import { episodeCode } from '@/lib/episodeCode';
 import {
   cleanEpisodeTitleForDisplay,
-  episodeCode as formatEpisodeCode,
   looksLikeGenericEpisodeTitle,
 } from '@/lib/episodeTitles';
 import { logoSources, uniqueArtworkSources } from '@/lib/artwork';
@@ -131,10 +131,6 @@ function formatThumbnailTime(position: number, duration: number): string {
   const minutes = Math.floor((seconds % 3600) / 60);
   const secs = seconds % 60;
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function episodeCode(season: number, episode: number): string {
-  return formatEpisodeCode(season, episode);
 }
 
 function cleanEpisodeTitle(filePath: string, season: number, episode: number): string {

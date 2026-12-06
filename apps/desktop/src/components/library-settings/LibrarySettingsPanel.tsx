@@ -20,6 +20,7 @@ import { SETTINGS_INPUT_CLASS, SettingsDialog, SettingsDialogField, SettingsDial
 import { useLibrary } from '@/contexts/LibraryContext';
 import { useProfiles } from '@/contexts/ProfileContext';
 import { desktopApi } from '@/lib/desktopApi';
+import { folderDisplayName } from '@/lib/folderDisplayName';
 import { usePhotoLibrary } from '@/lib/photoLibrary';
 import type { MediaLibraryKind, MediaLibraryRoot } from '@/shared/mediaLibraries';
 import { MEDIA_LIBRARY_KINDS } from '@/shared/mediaLibraries';
@@ -136,10 +137,6 @@ function emptyMediaRoots(): MediaRoots {
 
 function isMediaLibraryKind(kind: LibraryKind): kind is MediaLibraryKind {
   return (MEDIA_LIBRARY_KINDS as readonly string[]).includes(kind);
-}
-
-function folderBaseName(folderPath: string): string {
-  return folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || folderPath;
 }
 
 function errorMessage(cause: unknown, fallback: string): string {
@@ -336,7 +333,7 @@ export default function LibrarySettingsPanel({
           return {
             id: folder,
             path: folder,
-            name: customFolderNames[folder] || folderBaseName(folder),
+            name: customFolderNames[folder] || folderDisplayName(folder),
             count: 0,
             scanning: isScanning,
             state: status?.state || 'available',
@@ -446,7 +443,7 @@ export default function LibrarySettingsPanel({
       await addLibraryFolderPath(legacyKind, folder);
       await refreshLibrary();
       notifyLibraryRootsChanged();
-      return { id: folder, path: folder, name: folderBaseName(folder) };
+      return { id: folder, path: folder, name: folderDisplayName(folder) };
     }
 
     // The browser fallback owns folder selection inside the parent callback. It

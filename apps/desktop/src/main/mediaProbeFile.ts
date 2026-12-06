@@ -12,7 +12,7 @@ import {
 } from './sharedProbeCache';
 import type { MetadataProviderIds } from './mediaTags';
 import type { LocalMediaDetails, LocalMediaTrack } from './metadata/types';
-import { parseFfprobeOutput } from './ffprobeValidation.ts';
+import { ffprobeStreamType, parseFfprobeOutput } from './ffprobeValidation.ts';
 
 export interface ProbeMediaFileResult {
   localMetadata?: LocalMediaDetails;
@@ -27,11 +27,6 @@ export interface ProbeMediaFileResult {
 }
 
 type MediaProbeCacheIdentity = { key: string; size: number; modifiedAtMs: number };
-
-function streamType(value?: string): LocalMediaTrack['type'] {
-  if (value === 'video' || value === 'audio' || value === 'subtitle' || value === 'data') return value;
-  return 'unknown';
-}
 
 function mediaProbeCacheIdentity(filePath: string): MediaProbeCacheIdentity | null {
   try {
@@ -116,7 +111,7 @@ function probeMediaFileFromOutput(
       .filter((stream) => stream.disposition?.attached_pic !== 1 && stream.codec_type !== 'attachment')
       .map((stream) => ({
         index: stream.index || 0,
-        type: streamType(stream.codec_type),
+        type: ffprobeStreamType(stream.codec_type),
         codec: stream.codec_name,
         language: tagValue(stream.tags || {}, 'language'),
         title: scrubTagText(tagValue(stream.tags || {}, 'title', 'name')) || undefined,

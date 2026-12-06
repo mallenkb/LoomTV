@@ -1,6 +1,7 @@
 import type BetterSqlite3 from 'better-sqlite3';
 import type { LibraryData, LibraryFolderGroups, ScanCacheEntry } from './appContracts.ts';
 import { customArtworkReference } from './artworkCache.ts';
+import { durableArtworkSource, durableArtworkSources } from './artworkSources.ts';
 import type { EpisodeFile, EpisodeMeta, MediaItem } from './metadata/types.ts';
 import {
   lanCastMemberSchema,
@@ -144,18 +145,6 @@ function folderGroupsFromRows(rows: Array<{ path: string; kind: string }>): Libr
 
 function flattenFolders(groups: LibraryFolderGroups): string[] {
   return [...groups.movies, ...groups.tvShows, ...groups.anime, ...(groups.others || [])];
-}
-
-function isInlineArtworkSource(source?: string | null): boolean {
-  return /^data:/i.test(source || '');
-}
-
-function durableArtworkSource(source?: string | null): string {
-  return isInlineArtworkSource(source) ? '' : (source || '').trim();
-}
-
-function durableArtworkSources(sources?: string[]): string[] {
-  return Array.from(new Set((sources || []).map(durableArtworkSource).filter(Boolean)));
 }
 
 // Only used for newly decoded database records owned by loadLibrary.

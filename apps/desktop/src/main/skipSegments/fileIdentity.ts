@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 
 export const FINGERPRINT_ALGORITHM_VERSION = 'loom-chromaprint-v1-11025-mono';
 
-function hashId(...values: Array<string | number | null | undefined>): string {
+export function hashId(...values: Array<string | number | null | undefined>): string {
   return createHash('sha256').update(values.map((value) => String(value ?? '')).join('|')).digest('hex').slice(0, 24);
 }
 

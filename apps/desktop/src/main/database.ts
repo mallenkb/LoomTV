@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import BetterSqlite3 from 'better-sqlite3';
 import type { DatabaseSync } from 'node:sqlite';
-import { profileAllowsCanonicalMedia, createCanonicalMediaAccess } from 'loom-media-server-headless/native-persistence';
+import { createCanonicalMediaAccess } from 'loom-media-server-headless/native-persistence';
 import { safeFetch } from './safeFetch.ts';
 import { runBoundedArtworkFetch } from './artworkFetchAdmission.ts';
 import { artworkExtensionForMimeType } from './artworkCache.ts';
@@ -228,10 +228,6 @@ const secureSettingsCodec: SecureSettingsCodec = {
   },
   isCurrentCiphertext: (value) => isLocalSecretCiphertext(Buffer.from(value, 'base64')),
 };
-
-export function profileCanReadCanonicalVideo(profileId: string, mediaId: string, locator?: string): boolean {
-  return profileAllowsCanonicalMedia(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, mediaId, locator);
-}
 
 export function createProfileCanonicalVideoAccess(profileId: string): (mediaId: string, locator?: string) => boolean {
   return createCanonicalMediaAccess(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId);

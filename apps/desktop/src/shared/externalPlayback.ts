@@ -5,31 +5,12 @@ export type ExternalPlaybackReference = {
   url: string;
 };
 
-function encodeUrl(url: string): string {
-  return encodeURIComponent(url);
-}
-
 function decodeUrl(encoded: string): string {
   try {
     return decodeURIComponent(encoded);
   } catch {
     return '';
   }
-}
-
-export function buildExternalPlaybackReference(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) throw new Error('Stream URL is required.');
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error('Stream URL is not a valid URL.');
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Stream URL must use http or https.');
-  }
-  return `${EXTERNAL_PLAYBACK_PROTOCOL}//${EXTERNAL_PLAYBACK_HOST}/${encodeUrl(trimmed)}`;
 }
 
 export function parseExternalPlaybackReference(value: string): ExternalPlaybackReference | null {

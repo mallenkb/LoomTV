@@ -1,6 +1,6 @@
-export function episodeCode(season: number, episode: number): string {
-  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
-}
+import { episodeCode } from './episodeCode.ts';
+
+export { episodeCode };
 
 function isFilePath(value: string): boolean {
   return /^(?:file:\/\/|[A-Za-z]:[\\/]|[\\/])/.test(value)
