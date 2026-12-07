@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { isDeepStrictEqual } from 'node:util';
+import { isNetworkLikePath } from '../src/main/libraryFolders.ts';
 import * as ts from 'typescript';
 import type { PlaybackState } from '../src/shared/playbackProtocol.ts';
 import * as platform from '../src/main/libvlcPlatform.ts';
@@ -80,6 +80,7 @@ test('every LibVLC async teardown binding has an integer return type for Electro
 
 function fixture(sharedInstance: number | null = null) {
   const events: string[] = [];
+  const mediaOptions: string[] = [];
   const pending: Array<{ name: string; handle: number; callback: (error: Error | null) => void }> = [];
   const players = new Map<number, { state: number; positionMs: number; durationMs: number; stopping: boolean; releasing: boolean }>();
   const views = new Map<number, boolean>();
@@ -115,7 +116,7 @@ function fixture(sharedInstance: number | null = null) {
     newInstance: () => ++handle,
     releaseInstance: blocking('instance-release'),
     mediaNewPath: () => ++handle,
-    mediaAddOption: () => undefined,
+    mediaAddOption: (_media: number, option: string) => mediaOptions.push(option),
     mediaRelease: blocking('media-release'),
     playerNewFromMedia: () => {
       const id = ++handle;
@@ -171,11 +172,11 @@ function fixture(sharedInstance: number | null = null) {
     './libvlcTeardown.ts': teardown,
   }, {
     process: { platform: 'darwin', arch: 'arm64', env: {} },
-    fixtureWarmInstance: sharedInstance, fixtureWarmRelease: blocking('warm-release'),
+    setTimeout, clearTimeout, fixtureWarmInstance: sharedInstance, fixtureWarmRelease: blocking('warm-release'),
   }, `
     warmupStarted = true;
     warmRuntime = fixtureWarmInstance === null ? null : {
-      instance: fixtureWarmInstance, release: fixtureWarmRelease, libraries: [], libraryPath: '/mock/libvlc',
+      instance: fixtureWarmInstance, borrowers: 0, release: fixtureWarmRelease, libraries: [], libraryPath: '/mock/libvlc',
     };
   `) as typeof import('../src/main/libvlcWarmup.ts');
   const playback = loadModule('libvlcPlayback', {
@@ -184,7 +185,7 @@ function fixture(sharedInstance: number | null = null) {
     'node:module': { createRequire: () => () => ({}) },
     'node:crypto': { randomUUID: () => `session-${++handle}` },
     'node:fs': fs, 'node:path': path,
-    'node:util': { isDeepStrictEqual },
+    './libraryFolders.ts': { isNetworkLikePath },
     './offscreenVideoRestore.ts': { restoreOffscreenTrack },
     './nativePlaybackPower': {
       releaseNativePlaybackDisplaySleep: () => undefined,
@@ -239,13 +240,13 @@ function fixture(sharedInstance: number | null = null) {
     await flush();
     while (pending.length) await complete(pending[0].name);
   };
-  const start = () => {
-    const result = playback.startLibVlcPlayback(owner as never, 'toy.mkv');
+  const start = (startSeconds = 0, filePath = 'toy.mkv') => {
+    const result = playback.startLibVlcPlayback(owner as never, filePath, { startSeconds });
     assert.equal(result.ok, true, result.error);
     assert.ok(result.sessionId);
     return { sessionId: result.sessionId, player: handle, session: playback.session() };
   };
-  return { playback, teardown, warmup, events, pending, players, views, intervals, timeouts, owner, start, complete, drain, sent, powerStates,
+  return { playback, teardown, warmup, events, mediaOptions, pending, players, views, intervals, timeouts, owner, start, complete, drain, sent, powerStates,
     failPlay: () => { playFails = true; }, poll: () => { for (const fn of [...intervals.keys()]) fn(); },
     advance: (ms: number) => { now += ms; }, deferPause: () => { pauseImmediately = false; },
     stateReads: () => stateReads, trackReads: () => trackReads,
@@ -449,14 +450,15 @@ test('replacement starts during old teardown and never releases the borrowed ins
   await f.drain();
 });
 
-test('re-arm waits for stop and release before creating a player and blocks JS access while waiting', async () => {
+test('re-arm waits for native release and applies the latest seek and pause when the new input is ready', async () => {
   const f = fixture();
   const first = f.start();
   first.session.rearmNativeVideoOutput();
   assert.equal(f.intervals.size, 0);
   f.poll();
   f.playback.syncLibVlcPlaybackSurface(f.owner as never);
-  assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 3 }), false);
+  assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 3 }), true);
+  assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'set-paused', paused: true }), true);
   await flush();
   await f.complete('stop');
   assert.equal(f.events.filter((event) => event.startsWith('create:')).length, 1);
@@ -464,7 +466,21 @@ test('re-arm waits for stop and release before creating a player and blocks JS a
   assert.equal(f.events.filter((event) => event.startsWith('create:')).length, 2);
   assert.deepEqual([...f.intervals.values()], [16]);
   assert.equal(f.views.get(1), true);
+  const [id, player] = [...f.players][0];
+  player.state = 1;
+  f.advance(800);
+  f.poll();
+  assert.ok(!f.events.some(event => event.startsWith('seek:')));
+  player.state = 3;
+  f.poll();
+  assert.equal(player.state, 4);
+  assert.ok(!f.events.some(event => event.startsWith('seek:')));
+  f.poll();
+  assert.ok(f.events.includes(`seek:${id}:3000`));
+  assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 25 }), true);
+  f.poll();
   for (const fn of f.timeouts) fn();
+  assert.equal(player.positionMs, 25000);
   f.playback.stopLibVlcPlayback();
   await f.drain();
 });
@@ -816,11 +832,64 @@ test('LibVLC keeps a borrowed startup instance and defers warmup on memory-const
   assert.equal(prepared.warmup.getWarmLibVlcInstance(prepared.libraryPath), 1);
   assert.equal(prepared.timers.size, 0);
   assert.deepEqual(prepared.releases, []);
+  assert.equal(prepared.warmup.getWarmLibVlcInstance(prepared.libraryPath), 1);
+  prepared.warmup.returnWarmLibVlcInstance(1);
   await prepared.warmup.releaseWarmLibVlcRuntime();
+  assert.equal(prepared.timers.size, 0);
+  assert.deepEqual(prepared.releases, []);
+  prepared.warmup.returnWarmLibVlcInstance(1);
+  assert.deepEqual([...prepared.timers.values()], [120_000]);
+  assert.equal(prepared.warmup.getWarmLibVlcInstance(prepared.libraryPath), 1);
+  assert.equal(prepared.timers.size, 0);
+  prepared.warmup.returnWarmLibVlcInstance(1);
+  prepared.tick();
+  await flush();
   assert.deepEqual(prepared.releases, [1]);
 
   const onDemand = startupWarmupFixture(8);
   onDemand.addWindow().show();
   assert.equal(onDemand.timers.size, 0);
   assert.equal(onDemand.warmup.getWarmLibVlcInstance(onDemand.libraryPath), 1);
+  onDemand.warmup.trimIdleLibVlcRuntime();
+  assert.deepEqual(onDemand.releases, []);
+  onDemand.warmup.returnWarmLibVlcInstance(1);
+  onDemand.warmup.trimIdleLibVlcRuntime();
+  await flush();
+  assert.equal(onDemand.timers.size, 0);
+  assert.deepEqual(onDemand.releases, [1]);
+  assert.equal(onDemand.warmup.getWarmLibVlcInstance(onDemand.libraryPath), 2);
+});
+
+test('resume and rapid seeks never acknowledge an old VLC clock as the new position', async () => {
+  const f = fixture();
+  const first = f.start(31, '/Users/test/episode.mkv');
+  assert.ok(f.mediaOptions.includes(':file-caching=150'));
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  f.poll();
+  assert.equal(player.positionMs, 31000);
+  assert.equal(f.sent.at(-1)?.status, 'loading');
+  player.positionMs = 0;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.status, 'loading');
+  player.positionMs = 31000;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, 31);
+  for (const position of [12, 45]) f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position });
+  player.positionMs = 12000;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, 31);
+  player.positionMs = 45000;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, 45);
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 54 });
+  player.positionMs = 51000;
+  f.advance(800);
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, 51, 'a keyframe-only source must eventually publish its real position');
+  f.mediaOptions.length = 0;
+  f.start(0, '/Volumes/NAS/episode.mkv');
+  assert.ok(!f.mediaOptions.some(option => option.startsWith(':file-caching=')));
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
 });

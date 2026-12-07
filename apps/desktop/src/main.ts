@@ -142,6 +142,7 @@ import {
 import { installPermissionPolicy } from './main/permissionPolicy.ts';
 import { VIDEO_EMBED_ORIGINS } from './shared/externalPlayback.ts';
 import { libMpvRuntimeSummary as mpvRuntimeSummary, stopAllLibMpvPlayback as stopAllMpvPlayback } from './main/libmpvPlayback';
+import { trimIdleLibVlcRuntime } from './main/libvlcWarmup.ts';
 import { libVlcRuntimeSummary, stopAllLibVlcPlayback } from './main/libvlcPlayback';
 import { createServerTray, destroyServerTray, isServerTrayMenuWindow } from './main/serverTray';
 import { startDesktopPresentation } from './main/desktopStartup.ts';
@@ -3485,6 +3486,7 @@ const idleMemoryTrimmer = createIdleMemoryTrimmer({
 });
 
 function trimDesktopCaches(reason: import('./main/idleMemoryTrim.ts').IdleTrimReason) {
+  if (reason === 'pressure') trimIdleLibVlcRuntime();
   if (activeScans.size === 0) {
     trimSharedProbeCache(reason === 'pressure' ? 0 : undefined);
     if (reason !== 'playback') releaseInactiveLibrarySnapshot(reason === 'pressure');

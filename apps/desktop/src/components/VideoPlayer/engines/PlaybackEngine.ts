@@ -1,7 +1,12 @@
-import type { PlaybackCommand, PlaybackStartOptions, PlaybackState } from '@/shared/playbackProtocol';
+import type { PlaybackCommand, PlaybackStartOptions, PlaybackState, PlaybackTrack } from '@/shared/playbackProtocol';
+import type { MediaTrack } from '../types';
 
 export type PlaybackEngineKind = 'browser' | 'mpv' | 'libvlc';
-export type PlaybackEngineState = PlaybackState;
+export type PlaybackEngineTrack = PlaybackTrack & { metadataOnly?: true; probe?: MediaTrack };
+export type PlaybackEngineState = Omit<PlaybackState, 'tracks'> & {
+  tracks?: PlaybackEngineTrack[];
+  probeData?: unknown;
+};
 export type PlaybackEngineSurface = 'composited-window' | 'external-window';
 export type { PlaybackCommand, PlaybackStartOptions };
 

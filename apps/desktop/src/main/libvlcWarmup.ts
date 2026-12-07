@@ -12,8 +12,8 @@ import { callLibVlcAsync, trackLibVlcTeardown } from './libvlcTeardown.ts';
  *
  * LibVLC discovers and loads its plugin bank inside libvlc_new(). Doing that
  * after the user clicks Play puts module discovery directly on the
- * click-to-first-frame path. Release an unused startup instance after a short
- * window. Once borrowed, the instance is shared between videos until shutdown.
+ * click-to-first-frame path. Keep the instance available between nearby
+ * playback sessions and release it after an idle window.
  */
 
 type NativeValue = string | number | bigint | boolean | null | undefined
@@ -34,6 +34,7 @@ type NativeHandle = SharedLibVlcInstance | null;
 
 type WarmRuntime = {
   instance: SharedLibVlcInstance;
+  borrowers: number;
   release: DynamicFunction;
   libraries: KoffiLibrary[];
   libraryPath: string;
@@ -239,7 +240,7 @@ function loadCandidate(koffi: KoffiRuntime, libraryPath: string): WarmRuntime | 
     try {
       const instance = nativeHandle(create(LIBVLC_INSTANCE_ARGUMENTS.length, LIBVLC_INSTANCE_ARGUMENTS));
       if (!instance) return null;
-      return { instance, release, libraries, libraryPath };
+      return { instance, borrowers: 0, release, libraries, libraryPath };
     } finally {
       if (previousPluginPath === undefined) delete process.env.VLC_PLUGIN_PATH;
       else process.env.VLC_PLUGIN_PATH = previousPluginPath;
@@ -261,7 +262,7 @@ function warmLibVlcRuntime(libraryPath?: string): boolean {
       if (!loaded) continue;
       warmRuntime = loaded;
       recordPlaybackDiagnostic('vlc.warmup.ready');
-      console.info(`[playback] LibVLC process instance ready (${candidate})`);
+      console.info(`[playback] LibVLC shared instance ready (${candidate})`);
       return true;
     }
   } catch {
@@ -272,7 +273,7 @@ function warmLibVlcRuntime(libraryPath?: string): boolean {
 }
 
 /**
- * Return the process-lifetime LibVLC instance only when the playback runtime
+ * Borrow the shared LibVLC instance only when the playback runtime
  * resolved the same native library. A different configured runtime must never
  * receive a pointer created by another libvlc image.
  */
@@ -282,10 +283,20 @@ export function getWarmLibVlcInstance(libraryPath: string): SharedLibVlcInstance
   if (!warmRuntime || !sameLibraryPath(warmRuntime.libraryPath, libraryPath)) return null;
   if (warmExpiryTimer) clearTimeout(warmExpiryTimer);
   warmExpiryTimer = null;
+  warmRuntime.borrowers += 1;
   return warmRuntime.instance;
 }
 
+export function returnWarmLibVlcInstance(instance: SharedLibVlcInstance): void {
+  if (!warmRuntime || warmRuntime.instance !== instance || warmRuntime.borrowers === 0) return;
+  warmRuntime.borrowers -= 1;
+  if (warmRuntime.borrowers === 0) scheduleWarmExpiry();
+}
+
 export function releaseWarmLibVlcRuntime(): Promise<void> {
+  // A failed player teardown leaves its borrow outstanding to preserve the
+  // instance and loaded libraries for the player that may still be running.
+  if (warmRuntime && warmRuntime.borrowers > 0) return Promise.resolve();
   if (warmExpiryTimer) clearTimeout(warmExpiryTimer);
   warmExpiryTimer = null;
   const loaded = warmRuntime;
@@ -302,8 +313,24 @@ export function releaseWarmLibVlcRuntime(): Promise<void> {
 }
 
 const WARMUP_DELAY_AFTER_SHOW_MS = 2_000;
-const UNUSED_WARMUP_LIFETIME_MS = 2 * 60_000;
+const WARM_INSTANCE_IDLE_TIMEOUT_MS = 2 * 60_000;
 const MIN_STARTUP_WARMUP_MEMORY_BYTES = 8 * 1024 ** 3;
+
+// Pressure and the owner's manual memory trim may reclaim a warm instance
+// immediately. A live player, including one still stopping, retains its lease.
+export function trimIdleLibVlcRuntime(): void {
+  if (!warmRuntime || warmRuntime.borrowers > 0) return;
+  void releaseWarmLibVlcRuntime().then(() => { warmupStarted = false; }, () => undefined);
+}
+
+function scheduleWarmExpiry(): void {
+  if (warmExpiryTimer) return;
+  warmExpiryTimer = setTimeout(() => {
+    warmExpiryTimer = null;
+    trimIdleLibVlcRuntime();
+  }, WARM_INSTANCE_IDLE_TIMEOUT_MS);
+  warmExpiryTimer.unref?.();
+}
 
 export function cancelLibVlcStartupWarmup(): void {
   cancelStartupWarmup?.();
@@ -325,12 +352,7 @@ function registerWarmup(): void {
       timer = null;
       if (![...pendingWindows.keys()].some((window) => !window.isDestroyed() && window.isVisible())) return;
       cancelLibVlcStartupWarmup();
-      if (!warmLibVlcRuntime()) return;
-      warmExpiryTimer = setTimeout(() => {
-        warmExpiryTimer = null;
-        void releaseWarmLibVlcRuntime().then(() => { warmupStarted = false; }, () => undefined);
-      }, UNUSED_WARMUP_LIFETIME_MS);
-      warmExpiryTimer.unref?.();
+      if (warmLibVlcRuntime()) scheduleWarmExpiry();
     }, WARMUP_DELAY_AFTER_SHOW_MS);
     timer.unref?.();
   };

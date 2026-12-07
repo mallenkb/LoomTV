@@ -9,38 +9,50 @@ import { probeTracks } from '../helpers';
 import type {
   PlaybackEngine,
   PlaybackEngineStateListener,
+  PlaybackEngineTrack,
   PlaybackStartOptions,
 } from './PlaybackEngine';
 import PlaybackVolumeController from './PlaybackVolumeController';
 import { NativeSessionLease } from './NativeSessionLease';
 
 const SEEK_COALESCE_MS = 16;
-const METADATA_PROBE_FALLBACK_MS = 2500;
 const METADATA_PROBE_AFTER_READY_MS = 250;
+
+type PendingSeek = {
+  position: number;
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
 
 export default class LibVlcPlaybackEngine implements PlaybackEngine {
   readonly kind = 'libvlc' as const;
   readonly surface = 'composited-window' as const;
   private readonly lease: NativeSessionLease<PlaybackStartOptions, LibVlcPlaybackState>;
   private readonly volumeController = new PlaybackVolumeController(async (volume, muted, changes) => {
-    if (muted && changes.muted) await this.command({ type: 'set-muted', muted });
-    if (changes.volume) await this.command({ type: 'set-volume', volume });
-    if (!muted && changes.muted) await this.command({ type: 'set-muted', muted });
+    const sessionId = this.sessionId;
+    if (muted && changes.muted) await this.command({ type: 'set-muted', muted }, sessionId);
+    if (changes.volume) await this.command({ type: 'set-volume', volume }, sessionId);
+    if (!muted && changes.muted) await this.command({ type: 'set-muted', muted }, sessionId);
   });
   private lastState: LibVlcPlaybackState | null = null;
   private nativeTracks: PlaybackTrack[] = [];
   private probedTracks: MediaTrack[] = [];
   private externalSubtitleTracks: MediaTrack[] = [];
-  private mergedTracks: PlaybackTrack[] | null = null;
+  private mergedTracks: PlaybackEngineTrack[] | null = null;
+  private publishedTracks: PlaybackEngineTrack[] | null = null;
   private pendingMetadataFilePath: string | null = null;
   private metadataProbeTimer: ReturnType<typeof setTimeout> | null = null;
-  private metadataProbeFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private metadataProbeGeneration = 0;
-  private metadataProbeStarted = false;
   private seekTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingSeekPosition: number | null = null;
-  private lastSeekSentAt = 0;
+  private pendingSeek: PendingSeek | null = null;
+  private seekInFlight: Promise<void> | null = null;
+  private lastSeekSentAt = -Infinity;
   private lastPauseCommand: boolean | null = null;
+  private pauseRevision = 0;
+  private startingGeneration = 0;
+  private loadGeneration = 0;
+  private pendingSubtitle: { sessionId: string; trackId: number | null; command: Promise<void> } | null = null;
   private destroyed = false;
 
   constructor(private listener: PlaybackEngineStateListener | undefined) {
@@ -73,12 +85,15 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
 
   async load(filePath: string, options?: PlaybackStartOptions): Promise<boolean> {
     if (this.destroyed) throw new Error('The native playback engine has been disposed.');
+    const generation = ++this.loadGeneration;
+    this.startingGeneration = generation;
     this.cancelMetadataProbe();
     this.cancelSeek();
     this.lastState = null;
     this.nativeTracks = [];
     this.probedTracks = [];
     this.lastPauseCommand = null;
+    this.pendingSubtitle = null;
     this.volumeController.reset(options?.volume, options?.muted);
     this.externalSubtitleTracks = (options?.subtitleFiles || []).map((subtitle, index) => ({
       index: -1000 - index,
@@ -87,45 +102,57 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
       source: subtitle.source,
     }));
     this.mergedTracks = null;
+    this.publishedTracks = null;
     if (!await this.lease.load(filePath, options)) return false;
-    if (this.destroyed) return false;
-    this.pendingMetadataFilePath = filePath;
-    this.metadataProbeStarted = false;
-    this.metadataProbeFallbackTimer = setTimeout(() => {
-      this.metadataProbeFallbackTimer = null;
-      this.beginMetadataProbe();
-    }, METADATA_PROBE_FALLBACK_MS);
-    // The lease may already have delivered an early ready event. Start the
-    // delayed metadata probe only after the correct source has been adopted.
-    this.beginMetadataProbeIfReady();
-    return true;
+    if (this.destroyed || generation !== this.loadGeneration) return false;
+    this.startingGeneration = 0;
+    const state = this.getLastState();
+    if (state?.status === 'error' || state?.status === 'closed') {
+      throw new Error(state.error || 'LibVLC closed while opening this source.');
+    }
+    // media:probe only accepts local files. Keep remote playback on its native metadata.
+    if (!/^(?![a-z]:[\\/])[a-z][a-z\d+.-]*:/i.test(filePath)) {
+      this.pendingMetadataFilePath = filePath;
+      if (state?.status === 'ready') this.beginMetadataProbe();
+    }
+    this.publishState();
+    return !this.destroyed && generation === this.loadGeneration;
   }
 
-  private beginMetadataProbeIfReady(): void {
-    if (this.lastState?.status === 'ready') this.beginMetadataProbe();
-  }
+  // An early state can arrive through the lease while load is suspended.
+  private getLastState(): LibVlcPlaybackState | null { return this.lastState; }
 
   private emitState(state: LibVlcPlaybackState): void {
     if (this.destroyed || !this.sessionId) return;
-    this.lastState = { ...state, tracks: undefined };
+    this.lastState = state.tracks ? { ...state, tracks: undefined } : state;
     if (state.tracks && state.tracks !== this.nativeTracks) {
       this.nativeTracks = state.tracks;
       this.mergedTracks = null;
     }
+    if (this.startingGeneration) return;
     if (state.status === 'ready') this.beginMetadataProbe();
-    const tracks = this.effectiveTracks();
-    this.listener?.({
-      ...state,
-      sessionId: this.sessionId,
-      ...(tracks.length > 0 ? { tracks } : {}),
-    });
+    this.publishState();
   }
 
-  private effectiveTracks(): PlaybackTrack[] {
+  private publishState(probeData?: unknown): void {
+    const state = this.lastState;
+    const sessionId = this.sessionId;
+    if (!state || !sessionId || !this.listener) return;
+    const tracks = this.effectiveTracks();
+    const trackUpdate = tracks !== this.publishedTracks && (tracks.length > 0 || Boolean(this.publishedTracks?.length));
+    this.publishedTracks = tracks;
+    if (!trackUpdate && probeData === undefined && state.sessionId === sessionId) {
+      this.listener(state as LibVlcPlaybackState & { sessionId: string });
+    } else {
+      this.listener({ ...state, sessionId, tracks: trackUpdate ? tracks : undefined, probeData });
+    }
+  }
+
+  private effectiveTracks(): PlaybackEngineTrack[] {
     return this.mergedTracks ??= this.buildEffectiveTracks();
   }
 
-  private buildEffectiveTracks(): PlaybackTrack[] {
+  private buildEffectiveTracks(): PlaybackEngineTrack[] {
     if (this.nativeTracks.length > 0) return this.mergeTrackMetadata(this.nativeTracks);
     const metadataTracks = [...this.probedTracks, ...this.externalSubtitleTracks];
     if (metadataTracks.length === 0) return [];
@@ -136,11 +163,13 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
         || metadataTracks.find((track) => track.type === 'audio'),
       subtitle: metadataTracks.find((track) => track.type === 'subtitle' && track.default),
     };
-    return metadataTracks.flatMap((track): PlaybackTrack[] => {
+    return metadataTracks.flatMap((track): PlaybackEngineTrack[] => {
       if (track.type !== 'video' && track.type !== 'audio' && track.type !== 'subtitle') return [];
       return [{
         id: track.index,
         streamIndex: track.index,
+        metadataOnly: true,
+        probe: track,
         type: track.type,
         codec: track.codec,
         language: track.language,
@@ -171,6 +200,7 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
       return {
         ...track,
         streamIndex: probe.index,
+        probe,
         codec: probe.codec || track.codec,
         language: probe.language || track.language,
         title: probe.title || track.title,
@@ -186,19 +216,14 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
   private cancelMetadataProbe(): void {
     this.metadataProbeGeneration += 1;
     this.pendingMetadataFilePath = null;
-    this.metadataProbeStarted = false;
     if (this.metadataProbeTimer) clearTimeout(this.metadataProbeTimer);
     this.metadataProbeTimer = null;
-    if (this.metadataProbeFallbackTimer) clearTimeout(this.metadataProbeFallbackTimer);
-    this.metadataProbeFallbackTimer = null;
   }
 
   private beginMetadataProbe(): void {
-    if (this.destroyed || this.metadataProbeStarted || !this.pendingMetadataFilePath) return;
-    this.metadataProbeStarted = true;
-    if (this.metadataProbeFallbackTimer) clearTimeout(this.metadataProbeFallbackTimer);
-    this.metadataProbeFallbackTimer = null;
+    if (this.destroyed || !this.pendingMetadataFilePath) return;
     const filePath = this.pendingMetadataFilePath;
+    this.pendingMetadataFilePath = null;
     const generation = ++this.metadataProbeGeneration;
     this.metadataProbeTimer = setTimeout(() => {
       this.metadataProbeTimer = null;
@@ -207,65 +232,80 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
           if (this.destroyed || generation !== this.metadataProbeGeneration || !this.sessionId || !result.ok) return;
           this.probedTracks = probeTracks(result.data);
           this.mergedTracks = null;
-          if (this.lastState) this.emitState(this.lastState);
+          this.publishState(result.data);
         })
         .catch(() => undefined);
     }, METADATA_PROBE_AFTER_READY_MS);
   }
 
-  private updateSelectedTrack(type: PlaybackTrack['type'], trackId: number | null): void {
-    if (this.nativeTracks.length > 0) {
-      this.nativeTracks = this.nativeTracks.map((track) => (
-        track.type === type ? { ...track, selected: trackId !== null && track.id === trackId } : track
-      ));
-    } else if (this.probedTracks.length > 0) {
-      this.nativeTracks = this.effectiveTracks().map((track) => (
-        track.type === type ? { ...track, selected: trackId !== null && track.id === trackId } : track
-      ));
-    }
-    this.mergedTracks = null;
-    if (this.lastState) this.emitState(this.lastState);
+  private async command(command: LibVlcCommand, sessionId = this.sessionId): Promise<void> {
+    if (sessionId && sessionId === this.sessionId) await desktopApi.libvlc.command(sessionId, command);
   }
 
-  private async command(command: LibVlcCommand): Promise<void> {
-    if (this.sessionId && !this.destroyed) await desktopApi.libvlc.command(this.sessionId, command);
-  }
-
-  private async requiredCommand(command: LibVlcCommand, failureMessage: string): Promise<void> {
-    if (this.destroyed || !this.sessionId || !await desktopApi.libvlc.command(this.sessionId, command)) {
+  private async requiredCommand(command: LibVlcCommand, failureMessage: string, sessionId = this.sessionId): Promise<void> {
+    if (!sessionId || sessionId !== this.sessionId || !await desktopApi.libvlc.command(sessionId, command)) {
       throw new Error(failureMessage);
     }
   }
 
   private async setPaused(paused: boolean, rewindSeconds = 0): Promise<void> {
-    if (!paused && this.pendingSeekPosition !== null) {
-      const position = this.pendingSeekPosition;
-      this.cancelSeek();
-      await this.sendSeek(position);
-    }
-    if (this.lastPauseCommand === paused && this.lastState?.paused === paused) return Promise.resolve();
-    this.lastPauseCommand = paused;
-    return this.requiredCommand({ type: 'set-paused', paused, ...(rewindSeconds > 0 ? { rewindSeconds } : {}) }, 'Could not change playback state.').catch((error) => {
-      this.lastPauseCommand = null;
+    const sessionId = this.sessionId;
+    const revision = ++this.pauseRevision;
+    try {
+      if (!paused && this.pendingSeek) {
+        await this.flushSeek().catch(() => undefined);
+        if (revision !== this.pauseRevision || sessionId !== this.sessionId) return;
+      }
+      if (this.lastPauseCommand === paused && this.lastState?.paused === paused && this.lastState.status !== 'ended') return;
+      this.lastPauseCommand = paused;
+      await this.requiredCommand({ type: 'set-paused', paused, ...(rewindSeconds > 0 ? { rewindSeconds } : {}) }, 'Could not change playback state.', sessionId);
+    } catch (error) {
+      if (revision === this.pauseRevision && sessionId === this.sessionId) this.lastPauseCommand = null;
       throw error;
-    });
-  }
-
-  private reflectSeek(position: number): void {
-    if (!this.lastState) return;
-    this.emitState({ ...this.lastState, status: 'loading', position });
+    }
   }
 
   private sendSeek(position: number): Promise<void> {
     this.lastSeekSentAt = performance.now();
-    return this.command({ type: 'seek', position });
+    const command = this.requiredCommand({ type: 'seek', position }, 'LibVLC could not seek in this source.');
+    this.seekInFlight = command;
+    const settle = () => {
+      if (this.seekInFlight !== command) return;
+      this.seekInFlight = null;
+      this.scheduleSeek();
+    };
+    void command.then(settle, settle);
+    return command;
+  }
+
+  private takePendingSeek(): PendingSeek | null {
+    if (this.seekTimer) clearTimeout(this.seekTimer);
+    this.seekTimer = null;
+    const pending = this.pendingSeek;
+    this.pendingSeek = null;
+    return pending;
+  }
+
+  private flushSeek(): Promise<void> {
+    const pending = this.takePendingSeek();
+    if (!pending) return Promise.resolve();
+    void this.sendSeek(pending.position).then(pending.resolve, pending.reject);
+    return pending.promise;
+  }
+
+  private scheduleSeek(): void {
+    if (!this.pendingSeek || this.seekInFlight || this.seekTimer) return;
+    const delay = Math.max(0, SEEK_COALESCE_MS - (performance.now() - this.lastSeekSentAt));
+    this.seekTimer = setTimeout(() => {
+      // The caller handles a rejected seek through the promise returned by seek().
+      void this.flushSeek();
+    }, delay);
   }
 
   private cancelSeek(): void {
-    if (this.seekTimer) clearTimeout(this.seekTimer);
-    this.seekTimer = null;
-    this.pendingSeekPosition = null;
-    this.lastSeekSentAt = 0;
+    this.takePendingSeek()?.resolve();
+    this.seekInFlight = null;
+    this.lastSeekSentAt = -Infinity;
   }
 
   play(rewindSeconds = 0): Promise<void> { return this.setPaused(false, rewindSeconds); }
@@ -273,36 +313,38 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
   seek(position: number): Promise<void> {
     if (this.destroyed) return Promise.resolve();
     const target = Math.max(0, Number.isFinite(position) ? position : 0);
-    this.reflectSeek(target);
     const elapsed = performance.now() - this.lastSeekSentAt;
-    if (!this.seekTimer && elapsed >= SEEK_COALESCE_MS) return this.sendSeek(target);
-    this.pendingSeekPosition = target;
-    if (!this.seekTimer) {
-      this.seekTimer = setTimeout(() => {
-        this.seekTimer = null;
-        const pending = this.pendingSeekPosition;
-        this.pendingSeekPosition = null;
-        if (pending !== null && !this.destroyed) {
-          void this.sendSeek(pending).catch((error) => console.error('[playback] Deferred LibVLC seek failed.', error));
-        }
-      }, Math.max(0, SEEK_COALESCE_MS - elapsed));
+    if (this.pendingSeek) {
+      this.pendingSeek.position = target;
+      return this.pendingSeek.promise;
     }
-    return Promise.resolve();
+    if (!this.seekInFlight && elapsed >= SEEK_COALESCE_MS) return this.sendSeek(target);
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.pendingSeek = { position: target, promise, resolve, reject };
+    this.scheduleSeek();
+    return promise;
   }
   setVolume(volume: number): Promise<void> { return this.volumeController.setVolume(volume); }
   setMuted(muted: boolean): Promise<void> { return this.volumeController.setMuted(muted); }
   setSpeed(speed: number): Promise<void> { return this.command({ type: 'set-speed', speed }); }
-  async selectVideo(trackId: number | null): Promise<void> {
-    await this.requiredCommand({ type: 'set-video-track', trackId }, 'LibVLC could not change the video track. Playback was left unchanged.');
-    this.updateSelectedTrack('video', trackId);
+  selectVideo(trackId: number | null): Promise<void> {
+    return this.requiredCommand({ type: 'set-video-track', trackId }, 'LibVLC could not change the video track. Playback was left unchanged.');
   }
-  async selectAudio(trackId: number | null): Promise<void> {
-    await this.requiredCommand({ type: 'set-audio-track', trackId }, 'LibVLC could not change the audio track. Playback was left unchanged.');
-    this.updateSelectedTrack('audio', trackId);
+  selectAudio(trackId: number | null): Promise<void> {
+    return this.requiredCommand({ type: 'set-audio-track', trackId }, 'LibVLC could not change the audio track. Playback was left unchanged.');
   }
-  async selectSubtitle(trackId: number | null): Promise<void> {
-    await this.requiredCommand({ type: 'set-subtitle-track', trackId }, 'LibVLC could not change the subtitle track. Playback was left unchanged.');
-    this.updateSelectedTrack('subtitle', trackId);
+  selectSubtitle(trackId: number | null): Promise<void> {
+    const sessionId = this.sessionId;
+    const pending = this.pendingSubtitle;
+    if (pending && pending.sessionId === sessionId && pending.trackId === trackId) return pending.command;
+    if (!pending && this.nativeTracks.length > 0
+      && (this.nativeTracks.find((track) => track.type === 'subtitle' && track.selected)?.id ?? null) === trackId) {
+      return Promise.resolve();
+    }
+    const command = this.requiredCommand({ type: 'set-subtitle-track', trackId }, 'LibVLC could not change the subtitle track. Playback was left unchanged.', sessionId)
+      .finally(() => { if (this.pendingSubtitle?.command === command) this.pendingSubtitle = null; });
+    if (sessionId) this.pendingSubtitle = { sessionId, trackId, command };
+    return command;
   }
   selectSecondarySubtitle(trackId: number | null): Promise<void> { return this.command({ type: 'set-secondary-subtitle-track', trackId }); }
   setSubtitleDelay(seconds: number): Promise<void> { return this.command({ type: 'set-subtitle-delay', seconds }); }
@@ -326,11 +368,13 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
     this.cancelMetadataProbe();
     this.cancelSeek();
     this.lastPauseCommand = null;
+    this.pendingSubtitle = null;
     this.lastState = null;
     this.nativeTracks = [];
     this.probedTracks = [];
     this.externalSubtitleTracks = [];
     this.mergedTracks = null;
+    this.publishedTracks = null;
     await this.lease.dispose();
   }
 }
