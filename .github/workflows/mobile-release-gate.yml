@@ -1,24 +1,60 @@
 name: Mobile release gate
 
 on:
-  pull_request:
-    paths:
-      - 'apps/mobile/**'
-      - 'packages/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'scripts/verify-mobile-release-boundaries.mjs'
-      - '.github/workflows/mobile-release-gate.yml'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  release-boundaries:
-    # PR #18 is validating desktop targets only at the user's request.
-    if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
+  android-release:
+    name: Compile unsigned Android release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Generate hardened Android project
+        run: pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --platform android --no-install
+      - name: Verify regenerated release invariants
+        run: node scripts/verify-mobile-release-boundaries.mjs
+
+      - name: Restore Gradle dependencies and distributions
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: mobile-gradle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/android/**/*.gradle*', 'apps/mobile/android/gradle.properties', 'apps/mobile/android/gradle/wrapper/gradle-wrapper.properties', 'apps/mobile/modules/**/android/**/*.gradle*') }}
+
+      - name: Compile unsigned Android release
+        working-directory: apps/mobile/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+
+      - name: Save Gradle dependencies and distributions
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+  ios-release:
+    name: Compile iOS Release for Simulator
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -35,16 +71,35 @@ jobs:
         run: pnpm --filter @loom-media-server/mobile test
       - name: Typecheck mobile source with platform compiler fallback
         run: pnpm --filter @loom-media-server/mobile typecheck
-      - name: Generate hardened native projects
-        run: pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --no-install
-      - name: Verify regenerated release invariants
-        run: node scripts/verify-mobile-release-boundaries.mjs
-      - name: Compile unsigned Android release
-        working-directory: apps/mobile/android
-        run: ./gradlew assembleRelease
+      - name: Generate hardened iOS project
+        run: pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --platform ios --no-install
+
+      - name: Read CocoaPods version
+        id: cocoapods
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v pod >/dev/null 2>&1 || { echo 'CocoaPods is unavailable on the runner.' >&2; exit 1; }
+          version="$(pod --version)"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CocoaPods downloads
+        id: pods-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: mobile-pods-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cocoapods.outputs.version }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/ios/Podfile', 'apps/mobile/ios/Podfile.properties.json', 'apps/mobile/modules/**/*.podspec') }}
+
       - name: Install iOS pods
         working-directory: apps/mobile
         run: pod install --project-directory=ios
       - name: Compile iOS Release for Simulator
         working-directory: apps/mobile/ios
         run: xcodebuild -workspace LoomTVMobile.xcworkspace -scheme LoomTVMobile -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
+
+      - name: Save CocoaPods downloads
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pods-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ steps.pods-cache.outputs.cache-primary-key }}
