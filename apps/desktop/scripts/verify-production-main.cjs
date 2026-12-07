@@ -4,8 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const packageRoot = path.resolve(__dirname, '..');
-const mainEntryPath = path.join(packageRoot, '.vite', 'build', 'main.js');
-const mainBundlePath = path.join(packageRoot, '.vite', 'build', 'main-bundle.js');
+const buildDirectory = process.argv[2] || path.join(packageRoot, '.vite', 'build');
+const mainEntryPath = path.join(buildDirectory, 'main.js');
+const mainBundlePath = path.join(buildDirectory, 'main-bundle.js');
 
 const packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
 if (packageJson.main !== '.vite/build/main.js' || !fs.existsSync(mainEntryPath)

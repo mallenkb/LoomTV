@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 const bridge = require('../scripts/libmpv-bridge.cjs') as {
   BRIDGE_NAME: string;
   bridgeProblems: (directory: string, listExports?: (file: string) => Set<string>) => string[];
-  ensureBridge: (directory: string, arch: string, stampPath: string) => boolean;
+  ensureBridge: (directory: string, arch: string, stampPath: string, cacheRoot?: string) => boolean;
   expectedBridgeExports: () => string[];
   expectedBridgeVersion: () => number;
 };
@@ -92,16 +92,27 @@ test('bridgeProblems rejects a bridge recorded at another version', () => {
 test('ensureBridge compiles the current bridge over a stale one, then reuses it', { skip: process.platform !== 'darwin' }, () => {
   const directory = payload({ minimumMacOS: '26.0', bridge: { file: bridge.BRIDGE_NAME, sha256: '0'.repeat(64) } });
   const stamp = path.join(directory, 'stamps', 'bridge.json');
+  const cache = path.join(directory, 'cache');
   try {
-    assert.equal(bridge.ensureBridge(directory, process.arch, stamp), true);
+    assert.equal(bridge.ensureBridge(directory, process.arch, stamp, cache), true);
     assert.deepEqual(bridge.bridgeProblems(directory), []);
     const otool = spawnSync('otool', ['-l', path.join(directory, bridge.BRIDGE_NAME)], { encoding: 'utf8' });
     assert.match(otool.stdout, /minos 26\.0\b/);
-    assert.equal(bridge.ensureBridge(directory, process.arch, stamp), false);
+    assert.equal(bridge.ensureBridge(directory, process.arch, stamp, cache), false);
 
-    // A runtime reinstall puts the archived bridge back; the next run rebuilds it.
+    // A runtime reinstall must reuse the exact bytes even when the stamp is gone.
+    const { key, output } = JSON.parse(fs.readFileSync(stamp, 'utf8'));
+    const cached = path.join(cache, 'libmpv-bridge', key, output + '.dylib');
+    assert.equal(sha256(cached), output);
+    fs.unlinkSync(stamp);
     fs.writeFileSync(path.join(directory, bridge.BRIDGE_NAME), 'archived bridge');
-    assert.equal(bridge.ensureBridge(directory, process.arch, stamp), true);
+    assert.equal(bridge.ensureBridge(directory, process.arch, stamp, cache), true);
+    assert.equal(sha256(path.join(directory, bridge.BRIDGE_NAME)), output);
+
+    // The cache filename alone cannot authenticate its contents.
+    fs.writeFileSync(cached, 'corrupt');
+    fs.writeFileSync(path.join(directory, bridge.BRIDGE_NAME), 'archived bridge');
+    assert.equal(bridge.ensureBridge(directory, process.arch, stamp, cache), true);
     assert.deepEqual(bridge.bridgeProblems(directory), []);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });

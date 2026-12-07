@@ -1,44 +1,15 @@
 name: Mobile native validation
 
 on:
-  pull_request:
-    paths:
-      - 'apps/mobile/**'
-      - 'packages/**'
-      - 'scripts/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'tsconfig*.json'
-      - '.npmrc'
-      - '.github/workflows/mobile-native.yml'
-  push:
-    branches:
-      - main
-    paths:
-      - 'apps/mobile/**'
-      - 'packages/**'
-      - 'scripts/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'tsconfig*.json'
-      - '.npmrc'
-      - '.github/workflows/mobile-native.yml'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: mobile-native-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   mobile-android-config:
     name: Verify generated Android configuration
-    # PR #18 is validating desktop targets only at the user's request.
-    if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -81,6 +52,16 @@ jobs:
       - name: Validate generated Android project
         run: corepack pnpm mobile:verify-android-config -- --require-generated
 
+      - name: Restore Gradle dependencies and distributions
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: mobile-gradle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/android/**/*.gradle*', 'apps/mobile/android/gradle.properties', 'apps/mobile/android/gradle/wrapper/gradle-wrapper.properties', 'apps/mobile/modules/**/android/**/*.gradle*') }}
+
       - name: Compile Android debug native target
         working-directory: apps/mobile/android
         shell: bash
@@ -91,17 +72,25 @@ jobs:
             exit 1
           fi
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew --init-script "$GITHUB_WORKSPACE/scripts/mobile-toolchain.init.gradle" assembleDebug --no-daemon --stacktrace
 
       - name: Verify Android transport admission and stop cleanup
         env:
           LOOMTV_REQUIRE_ANDROID_TRANSPORT_TEST: '1'
         run: corepack pnpm --filter @loom-media-server/mobile test:transport:android
 
+      - name: Save Gradle dependencies and distributions
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
   mobile-ios-native:
     name: Compile iOS Simulator native target
-    # PR #18 is validating desktop targets only at the user's request.
-    if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
     runs-on: macos-26
     timeout-minutes: 45
     permissions:
@@ -143,12 +132,27 @@ jobs:
       - name: Regenerate iOS project from tracked Expo configuration
         run: corepack pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --platform ios --no-install
 
+      - name: Read CocoaPods version
+        id: cocoapods
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v pod >/dev/null 2>&1 || { echo 'CocoaPods is unavailable on the runner.' >&2; exit 1; }
+          version="$(pod --version)"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CocoaPods downloads
+        id: pods-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: mobile-pods-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cocoapods.outputs.version }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/ios/Podfile', 'apps/mobile/ios/Podfile.properties.json', 'apps/mobile/modules/**/*.podspec') }}
+
       - name: Install CocoaPods dependencies
         working-directory: apps/mobile/ios
         shell: bash
         run: |
           set -euo pipefail
-          command -v pod >/dev/null 2>&1 || { echo 'CocoaPods is unavailable on the runner.' >&2; exit 1; }
           pod install
 
       - name: Compile iOS Simulator native target
@@ -175,3 +179,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
+
+      - name: Save CocoaPods downloads
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pods-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ steps.pods-cache.outputs.cache-primary-key }}

@@ -1,0 +1,11 @@
+// React Native's included build uses Foojay to resolve Java toolchains.
+// Its 1.0.0 marker POM redirects to this exact module. Request the module
+// directly to avoid a second lookup on the plugin portal for each clean build.
+beforeSettings { settings ->
+    settings.pluginManagement.resolutionStrategy.eachPlugin { request ->
+        if (request.requested.id.id == 'org.gradle.toolchains.foojay-resolver-convention' &&
+                request.requested.version == '1.0.0') {
+            request.useModule('org.gradle.toolchains:foojay-resolver:1.0.0')
+        }
+    }
+}
