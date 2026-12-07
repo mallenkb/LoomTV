@@ -15,7 +15,6 @@ type PlayerMediaCommandOptions = {
   playbackPositionRef: RefObject<number>;
   togglePlay: () => void;
   onManualPause: () => void;
-  onNativeResume: () => void;
   seekTo: (targetSeconds: number) => void;
   seekWithFeedback: (targetSeconds: number) => void;
   setPlaybackRate: (rate: number) => void;
@@ -49,7 +48,6 @@ export function usePlayerMediaCommands({
   playbackPositionRef,
   togglePlay,
   onManualPause,
-  onNativeResume,
   seekTo,
   seekWithFeedback,
   setPlaybackRate,
@@ -70,7 +68,6 @@ export function usePlayerMediaCommands({
         const nextPaused = command.type === 'pause' ? true
           : command.type === 'play' ? false : !userPausedRef.current;
         if (nextPaused) onManualPause();
-        else onNativeResume();
         userPausedRef.current = nextPaused;
         setPaused(nextPaused);
         if (!nextPaused) setMediaSessionStopped(false);
@@ -145,7 +142,6 @@ export function usePlayerMediaCommands({
     setPlaybackRate,
     togglePlay,
     onManualPause,
-    onNativeResume,
     userPausedRef,
     videoRef,
   ]);

@@ -49,6 +49,7 @@ function fixture(kind) {
   const Engine = compile(name, {
     '@/lib/desktopApi': { desktopApi },
     './NativeSessionLease': { NativeSessionLease },
+    './PlaybackSeekController': compile('PlaybackSeekController', {}),
     './PlaybackVolumeController': volume,
     '../helpers': { probeTracks: (data) => data.tracks || [] },
   }).default;
@@ -114,6 +115,64 @@ for (const kind of ['libvlc', 'mpv']) {
   test(`${kind}: destroyed engines cannot forward stale seek commands`, async () => {
     const f = fixture(kind); await start(f); await f.engine.destroy(); await f.engine.seek(100);
     assert.equal(f.commands.length,0);
+  });
+  test(`${kind}: the latest exact seek replaces queued previews without reporting a fake position`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    await start(f);
+    f.emit({ sessionId: 'active', status: 'ready', paused: true, position: 5 });
+    f.handleCommand = (_id, command) => command.position === 10 ? first.promise : true;
+
+    const initialPreview = f.engine.seek(10, { preview: true });
+    const waitingPreview = f.engine.seek(20, { preview: true });
+    const firstCommit = f.engine.seek(30, { seekId: 1 });
+    const latestCommit = f.engine.seek(40, { seekId: 2 });
+    assert.deepEqual(f.commands.map(({ value }) => value), [{ type: 'seek', position: 10, preview: true }]);
+    assert.deepEqual(f.states.map(({ position }) => position), [5]);
+
+    first.resolve(true);
+    await Promise.all([initialPreview, waitingPreview, firstCommit, latestCommit]);
+    assert.deepEqual(f.commands.map(({ value }) => value), [
+      { type: 'seek', position: 10, preview: true },
+      { type: 'seek', position: 40, seekId: 2 },
+    ]);
+    f.emit({ sessionId: 'active', status: 'ready', paused: true, position: 40, seekId: 2 });
+    assert.equal(f.states.at(-1).seekId, 2);
+    assert.equal(f.states.at(-1).paused, true);
+    await f.engine.destroy();
+  });
+  test(`${kind}: a rejected exact seek can be retried`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    await start(f);
+    f.handleCommand = (_id, command) => command.position === 10 ? first.promise : command.seekId === 2;
+
+    const preview = f.engine.seek(10, { preview: true });
+    const rejection = assert.rejects(f.engine.seek(20, { seekId: 1 }));
+    first.resolve(true);
+    await Promise.all([preview, rejection]);
+    await f.engine.seek(20, { seekId: 2 });
+    assert.deepEqual(f.commands.map(({ value }) => value.position), [10, 20, 20]);
+    await f.engine.destroy();
+  });
+  test(`${kind}: a pause supersedes a resume waiting on a seek command`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    const last = deferred();
+    await start(f);
+    f.handleCommand = (_id, command) => command.type === 'seek'
+      ? (command.position === 10 ? first.promise : last.promise) : true;
+    const initialSeek = f.engine.seek(10);
+    const finalSeek = f.engine.seek(20);
+    const play = f.engine.play();
+    await f.engine.pause();
+    first.resolve(true);
+    last.resolve(true);
+    await Promise.all([initialSeek, finalSeek, play]);
+    assert.deepEqual(f.commands.map(({ value }) => value), [
+      { type: 'seek', position: 10 }, { type: 'set-paused', paused: true }, { type: 'seek', position: 20 },
+    ]);
+    await f.engine.destroy();
   });
 }
 test('libvlc: wrong-surface success is rejected and its allocated session reclaimed', async () => {
@@ -181,26 +240,6 @@ test('libvlc: seeks keep only the latest request while native IPC is busy and pr
   await initialSeek;
   await rejected;
   assert.deepEqual(f.commands.map(({ value }) => value.position), [10, 30]);
-  await f.engine.destroy();
-});
-
-test('libvlc: a pause supersedes a resume waiting on a seek command', async () => {
-  const f = fixture('libvlc');
-  const first = deferred();
-  const last = deferred();
-  await start(f);
-  f.handleCommand = (_id, command) => command.type === 'seek'
-    ? (command.position === 10 ? first.promise : last.promise) : true;
-  const initialSeek = f.engine.seek(10);
-  const finalSeek = f.engine.seek(20);
-  const play = f.engine.play();
-  await f.engine.pause();
-  first.resolve(true);
-  last.resolve(true);
-  await Promise.all([initialSeek, finalSeek, play]);
-  assert.deepEqual(f.commands.map(({ value }) => value), [
-    { type: 'seek', position: 10 }, { type: 'seek', position: 20 }, { type: 'set-paused', paused: true },
-  ]);
   await f.engine.destroy();
 });
 

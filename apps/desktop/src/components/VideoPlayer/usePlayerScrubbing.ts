@@ -1,177 +1,139 @@
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PlaybackEngine } from './engines/PlaybackEngine';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
-const NATIVE_SCRUB_PREVIEW_INTERVAL_MS = 80;
-
-type PlaybackSnapshotUpdater = (
-  position: number,
-  duration: number,
-  options: { forceReact: boolean },
-) => void;
+const NATIVE_SCRUB_PREVIEW_INTERVAL_MS = 50;
+const SCRUB_HOLD_MS = 140;
+const WINDOW_POINTER_OPTIONS = { capture: true };
 
 type PlayerScrubbingInput = {
   duration: number;
+  getScrubPreview: () => ((targetSeconds: number, precise?: boolean) => Promise<void>) | undefined;
+  refineKeyframes?: boolean;
   isScrubbingRef: React.RefObject<boolean>;
-  playbackEngineRef: React.RefObject<PlaybackEngine | null>;
   playbackPositionRef: React.RefObject<number>;
   scopeKey: string;
-  scrubTimeHudRef: React.RefObject<HTMLDivElement | null>;
   seekTo: (targetSeconds: number) => void;
-  updatePlaybackSnapshot: PlaybackSnapshotUpdater;
+  previewPlaybackPosition: (position: number | null, duration?: number) => void;
 };
 
 export function usePlayerScrubbing({
   duration,
+  getScrubPreview,
+  refineKeyframes,
   isScrubbingRef,
-  playbackEngineRef,
   playbackPositionRef,
   scopeKey,
-  scrubTimeHudRef,
   seekTo,
-  updatePlaybackSnapshot,
+  previewPlaybackPosition,
 }: PlayerScrubbingInput) {
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const previewRafRef = useRef<number | null>(null);
-  const listenerCleanupRef = useRef<(() => void) | null>(null);
-  const hudHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const nativeSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingNativeSeekRef = useRef<number | null>(null);
-  const lastNativeSeekAtRef = useRef(0);
+  const cleanupScrubRef = useRef<(() => void) | null>(null);
 
-  const cancelNativePreview = useCallback(() => {
-    if (nativeSeekTimerRef.current) {
-      clearTimeout(nativeSeekTimerRef.current);
-      nativeSeekTimerRef.current = null;
-    }
-    pendingNativeSeekRef.current = null;
-  }, []);
-
-  const flushNativePreview = useCallback(() => {
-    nativeSeekTimerRef.current = null;
-    const target = pendingNativeSeekRef.current;
-    const engine = playbackEngineRef.current;
-    if (!isScrubbingRef.current || target === null || !engine) {
-      pendingNativeSeekRef.current = null;
-      return;
-    }
-    pendingNativeSeekRef.current = null;
-    lastNativeSeekAtRef.current = performance.now();
-    void engine.seek(target);
-  }, [isScrubbingRef, playbackEngineRef]);
-
-  const requestNativePreview = useCallback((target: number) => {
-    if (!playbackEngineRef.current) return;
-    pendingNativeSeekRef.current = target;
-    if (nativeSeekTimerRef.current) return;
-    const elapsed = performance.now() - lastNativeSeekAtRef.current;
-    const delay = Math.max(0, NATIVE_SCRUB_PREVIEW_INTERVAL_MS - elapsed);
-    if (delay === 0) {
-      flushNativePreview();
-      return;
-    }
-    nativeSeekTimerRef.current = setTimeout(flushNativePreview, delay);
-  }, [flushNativePreview, playbackEngineRef]);
-
-  const resetScrubbing = useCallback(() => {
-    isScrubbingRef.current = false;
-    setIsScrubbing(false);
-    cancelNativePreview();
-    if (previewRafRef.current !== null) {
-      cancelAnimationFrame(previewRafRef.current);
-      previewRafRef.current = null;
-    }
-    if (hudHideTimerRef.current) {
-      clearTimeout(hudHideTimerRef.current);
-      hudHideTimerRef.current = null;
-    }
-    listenerCleanupRef.current?.();
-    listenerCleanupRef.current = null;
-  }, [cancelNativePreview, isScrubbingRef]);
-
-  useEffect(() => {
-    resetScrubbing();
-  }, [resetScrubbing, scopeKey]);
-
-  useEffect(() => resetScrubbing, [resetScrubbing]);
+  useLayoutEffect(() => () => cleanupScrubRef.current?.(), [scopeKey]);
 
   const handleProgressPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (!duration || event.button !== 0) return;
-    event.preventDefault();
+    if (!(duration > 0) || event.button !== 0 || cleanupScrubRef.current) return;
     const bar = event.currentTarget;
     const pointerId = event.pointerId;
-    const rect = bar.getBoundingClientRect();
-    if (rect.width <= 0) return;
+    const { left, width } = bar.getBoundingClientRect();
+    if (width <= 0) return;
+
+    event.preventDefault();
     bar.setPointerCapture(pointerId);
-    let pendingPosition = playbackPositionRef.current;
+    const positionAt = (clientX: number) =>
+      Math.min(1, Math.max(0, (clientX - left) / width)) * duration;
+    const originalPosition = playbackPositionRef.current;
+    const requestPreview = getScrubPreview();
+    let pendingPosition = positionAt(event.clientX);
+    let previewFrame: number | null = null;
+    let nativePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+    let holdTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastPreviewAt = -Infinity;
+    let lastPreviewPosition: number | null = null;
+
     isScrubbingRef.current = true;
     setIsScrubbing(true);
     bar.dataset.scrubbing = 'true';
-    if (hudHideTimerRef.current) {
-      clearTimeout(hudHideTimerRef.current);
-      hudHideTimerRef.current = null;
-    }
-    if (scrubTimeHudRef.current) scrubTimeHudRef.current.style.opacity = '1';
+    if (requestPreview) bar.dataset.scrubPreview = 'native';
+    previewPlaybackPosition(pendingPosition, duration);
 
-    const previewFromClientX = (clientX: number) => {
-      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      pendingPosition = ratio * duration;
-      requestNativePreview(pendingPosition);
-      if (previewRafRef.current !== null) return;
-      previewRafRef.current = requestAnimationFrame(() => {
-        previewRafRef.current = null;
-        updatePlaybackSnapshot(pendingPosition, duration, { forceReact: false });
-      });
-    };
-
-    previewFromClientX(event.clientX);
-    const handleMove = (moveEvent: PointerEvent) => {
-      if (moveEvent.pointerId === pointerId) previewFromClientX(moveEvent.clientX);
-    };
-    let removeListeners = () => undefined;
-    const finish = (finishEvent: PointerEvent, updateFromPointer: boolean) => {
-      if (finishEvent.pointerId !== pointerId) return;
-      if (updateFromPointer) previewFromClientX(finishEvent.clientX);
-      cancelNativePreview();
-      if (previewRafRef.current !== null) {
-        cancelAnimationFrame(previewRafRef.current);
-        previewRafRef.current = null;
+    const flushNativePreview = () => {
+      nativePreviewTimer = null;
+      if (!requestPreview || pendingPosition === lastPreviewPosition) return;
+      lastPreviewAt = performance.now();
+      lastPreviewPosition = pendingPosition;
+      // A failed preview doesn't prevent the release seek from trying the exact target.
+      void requestPreview(pendingPosition).catch(() => undefined);
+      if (refineKeyframes) {
+        // A keyframe can be seconds away from the pointer on a long GOP.
+        // Decode the precise frame once the drag settles, even before release.
+        if (holdTimer !== null) clearTimeout(holdTimer);
+        const target = pendingPosition;
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          if (pendingPosition === target) void requestPreview(target, true).catch(() => undefined);
+        }, SCRUB_HOLD_MS);
       }
-      updatePlaybackSnapshot(pendingPosition, duration, { forceReact: true });
-      seekTo(pendingPosition);
+    };
+
+    const paintPreview = () => {
+      previewFrame = null;
+      previewPlaybackPosition(pendingPosition, duration);
+      if (!requestPreview || pendingPosition === lastPreviewPosition || nativePreviewTimer !== null) return;
+      const delay = NATIVE_SCRUB_PREVIEW_INTERVAL_MS - (performance.now() - lastPreviewAt);
+      if (delay <= 0) flushNativePreview();
+      else nativePreviewTimer = setTimeout(flushNativePreview, delay);
+    };
+
+    const handleMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const position = positionAt(moveEvent.clientX);
+      if (position === pendingPosition) return;
+      pendingPosition = position;
+      previewFrame ??= requestAnimationFrame(paintPreview);
+    };
+
+    const cleanup = () => {
+      cleanupScrubRef.current = null;
+      if (previewFrame !== null) cancelAnimationFrame(previewFrame);
+      if (nativePreviewTimer !== null) clearTimeout(nativePreviewTimer);
+      if (holdTimer !== null) clearTimeout(holdTimer);
+      window.removeEventListener('pointermove', handleMove, WINDOW_POINTER_OPTIONS);
+      window.removeEventListener('pointerup', handleUp, WINDOW_POINTER_OPTIONS);
+      window.removeEventListener('pointercancel', handleCancel, WINDOW_POINTER_OPTIONS);
+      bar.removeEventListener('lostpointercapture', handleCancel);
+      window.removeEventListener('blur', cancelScrub);
+      if (bar.hasPointerCapture(pointerId)) bar.releasePointerCapture(pointerId);
+      delete bar.dataset.scrubbing;
+      delete bar.dataset.scrubPreview;
       isScrubbingRef.current = false;
       setIsScrubbing(false);
-      delete bar.dataset.scrubbing;
-      hudHideTimerRef.current = setTimeout(() => {
-        hudHideTimerRef.current = null;
-        if (scrubTimeHudRef.current) scrubTimeHudRef.current.style.opacity = '0';
-      }, 180);
-      if (bar.hasPointerCapture(pointerId)) bar.releasePointerCapture(pointerId);
-      removeListeners();
+      previewPlaybackPosition(null);
     };
-    const handleUp = (upEvent: PointerEvent) => finish(upEvent, true);
-    const handleCancel = (cancelEvent: PointerEvent) => finish(cancelEvent, false);
-    removeListeners = () => {
-      bar.removeEventListener('pointermove', handleMove);
-      bar.removeEventListener('pointerup', handleUp);
-      bar.removeEventListener('pointercancel', handleCancel);
-      if (listenerCleanupRef.current === removeListeners) listenerCleanupRef.current = null;
+
+    const cancelScrub = () => {
+      cleanup();
+      if (lastPreviewPosition !== null) seekTo(originalPosition);
     };
-    listenerCleanupRef.current?.();
-    listenerCleanupRef.current = removeListeners;
-    bar.addEventListener('pointermove', handleMove);
-    bar.addEventListener('pointerup', handleUp);
-    bar.addEventListener('pointercancel', handleCancel);
-  }, [
-    cancelNativePreview,
-    duration,
-    isScrubbingRef,
-    playbackPositionRef,
-    requestNativePreview,
-    scrubTimeHudRef,
-    seekTo,
-    updatePlaybackSnapshot,
-  ]);
+
+    const handleCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId === pointerId) cancelScrub();
+    };
+
+    const handleUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      cleanup();
+      seekTo(positionAt(upEvent.clientX));
+    };
+
+    cleanupScrubRef.current = cleanup;
+    // A release elsewhere in the window still ends the drag if capture drops.
+    window.addEventListener('pointermove', handleMove, WINDOW_POINTER_OPTIONS);
+    window.addEventListener('pointerup', handleUp, WINDOW_POINTER_OPTIONS);
+    window.addEventListener('pointercancel', handleCancel, WINDOW_POINTER_OPTIONS);
+    bar.addEventListener('lostpointercapture', handleCancel);
+    window.addEventListener('blur', cancelScrub);
+  }, [duration, getScrubPreview, isScrubbingRef, playbackPositionRef, previewPlaybackPosition, refineKeyframes, seekTo]);
 
   const handleProgressKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!duration) return;

@@ -60,6 +60,20 @@ type MpvMessage = {
   reason?: string;
   request_id?: number;
 };
+type PendingSeek = {
+  requestId: number;
+  seekId?: number;
+  preview: boolean;
+  target?: number;
+  phase: 'queued' | 'accepted' | 'seeking' | 'reading-position';
+  positionRequestId?: number;
+  sampledPosition?: number | null;
+  deadline: number;
+};
+
+const SEEK_TIMEOUT_MS = 5000;
+const SEEK_END_MARGIN_SECONDS = 1.25;
+type MpvSeekMode = 'absolute+exact' | 'absolute+keyframes' | 'relative+exact';
 
 let cachedRuntime: Runtime | null | undefined;
 let cachedWarning = '';
@@ -130,7 +144,7 @@ function configuredPaths(): { bridgePath: string; libraryPath: string } | null {
 }
 
 // Must equal LOOM_MPV_BRIDGE_VERSION in native/libmpv/render-bridge/bridge.h.
-export const LIBMPV_BRIDGE_VERSION = 2;
+export const LIBMPV_BRIDGE_VERSION = 3;
 
 function bind(library: KoffiLibrary, name: string, result: string, args: string[]): NativeFunction {
   return library.func(name, result, args) as NativeFunction;
@@ -237,10 +251,9 @@ const PRESENTATION_COMMANDS: ReadonlySet<MpvCommand['type']> = new Set([
   'set-video-aspect', 'set-video-crop', 'set-video-rotation', 'set-subtitle-style',
 ]);
 
-function commandList(command: MpvCommand): unknown[][] {
+function commandList(command: Exclude<MpvCommand, { type: 'seek' }>): unknown[][] {
   switch (command.type) {
     case 'set-paused': return [['set_property', 'pause', command.paused]];
-    case 'seek': return [['seek', Math.max(0, command.position), 'absolute+exact']];
     case 'set-volume': return [['set_property', 'volume', Math.max(0, Math.min(1, command.volume)) * 100]];
     case 'set-muted': return [['set_property', 'mute', command.muted]];
     case 'set-speed': return [['set_property', 'speed', Math.max(0.25, Math.min(3, command.speed))]];
@@ -286,10 +299,12 @@ class LibMpvSession {
   private pollInterval = 0;
   private fastPollUntil = 0;
   private eventBuffer: Buffer | null = Buffer.allocUnsafe(2 * 1024 * 1024 + 1);
+  private readonly commandError = Buffer.alloc(1024);
   private readonly onOwnerDestroyed = () => this.stop();
   private request = 0;
   private stopped = false;
-  private pendingSeekState = false;
+  private pendingSeek: PendingSeek | null = null;
+  private eofReached = false;
   private local4kCacheLimited = false;
   private state: MpvPlaybackState = { sessionId: this.id, status: 'starting' };
   private lastSentState: MpvPlaybackState | null = null;
@@ -352,17 +367,34 @@ class LibMpvSession {
     }
   }
 
-  private send(command: unknown[]): boolean {
-    if (this.stopped || !this.engine) return false;
-    const error = Buffer.alloc(1024);
+  private submit(command: unknown[]): number | null {
+    if (this.stopped || !this.engine) return null;
+    const error = this.commandError;
+    error[0] = 0;
+    const requestId = ++this.request;
     const result = Number(this.runtime.api.command(
       this.engine,
-      ++this.request,
+      requestId,
       JSON.stringify(command),
       error,
       error.length,
     ));
     if (result < 0) throw new Error(`libmpv ${String(command[0])} failed: ${errorText(error, 'command rejected')}`);
+    return requestId;
+  }
+
+  private send(command: unknown[]): boolean {
+    return this.submit(command) !== null;
+  }
+
+  private sendSeek(position: number, mode: MpvSeekMode, seekId?: number): boolean {
+    const requestId = this.submit(['seek', position, mode]);
+    if (requestId === null) return false;
+    this.pendingSeek = {
+      requestId, seekId, preview: mode === 'absolute+keyframes',
+      target: mode === 'absolute+exact' ? position : undefined,
+      phase: 'queued', deadline: Date.now() + SEEK_TIMEOUT_MS,
+    };
     return true;
   }
 
@@ -372,8 +404,8 @@ class LibMpvSession {
     this.pollInterval = ms;
     this.timer = setInterval(() => {
       this.poll();
-      const idle = this.state.status === 'ready' && this.state.paused
-        && !this.pendingSeekState && !this.diagnostics.buffering && Date.now() >= this.fastPollUntil;
+      const idle = (this.state.status === 'ready' || this.state.status === 'ended') && this.state.paused
+        && !this.pendingSeek && !this.diagnostics.buffering && Date.now() >= this.fastPollUntil;
       this.setPollInterval(idle ? 125 : 16);
     }, ms);
     this.timer.unref?.();
@@ -385,15 +417,20 @@ class LibMpvSession {
     try {
       if (this.state.status === 'ready') this.syncOffscreenVideo(Date.now());
       const length = Number(this.runtime.api.pollInto(this.engine, output, output.length));
-      if (length === 0) return;
-      if (length < 0 || length > output.length - 1) throw new Error('libmpv returned an oversized event batch.');
-      const messages = JSON.parse(output.subarray(0, length).toString('utf8')) as MpvMessage[];
-      for (const message of messages) {
-        if (this.stopped) break;
-        if (message.event === 'property-change') this.pendingProperties ??= {};
-        else if (message.event === 'start-file' || message.event === 'file-loaded'
-          || message.event === 'end-file' || message.event === 'bridge-error') this.flushProperties();
-        this.handle(message);
+      if (length !== 0) {
+        if (length < 0 || length > output.length - 1) throw new Error('libmpv returned an oversized event batch.');
+        const messages = JSON.parse(output.subarray(0, length).toString('utf8')) as MpvMessage[];
+        for (const message of messages) {
+          if (this.stopped) break;
+          if (message.event === 'property-change') this.pendingProperties ??= {};
+          else if (message.event === 'start-file' || message.event === 'file-loaded'
+            || message.event === 'end-file' || message.event === 'bridge-error') this.flushProperties();
+          this.handle(message);
+        }
+      }
+      const seek = this.pendingSeek;
+      if (seek && (seek.sampledPosition !== undefined || Date.now() >= seek.deadline)) {
+        this.finishSeek(seek.sampledPosition ?? undefined);
       }
       this.flushProperties();
     } catch (error) {
@@ -404,6 +441,33 @@ class LibMpvSession {
 
   private handle(message: MpvMessage): void {
     if (message.event === 'bridge-error') return this.fail(message.error || 'The libmpv renderer failed.');
+    const seek = this.pendingSeek;
+    if (seek) {
+      if (message.event === 'command-reply' && message.request_id === seek.requestId) {
+        if (message.error) seek.sampledPosition = null;
+        else seek.phase = 'accepted';
+        return;
+      }
+      if (message.event === 'seek' && seek.phase !== 'queued') {
+        // libmpv acknowledges the command before emitting its untagged seek event.
+        seek.phase = 'seeking';
+        seek.sampledPosition = undefined;
+        return;
+      }
+      if (message.event === 'playback-restart' && seek.phase === 'seeking') {
+        // time-pos can carry the requested target before any frame has landed.
+        // Read it after playback-restart, even when it did not change.
+        seek.phase = 'reading-position';
+        try { seek.positionRequestId = this.submit(['get_seek_position']) ?? undefined; }
+        catch { seek.sampledPosition = null; }
+        return;
+      }
+      if (message.event === 'get-property-reply' && seek.positionRequestId !== undefined
+        && message.request_id === seek.positionRequestId && seek.phase === 'reading-position') {
+        seek.sampledPosition = finiteNumber(message.data) ?? null;
+        return;
+      }
+    }
     if (message.event === 'file-loaded') {
       const commands = this.afterLoad.splice(0);
       // These are preferences layered on a file that already opened. One that
@@ -419,19 +483,36 @@ class LibMpvSession {
       this.emit({ status: 'ready', paused: false });
       return;
     }
-    if (message.event === 'start-file') return this.emit({ status: 'loading' });
+    if (message.event === 'start-file') {
+      this.eofReached = false;
+      return this.emit({ status: 'loading' });
+    }
     if (message.event === 'end-file') {
-      if (message.reason === 'eof') this.emit({ status: 'ended', paused: true });
-      else if (!['stop', 'quit', 'redirect'].includes(message.reason || '')) this.fail(message.error || 'libmpv could not play this source.');
+      if (message.reason === 'eof') {
+        this.eofReached = true;
+        const duration = this.state.duration;
+        if (!seek) this.emit({ status: 'ended', paused: true });
+        else if (seek.phase !== 'queued' && seek.target !== undefined && duration !== undefined
+          && seek.target >= duration - SEEK_END_MARGIN_SECONDS) {
+          // A terminal end-file can arrive without another playback restart.
+          seek.sampledPosition = duration;
+        }
+      } else if (!['stop', 'quit', 'redirect'].includes(message.reason || '')) {
+        this.fail(message.error || 'libmpv could not play this source.');
+      }
       return;
     }
     if (message.event !== 'property-change' || !message.name) return;
     if (message.name === 'time-pos') {
-      this.emit({ position: finiteNumber(message.data) }, this.pendingSeekState);
-      this.pendingSeekState = false;
+      if (!seek) this.emit({ position: finiteNumber(message.data) });
     }
     else if (message.name === 'duration') this.emit({ duration: finiteNumber(message.data) });
     else if (message.name === 'pause') this.emit({ paused: mpvFlag(message.data) });
+    else if (message.name === 'eof-reached') {
+      if (message.data === null) return;
+      this.eofReached = mpvFlag(message.data);
+      if (this.eofReached && !seek && this.state.status === 'ready') this.emit({ status: 'ended', paused: true });
+    }
     else if (message.name === 'volume') this.emit({ volume: finiteNumber(message.data) === undefined ? undefined : Number(message.data) / 100 });
     // The soft mute no longer carries the viewer's choice; report that choice.
     else if (message.name === 'mute') this.emit({ muted: this.desiredMuted });
@@ -499,6 +580,25 @@ class LibMpvSession {
     else if (message.name === 'estimated-vf-fps') this.updateDiagnostics({ estimatedFps: finiteNumber(message.data) });
   }
 
+  private finishSeek(position: number | undefined): void {
+    const seek = this.pendingSeek;
+    if (!seek) return;
+    this.pendingSeek = null;
+    let status = this.state.status;
+    if (position !== undefined) {
+      const atEnd = this.eofReached && (this.state.duration === undefined
+        || position >= this.state.duration - SEEK_END_MARGIN_SECONDS);
+      if (!atEnd) status = 'ready';
+      else if (!seek.preview) status = 'ended';
+    }
+    this.emit({
+      position: position ?? this.state.position,
+      status,
+      paused: status === 'ended' ? true : this.state.paused,
+      ...(seek.seekId !== undefined && !seek.preview ? { seekId: seek.seekId } : {}),
+    }, true);
+  }
+
   private updateDiagnostics(patch: MpvPlaybackDiagnostics): void {
     this.diagnostics = { ...this.diagnostics, ...patch };
     this.emit({ diagnostics: this.diagnostics });
@@ -511,8 +611,7 @@ class LibMpvSession {
     }
     if (this.pendingProperties) {
       if (changed || force) Object.assign(this.pendingProperties, patch);
-      // The renderer must see the first timestamp after a seek, even if a
-      // later property in this batch replaces that timestamp.
+      // Publish a settled seek even when it lands on the current frame.
       if (force) this.flushProperties(true);
       return;
     }
@@ -627,22 +726,23 @@ class LibMpvSession {
         const rewind = this.resumeRewindPending ? normalizeResumeRewind(command.rewindSeconds, 0) : 0;
         if (!command.paused) this.resumeRewindPending = false;
         if (!command.paused && rewind > 0 && (this.state.duration || 0) > 0) {
-          if (this.trySend(['seek', -rewind, 'relative+exact'])) this.pendingSeekState = true;
+          try { this.sendSeek(-rewind, 'relative+exact'); } catch { /* Resume even if rewind is rejected. */ }
         }
         const applied = commandList(command).every((entry) => this.send(entry));
-        if (applied && command.paused) this.resumeRewindPending = true;
+        if (applied && command.paused) this.resumeRewindPending = this.pendingSeek === null;
         return applied;
       }
-      const applied = commandList(command).every((entry) => this.send(entry));
-      // Report the next timestamp even if a seek lands on the current position.
-      if (applied && command.type === 'seek') this.pendingSeekState = true;
-      return applied;
+      if (command.type === 'seek') {
+        this.resumeRewindPending = false;
+        return this.sendSeek(Math.max(0, command.position), command.preview ? 'absolute+keyframes' : 'absolute+exact', command.seekId);
+      }
+      return commandList(command).every((entry) => this.send(entry));
     }
     catch (error) {
       const message = error instanceof Error ? error.message : 'libmpv rejected a playback command.';
-      // A rejected display preference leaves the video playing as it was.
-      // Transport and track commands still fail closed.
-      if (PRESENTATION_COMMANDS.has(command.type)) {
+      // A rejected seek does not invalidate the open file. Keep direct
+      // playback alive and let the renderer roll back the attempted jump.
+      if (command.type === 'seek' || PRESENTATION_COMMANDS.has(command.type)) {
         console.warn(`[playback] libmpv skipped ${command.type}: ${message}`);
         return false;
       }
@@ -684,6 +784,7 @@ class LibMpvSession {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.eventBuffer = null;
+    this.pendingSeek = null;
     const engine = this.engine;
     const host = this.host;
     this.engine = null;

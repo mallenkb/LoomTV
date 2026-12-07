@@ -197,7 +197,7 @@ export default function PlayerControlBar({
           onPointerDown={isLiveStream ? undefined : handleProgressPointerDown}
           onKeyDown={isLiveStream ? undefined : handleProgressKeyDown}
           style={{ '--loom-progress': `${progressPct}%` } as React.CSSProperties}
-          className={`group relative h-6 min-w-0 flex-1 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${isLiveStream ? 'cursor-default' : 'cursor-pointer'}`}
+          className={`group relative h-6 min-w-0 flex-1 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${isLiveStream ? 'cursor-default' : 'touch-none cursor-pointer'}`}
         >
           {!preview && !isLiveStream && duration > 0 && (
             <SeekHoverPreview key={filePath} filePath={filePath} duration={duration} sliderRef={seekSliderRef} visible={showControls} />
@@ -212,7 +212,7 @@ export default function PlayerControlBar({
               {formatTime(position)} / {formatTime(duration)}
             </div>
           )}
-          <div className="loom-player-timeline-track absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-white/15 shadow-[0_1px_2px_rgba(0,0,0,0.6)] ring-1 ring-black/30 transition-[height] duration-150 group-hover:h-2.5 group-focus-visible:h-2.5">
+          <div className="loom-player-timeline-track absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-white/15 shadow-[0_1px_2px_rgba(0,0,0,0.6)] ring-1 ring-black/30 transition-[height] duration-150 group-hover:h-2.5 group-focus-visible:h-2.5 group-data-[scrubbing=true]:h-2.5">
             {!isLiveStream && duration > 0 && bufferedRanges.map((range, index) => {
               const start = Math.max(0, Math.min(duration, range.start));
               const end = Math.max(start, Math.min(duration, range.end));
@@ -253,7 +253,7 @@ export default function PlayerControlBar({
           </div>
           <div
             ref={progressThumbRef}
-            className={`loom-player-timeline-thumb pointer-events-none absolute top-1/2 h-4 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--loom-accent)] shadow-[0_1px_3px_rgba(0,0,0,0.5)] transition-opacity duration-150 ${isLiveStream ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'}`}
+            className={`loom-player-timeline-thumb pointer-events-none absolute top-1/2 h-4 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--loom-accent)] shadow-[0_1px_3px_rgba(0,0,0,0.5)] transition-opacity duration-150 ${isLiveStream ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 group-data-[scrubbing=true]:opacity-100'}`}
             style={{ left: `${isLiveStream ? 100 : progressPct}%` }}
           />
         </div>

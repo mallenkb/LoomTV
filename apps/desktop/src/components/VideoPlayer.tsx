@@ -28,6 +28,7 @@ import {
   type MediaSegment,
   type MediaSegmentType,
 } from '@/lib/desktopApi';
+import { isNetworkLikePath } from '../shared/mediaPath.ts';
 import { isMediaProtocolUrl } from '../shared/mediaProtocol.ts';
 import { isIptvPlaybackReference } from '../shared/iptvPlayback.ts';
 import { isTrustedVideoPageUrl, parseExternalPlaybackReference, videoPageEmbedUrl } from '../shared/externalPlayback.ts';
@@ -181,8 +182,8 @@ function engineTrackId(
     streamIndex,
   });
 }
-const NATIVE_SEEK_GUARD_TIMEOUT_MS = 2500;
-const NATIVE_SEEK_LANDING_TOLERANCE_SECONDS = 1.25;
+// Allow the native seek deadline to settle before accepting an untagged clock.
+const NATIVE_SEEK_GUARD_TIMEOUT_MS = 5500;
 // Suppress duplicate fullscreen signals from click-count and dblclick events.
 const SURFACE_DOUBLE_CLICK_WINDOW_MS = 500;
 
@@ -245,7 +246,7 @@ export default function VideoPlayer({
   isLiveStreamRef.current = isLiveStream;
   const playbackPositionRef = useRef(0);
   const playbackDurationRef = useRef(0);
-  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
+  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, previewPlaybackPosition, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
   const pendingAddonRelease = useRef<{ path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   useEffect(() => {
     // The grant belongs to the selected source, not to a decoder attempt.
@@ -391,8 +392,9 @@ export default function VideoPlayer({
   const initialResumePositionRef = useRef(0);
   const loadedFilePathRef = useRef('');
   const isScrubbingRef = useRef(false);
-  const nativeSeekGuardRef = useRef<{ target: number; expiresAt: number } | null>(null);
-  const nativeSeekLoadingRef = useRef<{ target: number; landedPosition?: number } | null>(null);
+  const nextSeekIdRef = useRef(0);
+  const nativeSeekGuardRef = useRef<{ id: number; expiresAt: number } | null>(null);
+  const nativeSeekLoadingRef = useRef<{ landedPosition?: number } | null>(null);
   const [seekLoading, setSeekLoading] = useState(false);
   useEffect(() => { nativeSeekLoadingRef.current = null; setSeekLoading(false); }, [filePath]);
   const transcodeSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1701,26 +1703,13 @@ export default function VideoPlayer({
     const reportedPosition = typeof state.position === 'number' ? state.position : null;
     let suppressSeekSnapshot = isScrubbingRef.current;
     if (!suppressSeekSnapshot && seekGuard) {
-      const landed = reportedPosition !== null
-        && Math.abs(reportedPosition - seekGuard.target) <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      const expired = now >= seekGuard.expiresAt;
-      const reportedDuration = state.duration ?? playbackDurationRef.current ?? probedDurationRef.current;
-      const seekExpectedToEnd = reportedDuration > 0
-        && reportedDuration - seekGuard.target <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      const staleEndedState = state.status === 'ended' && !seekExpectedToEnd;
-      if ((landed && state.status === 'ready') || (state.status === 'ended' && seekExpectedToEnd)) {
+      // A previous jump can land within a frame of the new target. Only the
+      // decoder acknowledgement for the latest command can release the clock.
+      const acknowledged = state.seekId === seekGuard.id;
+      if ((state.status === 'ready' && reportedPosition !== null && (acknowledged || now >= seekGuard.expiresAt))
+        || (state.status === 'ended' && acknowledged)) {
         nativeSeekGuardRef.current = null;
-      } else if (expired) {
-        nativeSeekGuardRef.current = null;
-        suppressSeekSnapshot = staleEndedState;
-        if (isLibVlc && !showStreamingLoadingProgress) {
-          nativeSeekLoadingRef.current = null;
-          setSeekLoading(false);
-        }
       } else {
-        // LibVLC reports on a polling interval. A snapshot already in flight
-        // before a seek must not pull Loom's optimistic timeline, subtitles,
-        // pause state, or saved progress back to the old position.
         suppressSeekSnapshot = true;
       }
     }
@@ -1964,23 +1953,23 @@ export default function VideoPlayer({
     }
 
     const pendingSeek = nativeSeekLoadingRef.current;
-    if (pendingSeek && state.status === 'ready' && reportedPosition !== null && !nativeBufferingRef.current) {
-      const landed = Math.abs(reportedPosition - pendingSeek.target) <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      if (landed && (!showStreamingLoadingProgress || userPausedRef.current
-        || (pendingSeek.landedPosition !== undefined && reportedPosition > pendingSeek.landedPosition + 0.05))) {
+    if (!suppressSeekSnapshot && pendingSeek && state.status === 'ready' && reportedPosition !== null && !nativeBufferingRef.current) {
+      if (!showStreamingLoadingProgress || userPausedRef.current
+        || (pendingSeek.landedPosition !== undefined && reportedPosition > pendingSeek.landedPosition + 0.05)) {
         nativeSeekLoadingRef.current = null;
         setSeekLoading(false);
-      } else if (landed && pendingSeek.landedPosition === undefined) {
+      } else if (pendingSeek.landedPosition === undefined) {
         // An engine can acknowledge the seek before a torrent has delivered its data.
         // Wait for its playback clock to advance before dismissing the loader.
         pendingSeek.landedPosition = reportedPosition;
       }
     }
-    const awaitingSeekData = showStreamingLoadingProgress && Boolean(nativeSeekLoadingRef.current);
-    if (['ended', 'error', 'closed'].includes(state.status)) {
+    if ((!suppressSeekSnapshot && state.status === 'ended') || state.status === 'error' || state.status === 'closed') {
+      nativeSeekGuardRef.current = null;
       nativeSeekLoadingRef.current = null;
       setSeekLoading(false);
     }
+    const awaitingSeekData = showStreamingLoadingProgress && Boolean(nativeSeekLoadingRef.current);
 
     // A local seek is already sent directly to the decoder. Its transient
     // loading snapshots must not put the controls into the streaming wait state.
@@ -3029,13 +3018,6 @@ export default function VideoPlayer({
       const nextPaused = !wasPaused;
       userPausedRef.current = nextPaused;
       setPaused(nextPaused);
-      if (!nextPaused) {
-        nativeSeekGuardRef.current = null;
-        if (engine.kind === 'libvlc' && nativeSeekLoadingRef.current) {
-          nativeSeekLoadingRef.current = null;
-          setSeekLoading(false);
-        }
-      }
       void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : rewindOnResumeSeconds)).catch((error) => {
         if (playbackEngineRef.current !== engine || userPausedRef.current !== nextPaused) return;
         userPausedRef.current = wasPaused;
@@ -3331,7 +3313,8 @@ export default function VideoPlayer({
 
   const seekTo = useCallback((targetSeconds: number, options: { restartTranscoded?: boolean; updateSnapshot?: boolean } = {}) => {
     if (isLiveStream) return;
-    const nextPosition = clampSeconds(targetSeconds, duration || undefined);
+    const previousPosition = playbackPositionRef.current;
+    const nextPosition = clampSeconds(targetSeconds, duration || playbackDurationRef.current || undefined);
     if (options.updateSnapshot !== false) {
       updatePlaybackSnapshot(nextPosition, duration || playbackDurationRef.current, { forceReact: true });
     }
@@ -3339,19 +3322,21 @@ export default function VideoPlayer({
     if (playbackEngineRef.current) {
       nativePlaybackEndedRef.current = false;
       const seekGuard = {
-        target: nextPosition,
+        id: ++nextSeekIdRef.current,
         expiresAt: performance.now() + NATIVE_SEEK_GUARD_TIMEOUT_MS,
       };
       nativeSeekGuardRef.current = seekGuard;
-      nativeSeekLoadingRef.current = { target: nextPosition };
+      nativeSeekLoadingRef.current = {};
       setBufferingPercent(null);
       setSeekLoading(true);
       if (showStreamingLoadingProgress) {
         setPlayerState('loading');
         setStatusMessage('Buffering...');
       }
-      void playbackEngineRef.current.seek(nextPosition).catch(() => {
-        if (nativeSeekGuardRef.current === seekGuard) {
+      const engine = playbackEngineRef.current;
+      void engine.seek(nextPosition, { seekId: seekGuard.id }).catch(() => {
+        if (playbackEngineRef.current === engine && nativeSeekGuardRef.current === seekGuard) {
+          updatePlaybackSnapshot(previousPosition, playbackDurationRef.current, { forceReact: true });
           nativeSeekGuardRef.current = null;
           nativeSeekLoadingRef.current = null;
           setSeekLoading(false);
@@ -3526,12 +3511,22 @@ export default function VideoPlayer({
   const { handleProgressKeyDown, handleProgressPointerDown, isScrubbing } = usePlayerScrubbing({
     duration,
     isScrubbingRef,
-    playbackEngineRef,
+    refineKeyframes: nativeEngineKind === 'mpv',
+    getScrubPreview: () => {
+      const engine = playbackEngineRef.current;
+      if (!engine || showStreamingLoadingProgress || isMediaProtocolUrl(filePath)
+        || isNetworkLikePath(filePath) || filePath.startsWith('/private/var/automount/')) return;
+      // Keep previews away from EOF. Only a release at the end should complete
+      // an episode or advance the queue.
+      const lastPreview = Math.max(0, duration - 0.5);
+      return async (target, precise) => {
+        if (playbackEngineRef.current === engine) await engine.seek(Math.min(target, lastPreview), { preview: !precise });
+      };
+    },
     playbackPositionRef,
     scopeKey: filePath,
-    scrubTimeHudRef,
     seekTo,
-    updatePlaybackSnapshot,
+    previewPlaybackPosition,
   });
 
   const handleVolume = useCallback((v: number) => {
@@ -3968,7 +3963,6 @@ export default function VideoPlayer({
   const runMediaSessionCommand = usePlayerMediaCommands({
     playbackEngineRef,
     videoRef,
-    onNativeResume: () => { nativeSeekGuardRef.current = null; },
     onManualPause: () => { if (videoRef.current && !videoRef.current.paused) browserResumeRewindPendingRef.current = true; },
     paused,
     setPaused,

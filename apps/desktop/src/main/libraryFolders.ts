@@ -1,5 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import { isNetworkLikePath } from '../shared/mediaPath.ts';
 import type {
   LibraryData,
   LibraryFolderGroups,
@@ -7,6 +8,7 @@ import type {
   LibraryFolderStatus,
 } from './appContracts.ts';
 
+export { isNetworkLikePath };
 export type { LibraryFolderStatus } from './appContracts.ts';
 
 export function defaultLibraryFolderGroups(): LibraryFolderGroups {
@@ -56,15 +58,6 @@ export function normalizeLibraryFolderGroups(data?: Partial<LibraryData>): Libra
     anime: Array.from(new Set(normalized.anime)),
     others: Array.from(new Set(normalized.others)),
   };
-}
-
-export function isNetworkLikePath(folderPath: string): boolean {
-  const normalized = folderPath.replace(/\\/g, '/');
-  return normalized.startsWith('/Volumes/')
-    || normalized.startsWith('/Network/')
-    || normalized.startsWith('/mnt/')
-    || normalized.startsWith('/media/')
-    || /^\/\/[^/]+\/[^/]+/.test(normalized);
 }
 
 function folderStatus(folderPath: string, kind: LibraryFolderKind, result: 'available' | 'unreadable' | 'missing'): LibraryFolderStatus {

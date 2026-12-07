@@ -10,6 +10,7 @@ type Listener = (event: { clientX: number; buttons: number }) => void;
 function mountPreview() {
   const listeners = new Map<string, Listener>();
   const slider = {
+    dataset: {} as Record<string, string>,
     getBoundingClientRect: () => ({ left: 10, width: 200 }),
     addEventListener: (name: string, listener: Listener) => { listeners.set(name, listener); },
     removeEventListener: (name: string) => { listeners.delete(name); },
@@ -84,6 +85,7 @@ function mountPreview() {
     listeners,
     requests,
     props,
+    slider,
     render() {
       cursor = 0;
       effects = [];
@@ -134,4 +136,30 @@ test('hover and primary-button drag update the preview position, then pointer ex
   assert.deepEqual(preview.requests, [25, 75]);
   preview.unmount();
   assert.equal(preview.disposed, true);
+});
+
+test('native drag renders a timestamp without pulling thumbnails', () => {
+  const preview = mountPreview();
+  preview.render();
+  preview.listeners.get('pointermove')?.({ clientX: 60, buttons: 0 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25]);
+
+  preview.slider.dataset.scrubPreview = 'native';
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 1 });
+  preview.flushFrame();
+  preview.listeners.get('pointermove')?.({ clientX: 210, buttons: 1 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25]);
+  assert.equal(preview.suspensions, 1);
+  const dragged = preview.render();
+  assert.ok(dragged);
+  const [, timestamp] = dragged.props.children as [false, Node];
+  assert.equal(timestamp.props.children, '100s');
+
+  delete preview.slider.dataset.scrubPreview;
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 0 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25, 75]);
+  preview.unmount();
 });

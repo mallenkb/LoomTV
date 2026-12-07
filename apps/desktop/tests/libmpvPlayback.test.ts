@@ -17,6 +17,7 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   const powerStates: Array<Pick<MpvPlaybackState, 'status' | 'paused'>> = [];
   const intervals = new Map<() => void, number>();
   const queued: unknown[] = [];
+  const commands: Array<{ requestId: number; args: unknown[] }> = [];
   const owner = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
     send: (channel: string, state: Partial<MpvPlaybackState>) => { if (channel === 'mpv:state') sent.push(state); },
@@ -24,7 +25,11 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   const runtime = {
     libraryPath: '/mock/libmpv',
     api: {
-      create: () => 1, attach: () => 0, command: () => 0,
+      create: () => 1, attach: () => 0,
+      command: (_engine: number, requestId: number, json: string) => {
+        commands.push({ requestId, args: JSON.parse(json) });
+        return 0;
+      },
       destroy: Object.assign(() => 0, {
         async: (_engine: number, done: (error: Error | null, result: number) => void) => done(null, 0),
       }),
@@ -77,7 +82,19 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   const batch = (...messages: unknown[]) => { queued.push(...messages); poll(); };
   const event = (message: unknown) => batch(message);
   const property = (name: string, data: unknown) => event({ event: 'property-change', name, data });
+  const lastRequest = (verb: string) => {
+    const request = commands.findLast(({ args }) => args[0] === verb);
+    assert.ok(request);
+    return request;
+  };
+  const restart = () => {
+    batch({ event: 'command-reply', request_id: lastRequest('seek').requestId },
+      { event: 'seek' }, { event: 'playback-restart' });
+    return lastRequest('get_seek_position').requestId;
+  };
+  const land = (position: number) => event({ event: 'get-property-reply', request_id: restart(), data: position });
   return { session, sent, powerStates, intervals, poll, batch, event, property,
+    commands, lastRequest, restart, land,
     runtimeSummary: libMpvRuntimeSummary, nativeLoads: () => nativeLoads };
 }
 
@@ -89,7 +106,7 @@ test('startup logging detects bundled mpv without loading native libraries', () 
   f.session.stop();
 });
 
-test('libmpv combines property changes in one poll and preserves seek and EOF boundaries', () => {
+test('libmpv combines property changes in one poll and publishes settled seek and EOF samples', () => {
   const f = fixture();
   const property = (name: string, data: unknown) => ({ event: 'property-change', name, data });
   f.batch(
@@ -104,8 +121,11 @@ test('libmpv combines property changes in one poll and preserves seek and EOF bo
   assert.equal(f.powerStates.length, 2);
 
   assert.equal(f.session.command({ type: 'seek', position: 3 }), true);
+  const positionRequestId = f.restart();
+  f.batch(property('paused-for-cache', false), property('time-pos', null),
+    { event: 'get-property-reply', request_id: positionRequestId, data: 3 });
   f.batch(
-    property('paused-for-cache', false), property('time-pos', 3), property('time-pos', 120),
+    property('time-pos', 120),
     { event: 'end-file', reason: 'eof' },
   );
   assert.deepEqual(f.sent.slice(3).map(({ status, position }) => [status, position]), [
@@ -178,9 +198,10 @@ test('libmpv delivers EOF, resume, seek progress and error transitions after ded
   const f = fixture();
   f.event({ event: 'file-loaded' });
   f.property('time-pos', 12);
-  f.event({ event: 'end-file', reason: 'eof' });
+  f.property('eof-reached', true);
   assert.equal(f.sent.at(-1)?.status, 'ended');
   assert.equal(f.sent.at(-1)?.paused, true);
+  assert.deepEqual([...f.intervals.values()], [125]);
   const endedSends = f.sent.length;
   f.event({ event: 'end-file', reason: 'eof' });
   assert.equal(f.sent.length, endedSends);
@@ -188,12 +209,13 @@ test('libmpv delivers EOF, resume, seek progress and error transitions after ded
   f.property('pause', false);
   assert.equal(f.sent.length, endedSends + 1);
   assert.equal(f.session.command({ type: 'seek', position: 5 }), true);
-  f.property('time-pos', 5);
+  f.property('eof-reached', false);
+  f.land(5);
   assert.equal(f.sent.length, endedSends + 2);
   assert.equal(f.sent.at(-1)?.position, 5);
   const samePositionSyncs = f.powerStates.length;
   assert.equal(f.session.command({ type: 'seek', position: 5 }), true);
-  f.property('time-pos', 5);
+  f.land(5);
   assert.equal(f.sent.length, endedSends + 3);
   assert.equal(f.powerStates.length, samePositionSyncs);
   f.property('time-pos', 5);
@@ -203,4 +225,101 @@ test('libmpv delivers EOF, resume, seek progress and error transitions after ded
   assert.equal(f.sent.at(-1)?.status, 'error');
   assert.equal(f.sent.at(-1)?.error, 'Playback failed');
   assert.equal(f.intervals.size, 0);
+});
+
+test('libmpv ignores superseded seek results and lands an exact seek after a preview at the same target', () => {
+  const f = fixture();
+  f.event({ event: 'file-loaded' });
+  f.property('time-pos', 1);
+  assert.equal(f.session.command({ type: 'set-paused', paused: true }), true);
+  f.property('pause', true);
+  f.property('duration', 60);
+  const beforeSeek = f.sent.length;
+  assert.equal(f.session.command({ type: 'seek', position: 8, preview: true, seekId: 10 }), true);
+  assert.deepEqual(f.lastRequest('seek').args, ['seek', 8, 'absolute+keyframes']);
+  const previewPositionRequest = f.restart();
+  assert.equal(f.session.command({ type: 'seek', position: 8, seekId: 11 }), true);
+  assert.deepEqual(f.lastRequest('seek').args, ['seek', 8, 'absolute+exact']);
+  f.batch(
+    { event: 'get-property-reply', request_id: previewPositionRequest, data: 4 },
+    { event: 'property-change', name: 'time-pos', data: 8 },
+    { event: 'seek' }, { event: 'playback-restart' },
+  );
+  assert.equal(f.sent.length, beforeSeek);
+  assert.equal(f.lastRequest('get_seek_position').requestId, previewPositionRequest);
+  f.land(8.016);
+  assert.equal(f.sent.length, beforeSeek + 1);
+  assert.deepEqual(
+    [f.sent.at(-1)?.position, f.sent.at(-1)?.seekId, f.sent.at(-1)?.paused],
+    [8.016, 11, true],
+  );
+  assert.equal(f.session.command({ type: 'set-paused', paused: false, rewindSeconds: 4 }), true);
+  assert.deepEqual(f.lastRequest('seek').args, ['seek', 8, 'absolute+exact']);
+  f.session.command({ type: 'seek', position: 15, seekId: 12 });
+  f.session.command({ type: 'set-paused', paused: true });
+  f.session.command({ type: 'set-paused', paused: false, rewindSeconds: 4 });
+  assert.deepEqual(f.lastRequest('seek').args, ['seek', 15, 'absolute+exact']);
+  f.session.stop();
+});
+
+test('libmpv releases a rejected async seek and reports the last playback position', () => {
+  const f = fixture();
+  f.event({ event: 'file-loaded' });
+  f.property('time-pos', 1);
+  assert.equal(f.session.command({ type: 'seek', position: 8, seekId: 1 }), true);
+  f.batch(
+    { event: 'property-change', name: 'time-pos', data: 2 },
+    { event: 'command-reply', request_id: f.lastRequest('seek').requestId, error: 'command failed' },
+  );
+  assert.deepEqual([f.sent.at(-1)?.status, f.sent.at(-1)?.position, f.sent.at(-1)?.seekId], ['ready', 1, 1]);
+  f.property('time-pos', 2);
+  assert.equal(f.sent.at(-1)?.position, 2);
+  f.session.stop();
+});
+
+test('libmpv ignores preview EOF, reports exact EOF and recovers after a seek away', () => {
+  const f = fixture();
+  f.event({ event: 'file-loaded' });
+  f.property('pause', true);
+  f.property('duration', 30);
+  f.property('time-pos', 1);
+  assert.equal(f.session.command({ type: 'seek', position: 30, preview: true }), true);
+  const previewPosition = f.restart();
+  f.batch(
+    { event: 'get-property-reply', request_id: previewPosition, data: 29.95 },
+    { event: 'property-change', name: 'eof-reached', data: true },
+  );
+  assert.equal(f.sent.at(-1)?.status, 'ready');
+  assert.equal(f.session.command({ type: 'seek', position: 30, seekId: 12 }), true);
+  f.land(29.95);
+  assert.deepEqual([f.sent.at(-1)?.status, f.sent.at(-1)?.seekId], ['ended', 12]);
+
+  assert.equal(f.session.command({ type: 'seek', position: 4, seekId: 13 }), true);
+  const exactPosition = f.restart();
+  f.batch(
+    { event: 'get-property-reply', request_id: exactPosition, data: 4 },
+    { event: 'property-change', name: 'eof-reached', data: false },
+  );
+  assert.deepEqual(
+    [f.sent.at(-1)?.status, f.sent.at(-1)?.position, f.sent.at(-1)?.seekId, f.sent.at(-1)?.paused],
+    ['ready', 4, 13, true],
+  );
+  f.session.stop();
+});
+
+test('libmpv settles a terminal exact seek when end-file replaces playback-restart', () => {
+  const f = fixture();
+  f.event({ event: 'file-loaded' });
+  f.property('duration', 30);
+  f.property('time-pos', 1);
+  assert.equal(f.session.command({ type: 'seek', position: 30, seekId: 14 }), true);
+  f.batch(
+    { event: 'command-reply', request_id: f.lastRequest('seek').requestId },
+    { event: 'end-file', reason: 'eof' },
+  );
+  assert.deepEqual(
+    [f.sent.at(-1)?.status, f.sent.at(-1)?.position, f.sent.at(-1)?.seekId],
+    ['ended', 30, 14],
+  );
+  f.session.stop();
 });

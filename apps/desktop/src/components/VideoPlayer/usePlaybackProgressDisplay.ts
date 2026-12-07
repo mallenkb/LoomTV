@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { clampSeconds, formatTime, seekAccessibilityText } from './helpers';
 
 const POSITION_UI_UPDATE_INTERVAL_MS = 1000;
@@ -24,6 +24,7 @@ export function usePlaybackProgressDisplay(
   const durationTimeTextRef = useRef<HTMLSpanElement>(null);
   const showRemainingTimeRef = useRef(false);
   const lastPositionUiUpdateRef = useRef(0);
+  const previewPositionRef = useRef<number | null>(null);
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
   const [showRemainingTime, setShowRemainingTime] = useState(false);
@@ -31,7 +32,7 @@ export function usePlaybackProgressDisplay(
 
   const syncPlaybackUi = useCallback((nextPosition: number, nextDuration: number) => {
     const safeDuration = Number.isFinite(nextDuration) ? Math.max(0, nextDuration) : 0;
-    const safePosition = clampSeconds(nextPosition, safeDuration || undefined);
+    const safePosition = clampSeconds(previewPositionRef.current ?? nextPosition, safeDuration || undefined);
     const livePlayback = isLiveStreamRef.current;
     const progressRatio = livePlayback
       ? 1
@@ -75,6 +76,16 @@ export function usePlaybackProgressDisplay(
     }
   }, [isLiveStreamRef]);
 
+  // A React update can write an older position into the controls between clock samples.
+  useLayoutEffect(() => {
+    syncPlaybackUi(playbackPositionRef.current, playbackDurationRef.current);
+  }, [duration, position, showRemainingTime, syncPlaybackUi, playbackPositionRef, playbackDurationRef]);
+
+  const previewPlaybackPosition = useCallback((nextPosition: number | null, nextDuration = playbackDurationRef.current) => {
+    previewPositionRef.current = nextPosition;
+    syncPlaybackUi(playbackPositionRef.current, nextDuration);
+  }, [syncPlaybackUi, playbackPositionRef, playbackDurationRef]);
+
   const toggleTimeDisplay = useCallback(() => {
     const nextShowRemainingTime = !showRemainingTimeRef.current;
     showRemainingTimeRef.current = nextShowRemainingTime;
@@ -103,5 +114,5 @@ export function usePlaybackProgressDisplay(
     }
   }, [syncPlaybackUi, playbackPositionRef, playbackDurationRef, clockEvents]);
 
-  return { clockEvents, position, duration, showRemainingTime, syncPlaybackUi, toggleTimeDisplay, updatePlaybackSnapshot, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef, playbackPositionRef, playbackDurationRef };
+  return { clockEvents, position, duration, showRemainingTime, previewPlaybackPosition, syncPlaybackUi, toggleTimeDisplay, updatePlaybackSnapshot, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef, playbackPositionRef, playbackDurationRef };
 }

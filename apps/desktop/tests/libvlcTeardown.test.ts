@@ -372,6 +372,42 @@ test('LibVLC resume and paused seek restore 16 ms polling immediately and report
   await f.drain();
 });
 
+test('a paused scrub acknowledges only the final short jump, then resumes at that frame', async () => {
+  const f = fixture();
+  const first = f.start();
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  const send = (command: Parameters<typeof f.playback.commandLibVlcPlayback>[1]) =>
+    f.playback.commandLibVlcPlayback(first.sessionId, command);
+  f.poll();
+  send({ type: 'set-paused', paused: true });
+  f.poll();
+  send({ type: 'seek', position: 12, preview: true });
+  send({ type: 'seek', position: 12.15, seekId: 1 });
+  send({ type: 'seek', position: 12.3, seekId: 2 });
+  f.poll();
+  assert.equal(player.positionMs, 12300);
+  player.positionMs = 12150;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.seekId, undefined);
+  player.positionMs = 12295;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.seekId, 2);
+  assert.equal(f.sent.at(-1)?.position, 12.295);
+  send({ type: 'set-paused', paused: false, rewindSeconds: 5 });
+  f.poll();
+  assert.equal(player.positionMs, 12295);
+  assert.equal(f.sent.at(-1)?.paused, false);
+  send({ type: 'seek', position: 15, seekId: 3 });
+  send({ type: 'set-paused', paused: true });
+  send({ type: 'set-paused', paused: false, rewindSeconds: 5 });
+  f.poll();
+  assert.equal(player.positionMs, 15000);
+  assert.equal(f.sent.at(-1)?.seekId, 3);
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+});
+
 test('LibVLC track discovery slows after startup and still reports additions, selection and removal within a second', async () => {
   const f = fixture();
   f.setAudioTracks([{ id: 1, title: 'English' }]);
@@ -882,10 +918,17 @@ test('resume and rapid seeks never acknowledge an old VLC clock as the new posit
   player.positionMs = 45000;
   f.poll();
   assert.equal(f.sent.at(-1)?.position, 45);
-  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 54 });
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 54, seekId: 4 });
+  player.state = 2;
   player.positionMs = 51000;
   f.advance(800);
   f.poll();
+  assert.equal(f.sent.at(-1)?.status, 'loading');
+  assert.equal(f.sent.at(-1)?.seekId, undefined);
+  assert.equal(f.sent.at(-1)?.position, 45);
+  player.state = 3;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.seekId, 4);
   assert.equal(f.sent.at(-1)?.position, 51, 'a keyframe-only source must eventually publish its real position');
   f.mediaOptions.length = 0;
   f.start(0, '/Volumes/NAS/episode.mkv');

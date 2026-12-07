@@ -38,6 +38,8 @@ type PlaybackDiagnostics = {
 
 export type PlaybackState = {
   sessionId: string;
+  /** Last seek whose position the decoder has confirmed. */
+  seekId?: number;
   status: 'starting' | 'loading' | 'ready' | 'ended' | 'error' | 'closed';
   position?: number;
   duration?: number;
@@ -108,7 +110,7 @@ export type PlaybackStartOptions = {
 
 export type PlaybackCommand =
   | { type: 'set-paused'; paused: boolean; rewindSeconds?: number }
-  | { type: 'seek'; position: number }
+  | { type: 'seek'; position: number; preview?: boolean; seekId?: number }
   | { type: 'set-volume'; volume: number }
   | { type: 'set-muted'; muted: boolean }
   | { type: 'set-speed'; speed: number }

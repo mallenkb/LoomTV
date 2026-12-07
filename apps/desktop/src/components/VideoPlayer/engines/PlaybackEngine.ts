@@ -8,6 +8,7 @@ export type PlaybackEngineState = Omit<PlaybackState, 'tracks'> & {
   probeData?: unknown;
 };
 export type PlaybackEngineSurface = 'composited-window' | 'external-window';
+export type PlaybackSeekOptions = { preview?: boolean; seekId?: number };
 export type { PlaybackCommand, PlaybackStartOptions };
 
 export interface PlaybackEngine {
@@ -16,7 +17,7 @@ export interface PlaybackEngine {
   load(filePath: string, options?: PlaybackStartOptions): Promise<boolean>;
   play(rewindSeconds?: number): Promise<void>;
   pause(): Promise<void>;
-  seek(seconds: number): Promise<void>;
+  seek(seconds: number, options?: PlaybackSeekOptions): Promise<void>;
   setVolume(volume: number): Promise<void>;
   setMuted(muted: boolean): Promise<void>;
   setSpeed(speed: number): Promise<void>;

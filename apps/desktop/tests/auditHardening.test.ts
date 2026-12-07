@@ -126,7 +126,7 @@ function mpvFixture() {
     },
   });
   const native = {
-    loom_mpv_bridge_version: () => 2,
+    loom_mpv_bridge_version: require('../scripts/libmpv-bridge.cjs').expectedBridgeVersion,
     loom_mpv_set_subtitle_blur: () => 0,
     loom_mpv_create: () => {
       if (failure === 'create') return null;
@@ -241,12 +241,13 @@ test('libmpv repeated stop, replacement, owner destruction and native failures r
   }
 });
 
-test('a rejected libmpv display preference keeps the session playing', async () => {
+test('rejected mpv seeks and display preferences keep the direct session playing', async () => {
   const f = mpvFixture();
   const started = f.start();
   assert.ok(started.sessionId);
   f.setFailure('command');
   assert.equal(f.api.commandLibMpvPlayback(started.sessionId, { type: 'set-video-crop', crop: null }), false);
+  assert.equal(f.api.commandLibMpvPlayback(started.sessionId, { type: 'seek', position: 12 }), false);
   assert.ok(!f.states.includes('error'));
   f.setFailure('');
   assert.equal(f.api.stopLibMpvPlayback(started.sessionId), true);

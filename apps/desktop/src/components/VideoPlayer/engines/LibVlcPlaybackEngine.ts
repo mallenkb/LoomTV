@@ -10,25 +10,21 @@ import type {
   PlaybackEngine,
   PlaybackEngineStateListener,
   PlaybackEngineTrack,
+  PlaybackSeekOptions,
   PlaybackStartOptions,
 } from './PlaybackEngine';
+import PlaybackSeekController from './PlaybackSeekController';
 import PlaybackVolumeController from './PlaybackVolumeController';
 import { NativeSessionLease } from './NativeSessionLease';
 
-const SEEK_COALESCE_MS = 16;
 const METADATA_PROBE_AFTER_READY_MS = 250;
-
-type PendingSeek = {
-  position: number;
-  promise: Promise<void>;
-  resolve: () => void;
-  reject: (error: unknown) => void;
-};
 
 export default class LibVlcPlaybackEngine implements PlaybackEngine {
   readonly kind = 'libvlc' as const;
   readonly surface = 'composited-window' as const;
   private readonly lease: NativeSessionLease<PlaybackStartOptions, LibVlcPlaybackState>;
+  private readonly seeks = new PlaybackSeekController((command) =>
+    this.requiredCommand(command, 'LibVLC could not seek in this source.'));
   private readonly volumeController = new PlaybackVolumeController(async (volume, muted, changes) => {
     const sessionId = this.sessionId;
     if (muted && changes.muted) await this.command({ type: 'set-muted', muted }, sessionId);
@@ -44,10 +40,6 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
   private pendingMetadataFilePath: string | null = null;
   private metadataProbeTimer: ReturnType<typeof setTimeout> | null = null;
   private metadataProbeGeneration = 0;
-  private seekTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingSeek: PendingSeek | null = null;
-  private seekInFlight: Promise<void> | null = null;
-  private lastSeekSentAt = -Infinity;
   private lastPauseCommand: boolean | null = null;
   private pauseRevision = 0;
   private startingGeneration = 0;
@@ -88,7 +80,8 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
     const generation = ++this.loadGeneration;
     this.startingGeneration = generation;
     this.cancelMetadataProbe();
-    this.cancelSeek();
+    this.seeks.reset();
+    this.pauseRevision++;
     this.lastState = null;
     this.nativeTracks = [];
     this.probedTracks = [];
@@ -252,8 +245,9 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
     const sessionId = this.sessionId;
     const revision = ++this.pauseRevision;
     try {
-      if (!paused && this.pendingSeek) {
-        await this.flushSeek().catch(() => undefined);
+      const seek = paused ? null : this.seeks.flush();
+      if (seek) {
+        await seek.catch(() => undefined);
         if (revision !== this.pauseRevision || sessionId !== this.sessionId) return;
       }
       if (this.lastPauseCommand === paused && this.lastState?.paused === paused && this.lastState.status !== 'ended') return;
@@ -265,64 +259,10 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
     }
   }
 
-  private sendSeek(position: number): Promise<void> {
-    this.lastSeekSentAt = performance.now();
-    const command = this.requiredCommand({ type: 'seek', position }, 'LibVLC could not seek in this source.');
-    this.seekInFlight = command;
-    const settle = () => {
-      if (this.seekInFlight !== command) return;
-      this.seekInFlight = null;
-      this.scheduleSeek();
-    };
-    void command.then(settle, settle);
-    return command;
-  }
-
-  private takePendingSeek(): PendingSeek | null {
-    if (this.seekTimer) clearTimeout(this.seekTimer);
-    this.seekTimer = null;
-    const pending = this.pendingSeek;
-    this.pendingSeek = null;
-    return pending;
-  }
-
-  private flushSeek(): Promise<void> {
-    const pending = this.takePendingSeek();
-    if (!pending) return Promise.resolve();
-    void this.sendSeek(pending.position).then(pending.resolve, pending.reject);
-    return pending.promise;
-  }
-
-  private scheduleSeek(): void {
-    if (!this.pendingSeek || this.seekInFlight || this.seekTimer) return;
-    const delay = Math.max(0, SEEK_COALESCE_MS - (performance.now() - this.lastSeekSentAt));
-    this.seekTimer = setTimeout(() => {
-      // The caller handles a rejected seek through the promise returned by seek().
-      void this.flushSeek();
-    }, delay);
-  }
-
-  private cancelSeek(): void {
-    this.takePendingSeek()?.resolve();
-    this.seekInFlight = null;
-    this.lastSeekSentAt = -Infinity;
-  }
-
   play(rewindSeconds = 0): Promise<void> { return this.setPaused(false, rewindSeconds); }
   pause(): Promise<void> { return this.setPaused(true); }
-  seek(position: number): Promise<void> {
-    if (this.destroyed) return Promise.resolve();
-    const target = Math.max(0, Number.isFinite(position) ? position : 0);
-    const elapsed = performance.now() - this.lastSeekSentAt;
-    if (this.pendingSeek) {
-      this.pendingSeek.position = target;
-      return this.pendingSeek.promise;
-    }
-    if (!this.seekInFlight && elapsed >= SEEK_COALESCE_MS) return this.sendSeek(target);
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    this.pendingSeek = { position: target, promise, resolve, reject };
-    this.scheduleSeek();
-    return promise;
+  seek(position: number, options?: PlaybackSeekOptions): Promise<void> {
+    return this.destroyed ? Promise.resolve() : this.seeks.seek(position, options);
   }
   setVolume(volume: number): Promise<void> { return this.volumeController.setVolume(volume); }
   setMuted(muted: boolean): Promise<void> { return this.volumeController.setMuted(muted); }
@@ -366,7 +306,7 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
     this.destroyed = true;
     this.listener = undefined;
     this.cancelMetadataProbe();
-    this.cancelSeek();
+    this.seeks.reset();
     this.lastPauseCommand = null;
     this.pendingSubtitle = null;
     this.lastState = null;

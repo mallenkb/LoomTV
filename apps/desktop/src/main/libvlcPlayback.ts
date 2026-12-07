@@ -1041,6 +1041,8 @@ export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWi
   throw new Error('No LibVLC native child-surface host is available for this platform.');
 }
 
+const VLC_SEEK_TIMEOUT_MS = 750;
+
 function nativeStateStatus(state: number): LibVlcPlaybackState['status'] {
   if (state === 3 || state === 4) return 'ready';
   if (state === 6) return 'ended';
@@ -1072,12 +1074,15 @@ class LibVlcPlaybackSession {
   private stopped = false;
   private ended = false;
   private queuedSeek: number | null = null;
-  private pendingSeek: { targetMs: number; until: number; retried: boolean } | null = null;
+  private pendingSeek: { targetMs: number; startedAt: number; retried: boolean } | null = null;
   private inputSettingsPending = true;
   private nextTrackRetryAt = 0;
   private requestedPaused = false;
   private resumeRewindPending = false;
-  private pausedSeekPosition: number | null = null;
+  // While a newer target is queued the poll never publishes the old one.
+  // Carry its ID through input creation, replay and output recreation too.
+  private requestedSeekId?: number;
+  private previewing = false;
   private lastPauseCommand: boolean | null = null;
   private pauseAcknowledgementDeadline = 0;
   private preferredAudioTrackId: number | null;
@@ -1772,7 +1777,7 @@ class LibVlcPlaybackSession {
     this.runtime.api.playerSetTime(this.player, targetMs);
     // set_time queues a seek. A poll can still see the old clock for a few
     // frames, especially on long GOPs. Do not acknowledge that old timestamp.
-    this.pendingSeek = { targetMs, until: Date.now() + 750, retried: false };
+    this.pendingSeek = { targetMs, startedAt: Date.now(), retried: false };
     this.resumeFastPolling();
   }
 
@@ -1785,12 +1790,19 @@ class LibVlcPlaybackSession {
       const status = nativeStateStatus(nativeState);
       if (status === 'closed' && Date.now() < this.nativeRearmUntil) return;
       if (status === 'ended') {
+        if (this.queuedSeek !== null) {
+          this.replayFrom(this.queuedSeek, this.requestedPaused);
+          return;
+        }
         this.ended = true;
-        this.requestedPaused = true;
+        if (!this.previewing) this.requestedPaused = true;
         this.lastPauseCommand = true;
         this.pauseAcknowledgementDeadline = 0;
         // EOF is a reusable player state, not session termination.
-        this.emit({ status: 'ended', paused: true, position: this.state.duration || this.state.position });
+        this.emit({
+          status: 'ended', paused: true, position: this.state.duration || this.state.position,
+          seekId: this.requestedSeekId,
+        });
         this.stopPolling();
         return;
       }
@@ -1830,15 +1842,26 @@ class LibVlcPlaybackSession {
         this.refreshNativeTracks();
       }
       const seek = this.pendingSeek;
-      if (seek && (status === 'ready' || status === 'loading') && now < seek.until
-        && (positionMs < 0 || Math.abs(positionMs - seek.targetMs) > (nativeState === 4 ? 250 : 750))) {
-        // A paused input can drop a seek while its decoder is flushing.
-        // Retry once without extending the deadline or spinning forever.
-        if (nativeState === 4 && !seek.retried && now >= seek.until - 550) {
-          seek.retried = true;
-          api.playerSetTime(this.player, seek.targetMs);
-        }
+      if (seek && status === 'loading') {
+        // Expose a sustained buffer wait without acknowledging the old clock.
+        if (now - seek.startedAt >= VLC_SEEK_TIMEOUT_MS) this.emit({ status }, nativeState);
         return;
+      }
+      // Allow for playback since set_time without accepting a stale clock
+      // hundreds of milliseconds behind a small forward jump.
+      if (seek && status === 'ready') {
+        const elapsed = now - seek.startedAt;
+        const aheadMs = nativeState === 4 ? 60 : 90 + elapsed * (this.state.speed ?? 1);
+        const delta = positionMs - seek.targetMs;
+        if (elapsed < VLC_SEEK_TIMEOUT_MS && (positionMs < 0 || delta < -60 || delta > aheadMs)) {
+          // VLC can drop a paused seek while flushing. Retry the final target
+          // once, and never spin on an imprecise or unseekable source.
+          if (!this.previewing && nativeState === 4 && !seek.retried && elapsed >= 64) {
+            seek.retried = true;
+            api.playerSetTime(this.player, seek.targetMs);
+          }
+          return;
+        }
       }
       const nativePaused = nativeState === 4;
       if (nativePaused === this.requestedPaused) this.pauseAcknowledgementDeadline = 0;
@@ -1846,6 +1869,7 @@ class LibVlcPlaybackSession {
         status,
         duration: durationMs > 0 ? durationMs / 1_000 : undefined,
         position: positionMs >= 0 ? positionMs / 1_000 : undefined,
+        ...(seek && this.requestedSeekId !== undefined ? { seekId: this.requestedSeekId } : {}),
         // set_pause is asynchronous inside VLC. Do not undo the acknowledged
         // button state with a poll from before the decoder applied the command.
         paused: Date.now() < this.pauseAcknowledgementDeadline ? this.requestedPaused : nativePaused,
@@ -1870,6 +1894,13 @@ class LibVlcPlaybackSession {
 
   command(command: LibVlcCommand): boolean {
     if (this.stopped) return false;
+    if (command.type === 'seek') {
+      this.previewing = command.preview === true;
+      this.requestedSeekId = command.seekId;
+      // Resume rewind only applies to an ordinary pause. A manual seek is
+      // already an explicit choice of where playback should continue.
+      this.resumeRewindPending = false;
+    }
     if (!this.player) {
       if (this.queuedSeek === null) return false;
       if (command.type === 'seek') {
@@ -1903,15 +1934,14 @@ class LibVlcPlaybackSession {
               || (Number(api.playerGetState(this.player)) === 4) === command.paused)) return true;
           if (!command.paused && this.requestedPaused && rewind > 0
             && Number(api.playerGetLength(this.player)) > 0) {
-            const position = this.pausedSeekPosition ?? Number(api.playerGetTime(this.player)) / 1000;
+            const position = Number(api.playerGetTime(this.player)) / 1000;
             if (Number.isFinite(position) && position > 0) {
               try { this.seekTo(resumeRewindTarget(position, rewind)); }
               catch (error) { console.warn('[playback] Resume rewind unavailable:', error); }
             }
           }
           api.playerSetPause(this.player, command.paused ? 1 : 0);
-          if (command.paused) this.resumeRewindPending = true;
-          this.pausedSeekPosition = null;
+          if (command.paused) this.resumeRewindPending = this.pendingSeek === null;
           this.lastPauseCommand = command.paused;
           this.requestedPaused = command.paused;
           this.pauseAcknowledgementDeadline = Date.now() + 750;
@@ -1931,7 +1961,6 @@ class LibVlcPlaybackSession {
             return true;
           }
           this.seekTo(position);
-          if (this.requestedPaused) this.pausedSeekPosition = position;
           return true;
         }
         case 'set-volume': {

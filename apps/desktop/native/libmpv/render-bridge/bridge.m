@@ -30,6 +30,7 @@
  X(int, mpv_initialize, (mpv_handle *)) \
  X(int, mpv_set_option_string, (mpv_handle *, const char *, const char *)) \
  X(int, mpv_set_property_string, (mpv_handle *, const char *, const char *)) \
+ X(int, mpv_get_property_async, (mpv_handle *, uint64_t, const char *, mpv_format)) \
  X(int, mpv_command_async, (mpv_handle *, uint64_t, const char **)) \
  X(int, mpv_observe_property, (mpv_handle *, uint64_t, const char *, mpv_format)) \
  X(mpv_event *, mpv_wait_event, (mpv_handle *, double)) \
@@ -307,7 +308,7 @@ static BOOL allowedCommand(NSArray *args) {
     NSString *verb = args[0];
     // Authorization and typed property validation belong to the desktop host.
     // No script loading, shell commands, runtime reconfiguration or new windows.
-    return [@[@"set_property", @"seek", @"loadfile", @"sub-add", @"stop"] containsObject:verb];
+    return [@[@"set_property", @"seek", @"loadfile", @"sub-add", @"stop", @"get_seek_position"] containsObject:verb];
 }
 LM_EXPORT int loom_mpv_command(void *opaque, uint64_t request, const char *json, char *error, size_t capacity) {
     @autoreleasepool {
@@ -318,6 +319,13 @@ LM_EXPORT int loom_mpv_command(void *opaque, uint64_t request, const char *json,
         if (![value isKindOfClass:NSArray.class] || !allowedCommand(value)) { copyError(error, capacity, @"Unsupported playback command."); return -1; }
         NSArray *args = value;
         if ([args[0] isEqual:@"loadfile"] && !engine->view) { copyError(error, capacity, @"The native renderer must attach before loading media."); return -1; }
+        if ([args[0] isEqual:@"get_seek_position"]) {
+            int code = args.count == 1
+                ? engine->api.mpv_get_property_async(engine->player, request, "time-pos", MPV_FORMAT_DOUBLE)
+                : MPV_ERROR_INVALID_PARAMETER;
+            if (code < 0) copyError(error, capacity, @(engine->api.mpv_error_string(code)));
+            return code;
+        }
         NSMutableArray<NSString *> *strings = [NSMutableArray arrayWithCapacity:args.count];
         for (id argument in args) {
             NSString *text;
@@ -382,37 +390,71 @@ static id nodeValue(const mpv_node *node, unsigned depth, unsigned *budget) {
         default: return NSNull.null;
     }
 }
-LM_EXPORT char *loom_mpv_poll(void *opaque) {
-    @autoreleasepool {
-        if (!opaque) return NULL;
-        LMEngine *engine = (__bridge LMEngine *)opaque;
-        NSMutableArray *events = [NSMutableArray array];
-        for (unsigned i = 0; i < 128; ++i) {
-            mpv_event *event = engine->api.mpv_wait_event(engine->player, 0);
-            if (!event || event->event_id == MPV_EVENT_NONE) break;
-            if (event->event_id == MPV_EVENT_QUEUE_OVERFLOW) { [events addObject:@{@"event": @"bridge-error", @"error": @"libmpv's event queue overflowed."}]; continue; }
-            mpv_node node = {0};
-            if (engine->api.mpv_event_to_node(&node, event) < 0) continue;
+static id seekableRanges(const mpv_event_property *property) {
+    const mpv_node *cache = property->format == MPV_FORMAT_NODE ? property->data : NULL;
+    if (!cache || cache->format != MPV_FORMAT_NODE_MAP || !cache->u.list) return NSNull.null;
+    const mpv_node_list *fields = cache->u.list;
+    if (!fields->keys || !fields->values || fields->num > 4096) return NSNull.null;
+    for (int i = 0; i < fields->num; ++i) {
+        if (fields->keys[i] && strcmp(fields->keys[i], "seekable-ranges") == 0) {
             unsigned budget = 8192;
-            id converted = nodeValue(&node, 0, &budget);
-            engine->api.mpv_free_node_contents(&node);
-            if ([converted isKindOfClass:NSDictionary.class]) {
-                NSMutableDictionary *row = [converted mutableCopy];
-                if (event->reply_userdata) row[@"request_id"] = @(event->reply_userdata);
-                if (event->error < 0) row[@"error"] = @(engine->api.mpv_error_string(event->error));
-                [events addObject:row];
+            return nodeValue(&fields->values[i], 0, &budget);
+        }
+    }
+    return NSNull.null;
+}
+static NSData *pollEvents(void *opaque) {
+    if (!opaque) return nil;
+    LMEngine *engine = (__bridge LMEngine *)opaque;
+    NSMutableArray *events = [NSMutableArray array];
+    for (unsigned i = 0; i < 128; ++i) {
+        mpv_event *event = engine->api.mpv_wait_event(engine->player, 0);
+        if (!event || event->event_id == MPV_EVENT_NONE) break;
+        if (event->event_id == MPV_EVENT_QUEUE_OVERFLOW) { [events addObject:@{@"event": @"bridge-error", @"error": @"libmpv's event queue overflowed."}]; continue; }
+        if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            const mpv_event_property *property = event->data;
+            if (property && property->name && strcmp(property->name, "demuxer-cache-state") == 0) {
+                // Consumers need the seekable ranges from this frequently updated map.
+                [events addObject:@{@"event": @"property-change", @"name": @"demuxer-cache-state",
+                    @"data": @{@"seekable-ranges": seekableRanges(property)}}];
+                continue;
             }
         }
-        // Hosts poll only while attached; attach/destroy are serialized with poll.
-        LMView *view = engine->view;
-        if (view) {
-            int code = atomic_exchange(&view->renderError, 0);
-            if (code < 0) [events addObject:@{@"event": @"bridge-error", @"error": @(engine->api.mpv_error_string(code))}];
+        if (event->event_id == MPV_EVENT_GET_PROPERTY_REPLY) {
+            const mpv_event_property *property = event->data;
+            double position = property && property->format == MPV_FORMAT_DOUBLE && property->data
+                ? *(const double *)property->data : NAN;
+            [events addObject:@{@"event": @"get-property-reply", @"request_id": @(event->reply_userdata),
+                @"data": isfinite(position) ? @(position) : NSNull.null}];
+            continue;
         }
-        if (!events.count) return NULL;
-        NSData *data = [NSJSONSerialization dataWithJSONObject:events options:0 error:NULL];
-        if (!data || data.length > 2097152) return strdup("[{\"event\":\"bridge-error\",\"error\":\"Native playback events exceeded the size limit.\"}]");
-        return strndup(data.bytes, data.length);
+        mpv_node node = {0};
+        if (engine->api.mpv_event_to_node(&node, event) < 0) continue;
+        unsigned budget = 8192;
+        id converted = nodeValue(&node, 0, &budget);
+        engine->api.mpv_free_node_contents(&node);
+        if ([converted isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *row = [converted mutableCopy];
+            if (event->reply_userdata) row[@"request_id"] = @(event->reply_userdata);
+            if (event->error < 0) row[@"error"] = @(engine->api.mpv_error_string(event->error));
+            [events addObject:row];
+        }
+    }
+    // Hosts poll only while attached; attach/destroy are serialized with poll.
+    LMView *view = engine->view;
+    if (view) {
+        int code = atomic_exchange(&view->renderError, 0);
+        if (code < 0) [events addObject:@{@"event": @"bridge-error", @"error": @(engine->api.mpv_error_string(code))}];
+    }
+    if (!events.count) return nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:events options:0 error:NULL];
+    return data && data.length <= 2097152 ? data
+        : [@"[{\"event\":\"bridge-error\",\"error\":\"Native playback events exceeded the size limit.\"}]" dataUsingEncoding:NSUTF8StringEncoding];
+}
+LM_EXPORT char *loom_mpv_poll(void *opaque) {
+    @autoreleasepool {
+        NSData *events = pollEvents(opaque);
+        return events ? strndup(events.bytes, events.length) : NULL;
     }
 }
 LM_EXPORT void loom_mpv_free(void *pointer) { free(pointer); }
@@ -460,16 +502,15 @@ LM_EXPORT int loom_mpv_set_subtitle_blur(void *opaque, const char *json) {
 LM_EXPORT int loom_mpv_poll_into(void *opaque, char *output, size_t capacity) {
     if (!output || capacity < 2) return -1;
     output[0] = '\0';
-    char *events = loom_mpv_poll(opaque);
-    if (!events) return 0;
-    size_t length = strnlen(events, 2097153);
-    if (length > 2097152 || length + 1 > capacity) {
-        free(events);
-        return -1;
+    @autoreleasepool {
+        NSData *events = pollEvents(opaque);
+        if (!events) return 0;
+        size_t length = events.length;
+        if (length >= capacity) return -1;
+        memcpy(output, events.bytes, length);
+        output[length] = '\0';
+        return (int)length;
     }
-    memcpy(output, events, length + 1);
-    free(events);
-    return (int)length;
 }
 
 // Call on a worker. AppKit detaches and frees the render context before the
