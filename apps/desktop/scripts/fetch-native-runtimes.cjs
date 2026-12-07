@@ -27,6 +27,7 @@
 //   LOOMTV_NATIVE_RUNTIME_PLATFORM       fetch for another platform (darwin, win32, linux)
 //   LOOMTV_NATIVE_RUNTIME_ARCH           comma-separated architectures to fetch (arm64, x64)
 //   LOOMTV_NATIVE_RUNTIME_CACHE          archive cache directory
+//   LOOMTV_NATIVE_BUILD_CACHE            compiled native component cache directory
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -267,8 +268,9 @@ async function main() {
       continue;
     }
     const destination = path.join(RESOURCES_ROOT, runtime.destination);
-    if (ensureBridge(destination, runtime.archs[0], path.join(STAMP_ROOT, `${runtime.id}-bridge.json`))) {
-      console.log(`[native-runtimes] Built the libmpv bridge into resources/${runtime.destination}.`);
+    const buildCache = environmentValue('LOOMTV_NATIVE_BUILD_CACHE') || path.join(os.homedir(), '.cache', 'loom-native-builds');
+    if (ensureBridge(destination, runtime.archs[0], path.join(STAMP_ROOT, `${runtime.id}-bridge.json`), buildCache)) {
+      console.log(`[native-runtimes] Installed the libmpv bridge into resources/${runtime.destination}.`);
     }
   }
   if (runtimes.length > 0) {

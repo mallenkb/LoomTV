@@ -28,7 +28,7 @@
     "build:main": "vp build --config vite.main.config.ts && node scripts/verify-production-main.cjs",
     "build:preload": "vp build --config vite.preload.config.ts",
     "build:renderer": "vp build --config vite.renderer.config.ts",
-    "build": "corepack pnpm run clean:build && corepack pnpm run build:main && corepack pnpm run build:preload && corepack pnpm run build:renderer",
+    "build": "corepack pnpm run clean:build && node scripts/build.cjs",
     "package": "corepack pnpm run clean:out && node scripts/run-electron-forge.cjs package",
     "make": "corepack pnpm run clean:out && node scripts/run-electron-forge.cjs make",
     "make:all": "corepack pnpm run clean:out && node scripts/run-electron-forge.cjs make --platform=darwin --arch=arm64 && node scripts/run-electron-forge.cjs make --platform=win32 --arch=x64 && node scripts/run-electron-forge.cjs make --platform=linux --arch=x64",

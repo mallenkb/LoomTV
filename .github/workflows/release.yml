@@ -245,6 +245,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: desktop-package
+          cache-workspace-crates: true
+          key: ${{ matrix.os }}-${{ hashFiles('apps/desktop/native/scanner/src/**', 'apps/desktop/scripts/build-scanner.cjs') }}
           save-if: false
           workspaces: |
             apps/desktop/native/scanner -> target

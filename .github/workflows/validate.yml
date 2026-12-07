@@ -29,6 +29,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       desktop: ${{ steps.plan.outputs.desktop }}
+      desktopTests: ${{ steps.plan.outputs.desktopTests }}
+      rust: ${{ steps.plan.outputs.rust }}
+      packages: ${{ steps.plan.outputs.packages }}
       mobile: ${{ steps.plan.outputs.mobile }}
       full: ${{ steps.plan.outputs.full }}
       fast: ${{ steps.plan.outputs.fast }}
@@ -98,9 +101,15 @@ jobs:
       - name: Check affected source
         run: |
           case "$TARGET" in
-            desktop)
+            desktop|desktop-renderer|desktop-main|desktop-native)
               corepack pnpm --filter loom-media-server-desktop lint
-              corepack pnpm --filter loom-media-server-desktop typecheck ;;
+              corepack pnpm --filter loom-media-server-desktop typecheck
+              case "$TARGET" in
+                desktop-renderer) corepack pnpm --filter loom-media-server-desktop run build:renderer ;;
+                desktop-main)
+                  corepack pnpm --filter loom-media-server-desktop run build:main
+                  corepack pnpm --filter loom-media-server-desktop run build:preload ;;
+              esac ;;
             mobile)
               corepack pnpm --filter @loom-media-server/mobile lint
               corepack pnpm --filter @loom-media-server/mobile typecheck
@@ -120,7 +129,7 @@ jobs:
   desktop-tests:
     name: Desktop tests (${{ matrix.shard }}/2)
     needs: scope
-    if: needs.scope.outputs.desktop == 'true' || needs.scope.outputs.full == 'true'
+    if: needs.scope.outputs.desktopTests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -156,16 +165,13 @@ jobs:
         with:
           shared-key: desktop-tests
           workspaces: apps/desktop/native/scanner -> target
-      - name: Install FFmpeg for media integration tests
-        # These integration regressions must execute, rather than skip when
-        # the runner image does not provide an encoder.
-        run: |
-          # Avoid stalled downloads from the runner's Azure package mirror.
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install --no-install-recommends --yes ffmpeg
-          ffmpeg -version
+      - name: Cache FFmpeg and FFprobe downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-ci/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified FFmpeg and FFprobe
+        run: bash scripts/ci-tools.sh ffmpeg
       - name: Build scanner and adapter
         run: |
           corepack pnpm --filter loom-media-server-desktop run pretest
@@ -205,16 +211,13 @@ jobs:
 
       - name: Install dependencies
         run: corepack pnpm install --frozen-lockfile
-      - name: Install FFmpeg for media integration tests
-        # These integration regressions must execute, rather than skip when
-        # the runner image does not provide an encoder.
-        run: |
-          # Avoid stalled downloads from the runner's Azure package mirror.
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install --no-install-recommends --yes ffmpeg
-          ffmpeg -version
+      - name: Cache FFmpeg and FFprobe downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-ci/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified FFmpeg and FFprobe
+        run: bash scripts/ci-tools.sh ffmpeg
       - name: Verify all workspaces and root policies
         run: |
           corepack pnpm run pretest
@@ -242,7 +245,7 @@ jobs:
 
   rust:
     needs: scope
-    if: needs.scope.outputs.desktop == 'true'
+    if: needs.scope.outputs.rust == 'true'
     name: Test and audit Rust
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -280,16 +283,13 @@ jobs:
         working-directory: apps/desktop/native/scanner
         run: cargo test --locked -p loom-scanner
 
-      - name: Cache pinned Cargo audit executable
-        id: cargo-audit
+      - name: Cache Cargo audit download
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-0.22.2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
-
-      - name: Install Cargo audit
-        if: steps.cargo-audit.outputs.cache-hit != 'true'
-        run: cargo install cargo-audit --version 0.22.2 --locked
+          path: ~/.cache/loom-ci/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified Cargo audit
+        run: bash scripts/ci-tools.sh cargo-audit
 
       - name: Audit the scanner Rust workspace
         run: |
@@ -382,26 +382,15 @@ jobs:
   unsigned-package:
     name: Unsigned package smoke (${{ matrix.platform }})
     if: needs.scope.outputs.desktop == 'true' && !github.event.pull_request.draft
-    # Starts alongside the code job so packaging is not blocked on tests; the
-    # release gate still requires the whole Validate run to pass.
-    needs: [scope, supply-chain]
+    # The gate independently requires the audit and all package jobs.
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            os: macos-26
-            artifact: loomtv-unsigned-macos
-          - platform: Windows
-            os: windows-latest
-            artifact: loomtv-unsigned-windows
-          - platform: Linux
-            os: ubuntu-latest
-            artifact: loomtv-unsigned-linux
+      matrix: ${{ fromJSON(needs.scope.outputs.packages) }}
 
     steps:
       - name: Check out repository
@@ -476,8 +465,30 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: desktop-package
+          cache-workspace-crates: true
+          key: ${{ matrix.os }}-${{ hashFiles('apps/desktop/native/scanner/src/**', 'apps/desktop/scripts/build-scanner.cjs') }}
           workspaces: |
             apps/desktop/native/scanner -> target
+
+      - name: Identify macOS build tools
+        if: runner.os == 'macOS'
+        id: apple
+        run: |
+          set -eo pipefail
+          digest=$( { xcodebuild -version; xcrun --sdk macosx --show-sdk-version; xcrun clang --version; } | shasum -a 256 | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Cache compiled libmpv bridges
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-native-builds
+          key: bridge-v1-${{ matrix.os }}-${{ runner.arch }}-${{ steps.apple.outputs.digest }}-${{ hashFiles('apps/desktop/native/libmpv/render-bridge/**', 'apps/desktop/scripts/libmpv-bridge.cjs', 'apps/desktop/native-runtimes.json') }}
+
+      - name: Cache electron-builder packaging tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-electron-builder
+          key: builder-v1-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Build unsigned installers
         env:
@@ -486,7 +497,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node apps/desktop/scripts/fetch-fpcalc.cjs
+          export ELECTRON_BUILDER_CACHE="$HOME/.cache/loom-electron-builder"
           corepack pnpm --filter loom-media-server-desktop run dist
 
       - name: Verify packaged runtime dependencies

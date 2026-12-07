@@ -8,6 +8,14 @@ Draft PRs get early feedback. Marking one ready triggers a fresh run. The **Fast
 
 Changes to shared configuration, the LAN protocol or unknown paths expand coverage. If Git cannot compare the base, or the lockfile graph cannot be resolved, the workflow runs all checks. Update `scripts/ci-scope.cjs` and its tests when workspace dependencies change.
 
+Renderer-only drafts compile the renderer and run desktop lint, type checks and performance budgets. Main process and preload changes compile both entry points and run desktop test shards. Native changes run the shards too. Changes to the scanner or its toolchain also run the Rust suite and advisory audit. Shared or unrecognized desktop files expand coverage. Ready PRs still run all workspace tests and package affected desktop changes on Linux, Windows and macOS.
+
+Packaging starts as soon as scope selection finishes. The supply-chain audit runs independently and must pass before merge. Editing `.github/benchmarks/macos.json` in a PR adds a fourth package job on the selected GitHub-hosted runner. Compare its queue and execution times with the normal macOS job for the same commit. The extra job runs the same package and runtime checks and must also pass. Main and release builds keep their normal runner matrix.
+
+## Local checks
+
+Run `node scripts/install-pre-push.cjs` once per clone. It leaves existing hooks and custom hook paths untouched. The hook checks whitespace on pushed branch diffs. For the checked-out revision it also runs scoped lint and type checks against the current worktree, plus workflow policy checks when relevant. Commit or set aside unrelated edits for an accurate result. Tags and deletions do not run these checks.
+
 ## Reproducing a desktop test failure
 
 Use the shard number and run ID from the log. After installing dependencies and FFmpeg, run:
@@ -22,6 +30,12 @@ Each file runs in an isolated process. The seed controls file order. The runner 
 
 ## Timing reports
 
-**CI performance trends** runs on weekdays and on demand. It compares the latest five observations with the preceding 10 to 20. A median increase above 30% and at least 15 seconds adds a warning. Queue time is reported separately. The report excludes reruns and cancelled runs. A slowdown does not override the outcome of a correctness check.
+**CI performance trends** runs on weekdays and on demand. It samples the last 60 completed Validate runs. First-attempt feedback and job timings show how the checks performed. Time to green starts at the original run creation and includes waits between attempts. The report lists cancellations separately, links to affected jobs and warns when GitHub reports a runner acquisition failure or a job waits at least ten minutes.
 
-The existing native archive cache rechecks hashes before use. Gradle and CocoaPods caches contain downloads. Native projects are regenerated and compiled. The cached Cargo audit executable reads the current advisory database on every run.
+A median increase above 30% and at least 15 seconds over the preceding 10 to 20 observations adds a warning for the last five samples. Timing warnings leave correctness checks unchanged.
+
+## Build caches
+
+Ubuntu test jobs verify SHA-256 hashes for FFmpeg and FFprobe before use. The Rust job does the same for the Cargo audit archive and reads fresh advisories. To update these tools, check the upstream release digests and update `scripts/ci-tools.sh`. The script hash invalidates the cache. These Linux test tools stay out of the app.
+
+The package jobs cache electron-builder tools separately by runner and lockfile. The scanner uses Cargo fingerprints and a source-specific cache. The macOS bridge cache includes compiler and SDK identity. Downloaded native runtime archives retain their checksum checks. Gradle and CocoaPods caches hold dependencies, and the mobile workflows regenerate and compile native projects.

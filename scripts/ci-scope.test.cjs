@@ -14,12 +14,63 @@ test('automatic checks include shared code, both sides of renames and unknown pa
     assert.deepEqual(select([file]), ['desktop', 'mobile', 'server', 'tv']);
   }
   assert.deepEqual(select(['apps/server/index.js']), ['server', 'desktop']);
+  assert.deepEqual(select(['apps/desktop/src/headless/admin.html']), ['server', 'desktop']);
+  assert.deepEqual(select(['.github/benchmarks/macos.json']), ['desktop']);
   assert.equal(plan({ GITHUB_EVENT_NAME: 'merge_group' }).mobile, true);
   const manual = scope => plan({ GITHUB_EVENT_NAME: 'workflow_dispatch', CI_SCOPE: scope });
-  assert.deepEqual(manual('desktop'), { desktop: true, mobile: false, container: false, full: false, fast: 'desktop' });
+  const desktop = manual('desktop');
+  assert.equal(desktop.fast, 'desktop');
+  assert.equal(desktop.desktop, true);
+  assert.equal(desktop.desktopTests, true);
+  assert.equal(desktop.rust, true);
+  assert.equal(desktop.mobile, false);
+  assert.equal(desktop.container, false);
+  assert.equal(desktop.full, false);
   assert.equal(manual('mobile').desktop, false);
   assert.equal(manual('all').full, true);
   assert.throws(() => manual('unknown'));
+});
+
+test('draft desktop PRs select source checks and only the relevant integration jobs', () => {
+  const base = '1'.repeat(40);
+  const draft = { GITHUB_EVENT_NAME: 'pull_request', DRAFT: 'true', BASE_SHA: base };
+  const cases = [
+    { paths: ['apps/desktop/src/pages/Home.tsx'], fast: 'desktop-renderer', desktopTests: false, rust: false },
+    { paths: ['apps/desktop/src/preload.ts'], fast: 'desktop-main', desktopTests: true, rust: false },
+    { paths: ['apps/desktop/native/scanner/src/main.rs'], fast: 'desktop-native', desktopTests: true, rust: true },
+    { paths: ['apps/desktop/native/libmpv/render-bridge/src/main.m'], fast: 'desktop-native', desktopTests: true, rust: false },
+    { paths: ['rust-toolchain.toml'], fast: 'desktop-native', desktopTests: true, rust: true },
+    { paths: ['apps/desktop/src/shared/ipcContract.ts'], fast: 'desktop', desktopTests: true, rust: true },
+    { paths: ['apps/desktop/src/pages/Home.tsx', 'apps/desktop/src/main/startup.ts'], fast: 'desktop', desktopTests: true, rust: false },
+    { paths: ['apps/desktop/src/pages/Home.tsx', 'apps/mobile/app.json'], fast: 'all', desktopTests: true, rust: false },
+    { paths: ['apps/desktop/src/headless/admin.html'], fast: 'all', desktopTests: true, rust: true },
+    { paths: ['src/main/unknown.ts'], fast: 'all', desktopTests: true, rust: true },
+  ];
+  for (const { paths, fast, desktopTests, rust } of cases) {
+    const diff = (...args) => {
+      assert.deepEqual(args, ['diff', '--name-only', '--no-renames', '-z', base, 'HEAD']);
+      return paths.join('\0') + '\0';
+    };
+    const result = plan(draft, diff);
+    assert.deepEqual([result.fast, result.desktopTests, result.rust], [fast, desktopTests, rust], paths.join(', '));
+    assert.equal(result.full, false);
+    const ready = plan({ ...draft, DRAFT: 'false' }, diff);
+    assert.equal(ready.full, true);
+    assert.equal(ready.desktopTests, true);
+    assert.equal(ready.rust, true);
+  }
+});
+
+test('main pushes and merge groups keep release validation coverage', () => {
+  const base = '1'.repeat(40);
+  const mobile = plan({ GITHUB_EVENT_NAME: 'push', BASE_SHA: base }, () => 'apps/mobile/app.json\0');
+  assert.equal(mobile.fast, 'mobile');
+  for (const scope of [mobile, plan({ GITHUB_EVENT_NAME: 'merge_group' })]) {
+    for (const key of ['desktop', 'desktopTests', 'rust', 'mobile', 'full', 'container']) assert.equal(scope[key], true, key);
+  }
+  const fixture = () => '.github/benchmarks/macos.json\0';
+  assert.equal(plan({ GITHUB_EVENT_NAME: 'pull_request', BASE_SHA: base }, fixture).runnerBenchmark, true);
+  assert.equal(plan({ GITHUB_EVENT_NAME: 'push', BASE_SHA: base }, fixture).runnerBenchmark, false);
 });
 
 test('desktop lockfile changes stay scoped while shared and optional transitive changes fan out', () => {
