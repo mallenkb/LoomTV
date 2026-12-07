@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { factsVideoSpecs, mergeVideoSpecs, probeVideoSpecs, resolutionName, videoSpecRows } from '../src/components/VideoPlayer/videoSpecs.ts';
+import { factsVideoSpecs, mergeVideoSpecs, probeVideoSpecs, videoSpecRows } from '../src/components/VideoPlayer/videoSpecs.ts';
 
 test('video specs describe a 10-bit HDR HEVC file', () => {
   const specs = probeVideoSpecs({

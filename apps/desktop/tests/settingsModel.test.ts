@@ -2,11 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  SETTINGS_SEARCH_INDEX,
-  SETTINGS_GROUPS,
   buildAttentionItems,
   choicesWith,
-  folderDisplayName,
   searchSettings,
 } from '../src/pages/settingsModel.ts';
 

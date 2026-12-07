@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { episodeFileKey, indexEpisodeFiles } from '../src/components/VideoPlayer/episodeIndex.ts';
+import { indexEpisodeFiles } from '../src/components/VideoPlayer/episodeIndex.ts';
 
 test('episode file indexing preserves the prior last-file-wins behavior', () => {
   const first = { season: 1, episode: 1, filePath: '/first.mkv' };

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { afterEach } from 'node:test';
 import { isCancelledError, QueryObserver } from '@tanstack/react-query';

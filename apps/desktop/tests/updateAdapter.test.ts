@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createUpdateAdapter,
-  DEFAULT_UPDATE_CHECK_INTERVAL_MS,
   type UpdateAdapterState,
 } from '../src/main/updateAdapter.ts';
 

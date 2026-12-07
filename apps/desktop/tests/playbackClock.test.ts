@@ -5,7 +5,6 @@ import { activeSubtitleText } from '../src/components/VideoPlayer/subtitleCues.t
 import {
   activeSkipSegmentAt,
   shouldShowSkipPrompt,
-  skipPromptLabel,
 } from '../src/components/VideoPlayer/skipPrompt.ts';
 
 test('positive subtitle delay shows cues later than media time', () => {

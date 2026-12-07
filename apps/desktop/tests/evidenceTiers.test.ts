@@ -3,7 +3,6 @@ import test from 'node:test';
 import BetterSqlite3 from 'better-sqlite3';
 import { migrateDatabase } from '../src/main/databaseMigrations.ts';
 import { createDatabaseSegmentsRepository } from '../src/main/databaseSegmentsRepository.ts';
-import { mediaSegmentResponseSchema } from '../src/lib/desktopDecoders.ts';
 import { resolveCandidates } from '../src/main/skipSegments/normalize.ts';
 import type { MediaSegmentCandidate } from '../src/main/skipSegments/types.ts';
 
