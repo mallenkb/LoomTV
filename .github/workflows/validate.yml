@@ -2,26 +2,78 @@ name: Validate
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  merge_group:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Applications to validate
+        type: choice
+        options: [desktop, mobile, all]
+        default: all
+        required: true
+      compare_macos:
+        description: Compare desktop packaging on macOS 15 and 26
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.event.pull_request.number || github.ref }}
-  # Validate the latest commit instead of making it wait for an older run.
-  cancel-in-progress: true
+  group: validate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.scope || 'auto' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  code:
-    name: Lint, typecheck, and test
+  scope:
+    name: Select affected applications
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.plan.outputs.desktop }}
+      desktopTests: ${{ steps.plan.outputs.desktopTests }}
+      rust: ${{ steps.plan.outputs.rust }}
+      packages: ${{ steps.plan.outputs.packages }}
+      mobile: ${{ steps.plan.outputs.mobile }}
+      full: ${{ steps.plan.outputs.full }}
+      fast: ${{ steps.plan.outputs.fast }}
+      container: ${{ steps.plan.outputs.container }}
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      DRAFT: ${{ github.event.pull_request.draft }}
+      CI_SCOPE: ${{ inputs.scope }}
+      COMPARE_MACOS: ${{ inputs.compare_macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check whether dependency analysis needs the YAML parser
+        id: lock
+        run: |
+          if [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null && ! git diff --quiet "$BASE_SHA" HEAD -- pnpm-lock.yaml; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        if: steps.lock.outputs.changed == 'true'
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install pinned YAML parser for lockfile comparison
+        if: steps.lock.outputs.changed == 'true'
+        run: corepack pnpm install --ignore-scripts --frozen-lockfile
+      - id: plan
+        run: node scripts/ci-scope.cjs
 
+  code:
+    name: Fast feedback
+    needs: scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ needs.scope.outputs.fast }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -47,54 +99,161 @@ jobs:
       - name: Install dependencies
         run: corepack pnpm install --frozen-lockfile
 
-      - name: Enforce workflow trust policy
-        run: corepack pnpm verify:workflow-policy
-
-      # PR #18 is validating desktop targets only at the user's request.
-      - name: Lint all workspaces
-        if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
-        run: corepack pnpm lint
-
-      - name: Lint desktop app
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 18
-        run: corepack pnpm --filter loom-media-server-desktop lint
-
-      - name: Typecheck all workspaces with platform compiler fallback
-        if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
-        run: corepack pnpm typecheck
-
-      - name: Typecheck desktop app with platform compiler fallback
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 18
-        run: corepack pnpm --filter loom-media-server-desktop typecheck
-
-      - name: Build Stremio adapter declarations with platform compiler fallback
-        if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
-        run: corepack pnpm --filter @loom-media-server/stremio-adapter build
-
-      - name: Install FFmpeg for media integration tests
-        if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
-        # These integration regressions must execute, rather than skip when
-        # the runner image does not provide an encoder.
+      - name: Check workflow and routing policies
         run: |
-          # Avoid stalled downloads from the runner's Azure package mirror.
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install --no-install-recommends --yes ffmpeg
-          ffmpeg -version
-
-      - name: Test all workspaces
-        if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
-        run: corepack pnpm test
-
-      - name: Test desktop app
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 18
-        run: corepack pnpm --filter loom-media-server-desktop test
-
+          corepack pnpm verify:workflow-policy
+          node --test scripts/ci-*.test.cjs scripts/run-desktop-tests.test.cjs
+      - name: Check affected source
+        run: |
+          case "$TARGET" in
+            desktop|desktop-renderer|desktop-main|desktop-native)
+              corepack pnpm --filter loom-media-server-desktop lint
+              corepack pnpm --filter loom-media-server-desktop typecheck
+              case "$TARGET" in
+                desktop-renderer) corepack pnpm --filter loom-media-server-desktop run build:renderer ;;
+                desktop-main)
+                  corepack pnpm --filter loom-media-server-desktop run build:main
+                  corepack pnpm --filter loom-media-server-desktop run build:preload ;;
+              esac ;;
+            mobile)
+              corepack pnpm --filter @loom-media-server/mobile lint
+              corepack pnpm --filter @loom-media-server/mobile typecheck
+              corepack pnpm --filter @loom-media-server/mobile test ;;
+            tv)
+              corepack pnpm --filter @loom-media-server/tv typecheck
+              corepack pnpm --filter @loom-media-server/tv test ;;
+            all)
+              corepack pnpm lint
+              corepack pnpm typecheck ;;
+            *) exit 1 ;;
+          esac
       - name: Check desktop performance budgets
+        if: needs.scope.outputs.desktop == 'true'
         run: corepack pnpm --filter loom-media-server-desktop check:performance-budgets
 
+  desktop-tests:
+    name: Desktop tests (${{ matrix.shard }}/2)
+    needs: scope
+    if: needs.scope.outputs.desktopTests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
+        with:
+          version: 12.6.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+      - name: Cache the scanner toolchain dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          shared-key: desktop-tests
+          workspaces: apps/desktop/native/scanner -> target
+      - name: Cache FFmpeg and FFprobe downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-ci/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified FFmpeg and FFprobe
+        run: bash scripts/ci-tools.sh ffmpeg
+      - name: Build scanner and adapter
+        run: |
+          corepack pnpm --filter loom-media-server-desktop run pretest
+          corepack pnpm --filter @loom-media-server/stremio-adapter build
+      - name: Run duration-balanced tests in reproducible random order
+        env:
+          LOOM_TEST_FFMPEG: ffmpeg
+          LOOM_TEST_FFPROBE: ffprobe
+        run: |
+          cores=$(node -p 'require("node:os").availableParallelism()')
+          node scripts/run-desktop-tests.cjs --shard ${{ matrix.shard }}/2 --seed "${{ github.run_id }}" --concurrency "$cores"
+
+  workspaces:
+    name: Remaining workspaces and repository contracts
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
+        with:
+          version: 12.6.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+      - name: Cache FFmpeg and FFprobe downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-ci/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified FFmpeg and FFprobe
+        run: bash scripts/ci-tools.sh ffmpeg
+      - name: Verify all workspaces and root policies
+        run: |
+          corepack pnpm run pretest
+          corepack pnpm verify:test-workspaces
+          node --test scripts/verify-test-workspaces.test.cjs
+      - name: Run remaining lint and type checks
+        if: needs.scope.outputs.fast != 'all'
+        run: |
+          corepack pnpm lint
+          corepack pnpm typecheck
+      - name: Build adapter and run every non-desktop suite
+        run: |
+          corepack pnpm --filter @loom-media-server/stremio-adapter build
+          corepack pnpm run test:ci:workspaces
+
+  mobile-native:
+    needs: scope
+    if: needs.scope.outputs.mobile == 'true' && !github.event.pull_request.draft
+    uses: ./.github/workflows/mobile-native.yml
+
+  mobile-release:
+    needs: scope
+    if: needs.scope.outputs.mobile == 'true' && !github.event.pull_request.draft
+    uses: ./.github/workflows/mobile-release-gate.yml
+
   rust:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     name: Test and audit Rust
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -132,16 +291,23 @@ jobs:
         working-directory: apps/desktop/native/scanner
         run: cargo test --locked -p loom-scanner
 
-      - name: Install Cargo audit
-        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Cache Cargo audit download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-ci/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-tools.sh') }}
+      - name: Install verified Cargo audit
+        run: bash scripts/ci-tools.sh cargo-audit
 
       - name: Audit the scanner Rust workspace
-        run: cargo audit --file apps/desktop/native/scanner/Cargo.lock
+        run: |
+          cargo audit --version | grep -F '0.22.2'
+          cargo audit --file apps/desktop/native/scanner/Cargo.lock
 
   container:
     name: Build and smoke test headless container
-    # PR #18 is validating desktop targets only at the user's request.
-    if: github.event_name != 'pull_request' || github.event.pull_request.number != 18
+    needs: scope
+    if: needs.scope.outputs.container == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -161,7 +327,7 @@ jobs:
           set -euo pipefail
           trap 'docker logs loomtv-ci; docker rm --force loomtv-ci' EXIT
           docker run --detach --name loomtv-ci --cap-drop ALL --security-opt no-new-privileges:true --env HOST=127.0.0.1 --health-interval 2s --health-start-period 2s --health-retries 10 loomtv-ci
-          for attempt in {1..30}; do
+          for _ in {1..30}; do
             status=$(docker inspect --format '{{.State.Health.Status}}' loomtv-ci)
             if [ "$status" = healthy ]; then
               test "$(docker exec loomtv-ci id -u)" != 0
@@ -223,28 +389,16 @@ jobs:
 
   unsigned-package:
     name: Unsigned package smoke (${{ matrix.platform }})
-    # Native mobile builds run separately in mobile-native.yml.
-    # Starts alongside the code job so packaging is not blocked on tests; the
-    # release gate still requires the whole Validate run to pass.
-    needs:
-      - supply-chain
+    if: needs.scope.outputs.desktop == 'true' && !github.event.pull_request.draft
+    # The gate independently requires the audit and all package jobs.
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            os: macos-26
-            artifact: loomtv-unsigned-macos
-          - platform: Windows
-            os: windows-latest
-            artifact: loomtv-unsigned-windows
-          - platform: Linux
-            os: ubuntu-latest
-            artifact: loomtv-unsigned-linux
+      matrix: ${{ fromJSON(needs.scope.outputs.packages) }}
 
     steps:
       - name: Check out repository
@@ -306,7 +460,7 @@ jobs:
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ steps.electron-version.outputs.version }}
 
       # Cache only downloaded archives. The fetcher checks each SHA-256 before
-      # extraction and rebuilds the bridge from the current checkout.
+      # extraction and checks the bridge against the current build inputs.
       - name: Restore native runtime archives
         if: runner.os != 'Linux'
         id: native-runtime-cache
@@ -315,32 +469,66 @@ jobs:
           path: ~/.cache/loom-native-runtimes
           key: native-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/native-runtimes.json') }}
 
+      # Use the exact source tree and runner image for final unsigned binaries.
+      # Cargo's dependency cache can still supply crates after a source change.
+      - name: Identify scanner build inputs
+        id: scanner
+        shell: bash
+        env:
+          RECIPE: ${{ hashFiles('rust-toolchain.toml', 'apps/desktop/scripts/build-scanner.cjs', '.cargo/**', 'apps/.cargo/**', 'apps/desktop/.cargo/**') }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD:apps/desktop/native/scanner)
+          echo "id=$tree-${ImageVersion:-$GITHUB_RUN_ID}-${RECIPE:?}" >> "$GITHUB_OUTPUT"
+      - name: Cache unsigned scanner binaries
+        id: scanner-binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-scanner-packages
+          key: scanner-v1-${{ matrix.os }}-${{ runner.arch }}-${{ steps.scanner.outputs.id }}
       - name: Cache Rust scanner build
+        if: steps.scanner-binaries.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: desktop-package
           workspaces: |
             apps/desktop/native/scanner -> target
 
+      - name: Check native bridge compilation and cache integrity
+        if: matrix.os == 'macos-26'
+        working-directory: apps/desktop
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/libmpvBridgeVersion.test.ts tests/libmpvBundle.test.ts
+
+      - name: Identify macOS build tools
+        if: runner.os == 'macOS'
+        id: apple
+        run: |
+          set -eo pipefail
+          digest=$( { xcodebuild -version; xcrun --sdk macosx --show-sdk-version; xcrun clang --version; } | shasum -a 256 | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Cache compiled libmpv bridges
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-native-builds
+          key: bridge-v1-${{ matrix.os }}-${{ runner.arch }}-${{ steps.apple.outputs.digest }}-${{ hashFiles('apps/desktop/native/libmpv/render-bridge/**', 'apps/desktop/scripts/libmpv-bridge.cjs', 'apps/desktop/native-runtimes.json') }}
+
+      - name: Cache electron-builder packaging tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-electron-builder
+          key: builder-v1-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+
       - name: Build unsigned installers
         env:
+          LOOMTV_UNSIGNED_SCANNER_CACHE: ${{ steps.scanner.outputs.id }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          node apps/desktop/scripts/fetch-fpcalc.cjs
-          for attempt in 1 2 3; do
-            echo "Building unsigned installers (attempt ${attempt}/3)"
-            if corepack pnpm --filter loom-media-server-desktop run dist
-            then
-              exit 0
-            fi
-            if [[ "${attempt}" -lt 3 ]]; then
-              echo "Unsigned installer build failed; retrying to tolerate transient dependency or binary download failures."
-            fi
-          done
-          exit 1
+          export ELECTRON_BUILDER_CACHE="$HOME/.cache/loom-electron-builder"
+          corepack pnpm --filter loom-media-server-desktop run dist
 
       - name: Verify packaged runtime dependencies
         run: corepack pnpm --filter loom-media-server-desktop run verify:runtime
@@ -377,3 +565,33 @@ jobs:
         with:
           path: ~/.cache/loom-native-runtimes
           key: ${{ steps.native-runtime-cache.outputs.cache-primary-key }}
+
+  gate:
+    name: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group') && 'Full validation' || 'Validation summary' }}
+    if: always() && !github.event.pull_request.draft
+    needs: [scope, code, desktop-tests, workspaces, rust, container, supply-chain, unsigned-package, mobile-native, mobile-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reject failed, cancelled or missing checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          REQUIRE_FULL: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          node <<'JS'
+          const jobs = JSON.parse(process.env.RESULTS);
+          const scope = jobs.scope.outputs;
+          const required = ['scope', 'code', 'supply-chain'];
+          if (process.env.REQUIRE_FULL === 'true' || scope.full === 'true') required.push('workspaces', 'desktop-tests');
+          if (scope.desktop === 'true') required.push('desktop-tests', 'rust', 'unsigned-package');
+          if (scope.mobile === 'true') required.push('mobile-native', 'mobile-release');
+          if (scope.container === 'true') required.push('container');
+          if (scope.desktop !== 'true' && scope.mobile !== 'true' && !['tv', 'all'].includes(scope.fast)) throw Error('Missing application scope');
+          for (const [key, job] of Object.entries(jobs)) {
+            console.log(key, job.result);
+            if (!['success', 'skipped'].includes(job.result)) process.exitCode = 1;
+          }
+          for (const key of new Set(required)) {
+            if (jobs[key]?.result !== 'success') throw Error('Required check did not pass: ' + key);
+          }
+          JS

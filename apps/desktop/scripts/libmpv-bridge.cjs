@@ -30,18 +30,14 @@ function sourceFiles(directory = BRIDGE_ROOT) {
   }).sort();
 }
 
-function sha256(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+function sha256(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
 function sourceDigest() {
-  const hash = crypto.createHash('sha256');
-  for (const file of sourceFiles()) {
-    hash.update(path.relative(BRIDGE_ROOT, file).split(path.sep).join('/'));
-    hash.update('\0');
-    hash.update(fs.readFileSync(file));
-  }
-  return hash.digest('hex');
+  return sha256(JSON.stringify(sourceFiles().map((file) => [
+    path.relative(BRIDGE_ROOT, file), sha256(fs.readFileSync(file)),
+  ])));
 }
 
 function minimumMacOS(libraryDirectory) {
@@ -53,34 +49,92 @@ function minimumMacOS(libraryDirectory) {
   }
 }
 
-// Compiles the bridge into libraryDirectory unless stampPath records a build of
-// the current sources that is still the file on disk. Returns true if it built.
-function ensureBridge(libraryDirectory, arch, stampPath) {
-  const output = path.join(libraryDirectory, BRIDGE_NAME);
-  const minimum = minimumMacOS(libraryDirectory);
-  const wanted = { source: sourceDigest(), arch, minimumMacOS: minimum };
-  try {
-    const stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
-    if (stamp.source === wanted.source && stamp.arch === arch && stamp.minimumMacOS === minimum
-      && fs.existsSync(output) && sha256(output) === stamp.output) return false;
-  } catch {}
+function buildKey(arch, minimumMacOS) {
+  // Custom headers, search paths and linker settings can add external inputs.
+  const overrides = [
+    'LIBMPV_INCLUDE_DIR', 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET', 'TOOLCHAINS',
+    'CPATH', 'C_INCLUDE_PATH', 'OBJC_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH',
+    'CCC_OVERRIDE_OPTIONS', 'SOURCE_DATE_EPOCH',
+  ];
+  if (overrides.some((name) => process.env[name]) || Object.keys(process.env).some((name) => name.startsWith('DYLD_'))) {
+    return null;
+  }
+  const toolchain = [['clang', '--version'], ['--show-sdk-build-version']].map((args) =>
+    spawnSync('xcrun', args, { encoding: 'utf8' }),
+  );
+  if (toolchain.some(({ status, stdout }) => status !== 0 || !stdout.trim())) return null;
+  return sha256(JSON.stringify({
+    source: sourceDigest(), arch, minimumMacOS,
+    toolchain: toolchain.map(({ stdout }) => stdout.trim()),
+  }));
+}
 
-  const result = spawnSync(process.execPath, [path.join(BRIDGE_ROOT, 'build.mjs'), output], {
-    encoding: 'utf8',
-    env: { ...process.env, LIBMPV_BRIDGE_ARCH: arch, ...(minimum ? { LIBMPV_BRIDGE_MIN_MACOS: minimum } : {}) },
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`The libmpv bridge did not build:\n${result.stderr || result.stdout}`);
-  const digest = sha256(output);
+function writeAtomically(file, bytes, mode) {
+  const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, bytes, { mode, flag: 'wx' });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function cachedBridge(directory) {
+  if (!directory) return null;
+  try {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^[0-9a-f]{64}\.dylib$/.test(entry.name)) continue;
+      const bytes = fs.readFileSync(path.join(directory, entry.name));
+      if (`${sha256(bytes)}.dylib` === entry.name) return bytes;
+    }
+  } catch {}
+  return null;
+}
+
+// Returns true whenever it replaces the bridge in the runtime directory.
+function ensureBridge(libraryDirectory, arch, stampPath, cacheRoot) {
+  const output = path.join(libraryDirectory, BRIDGE_NAME);
+  const minimum = minimumMacOS(libraryDirectory) || process.env.LIBMPV_BRIDGE_MIN_MACOS?.trim() || null;
+  const key = buildKey(arch, minimum);
+  if (key) {
+    try {
+      const stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
+      if (stamp.key === key && sha256(fs.readFileSync(output)) === stamp.output) return false;
+    } catch {}
+  }
+
+  const cacheDirectory = cacheRoot && key ? path.join(cacheRoot, 'libmpv-bridge', key) : null;
+  let bytes = cachedBridge(cacheDirectory);
+  if (bytes) {
+    writeAtomically(output, bytes, 0o755);
+    console.log('[native-runtimes] Restored the libmpv bridge from the build cache.');
+  } else {
+    const result = spawnSync(process.execPath, [path.join(BRIDGE_ROOT, 'build.mjs'), output], {
+      encoding: 'utf8',
+      env: { ...process.env, LIBMPV_BRIDGE_ARCH: arch, ...(minimum ? { LIBMPV_BRIDGE_MIN_MACOS: minimum } : {}) },
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`The libmpv bridge did not build:\n${result.stderr || result.stdout}`);
+    bytes = fs.readFileSync(output);
+    if (cacheDirectory) {
+      try {
+        fs.mkdirSync(cacheDirectory, { recursive: true });
+        writeAtomically(path.join(cacheDirectory, `${sha256(bytes)}.dylib`), bytes);
+      } catch (error) {
+        console.warn(`[native-runtimes] Could not cache the libmpv bridge: ${error.message}`);
+      }
+    }
+  }
+  const digest = sha256(bytes);
 
   const inventoryPath = path.join(libraryDirectory, INVENTORY_NAME);
   if (fs.existsSync(inventoryPath)) {
     const inventory = JSON.parse(fs.readFileSync(inventoryPath, 'utf8'));
     inventory.bridge = { file: BRIDGE_NAME, sha256: digest, version: expectedBridgeVersion() };
-    fs.writeFileSync(inventoryPath, `${JSON.stringify(inventory, null, 2)}\n`);
+    writeAtomically(inventoryPath, `${JSON.stringify(inventory, null, 2)}\n`);
   }
   fs.mkdirSync(path.dirname(stampPath), { recursive: true });
-  fs.writeFileSync(stampPath, `${JSON.stringify({ ...wanted, output: digest }, null, 2)}\n`);
+  writeAtomically(stampPath, `${JSON.stringify({ key, output: digest }, null, 2)}\n`);
   return true;
 }
 
