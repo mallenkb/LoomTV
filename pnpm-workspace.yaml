@@ -57,10 +57,16 @@ overrides:
   builder-util-runtime: 9.7.0
   '@expo/cli>tar': 7.5.21
   '@expo/cli>undici': 6.28.1
-  '@expo/cli>ws': 8.21.0
   # Expo SDK 58 still requests older affected majors of these build tools.
-  'glob@13': 14.0.4
-  'minimatch@10': 11.0.5
+  'glob@13': 14.0.6
+  'glob@14': 14.0.6
+  'minimatch@10': 11.0.8
+  'minimatch@11': 11.0.8
+  'cross-spawn@6': 6.0.8
+  'cross-spawn@7': 7.1.1
+  'terser@5': 5.51.3
+  'ws@7': 7.5.14
+  'ws@8': 8.23.0
   node-forge: 1.4.3
   # 0.32.3 falls back to a broken source build when its release binary is unavailable.
   'webrtc-polyfill>node-datachannel': 0.33.6
