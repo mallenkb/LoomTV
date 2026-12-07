@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew --init-script "$GITHUB_WORKSPACE/scripts/mobile-toolchain.init.gradle" assembleDebug --no-daemon --stacktrace
 
       - name: Verify Android transport admission and stop cleanup
         env:

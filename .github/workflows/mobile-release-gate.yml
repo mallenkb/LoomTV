@@ -41,7 +41,7 @@ jobs:
         working-directory: apps/mobile/android
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleRelease
+          ./gradlew --init-script "$GITHUB_WORKSPACE/scripts/mobile-toolchain.init.gradle" assembleRelease
 
       - name: Save Gradle dependencies and distributions
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'

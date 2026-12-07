@@ -10,7 +10,7 @@ function affected(path) {
   if (path.startsWith('apps/desktop/') || path.startsWith('scripts/desktop-') ||
       path === 'scripts/run-desktop-tests.cjs' || path === 'rust-toolchain.toml') return ['desktop'];
   if (path.startsWith('apps/mobile/') || path.startsWith('.github/workflows/mobile-') ||
-      path.startsWith('scripts/verify-mobile-')) return ['mobile'];
+      path.startsWith('scripts/verify-mobile-') || path === 'scripts/mobile-toolchain.init.gradle') return ['mobile'];
   if (path.startsWith('apps/tv/')) return ['tv'];
   if (path.startsWith('apps/server/') || path.startsWith('deploy/docker/') ||
       /^packages\/(media-core|runtime-paths|transcode-capabilities|video-contracts)\//.test(path)) return ['server', 'desktop'];
