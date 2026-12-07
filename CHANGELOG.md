@@ -4,6 +4,10 @@ This page is the release index for LoomTV. Each version links to its full notes.
 
 ## Recent releases
 
+### [2.0.44](docs/releases/v2.0.44.md)
+
+Direct playback resumes at the saved frame. The player responds faster to clicks and seeks, and the desktop app uses less memory when idle.
+
 ### [2.0.43](docs/releases/v2.0.43.md)
 
 LoomTV can restore a damaged library at startup and keeps a copy of the damaged database. The desktop and its built-in server now use the same SQLite library.
