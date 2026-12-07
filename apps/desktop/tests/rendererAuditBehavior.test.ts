@@ -46,6 +46,7 @@ function mountComponent(path: string, mocks: Record<string, unknown>, globals: R
     useEffect: runEffect,
     useLayoutEffect: runEffect,
     createContext: () => ({ Provider: 'provider' }),
+    useContext: (context: { read: () => unknown }) => context.read(),
   };
   const jsx = (type: unknown, elementProps: Record<string, unknown>) => ({ type, props: elementProps });
   const imports = { react: { ...react, default: react }, 'react/jsx-runtime': { jsx, jsxs: jsx }, ...mocks };
@@ -334,6 +335,105 @@ test('virtual grid remeasures after sibling layout changes and disconnects on un
   assert.equal(geometry.margin, 990);
   cleanup();
   assert.equal(disconnected, true);
+});
+
+test('poster grid defers overscan artwork only at high velocity and resets at scroll end', () => {
+  const source = readFileSync(new URL('../src/components/VirtualPosterGrid.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('const FAST_SCROLL_ENTER_SPEED');
+  const constants = source.slice(start, source.indexOf('type VirtualPosterGridProps', start));
+  const callbackStart = source.indexOf('const observePosterScroll =');
+  const callback = source.slice(callbackStart, source.indexOf('  const virtual = ', callbackStart));
+  const compiled = ts.transpileModule(`${constants}\n${callback}\nobservePosterScroll;`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  let now = 0;
+  const modes: boolean[] = [];
+  const events: [number, boolean][] = [];
+  let onScroll!: (offset: number, isScrolling: boolean) => void;
+  const cleanup = () => undefined;
+  const observe = runInNewContext(compiled, {
+    useCallback: (fn: unknown) => fn,
+    performance: { now: () => now },
+    setFastScrolling: (fast: boolean) => modes.push(fast),
+    observeElementOffset: (_instance: unknown, callback: typeof onScroll) => { onScroll = callback; return cleanup; },
+  });
+  assert.equal(observe({ scrollElement: { scrollTop: 0 } }, (offset: number, isScrolling: boolean) => {
+    events.push([offset, isScrolling]);
+  }), cleanup);
+  for (const [offset, isScrolling] of [[30, true], [110, true], [160, true], [170, true], [250, true], [250, false]] as const) {
+    now += 16;
+    onScroll(offset, isScrolling);
+  }
+  assert.deepEqual(modes, [true, false, true, false]);
+  assert.deepEqual(events[5], [250, false]);
+});
+
+test('fast overscan holds new artwork and preserves images that already loaded', () => {
+  let defer = true;
+  const artwork = mountComponent('components/SafeArtwork.tsx', {
+    '@/contexts/ArtworkSuspensionContext': { useArtworkSuspended: () => false },
+    '@/contexts/DeferPosterArtworkContext': { DeferPosterArtworkContext: { read: () => defer } },
+  }, {}, { src: '/poster.jpg', alt: 'Title', className: '' });
+  const image = () => artwork.render().find((node) => node.type === 'img');
+  assert.equal(image(), undefined);
+  defer = false;
+  const loaded = image();
+  assert.ok(loaded);
+  (loaded.props.onLoad as () => void)();
+  defer = true;
+  assert.equal(image()?.props.src, '/poster.jpg');
+  assert.match(String(image()?.props.className), /opacity-100/);
+});
+
+test('continue watching preserves resume ties, next-episode order, and thumbnail requests', () => {
+  const episode = (title: string, episode: number) => ({ filePath: `${title}-${episode}`, title, season: 1, episode });
+  const shows = [
+    { id: 'show', type: 'tv', title: 'Show', episodeFiles: [4, 3, 1, 2].map((i) => episode('show', i)) },
+    { id: 'next', type: 'tv', title: 'Next show', episodeFiles: [4, 3, 1].map((i) => episode('next', i)) },
+  ];
+  const record = (updatedAt: number, position = 30, watched = false) => ({ updatedAt, position, watched, duration: 1_000 });
+  let progress = { 'show-1': record(10, 950, true), 'show-2': record(40), 'show-3': record(40) };
+  let watchedKeys = new Set(['next:1:1']);
+  const requests: [string, string][] = [];
+  const played: unknown[][] = [];
+  const bar = mountComponent('components/ContinueWatchingBar.tsx', {
+    'lucide-react': { Play: 'play-icon', X: 'close-icon' },
+    '@/contexts/LibraryContext': { useLibrary: () => ({ state: { movies: [], tvShows: shows, animeShows: [] } }) },
+    '@/lib/desktopApi': { desktopApi: { getThumbnail: async (path: string, time: string) => { requests.push([path, time]); return { url: '' }; } } },
+    '@/lib/artworkVariants': { artworkVariant: (source: string) => source },
+    '@/lib/progress': { useProgressSnapshot: () => progress },
+    '@/contexts/ProfileContext': { useProfiles: () => ({ activeProfile: null, watchedKeys }) },
+    '@/lib/episodeCode': { episodeCode: (season: number, episode: number) => `S${season}E${episode}` },
+    '@/lib/episodeTitles': { cleanEpisodeTitleForDisplay: (title: string) => title, looksLikeGenericEpisodeTitle: () => false },
+    '@/lib/artwork': { logoSources: () => [], uniqueArtworkSources: () => [] },
+    '@/lib/watched': {
+      localEpisodeWatchedKey: (id: string, season: number, ep: number) => `${id}:${season}:${ep}`,
+      localWatchedKey: (id: string) => id,
+    },
+    '@/lib/desktopDecoders': { parseStoredValue: () => ({}) },
+    zod: { z },
+  }, {}, { onPlay: (...args: unknown[]) => played.push(args) });
+  const play = () => {
+    const button = bar.render().find((node) => node.type === 'button');
+    assert.ok(button);
+    (button.props.onClick as () => void)();
+  };
+  bar.render();
+  play();
+  assert.equal(played[0][0], 'show-2');
+  assert.equal(played[0][9], 30);
+  assert.deepEqual(requests, [['show-2', '00:00:30'], ['show-2', '00:03:00']]);
+
+  progress = { ...progress, 'show-2': record(41) };
+  bar.render();
+  assert.equal(requests.length, 2);
+
+  watchedKeys = new Set(['next:1:1', 'show:1:2', 'show:1:3']);
+  play();
+  assert.equal(played[1][0], 'next-3');
+  assert.equal(played[1][9], 0);
+  assert.deepEqual(requests[2], ['next-3', '00:03:00']);
+  assert.equal(requests.length, 3);
 });
 
 for (const outcome of ['success', 'failure'] as const) {

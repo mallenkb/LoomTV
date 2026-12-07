@@ -362,8 +362,9 @@ export interface IpcHandlerDependencies<
   showOpenFolderDialog: (options: OpenDialogOptions) => Promise<OpenDialogReturnValue>;
   loadLibrary: () => TLibraryData;
   libraryForRenderer: (library?: TLibraryData) => IpcResult<'library:get'>;
+  desktopPerformance: (action: import('../shared/desktopPerformance.ts').PerformanceAction) => Promise<IpcResult<'diagnostics:performance'>>;
   libraryIndexForRenderer: () => IpcResult<'library:get-index'>;
-  libraryIndexIfChanged: (knownFingerprint?: string) => IpcResult<'library:get-index-if-changed'>;
+  libraryIndexIfChanged: (knownFingerprint?: string) => IpcResult<'library:get-index-if-changed'> | Promise<IpcResult<'library:get-index-if-changed'>>;
   libraryItemForRenderer: (mediaId: string) => IpcResult<'library:get-item'> | Promise<IpcResult<'library:get-item'>>;
   scanLibrary: (
     library: TLibraryData,
@@ -537,6 +538,7 @@ export interface IpcHandlerDependencies<
   findFFmpeg: () => string | null;
   getTranscodeCapabilities: (path: string | null) => TranscodeCapabilities;
   safeResult: <T>(fn: () => T | Promise<T>) => Promise<ApiResult<T>>;
+  canPrepareNextEpisode: (filePath: string) => boolean;
   probeMedia: (filePath: string) => Promise<ProbeResult>;
   startTranscode: (filePath: string, options: TranscodeOptions, serverBase: string) => Promise<TranscodeSession>;
   stopTranscode: (sessionId: string) => boolean;
@@ -733,6 +735,12 @@ export function registerIpcHandlers<
 
   handleNoArgs('library:get', () => deps.libraryForRenderer());
   handle('startup:library-render', (_event, timestamp) => recordFirstLibraryRender(timestamp), startupLibraryRenderArgsSchema);
+  handle('diagnostics:performance', async (_event, action) => {
+    deps.authorizeSettingsWrite();
+    const sample = await deps.desktopPerformance(action);
+    deps.authorizeSettingsWrite();
+    return sample;
+  }, z.tuple([z.enum(['sample', 'storage', 'trim'])]));
   handleNoArgs('library:get-index', () => deps.libraryIndexForRenderer());
   handle('library:get-index-if-changed', (_event, knownFingerprint?: string) => deps.libraryIndexIfChanged(knownFingerprint),
     z.tuple([z.string().regex(/^[0-9a-f]{32}$/).optional()]));
@@ -1627,6 +1635,21 @@ export function registerIpcHandlers<
   });
 
   handleNoArgs('media:ffmpeg-available', () => ffmpegAvailability(deps.findFFmpeg, deps.getTranscodeCapabilities));
+
+  // Use the same permission check and shared probe as normal playback. A
+  // foreground request can join a probe already in flight. Never queue a
+  // backlog of speculative work or transfer its track metadata to the window.
+  let preparingEpisode = false;
+  handle('media:prepare-next', async (_event, filePath: string) => {
+    if (preparingEpisode || !deps.canPrepareNextEpisode(filePath)) return;
+    deps.authorizeMediaPath(filePath);
+    preparingEpisode = true;
+    try {
+      await deps.probeMedia(filePath);
+    } finally {
+      preparingEpisode = false;
+    }
+  }, z.tuple([nonEmptyString]));
 
   handle('media:probe', (_event, filePath: string) => deps.safeResult(() => {
     deps.authorizeMediaPath(filePath);

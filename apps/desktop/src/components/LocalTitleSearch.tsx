@@ -34,14 +34,18 @@ export default function LocalTitleSearch({ open, onOpenChange, query, onQueryCha
     onOpenChange(next);
   };
   const deferredQuery = useDeferredValue(draft);
-  const normalizedQuery = searchQuery(deferredQuery);
-  const index = useMemo(() => open
-    ? createTitleSearchIndex(items ?? [...state.movies, ...state.tvShows, ...state.animeShows])
-    : null, [open, items, state.movies, state.tvShows, state.animeShows]);
+  const normalizedQuery = useMemo(() => searchQuery(deferredQuery), [deferredQuery]);
+  const searchItems = useMemo(() => open ? items ?? [...state.movies, ...state.tvShows, ...state.animeShows] : null,
+    [open, items, state.movies, state.tvShows, state.animeShows]);
+  const index = useMemo(() => searchItems ? createTitleSearchIndex(searchItems) : null, [searchItems]);
   useEffect(() => index?.warm(), [index]);
   const results = useMemo(() => index && normalizedQuery ? index.search(normalizedQuery, filter) : [],
     [index, normalizedQuery, filter]);
   const from = `${location.pathname}${location.search}`;
+  const resultGrid = useMemo(() => results.length ? (
+    <VirtualPosterGrid items={results} keyboardNavigation onExitTop={() => inputRef.current?.focus()}
+      renderItem={item => <MediaPosterCard item={item} from={from} variant="movies" metaLine={mediaMetaLine(item)} />} />
+  ) : null, [from, results]);
 
   useEffect(() => {
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
@@ -61,9 +65,7 @@ export default function LocalTitleSearch({ open, onOpenChange, query, onQueryCha
       aria-busy={draft !== deferredQuery || state.isLoading}
       onClick={event => { if ((event.target as Element).closest('a[href]')) changeOpen(false); }}>
       {!normalizedQuery ? <p role="status" className="px-3 py-6 text-center text-sm text-[var(--loom-muted)]">Type a title to search.</p>
-        : results.length ? <VirtualPosterGrid items={results} keyboardNavigation onExitTop={() => inputRef.current?.focus()}
-          renderItem={item => <MediaPosterCard item={item} from={from} variant="movies" metaLine={mediaMetaLine(item)} />} />
-          : <p role="status" className="px-3 py-6 text-center text-sm text-[var(--loom-muted)]">{state.isLoading ? 'Loading your library...' : 'No local matches found.'}</p>}
+        : resultGrid ?? <p role="status" className="px-3 py-6 text-center text-sm text-[var(--loom-muted)]">{state.isLoading ? 'Loading your library...' : 'No local matches found.'}</p>}
     </div>
     <div className="shrink-0 border-t border-[var(--loom-border)] px-5 py-2 text-xs text-[var(--loom-muted)]">Arrow keys navigate · Return opens · Esc closes</div>
   </SearchPaletteFrame>;

@@ -8,11 +8,20 @@ export const HIDDEN_TRIM_DELAY_MS = 30_000;
 export const IDLE_POLL_INTERVAL_MS = 60_000;
 export const PLAYBACK_TRIM_DELAY_MS = 15_000;
 
-export type IdleTrimReason = 'hidden' | 'idle' | 'playback';
+export type IdleTrimReason = 'hidden' | 'idle' | 'playback' | 'pressure';
+
+// Electron reports KiB. Linux free memory excludes the reclaimable page
+// cache. On macOS account for purgeable and file-backed pages conservatively.
+export function lowMemory(info: Electron.SystemMemoryInfo, platform = process.platform): boolean {
+  const available = platform === 'linux' ? info.available
+    : platform === 'darwin' ? info.free + info.purgeable + info.fileBacked : info.free;
+  return available >= 0 && available < Math.min(info.total * 0.05, 512 * 1024);
+}
 
 export type IdleMemoryTrimDependencies = {
   /** Seconds since the last keyboard or pointer input anywhere on the system. */
   idleSeconds: () => number;
+  lowMemory?: () => boolean;
   /** True while a player is open or any media session is playing. */
   isPlaybackActive: () => boolean;
   /** Local player lease, including paused playback. Excludes LAN streams. */
@@ -33,6 +42,7 @@ export function createIdleMemoryTrimmer(deps: IdleMemoryTrimDependencies) {
   let disposed = false;
   // One trim per stretch of inactivity. New input starts a new stretch.
   let trimmedThisIdlePeriod = false;
+  let lowSamples = 0;
 
   const runTrim = (reason: IdleTrimReason): void => {
     if (disposed) return;
@@ -72,6 +82,9 @@ export function createIdleMemoryTrimmer(deps: IdleMemoryTrimDependencies) {
     poll(): void {
       if (disposed) return;
       trimmer.playbackChanged();
+      // One trim per sustained low-memory period, never on a single dip.
+      lowSamples = deps.lowMemory?.() ? lowSamples + 1 : 0;
+      if (lowSamples === 2) deps.trim('pressure');
       if (deps.idleSeconds() < IDLE_TRIM_AFTER_SECONDS) {
         trimmedThisIdlePeriod = false;
         return;

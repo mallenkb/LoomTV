@@ -17,7 +17,7 @@ import {
   libVlcPlatformVariants,
   orderWindowsLibVlcChildren,
 } from './libvlcPlatform.ts';
-import { getWarmLibVlcInstance, releaseWarmLibVlcRuntime } from './libvlcWarmup.ts';
+import { cancelLibVlcStartupWarmup, getWarmLibVlcInstance, releaseWarmLibVlcRuntime } from './libvlcWarmup.ts';
 import { callLibVlcAsync, trackLibVlcTeardown, waitForLibVlcTeardowns } from './libvlcTeardown.ts';
 import { LIBVLC_INSTANCE_ARGUMENTS } from './libvlcRuntimeConfig.ts';
 import { playbackDiagnostics, recordPlaybackDiagnostic } from './playbackDiagnostics.ts';
@@ -517,10 +517,10 @@ export function libVlcRuntimeSummary(): string {
 
   const candidate = configuredLibraryCandidate();
   if (candidate) {
-    return `[playback] LibVLC default — ${candidate.source} runtime detected at ${candidate.path}; one process-lifetime instance is warmed shortly after the first window opens`;
+    return `[playback] LibVLC default (${candidate.source} runtime at ${candidate.path})`;
   }
 
-  return '[playback] LibVLC default — no bundled or installed runtime file detected; compatibility playback will be used if startup warmup cannot create the native runtime';
+  return '[playback] LibVLC default. Compatibility playback is available if LibVLC cannot start.';
 }
 
 function finite(value: unknown, fallback: number): number {
@@ -1488,7 +1488,7 @@ class LibVlcPlaybackSession {
   }
 
   private rearmNativeVideoOutput(): void {
-    if (!this.player || this.stopped) return;
+    if (!this.player || this.stopped || this.ended) return;
     this.resumeOffscreenVideo();
     const api = this.runtime.api;
     const positionMs = Number(api.playerGetTime(this.player));
@@ -1515,7 +1515,7 @@ class LibVlcPlaybackSession {
     // A macOS vout can report `closed` briefly while the new decoder and
     // surface are being constructed. Keep the session alive long enough for
     // that legitimate re-arm state instead of tearing the Loom player down.
-    this.resumeFastPolling();
+    this.stopPolling();
     this.player = null;
     this.beginPlayerOperation(async () => {
       await this.stopAndReleasePlayer(previousPlayer);
@@ -1529,6 +1529,7 @@ class LibVlcPlaybackSession {
       this.initialAudioSelectionApplied = this.preferredAudioTrackId === null;
       this.initialAudioSelectionAttempts = 0;
       if (Number(api.playerPlay(nextPlayer)) < 0) throw new Error('LibVLC could not re-arm the native video output.');
+      this.resumeFastPolling();
       const restorePosition = () => {
         if (this.stopped || this.player !== nextPlayer || positionMs < 0) return;
         try { api.playerSetTime(nextPlayer, Math.round(positionMs)); } catch { /* best effort */ }
@@ -1887,7 +1888,7 @@ class LibVlcPlaybackSession {
     const player = this.player;
     if (!player || this.stopped) return false;
     const api = this.runtime.api;
-    this.resumeFastPolling();
+    this.stopPolling();
     this.player = null;
     this.replaySeek = position;
     this.pendingSeekState = true;
@@ -1904,6 +1905,7 @@ class LibVlcPlaybackSession {
       this.nativeRearmUntil = Date.now() + 5_000;
       if (Number(api.playerPlay(player)) < 0) throw new Error('LibVLC could not resume this video.');
       this.ended = false;
+      this.resumeFastPolling();
     });
     this.emit({ status: 'loading', paused, position });
     return true;
@@ -1911,13 +1913,19 @@ class LibVlcPlaybackSession {
 
   private setPollInterval(intervalMs: number): void {
     if (this.stopped || (this.timer && this.pollIntervalMs === intervalMs)) return;
-    if (this.timer) clearInterval(this.timer);
+    this.stopPolling();
     this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => this.poll(), intervalMs);
     this.timer.unref();
   }
 
+  private stopPolling(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
   private resumeFastPolling(): void {
+    if (!this.player) return;
     this.fastPollUntil = Date.now() + 750;
     this.setPollInterval(16);
   }
@@ -1936,7 +1944,7 @@ class LibVlcPlaybackSession {
         this.pauseAcknowledgementDeadline = 0;
         // EOF is a reusable player state, not session termination.
         this.emit({ status: 'ended', paused: true, position: this.state.duration || this.state.position });
-        this.setPollInterval(250);
+        this.stopPolling();
         return;
       }
       if (status === 'ready' && this.replaySeek !== null) {
@@ -2179,8 +2187,7 @@ class LibVlcPlaybackSession {
     if (this.stopped) return;
     this.stopped = true;
     releaseNativePlaybackDisplaySleep(this.id);
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopPolling();
     this.clearWindowListeners();
     this.release();
     this.onTerminated(this);
@@ -2254,6 +2261,7 @@ export function stopLibVlcPlayback(sessionId?: string): boolean {
 
 export function stopAllLibVlcPlayback(timeoutMs = 4_000): Promise<void> {
   if (shutdown) return shutdown;
+  cancelLibVlcStartupWarmup();
   stopLibVlcPlayback();
   invalidateLibVlcRuntimeCache();
   const deadline = Date.now() + timeoutMs;

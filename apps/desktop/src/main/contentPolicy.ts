@@ -13,9 +13,13 @@ function isWithin(root: string, candidate: string): boolean {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+function localPath(candidate: string): string | null {
+  return !candidate || /^[a-z]+:\/\//i.test(candidate) ? null : canonical(candidate);
+}
+
 function sameLocalPath(left: string, right: string): boolean {
-  if (!left || !right || /^[a-z]+:\/\//i.test(left) || /^[a-z]+:\/\//i.test(right)) return false;
-  return canonical(left) === canonical(right);
+  const resolved = localPath(left);
+  return resolved !== null && resolved === localPath(right);
 }
 
 function subtitlePath(source: string): string | null {
@@ -91,6 +95,7 @@ function permittedMedia(item: MediaItem, access: ProfileAccess): MediaItem | nul
 // Index the committed snapshot, never the permission decision. A profile can
 // change its grants while the same library is still in memory.
 const itemIndexes = new WeakMap<LibraryData, Map<string, MediaItem | null>>();
+const pathIndexes = new WeakMap<LibraryData, Map<string, MediaItem>>();
 
 export function findProfileLibraryItem(data: LibraryData, profileId: string, id: string, aliasTarget: string | null): MediaItem | null {
   let index = itemIndexes.get(data);
@@ -157,14 +162,30 @@ function profileCanAccessMediaPath(item: MediaItem, candidate: string, access: P
 }
 
 function mediaItemForPath(library: LibraryData, filePath: string): MediaItem | null {
-  return [...library.movies, ...library.tvShows, ...library.animeShows].find((item) =>
-    sameLocalPath(item.filePath, filePath)
-    || item.subtitles?.some((subtitle) => subtitleMatchesPath(subtitle.url, filePath))
-    || item.episodeFiles?.some((episode) =>
-      sameLocalPath(episode.filePath, filePath)
-      || episode.subtitles?.some((subtitle) => subtitleMatchesPath(subtitle.url, filePath)),
-    ),
-  ) || null;
+  const candidate = localPath(filePath);
+  if (!candidate) return null;
+  let index = pathIndexes.get(library);
+  if (!index) {
+    const paths = new Map<string, MediaItem>();
+    const recordPath = (source: string | null, item: MediaItem) => {
+      const resolved = source && localPath(source);
+      // Keep the first match in movie/show/anime order for duplicate paths.
+      if (resolved && !paths.has(resolved)) paths.set(resolved, item);
+    };
+    for (const items of [library.movies, library.tvShows, library.animeShows]) {
+      for (const item of items) {
+        recordPath(item.filePath, item);
+        for (const subtitle of item.subtitles || []) recordPath(subtitlePath(subtitle.url), item);
+        for (const episode of item.episodeFiles || []) {
+          recordPath(episode.filePath, item);
+          for (const subtitle of episode.subtitles || []) recordPath(subtitlePath(subtitle.url), item);
+        }
+      }
+    }
+    index = paths;
+    pathIndexes.set(library, index);
+  }
+  return index.get(candidate) || null;
 }
 
 function mediaScopePath(item: MediaItem, candidatePath: string): string | null {
@@ -197,7 +218,7 @@ export function assertSubtitleCanAccessMediaPath(
   const subtitleScope = item ? mediaScopePath(item, subtitleFilePath) : null;
   if (
     !item
-    || !profileCanAccessMediaPath(item, mediaFilePath, profileAccess(profileId))
+    || !profileCanAccessMediaPath(item, mediaFilePath, profileAccess(profileId, item.id))
     || !mediaScope
     || !subtitleScope
     || mediaScope !== subtitleScope
@@ -208,7 +229,7 @@ export function assertSubtitleCanAccessMediaPath(
 
 export function assertProfileCanAccessPath(library: LibraryData, profileId: string, filePath: string): void {
   const item = mediaItemForPath(library, filePath);
-  if (!item || !profileCanAccessMediaPath(item, filePath, profileAccess(profileId))) {
+  if (!item || !profileCanAccessMediaPath(item, filePath, profileAccess(profileId, item.id))) {
     throw new ProfileError('content_restricted', 'This content is unavailable for the selected profile.');
   }
 }

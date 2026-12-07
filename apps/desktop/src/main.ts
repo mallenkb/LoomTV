@@ -1,4 +1,6 @@
 import { scanMetrics, startScanMetrics, measureScanWork } from './main/scanning/scanMetrics.ts';
+import { measureStorage } from './main/storageUsage.ts';
+import type { DesktopPerformance, PerformanceAction } from './shared/desktopPerformance.ts';
 import { startMemoryMetrics } from './main/memoryMetrics.ts';
 import { discoverLibraryRoot, inspectLibraryRoot, scannerBinaryPath, type DiscoveryEngine } from './main/scanning/discover.ts';
 import { collectArtworkSourcesForCache } from './main/artworkCache';
@@ -22,7 +24,6 @@ import {
 import type { OpenDialogOptions } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { LibraryIndexPayload, LibraryIndexUnchanged } from './shared/desktopProtocol';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -42,8 +43,8 @@ import {
 } from './main/serverSecurity';
 import { isTrustedIpcSender } from './main/trustedIpcSender.ts';
 import { initializePlaybackPowerMonitoring, isMediaSessionPlaying, releaseAllMediaSessions } from './main/systemMediaKeys.ts';
-import { createIdleMemoryTrimmer, IDLE_POLL_INTERVAL_MS, IDLE_TRIM_AFTER_SECONDS } from './main/idleMemoryTrim.ts';
-import { trimSharedProbeCache } from './main/sharedProbeCache';
+import { createIdleMemoryTrimmer, lowMemory, IDLE_POLL_INTERVAL_MS, IDLE_TRIM_AFTER_SECONDS } from './main/idleMemoryTrim.ts';
+import { probeCacheStats, trimSharedProbeCache } from './main/sharedProbeCache';
 import {
   destroyLanDiscovery,
   discoverLanPeers,
@@ -88,17 +89,19 @@ import {
   type EmbeddedTrack,
   type SubtitleTools,
 } from './main/libraryCleanup.ts';
-import { readDesktopIndex } from './main/libraryIndexFingerprint.ts';
+import { createDesktopIndexReader } from './main/libraryIndexFingerprint.ts';
 import {
   registerResource,
   setResourceRegistryCatalogGeneration,
   resourceEvictionCount,
+  registeredResourceCount,
 } from './main/resourceRegistry';
 import { isImageFileName, isMacSidecarFile, isSubtitleFileName, isVideoFileName } from './main/fileClassification';
 import { createArtworkFinders } from './main/artworkFinders';
 import {
   flattenLibraryFolders,
   getLibraryFolderStatus,
+  isNetworkLikePath,
   libraryFolderStatusesFor,
   normalizeLibraryFolderGroups,
 } from './main/libraryFolders';
@@ -349,7 +352,7 @@ import {
 import { createSkipSegmentService } from './main/skipSegments/service';
 import { createLocalSegmentAnalysis } from './main/skipSegments/localAnalysis';
 import { createAnalysisCoordinator } from './main/skipSegments/analysisCoordinator';
-import { acquireFfmpegToolSlot, isPlaybackActivityActive, setPlaybackActivityLease } from './main/ffmpegGovernor';
+import { acquireFfmpegToolSlot, isPlaybackActivityActive, managedFfmpegCounts, setPlaybackActivityLease } from './main/ffmpegGovernor';
 import {
   createLibraryScanFilesAsync,
 } from './main/libraryScanFiles';
@@ -819,18 +822,17 @@ async function scanLibrary(
   const tvShows: MediaItem[] = [];
   const animeShows: MediaItem[] = [];
   const scannedItemIds = new Set<string>();
+  // Reuse the same lookup for stable IDs and metadata reconciliation.
+  const existingItemsByPath = new Map<string, MediaItem>();
+  const collections = [data.movies, data.tvShows, data.animeShows];
+  for (const collection of collections) {
+    for (const item of collection) if (item.filePath) existingItemsByPath.set(path.resolve(item.filePath), item);
+  }
   let existingItemsById: Map<string, MediaItem> | undefined;
-  let existingItemsByPath: Map<string, MediaItem> | undefined;
   const existingItemFor = (item: MediaItem) => {
-    if (!existingItemsById || !existingItemsByPath) {
+    if (!existingItemsById) {
       existingItemsById = new Map();
-      existingItemsByPath = new Map();
-      for (const collection of [data.movies, data.tvShows, data.animeShows]) {
-        for (const previous of collection || []) {
-          existingItemsById.set(previous.id, previous);
-          if (previous.filePath) existingItemsByPath.set(path.resolve(previous.filePath), previous);
-        }
-      }
+      for (const collection of collections) for (const previous of collection) existingItemsById.set(previous.id, previous);
     }
     return existingItemsById.get(item.id) || (item.filePath ? existingItemsByPath.get(path.resolve(item.filePath)) : undefined);
   };
@@ -842,7 +844,6 @@ async function scanLibrary(
   let scannedFolders = 0;
   let checkpointedFolders = 0;
 
-  const storedIdsByPath = new Map(libraryItemsFor(data).filter(item=>item.filePath).map(item=>[path.resolve(item.filePath),item.id]));
   const appendItem = (item: MediaItem, folderKind: ScanCacheFolderKind = 'auto') => {
     const type: MediaItem['type'] = folderKind === 'movies'
       ? 'movie'
@@ -851,7 +852,7 @@ async function scanLibrary(
         : folderKind === 'tv'
           ? 'tv'
           : item.type;
-    const storedId = item.filePath ? storedIdsByPath.get(path.resolve(item.filePath)) : undefined;
+    const storedId = item.filePath ? existingItemsByPath.get(path.resolve(item.filePath))?.id : undefined;
     const next = item.type === type && (!storedId || item.id === storedId) ? item : { ...item, type, id: storedId || item.id };
     const identity = next.id || (next.filePath ? createMediaItemId(next.filePath) : '');
     if (identity && scannedItemIds.has(identity)) return;
@@ -880,31 +881,31 @@ async function scanLibrary(
     ...folderGroups.others.map((folder) => folderStatusFor(folder, 'auto')),
   ];
 
-  const cachedItemsForFolder = (
-    folder: string,
-    folderKind: ScanCacheFolderKind,
-  ): MediaItem[] => {
-    const collections = folderKind === 'auto'
-      ? [data.movies, data.tvShows, data.animeShows]
-      : [folderKind === 'movies' ? data.movies : folderKind === 'anime' ? data.animeShows : data.tvShows];
+  // A checkpoint needs to know if any processed root owns a cached title.
+  // Classify each root once, including cross-kind and multi-root series.
+  const coveredItems = new WeakSet<MediaItem>();
+  const cachedItemsForFolder = (folder: string, kind: ScanCacheFolderKind): MediaItem[] => {
+    const selected = kind === 'movies' ? data.movies : kind === 'anime' ? data.animeShows : data.tvShows;
     const result: MediaItem[] = [];
     for (const collection of collections) {
-      for (const item of collection || []) if (itemBelongsToFolder(item, folder)) result.push(item);
+      for (const item of collection) {
+        if (!itemBelongsToFolder(item, folder)) continue;
+        coveredItems.add(item);
+        if (kind === 'auto' || collection === selected) result.push(item);
+      }
     }
     return result;
   };
 
   const mergeFreshWithCached = (freshItems: MediaItem[], cachedItems: MediaItem[], isComplete: boolean) => {
     if (isComplete) return freshItems;
-    const freshIds = new Set(freshItems.map((item) => item.id));
-    const processed = [...processedFolders];
-    return [
-      ...freshItems,
-      ...cachedItems.filter((item) => (
-        !freshIds.has(item.id)
-        && !processed.some((folder) => itemBelongsToFolder(item, folder))
-      )),
-    ];
+    const freshIds = new Set<string>();
+    for (const item of freshItems) freshIds.add(item.id);
+    const merged = freshItems.slice();
+    for (const item of cachedItems) {
+      if (!freshIds.has(item.id) && !coveredItems.has(item)) merged.push(item);
+    }
+    return merged;
   };
 
   const currentLibrarySnapshot = (isComplete: boolean): LibraryScanProgress => ({
@@ -943,7 +944,8 @@ async function scanLibrary(
   ) => {
     for (const folder of folders) {
       const beforeRoot = [movies.length, tvShows.length, animeShows.length];
-      let cachedItems = cachedItemsForFolder(folder, folderKind);
+      const originalItems = cachedItemsForFolder(folder, folderKind);
+      let cachedItems = originalItems;
       let refreshProviderRatings = false;
       const preserveItems = (items: MediaItem[]) => {
         const started = performance.now();
@@ -958,8 +960,7 @@ async function scanLibrary(
       };
       const folderStatus = folderStatusFor(folder, folderKind);
       if (folderStatus.state === 'unavailable') {
-        const unavailableItems = cachedItemsForFolder(folder, folderKind);
-        appendItems(unavailableItems, folderKind);
+        appendItems(originalItems, folderKind);
         if (previousScanCache[folder]) nextScanCache[folder] = previousScanCache[folder];
         processedFolders.add(folder);
         scannedFolders++;
@@ -1104,7 +1105,7 @@ async function scanLibrary(
         if (rootMode === 'quick' && currentStatus.state !== 'unavailable') {
           console.warn(`[library] Quick scan failed for ${folder}; retrying with a full scan:`, error);
           rootMode = 'full';
-          cachedItems = cachedItemsForFolder(folder, folderKind);
+          cachedItems = originalItems;
           delete nextScanCache[folder];
           continue;
         }
@@ -1116,7 +1117,7 @@ async function scanLibrary(
             ? `The folder disconnected during scanning. Saved items were preserved. ${message}`
             : `The folder remained available, but its scan could not finish. Saved items were preserved. ${message}`,
         });
-        appendItems(cachedItemsForFolder(folder, folderKind), folderKind);
+        appendItems(originalItems, folderKind);
         if (previousScanCache[folder]) nextScanCache[folder] = previousScanCache[folder];
         console.warn(`[library] Preserved ${folder} after an incomplete scan:`, error);
       }
@@ -1241,7 +1242,8 @@ let cachedVideoRevision = '';
 function loadLibrary(): LibraryData {
   const revision = getVideoDatabaseRevision();
   if (revision !== cachedVideoRevision) {
-    if (cachedLibrary) advanceLibraryMutationVersion();
+    // A released snapshot can still have live renderer cards and details.
+    if (cachedVideoRevision) advanceLibraryMutationVersion();
     cachedLibrary = null;
     cachedVideoRevision = revision;
   }
@@ -1262,31 +1264,39 @@ function findLibraryItem(profileId: string, mediaId: string): MediaItem | null {
   return findProfileLibraryItem(loadLibrary(), profileId, mediaId, resolveCanonicalVideoId(mediaId));
 }
 
-function compactLibraryIndexForRenderer(revision = libraryMutationVersion) {
-  return projectDesktopIndex(loadLibrary(), getDesktopActiveProfileId(), revision);
-}
-
-function projectDesktopIndex(data: LibraryData, profileId: string | null, revision: number) {
-  const scoped = profileId
+function scopedDesktopLibrary(profileId: string | null) {
+  const data = loadLibrary();
+  return profileId
     ? filterLibraryForProfile(data, profileId)
     : { ...data, movies: [], tvShows: [], animeShows: [] };
-  return projectLibraryIndexForRenderer(scoped, revision);
 }
 
-function compactLibraryIndexIfChanged(knownFingerprint?: string): LibraryIndexPayload | LibraryIndexUnchanged {
-  const state = getDesktopActiveProfileState();
-  const data = loadLibrary();
-  const scope = JSON.stringify([state.profileId, state.selectionRevision]);
-  const stamp = [libraryMutationVersion, desktopCatalogWriteStamp(), resourceEvictionCount(), getMediaServerPort()].join(':');
-  return readDesktopIndex(data, scope, stamp, knownFingerprint,
-    () => projectDesktopIndex(data, state.profileId, libraryMutationVersion));
+function compactLibraryIndexForRenderer(revision?: number) {
+  const scoped = scopedDesktopLibrary(getDesktopActiveProfileId());
+  return projectLibraryIndexForRenderer(scoped, revision ?? libraryMutationVersion);
 }
 
-function compactLibraryItemForRenderer(mediaId: string, revision = libraryMutationVersion) {
+const compactLibraryIndexIfChanged = createDesktopIndexReader(() => {
+  const { profileId, selectionRevision } = getDesktopActiveProfileState();
+  return {
+    scope: JSON.stringify([profileId, selectionRevision]),
+    stamp: JSON.stringify([libraryMutationVersion, getVideoDatabaseRevision(), desktopCatalogWriteStamp(),
+      resourceEvictionCount(), getMediaServerPort()]),
+    prepare() {
+      const scoped = scopedDesktopLibrary(profileId);
+      return {
+        groups: normalizeLibraryFolderGroups(scoped),
+        project: (live) => projectLibraryIndexForRenderer(scoped, libraryMutationVersion, live),
+      };
+    },
+  };
+});
+
+function compactLibraryItemForRenderer(mediaId: string, revision?: number) {
   const profileId = getDesktopActiveProfileId();
   if (!profileId) return null;
   const item = findLibraryItem(profileId, mediaId);
-  return item ? projectLibraryItemForRenderer(item, revision) : null;
+  return item ? projectLibraryItemForRenderer(item, revision ?? libraryMutationVersion) : null;
 }
 
 function getRendererCatalogIdentity(): string {
@@ -1838,6 +1848,12 @@ function configureRendererSecurityPolicy(): void {
 
 const skipSegmentService = createSkipSegmentService({ loadLibrary, loadSettings, probeMediaFile: probeMediaFileAsync });
 const localSegmentAnalysis = createLocalSegmentAnalysis({ loadLibrary, loadSettings, probeMediaFile: probeMediaFileAsync });
+function isThermallyConstrained() {
+  if (process.platform !== 'darwin') return false;
+  const state = powerMonitor.getCurrentThermalState();
+  return state === 'serious' || state === 'critical';
+}
+
 const analysisCoordinator = createAnalysisCoordinator({
   loadLibrary,
   loadSettings,
@@ -1861,8 +1877,21 @@ const analysisCoordinator = createAnalysisCoordinator({
     isReady: () => app.isReady(),
     isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
     idleSeconds: () => powerMonitor.getSystemIdleTime(),
-    onAc: (listener) => { powerMonitor.on('on-ac', listener); },
-    onBattery: (listener) => { powerMonitor.on('on-battery', listener); },
+    isThermallyConstrained,
+    onThermalChange: (listener) => {
+      if (process.platform !== 'darwin') return;
+      const onChange = ({ state }: { state: string }) => listener(state === 'serious' || state === 'critical');
+      powerMonitor.on('thermal-state-change', onChange);
+      return () => { powerMonitor.removeListener('thermal-state-change', onChange); };
+    },
+    onAc: (listener) => {
+      powerMonitor.on('on-ac', listener);
+      return () => { powerMonitor.removeListener('on-ac', listener); };
+    },
+    onBattery: (listener) => {
+      powerMonitor.on('on-battery', listener);
+      return () => { powerMonitor.removeListener('on-battery', listener); };
+    },
   },
 });
 warmSkipSegmentsAfterScan = (library) => skipSegmentService.warmLibrary(library);
@@ -2425,6 +2454,7 @@ registerIpcHandlers<LibraryData, AppSettings>({
   showOpenFolderDialog,
   loadLibrary,
   libraryForRenderer,
+  desktopPerformance,
   libraryIndexForRenderer: compactLibraryIndexForRenderer,
   libraryIndexIfChanged: compactLibraryIndexIfChanged,
   // Detail reads must return the persisted library snapshot. Provider refreshes
@@ -2907,6 +2937,12 @@ registerIpcHandlers<LibraryData, AppSettings>({
   getTranscodeCapabilities,
   safeResult,
   probeMedia,
+  canPrepareNextEpisode: (filePath) => {
+    if (!cachedLibrary || activeScans.size || !path.isAbsolute(filePath) || isNetworkLikePath(filePath)) return false;
+    const work = managedFfmpegCounts();
+    return !work.tools && !work.queuedTools && !work.playback && !work.analysis
+      && !powerMonitor.isOnBatteryPower() && !isThermallyConstrained() && !lowMemory(process.getSystemMemoryInfo());
+  },
   startTranscode,
   stopTranscode,
   isTrustedSender: (event) => {
@@ -3185,9 +3221,15 @@ async function startBackgroundServices(): Promise<void> {
 
 app.whenReady().then(async () => {
   recordStartupMark('appReady');
-  startMainThreadWatchdog(app.getPath('userData'));
+  app.once('will-quit', startMainThreadWatchdog(app.getPath('userData'), powerMonitor));
   void startProviderHealthStore(app.getPath('userData'));
-  startMemoryMetrics();
+  startMemoryMetrics(() => ({
+    catalogResident: Boolean(cachedLibrary),
+    catalogItems: cachedLibrary ? cachedLibrary.movies.length + cachedLibrary.tvShows.length + cachedLibrary.animeShows.length : 0,
+    scans: activeScans.size, playback: isPlaybackActivityActive() || hasNativePlaybackSession(),
+    visible: getMainWindow()?.isVisible() ?? false, resources: registeredResourceCount(),
+    probeCache: probeCacheStats(), ffmpeg: managedFfmpegCounts(),
+  }));
   initializePlaybackPowerMonitoring();
   recordPlaybackDiagnostic('desktop.ready');
   applyAppIcon();
@@ -3422,15 +3464,16 @@ app.on('before-quit', (event) => {
 
 // Trim cold data at lifecycle transitions. Keep the catalog during playback:
 // authorization and seek previews must not rehydrate it on the seek path.
-function releaseInactiveLibrarySnapshot(): void {
+function releaseInactiveLibrarySnapshot(pressure = false): void {
   if (cachedLibrary && activeScans.size === 0
     && !isPlaybackActivityActive() && !hasNativePlaybackSession() && !isMediaSessionPlaying()
-    && Date.now() - libraryLastReadAt >= IDLE_TRIM_AFTER_SECONDS * 1_000) {
+    && (pressure || Date.now() - libraryLastReadAt >= IDLE_TRIM_AFTER_SECONDS * 1_000)) {
     cachedLibrary = null;
   }
 }
 
 const idleMemoryTrimmer = createIdleMemoryTrimmer({
+  lowMemory: () => lowMemory(process.getSystemMemoryInfo()),
   idleSeconds: () => powerMonitor.getSystemIdleTime(),
   isPlaybackActive: () => isPlaybackActivityActive() || hasNativePlaybackSession() || isMediaSessionPlaying(),
   isPlayerOpen: () => desktopPlaybackLeases.size > 0,
@@ -3438,15 +3481,36 @@ const idleMemoryTrimmer = createIdleMemoryTrimmer({
     const window = getMainWindow();
     return Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized());
   },
-  trim: (reason) => {
-    if (activeScans.size === 0) {
-      trimSharedProbeCache();
-      if (reason !== 'playback') releaseInactiveLibrarySnapshot();
-    }
-    const window = getMainWindow();
-    if (window && !window.isDestroyed()) window.webContents.send('app:trim-memory', reason);
-  },
+  trim: trimDesktopCaches,
 });
+
+function trimDesktopCaches(reason: import('./main/idleMemoryTrim.ts').IdleTrimReason) {
+  if (activeScans.size === 0) {
+    trimSharedProbeCache(reason === 'pressure' ? 0 : undefined);
+    if (reason !== 'playback') releaseInactiveLibrarySnapshot(reason === 'pressure');
+  }
+  const window = getMainWindow();
+  if (window && !window.isDestroyed()) window.webContents.send('app:trim-memory', reason);
+}
+
+let storageRead: ReturnType<typeof measureStorage> | undefined;
+async function desktopPerformance(action: PerformanceAction): Promise<DesktopPerformance> {
+  if (action === 'trim') trimDesktopCaches('pressure');
+  if (action === 'storage') {
+    storageRead ??= measureStorage(USER_DATA_DIR).finally(() => { storageRead = undefined; });
+  }
+  const storage = action === 'storage' ? await storageRead : undefined;
+  const ffmpeg = managedFfmpegCounts();
+  return {
+    processes: app.getAppMetrics().map(({ type, memory, cpu }) => ({
+      type, workingSetBytes: memory.workingSetSize * 1024, cpuPercent: cpu.percentCPUUsage,
+    })),
+    catalogItems: cachedLibrary ? cachedLibrary.movies.length + cachedLibrary.tvShows.length + cachedLibrary.animeShows.length : null,
+    scans: activeScans.size, playback: isPlaybackActivityActive() || hasNativePlaybackSession(),
+    encoders: ffmpeg.playback, queuedTools: ffmpeg.queuedTools, probeBytes: probeCacheStats().estimatedBytes, storage,
+  };
+}
+
 app.on('browser-window-created', (_event, window) => {
   if (isServerTrayMenuWindow(window)) return;
   window.on('hide', idleMemoryTrimmer.windowInactive);

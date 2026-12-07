@@ -161,8 +161,7 @@ export function touchPlaybackProcess(proc: ChildProcess | null | undefined): voi
 
 interface ToolWaiter {
   resolve: (release: () => void) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
 }
 
 let activeToolCount = 0;
@@ -176,7 +175,7 @@ function makeToolRelease(): () => void {
     activeToolCount = Math.max(0, activeToolCount - 1);
     const next = toolWaiters.shift();
     if (next) {
-      clearTimeout(next.timer);
+      next.cleanup();
       activeToolCount += 1;
       next.resolve(makeToolRelease());
     }
@@ -189,7 +188,8 @@ function makeToolRelease(): () => void {
  * exits. Requests beyond the queue bound or older than the timeout reject so
  * a thumbnail burst cannot pile up processes or hang requests forever.
  */
-export function acquireFfmpegToolSlot(label: string): Promise<() => void> {
+export function acquireFfmpegToolSlot(label: string, signal?: AbortSignal): Promise<() => void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   if (activeToolCount < MAX_TOOL_PROCESSES) {
     activeToolCount += 1;
     return Promise.resolve(makeToolRelease());
@@ -198,17 +198,25 @@ export function acquireFfmpegToolSlot(label: string): Promise<() => void> {
     return Promise.reject(new Error(`FFmpeg is busy; dropped queued ${label} request.`));
   }
   return new Promise<() => void>((resolve, reject) => {
+    const remove = (error: unknown) => {
+      const index = toolWaiters.indexOf(waiter);
+      if (index === -1) return;
+      toolWaiters.splice(index, 1);
+      waiter.cleanup();
+      reject(error);
+    };
+    const abort = () => remove(signal?.reason);
+    const timer = setTimeout(() => remove(new Error(`Timed out waiting for an FFmpeg slot (${label}).`)), TOOL_QUEUE_TIMEOUT_MS);
     const waiter: ToolWaiter = {
       resolve,
-      reject,
-      timer: setTimeout(() => {
-        const index = toolWaiters.indexOf(waiter);
-        if (index >= 0) toolWaiters.splice(index, 1);
-        reject(new Error(`Timed out waiting for an FFmpeg slot (${label}).`));
-      }, TOOL_QUEUE_TIMEOUT_MS),
+      cleanup: () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      },
     };
-    waiter.timer.unref?.();
+    timer.unref();
     toolWaiters.push(waiter);
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }
 

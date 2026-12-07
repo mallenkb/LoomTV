@@ -67,7 +67,6 @@ type ContinueCandidate = {
   duration: number;
   fraction: number;
   updatedAt: number;
-  priority: number;
   onPlayArgs: [
     filePath: string,
     title: string,
@@ -105,20 +104,19 @@ interface ContinueWatchingBarProps {
   ) => void;
 }
 
-function progressDetails(filePath: string, durationHint = 0, progress: Record<string, StoredProgress>) {
-  const stored = progress[filePath];
-  const position = stored?.position ?? 0;
-  const storedDuration = stored?.duration ?? 0;
+function progressDetails(stored: StoredProgress, durationHint = 0) {
+  const position = stored.position ?? 0;
+  const storedDuration = stored.duration ?? 0;
   const duration = durationHint > 0 ? durationHint : storedDuration;
   const fraction = position > 0 && duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0;
-  const updatedAt = stored?.updatedAt || 0;
+  const updatedAt = stored.updatedAt || 0;
   return {
     position,
     duration,
     fraction,
     updatedAt,
     inProgress: position > 10 && duration > 0 && fraction < WATCHED_THRESHOLD,
-    watched: Boolean(stored?.watched) || fraction >= WATCHED_THRESHOLD,
+    watched: Boolean(stored.watched) || fraction >= WATCHED_THRESHOLD,
   };
 }
 
@@ -170,147 +168,130 @@ function playerEpisodesFor(show: TVShow): EpisodeMeta[] {
   return Array.from(byKey.values()).sort((a, b) => a.season - b.season || a.number - b.number);
 }
 
+type PlaybackDetails = Pick<ReturnType<typeof progressDetails>, 'position' | 'duration' | 'fraction' | 'updatedAt'>;
+
+type ContinueSelection = { item: MediaItem; details: PlaybackDetails } & (
+  | { kind: 'movie' }
+  | { kind: 'resume' | 'next'; episodeFile: EpisodeFile; item: TVShow }
+);
+
+function episodeOrder(left: EpisodeFile, right: EpisodeFile): number {
+  return left.season - right.season || left.episode - right.episode;
+}
+
+function comparePlayback(left: PlaybackDetails, right: PlaybackDetails): number {
+  return left.updatedAt - right.updatedAt || left.position - right.position;
+}
+
 function findLatestCandidate(
   movies: MediaItem[],
   shows: TVShow[],
   progress: Record<string, StoredProgress>,
   watchedKeys: ReadonlySet<string>,
 ): ContinueCandidate | null {
-  const candidates: ContinueCandidate[] = [];
+  let resume: ContinueSelection | undefined;
+  let next: ContinueSelection | undefined;
 
-  movies.forEach((movie) => {
-    if (watchedKeys.has(localWatchedKey(movie.id))) return;
-    const details = progressDetails(movie.filePath, movie.localMetadata?.durationSeconds, progress);
-    if (!details.inProgress) return;
-    const movieLogoSources = logoSources(movie);
-    candidates.push({
-      key: `movie:${movie.id}`,
-      filePath: movie.filePath,
-      title: movie.title,
+  for (const movie of movies) {
+    const stored = progress[movie.filePath];
+    if (!stored || watchedKeys.has(localWatchedKey(movie.id))) continue;
+    const details = progressDetails(stored, movie.localMetadata?.durationSeconds);
+    if (details.inProgress && (!resume || comparePlayback(details, resume.details) > 0)) {
+      resume = { kind: 'movie', item: movie, details };
+    }
+  }
+
+  for (const show of shows) {
+    if (!show.episodeFiles) continue;
+    let hasInProgress = false;
+    let latestWatchedAt: number | undefined;
+    let nextEpisode: EpisodeFile | undefined;
+    let showResume: (PlaybackDetails & { episodeFile: EpisodeFile }) | undefined;
+
+    for (const file of show.episodeFiles) {
+      const stored = progress[file.filePath];
+      const details = stored ? progressDetails(stored, file.localMetadata?.durationSeconds) : undefined;
+      const manuallyWatched = watchedKeys.size > 0 && watchedKeys.has(localEpisodeWatchedKey(show.id, file.season, file.episode));
+
+      if (details?.inProgress) {
+        // A manually watched episode can still have progress on disk. It
+        // suppresses Up next even though it cannot be selected for resume.
+        hasInProgress = true;
+        if (manuallyWatched) continue;
+        const difference = showResume ? comparePlayback(details, showResume) : 1;
+        if (difference > 0 || (difference === 0 && showResume && episodeOrder(file, showResume.episodeFile) < 0)) {
+          showResume = { ...details, episodeFile: file };
+        }
+      } else if (details?.watched || manuallyWatched) {
+        latestWatchedAt = Math.max(latestWatchedAt ?? 0, details?.updatedAt || 0);
+      } else if (!nextEpisode || episodeOrder(file, nextEpisode) < 0) {
+        nextEpisode = file;
+      }
+    }
+
+    if (showResume && (!resume || comparePlayback(showResume, resume.details) > 0)) {
+      resume = { kind: 'resume', item: show, details: showResume, episodeFile: showResume.episodeFile };
+    }
+    if (!hasInProgress && nextEpisode && latestWatchedAt !== undefined
+      && (!next || latestWatchedAt > next.details.updatedAt)) {
+      next = {
+        kind: 'next',
+        item: show,
+        episodeFile: nextEpisode,
+        details: {
+          position: 0,
+          duration: nextEpisode.localMetadata?.durationSeconds || 0,
+          fraction: 0,
+          updatedAt: latestWatchedAt,
+        },
+      };
+    }
+  }
+
+  const selected = resume ?? next;
+  if (!selected) return null;
+  const { item, details } = selected;
+  const itemLogoSources = logoSources(item);
+  const artwork = {
+    logo: itemLogoSources[0] || '',
+    logoCandidates: itemLogoSources,
+    poster: item.poster,
+    posterCandidates: uniqueArtworkSources(item.posterCandidates, item.poster),
+    backdrop: item.backdrop,
+    backdropCandidates: uniqueArtworkSources(item.backdropCandidates, item.backdrop),
+    rating: item.rating,
+  };
+  const { position, duration, fraction, updatedAt } = details;
+  const playback = { title: item.title, position, duration, fraction, updatedAt };
+
+  if (selected.kind === 'movie') {
+    return {
+      ...playback,
+      key: `movie:${item.id}`,
+      filePath: item.filePath,
       label: 'Continue watching',
       subtitle: '',
-      position: details.position,
-      duration: details.duration,
-      fraction: details.fraction,
-      updatedAt: details.updatedAt || 0,
-      priority: 2,
-      onPlayArgs: [
-        movie.filePath,
-        movie.title,
-        movie.subtitles,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        movie.id,
-        {
-          logo: movieLogoSources[0] || '',
-          logoCandidates: movieLogoSources,
-          poster: movie.poster,
-          posterCandidates: uniqueArtworkSources(movie.posterCandidates, movie.poster),
-          backdrop: movie.backdrop,
-          backdropCandidates: uniqueArtworkSources(movie.backdropCandidates, movie.backdrop),
-          rating: movie.rating,
-        },
-      ],
-    });
-  });
-
-  shows.forEach((show) => {
-    const playerEpisodes = playerEpisodesFor(show);
-    const playerEpisodesByKey = new Map(
-      playerEpisodes.map((episode) => [`${episode.season}:${episode.number}`, episode]),
-    );
-    const showLogoSources = logoSources(show);
-    const showArtwork = {
-      logo: showLogoSources[0] || '',
-      logoCandidates: showLogoSources,
-      poster: show.poster,
-      posterCandidates: uniqueArtworkSources(show.posterCandidates, show.poster),
-      backdrop: show.backdrop,
-      backdropCandidates: uniqueArtworkSources(show.backdropCandidates, show.backdrop),
-      rating: show.rating,
+      onPlayArgs: [item.filePath, item.title, item.subtitles, undefined, undefined, undefined, undefined, item.id, artwork],
     };
-    const sortedFiles = (show.episodeFiles || [])
-      .slice()
-      .sort((a, b) => a.season - b.season || a.episode - b.episode);
-    const episodeDetails = sortedFiles.map((episodeFile) => ({
-      episodeFile,
-      details: progressDetails(episodeFile.filePath, episodeFile.localMetadata?.durationSeconds, progress),
-      manuallyWatched: watchedKeys.has(localEpisodeWatchedKey(show.id, episodeFile.season, episodeFile.episode)),
-    }));
+  }
 
-    episodeDetails.forEach(({ episodeFile, details, manuallyWatched }) => {
-      if (!details.inProgress || manuallyWatched) return;
-      const episode = playerEpisodesByKey.get(`${episodeFile.season}:${episodeFile.episode}`);
-      const episodeTitle = cleanEpisodeTitleForDisplay(episode?.title, show.title, episodeFile.season, episodeFile.episode);
-      candidates.push({
-        key: `${show.type}:${show.id}:${episodeFile.season}:${episodeFile.episode}`,
-        filePath: episodeFile.filePath,
-        title: show.title,
-        label: 'Continue watching',
-        subtitle: `${episodeCode(episodeFile.season, episodeFile.episode)}${episodeTitle ? ` · ${episodeTitle}` : ''}`,
-        position: details.position,
-        duration: details.duration,
-        fraction: details.fraction,
-        updatedAt: details.updatedAt || 0,
-        priority: 2,
-        onPlayArgs: [
-          episodeFile.filePath,
-          show.title,
-          episodeFile.subtitles || show.subtitles,
-          playerEpisodes,
-          show.episodeFiles,
-          episodeFile.season,
-          episodeFile.episode,
-          show.id,
-          showArtwork,
-        ],
-      });
-    });
-
-    if (episodeDetails.some(({ details }) => details.inProgress)) return;
-
-    const lastWatched = episodeDetails
-      .filter(({ details, manuallyWatched }) => details.watched || manuallyWatched)
-      .sort((a, b) => b.details.updatedAt - a.details.updatedAt)[0];
-    if (!lastWatched) return;
-
-    const nextEpisode = episodeDetails.find(({ details, manuallyWatched }) => !details.watched && !manuallyWatched);
-    if (!nextEpisode) return;
-
-    const { episodeFile } = nextEpisode;
-    const episode = playerEpisodesByKey.get(`${episodeFile.season}:${episodeFile.episode}`);
-    const episodeTitle = cleanEpisodeTitleForDisplay(episode?.title, show.title, episodeFile.season, episodeFile.episode);
-    candidates.push({
-      key: `${show.type}:${show.id}:next:${episodeFile.season}:${episodeFile.episode}`,
-      filePath: episodeFile.filePath,
-      title: show.title,
-      label: 'Up next',
-      subtitle: `${episodeCode(episodeFile.season, episodeFile.episode)}${episodeTitle ? ` · ${episodeTitle}` : ''}`,
-      position: 0,
-      duration: episodeFile.localMetadata?.durationSeconds || 0,
-      fraction: 0,
-      updatedAt: lastWatched.details.updatedAt || 0,
-      priority: 1,
-      onPlayArgs: [
-        episodeFile.filePath,
-        show.title,
-        episodeFile.subtitles || show.subtitles,
-        playerEpisodes,
-        show.episodeFiles,
-        episodeFile.season,
-        episodeFile.episode,
-        show.id,
-        showArtwork,
-      ],
-    });
-  });
-
-  return candidates.sort((a, b) =>
-    b.priority - a.priority
-    || b.updatedAt - a.updatedAt
-    || b.position - a.position)[0] || null;
+  const { episodeFile, item: show } = selected;
+  const { filePath, season, episode } = episodeFile;
+  const playerEpisodes = playerEpisodesFor(show);
+  const episodeMeta = playerEpisodes.find((meta) => meta.season === season && meta.number === episode);
+  const episodeTitle = cleanEpisodeTitleForDisplay(episodeMeta?.title, show.title, season, episode);
+  const isNext = selected.kind === 'next';
+  return {
+    ...playback,
+    key: `${show.type}:${show.id}:${isNext ? 'next:' : ''}${season}:${episode}`,
+    filePath,
+    label: isNext ? 'Up next' : 'Continue watching',
+    subtitle: `${episodeCode(season, episode)}${episodeTitle ? ` · ${episodeTitle}` : ''}`,
+    onPlayArgs: [
+      filePath, show.title, episodeFile.subtitles || show.subtitles, playerEpisodes, show.episodeFiles,
+      season, episode, show.id, artwork,
+    ],
+  };
 }
 
 export default function ContinueWatchingBar({ isHidden = false, onPlay }: ContinueWatchingBarProps) {
@@ -357,17 +338,19 @@ export default function ContinueWatchingBar({ isHidden = false, onPlay }: Contin
     }
   }, [activeProfileId, candidate, dismissedCandidate]);
 
+  const thumbnailPath = candidate?.filePath;
+  const thumbnailTime = candidate ? formatThumbnailTime(candidate.position, candidate.duration) : '';
   useEffect(() => {
     let cancelled = false;
     setThumbnailUrl('');
     setThumbnailFallbackUrl('');
     setFailedSources([]);
 
-    if (!candidate) return () => {
+    if (thumbnailPath === undefined) return () => {
       cancelled = true;
     };
 
-    void desktopApi.getThumbnail(candidate.filePath, formatThumbnailTime(candidate.position, candidate.duration))
+    void desktopApi.getThumbnail(thumbnailPath, thumbnailTime)
       .then(({ url }) => {
         if (!cancelled) setThumbnailUrl(url);
       })
@@ -375,7 +358,7 @@ export default function ContinueWatchingBar({ isHidden = false, onPlay }: Contin
         if (!cancelled) setThumbnailUrl('');
       });
 
-    void desktopApi.getThumbnail(candidate.filePath, '00:03:00')
+    if (thumbnailTime !== '00:03:00') void desktopApi.getThumbnail(thumbnailPath, '00:03:00')
       .then(({ url }) => {
         if (!cancelled) setThumbnailFallbackUrl(url);
       })
@@ -386,7 +369,7 @@ export default function ContinueWatchingBar({ isHidden = false, onPlay }: Contin
     return () => {
       cancelled = true;
     };
-  }, [candidate]);
+  }, [thumbnailPath, thumbnailTime]);
 
   if (dismissalsLoadedForProfile !== activeProfileId || isHidden || !candidate || dismissedCandidate) return null;
 

@@ -21,6 +21,10 @@ const RESOURCE_PRUNE_BATCH_SIZE = 64;
 let currentCatalogGeneration = 0;
 let capacityEvictions = 0;
 
+export function registeredResourceCount(): number {
+  return resources.size;
+}
+
 export function resourceEvictionCount(): number {
   return capacityEvictions;
 }

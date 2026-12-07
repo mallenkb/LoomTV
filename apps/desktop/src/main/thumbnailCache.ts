@@ -13,7 +13,8 @@ export type CachedThumbnail = {
 const MAX_THUMBNAIL_CACHE_ENTRIES = 8_192;
 const MAX_THUMBNAIL_CACHE_BYTES = 256 * 1024 * 1024;
 const THUMBNAIL_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
-const SWEEP_EVERY_SAVES = 64;
+const QUOTA_SWEEP_DELAY_MS = 1_000;
+const QUOTA_REMOVAL_BATCH = 16;
 const MIGRATION_START_DELAY_MS = 30_000;
 const MIGRATION_BATCH_INTERVAL_MS = 1_000;
 const MIGRATION_BATCH_ROWS = 100;
@@ -33,7 +34,19 @@ const legacyRowSchema = z.object({
 });
 const legacyLookupSchema = legacyRowSchema.omit({ cache_key: true });
 
-type Entry = { filePath: string; bytes: number; mtimeMs: number };
+type Entry = { bytes: number; lastUsedAt: number };
+
+function createInventory(initialized = false) {
+  return {
+    entries: new Map<string, Entry>(),
+    bytes: 0,
+    initialized,
+    timer: null as NodeJS.Timeout | null,
+    work: null as Promise<number> | null,
+  };
+}
+
+type Inventory = ReturnType<typeof createInventory>;
 
 /**
  * Video thumbnails and seek previews, stored as files beside the artwork
@@ -52,7 +65,7 @@ export function createThumbnailCache(options: {
   onLegacyDrained?: () => void;
 }) {
   const { directory, database } = options;
-  let savesSinceSweep = 0;
+  let inventory = createInventory();
   let legacyRowsRemain = Boolean(database && legacyTableExists(database));
   let migrationTimer: NodeJS.Timeout | null = null;
 
@@ -81,6 +94,8 @@ export function createThumbnailCache(options: {
       const seconds = mtimeMs / 1000;
       fs.utimesSync(target, seconds, seconds);
     }
+    recordEntry(inventory, target, bytes.byteLength, mtimeMs ?? Date.now());
+    scheduleQuota();
   }
 
   function readFile(cacheKey: string): CachedThumbnail | null {
@@ -95,11 +110,12 @@ export function createThumbnailCache(options: {
       }
       if (!stat.isFile() || stat.size === 0) continue;
       const bytes = fs.readFileSync(target);
-      // File times are the LRU order; refresh at most hourly.
+      // Refresh the in-memory LRU on every hit and persist the order hourly.
       const now = Date.now();
       if (now - stat.mtimeMs >= THUMBNAIL_TOUCH_INTERVAL_MS) {
         try { fs.utimesSync(target, now / 1000, now / 1000); } catch { /* order only */ }
       }
+      recordEntry(inventory, target, bytes.byteLength, now);
       return { bytes, mimeType };
     }
     return null;
@@ -121,50 +137,92 @@ export function createThumbnailCache(options: {
     return { bytes: row.image_bytes, mimeType: row.mime_type };
   }
 
-  function listEntries(): Entry[] {
-    const entries: Entry[] = [];
+  function recordEntry(index: Inventory, filePath: string, bytes: number, lastUsedAt: number): void {
+    index.bytes += bytes - (index.entries.get(filePath)?.bytes ?? 0);
+    index.entries.delete(filePath);
+    index.entries.set(filePath, { bytes, lastUsedAt });
+  }
+
+  async function initializeInventory(index: Inventory): Promise<void> {
     let shards: string[];
     try {
-      shards = fs.readdirSync(directory);
+      shards = await fs.promises.readdir(directory);
     } catch {
-      return entries;
+      shards = [];
     }
     for (const shard of shards) {
+      if (index !== inventory) return;
       const shardPath = path.join(directory, shard);
       let names: string[];
       try {
-        names = fs.readdirSync(shardPath);
+        names = await fs.promises.readdir(shardPath);
       } catch {
         continue;
       }
       for (const name of names) {
+        if (index !== inventory) return;
         if (!MIME_BY_EXTENSION[path.extname(name)]) continue;
         const filePath = path.join(shardPath, name);
+        if (index.entries.has(filePath)) continue;
         try {
-          const stat = fs.statSync(filePath);
-          if (stat.isFile()) entries.push({ filePath, bytes: stat.size, mtimeMs: stat.mtimeMs });
+          const stat = await fs.promises.stat(filePath);
+          // Reads and writes that happened during the scan have fresher metadata.
+          if (index === inventory && stat.isFile() && !index.entries.has(filePath)) {
+            recordEntry(index, filePath, stat.size, stat.mtimeMs);
+          }
         } catch { /* removed meanwhile */ }
       }
     }
-    return entries;
+    index.initialized = true;
+  }
+
+  function overQuota(index: Inventory): boolean {
+    return index.entries.size > MAX_THUMBNAIL_CACHE_ENTRIES || index.bytes > MAX_THUMBNAIL_CACHE_BYTES;
   }
 
   /** Delete least recently used files until the cache is within both limits. */
-  function enforceQuota(): number {
-    const entries = listEntries();
-    let count = entries.length;
-    let bytes = entries.reduce((total, entry) => total + entry.bytes, 0);
-    if (count <= MAX_THUMBNAIL_CACHE_ENTRIES && bytes <= MAX_THUMBNAIL_CACHE_BYTES) return 0;
-    entries.sort((left, right) => left.mtimeMs - right.mtimeMs);
+  async function pruneInventory(index: Inventory): Promise<number> {
+    if (!index.initialized) await initializeInventory(index);
+    const failed = new Set<string>();
     let removed = 0;
-    for (const entry of entries) {
-      if (count <= MAX_THUMBNAIL_CACHE_ENTRIES && bytes <= MAX_THUMBNAIL_CACHE_BYTES) break;
-      try { fs.rmSync(entry.filePath, { force: true }); } catch { continue; }
-      count -= 1;
-      bytes -= entry.bytes;
-      removed += 1;
+    while (index === inventory && overQuota(index)) {
+      const oldest = [...index.entries].sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt);
+      let attempted = 0;
+      for (const [filePath, entry] of oldest) {
+        if (failed.has(filePath)) continue;
+        attempted += 1;
+        try {
+          fs.rmSync(filePath, { force: true });
+          index.entries.delete(filePath);
+          index.bytes -= entry.bytes;
+          removed += 1;
+        } catch {
+          failed.add(filePath);
+        }
+        if (!overQuota(index) || attempted === QUOTA_REMOVAL_BATCH) break;
+      }
+      if (attempted < QUOTA_REMOVAL_BATCH || !overQuota(index)) break;
+      // Yield between batches and pick the next oldest files using current metadata.
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     return removed;
+  }
+
+  function enforceQuota(): Promise<number> {
+    const index = inventory;
+    if (index.timer) clearTimeout(index.timer);
+    index.timer = null;
+    return index.work ??= pruneInventory(index).finally(() => { index.work = null; });
+  }
+
+  function scheduleQuota(): void {
+    if (inventory.timer || inventory.work || (inventory.initialized && !overQuota(inventory))) return;
+    inventory.timer = setTimeout(() => {
+      void enforceQuota().catch((error: unknown) => {
+        console.warn('[thumbnails] Could not enforce the thumbnail cache quota:', error);
+      });
+    }, QUOTA_SWEEP_DELAY_MS);
+    inventory.timer.unref();
   }
 
   function getCachedThumbnail(cacheKey: string): CachedThumbnail | null {
@@ -177,11 +235,6 @@ export function createThumbnailCache(options: {
     const target = filePathFor(cacheKey, mimeType);
     if (!target) return;
     writeFile(target, bytes);
-    savesSinceSweep += 1;
-    if (savesSinceSweep >= SWEEP_EVERY_SAVES) {
-      savesSinceSweep = 0;
-      enforceQuota();
-    }
   }
 
   /** Move one batch of legacy rows to files. Returns how many rows moved. */
@@ -194,7 +247,7 @@ export function createThumbnailCache(options: {
     );
     if (rows.length === 0) {
       legacyRowsRemain = false;
-      enforceQuota();
+      scheduleQuota();
       options.onLegacyDrained?.();
       return 0;
     }
@@ -234,6 +287,8 @@ export function createThumbnailCache(options: {
     if (migrationTimer) clearTimeout(migrationTimer);
     migrationTimer = null;
     fs.rmSync(directory, { recursive: true, force: true });
+    if (inventory.timer) clearTimeout(inventory.timer);
+    inventory = createInventory(true);
     legacyRowsRemain = false;
   }
 

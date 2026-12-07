@@ -74,9 +74,10 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   };
   const session = new LibMpvSession(runtime, owner, {}, 'toy.mkv', {}, () => undefined);
   const poll = () => { for (const fn of [...intervals.keys()]) fn(); };
-  const event = (message: unknown) => { queued.push(message); poll(); };
+  const batch = (...messages: unknown[]) => { queued.push(...messages); poll(); };
+  const event = (message: unknown) => batch(message);
   const property = (name: string, data: unknown) => event({ event: 'property-change', name, data });
-  return { session, sent, powerStates, intervals, poll, event, property,
+  return { session, sent, powerStates, intervals, poll, batch, event, property,
     runtimeSummary: libMpvRuntimeSummary, nativeLoads: () => nativeLoads };
 }
 
@@ -85,6 +86,33 @@ test('startup logging detects bundled mpv without loading native libraries', () 
   const before = f.nativeLoads();
   assert.match(f.runtimeSummary(), /detected.*loaded on demand/);
   assert.equal(f.nativeLoads(), before);
+  f.session.stop();
+});
+
+test('libmpv combines property changes in one poll and preserves seek and EOF boundaries', () => {
+  const f = fixture();
+  const property = (name: string, data: unknown) => ({ event: 'property-change', name, data });
+  f.batch(
+    { event: 'file-loaded' }, property('duration', 120), property('time-pos', 3),
+    property('demuxer-cache-duration', 20), property('paused-for-cache', true),
+  );
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.sent.at(-1)?.position, 3);
+  assert.equal(f.sent.at(-1)?.duration, 120);
+  assert.equal(f.sent.at(-1)?.diagnostics?.bufferSeconds, 20);
+  assert.equal(f.sent.at(-1)?.diagnostics?.buffering, true);
+  assert.equal(f.powerStates.length, 2);
+
+  assert.equal(f.session.command({ type: 'seek', position: 3 }), true);
+  f.batch(
+    property('paused-for-cache', false), property('time-pos', 3), property('time-pos', 120),
+    { event: 'end-file', reason: 'eof' },
+  );
+  assert.deepEqual(f.sent.slice(3).map(({ status, position }) => [status, position]), [
+    ['ready', 3], ['ready', 120], ['ended', undefined],
+  ]);
+  assert.equal(f.sent[3].diagnostics?.buffering, false);
+  assert.equal(f.powerStates.length, 3);
   f.session.stop();
 });
 

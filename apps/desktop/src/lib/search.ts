@@ -33,24 +33,44 @@ function mediaSearchText(item: MediaItem | TVShow): string {
   return normalizeSearchText(fields.join(' '));
 }
 
-// The palette owns this index only while open. Keep positions aligned with the
-// immutable source array so a new profile or hydrated card replaces the index.
+const SEARCH_TEXT_CACHE_BYTES = 4 * 1024 * 1024;
+
+// The palette owns this index only while open. Cap the estimated string and
+// entry cost, including for catalogs with large episode summaries.
 export function createTitleSearchIndex(items: readonly MediaItem[]) {
-  const text = new Array<string | undefined>(items.length);
-  function read(position: number): string {
-    return text[position] ??= mediaSearchText(items[position]);
+  const text = new Map<MediaItem, string>();
+  let retainedBytes = 0;
+  let previous: { query: string; filter: MediaItem['type'] | 'all'; results: MediaItem[] } | undefined;
+
+  function read(item: MediaItem): string {
+    const cached = text.get(item);
+    if (cached !== undefined) return cached;
+    const searchable = mediaSearchText(item);
+    const size = searchable.length * 2 + 64;
+    if (retainedBytes + size <= SEARCH_TEXT_CACHE_BYTES) {
+      text.set(item, searchable);
+      retainedBytes += size;
+    }
+    return searchable;
   }
+
   return {
     search(query: string, filter: MediaItem['type'] | 'all') {
-      return items.filter((item, i) => (filter === 'all' || item.type === filter) && read(i).includes(query));
+      const candidates = previous && (previous.filter === 'all' || previous.filter === filter)
+        && query.includes(previous.query) ? previous.results : items;
+      const results = candidates.filter((item) => (filter === 'all' || item.type === filter)
+        && (!query || read(item).includes(query)));
+      previous = { query, filter, results };
+      return results;
     },
     warm() {
-      if (!window.requestIdleCallback || !items.length) return;
+      if (typeof window === 'undefined' || !window.requestIdleCallback || !items.length) return;
       let position = 0;
       function fill(deadline: IdleDeadline) {
         const end = performance.now() + 3;
         while (position < items.length && deadline.timeRemaining() > 1 && performance.now() < end) {
-          read(position++);
+          read(items[position++]);
+          if (SEARCH_TEXT_CACHE_BYTES - retainedBytes < 1024) return;
         }
         if (position < items.length) handle = window.requestIdleCallback(fill);
       }

@@ -18,13 +18,13 @@ import LibraryFilterBar from '@/components/LibraryFilterBar';
 import {
   CONTINUE_WATCHING_LIMIT,
   createLibraryListState,
-  matchesLibraryFilter,
   selectContinueWatchingItems,
   type LibraryFilter,
 } from '@/lib/libraryFilters';
 import { excludeOtherFolderMedia } from '@/lib/otherFolderMedia';
 import { EpisodeUpdatesProvider } from '@/contexts/EpisodeUpdatesContext';
 import { useLibraryItemOrder } from '@/lib/libraryItemOrder';
+import { useLibraryFilter } from '@/lib/useLibraryFilter';
 
 export default function Home() {
   const { theme } = useTheme();
@@ -65,11 +65,13 @@ function DefaultHome() {
   const listState = useMemo(() => createLibraryListState(lists), [lists]);
   const normalizedQuery = searchQuery(query);
   const hasLibraryItems = movies.length > 0 || tvShows.length > 0 || animeShows.length > 0;
+  const allItems = useMemo(() => [...movies, ...tvShows, ...animeShows], [animeShows, movies, tvShows]);
   const myListItems = useMemo(() => {
-    const byId = new Map([...movies, ...tvShows, ...animeShows].map((item) => [item.id, item]));
+    const entries = lists.filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite');
+    if (entries.length === 0) return [];
+    const byId = new Map(allItems.map((item) => [item.id, item]));
     const seen = new Set<string>();
-    return lists
-      .filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite')
+    return entries
       .sort((a, b) => b.createdAt - a.createdAt)
       .filter((entry) => {
         if (seen.has(entry.mediaId)) return false;
@@ -78,41 +80,35 @@ function DefaultHome() {
       })
       .map((entry) => byId.get(entry.mediaId))
       .filter((item): item is MediaItem => Boolean(item));
-  }, [animeShows, lists, movies, tvShows]);
+  }, [allItems, lists]);
 
   // Recency comes from the active profile's progress, never from the shared
   // catalog, so one profile's viewing cannot reorder Home for another.
   const progress = useProgressSnapshot();
-  const continueWatching = useMemo(() => {
-    return selectContinueWatchingItems([...movies, ...tvShows, ...animeShows], progress);
-  }, [animeShows, movies, tvShows, progress]);
+  const matchesFilter = useLibraryFilter(activeFilter, progress, listState);
+  const continueWatching = useMemo(() => normalizedQuery ? [] : selectContinueWatchingItems(allItems, progress),
+    [allItems, normalizedQuery, progress]);
   const visibleMyListItems = useMemo(
-    () => myListItems.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, myListItems, progress],
+    () => matchesFilter ? myListItems.filter(matchesFilter) : myListItems,
+    [matchesFilter, myListItems],
   );
   const visibleContinueWatching = useMemo(
-    () => continueWatching.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, continueWatching, listState, progress],
+    () => matchesFilter ? continueWatching.filter(matchesFilter) : continueWatching,
+    [continueWatching, matchesFilter],
   );
-  const filteredAnime = useMemo(
-    () => animeShows
-      .filter((item) => matchesMediaItem(item, normalizedQuery))
-      .filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, animeShows, listState, normalizedQuery, progress],
-  );
-  const filteredTVShows = useMemo(
-    () => tvShows
-      .filter((item) => matchesMediaItem(item, normalizedQuery))
-      .filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, normalizedQuery, progress, tvShows],
-  );
-  const filteredMovies = useMemo(
-    () => movies
-      .filter((item) => matchesMediaItem(item, normalizedQuery))
-      .filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, movies, normalizedQuery, progress],
-  );
+  const filterItems = useMemo(() => (items: MediaItem[]) => {
+    if (!normalizedQuery) return matchesFilter ? items.filter(matchesFilter) : items;
+    return items.filter((item) => matchesMediaItem(item, normalizedQuery) && (!matchesFilter || matchesFilter(item)));
+  }, [matchesFilter, normalizedQuery]);
+  const filteredAnime = useMemo(() => filterItems(animeShows), [animeShows, filterItems]);
+  const filteredTVShows = useMemo(() => filterItems(tvShows), [filterItems, tvShows]);
+  const filteredMovies = useMemo(() => filterItems(movies), [filterItems, movies]);
+  const localItems = useMemo(() => [...filteredAnime, ...filteredTVShows, ...filteredMovies],
+    [filteredAnime, filteredMovies, filteredTVShows]);
   const orderForHome = useLibraryItemOrder();
+  const animeRail = useMemo(() => orderForHome(filteredAnime).slice(0, 10), [filteredAnime, orderForHome]);
+  const tvRail = useMemo(() => orderForHome(filteredTVShows).slice(0, 10), [filteredTVShows, orderForHome]);
+  const movieRail = useMemo(() => orderForHome(filteredMovies).slice(0, 10), [filteredMovies, orderForHome]);
   const showAnimeSection = isLoading || filteredAnime.length > 0;
   const showTVSection = isLoading || filteredTVShows.length > 0;
   const showMoviesSection = isLoading || filteredMovies.length > 0;
@@ -131,7 +127,7 @@ function DefaultHome() {
         value={query}
         onChange={setQuery}
         placeholder="Search all libraries"
-        localItems={[...filteredAnime, ...filteredTVShows, ...filteredMovies]}
+        localItems={localItems}
         rightSlot={<LibraryFilterBar activeFilter={activeFilter} onChange={setActiveFilter} />}
       />
       <div className="loom-frame page-bottom-safe pt-24">
@@ -155,19 +151,19 @@ function DefaultHome() {
 
         {showAnimeSection && (
           <MediaRail title="Anime" titleHref="/anime" className="mb-8" action={<SeeAllLink to="/anime" />}>
-            <PosterCards items={orderForHome(filteredAnime).slice(0, 10)} from={currentRoute} isLoading={isLoading} />
+            <PosterCards items={animeRail} from={currentRoute} isLoading={isLoading} />
           </MediaRail>
         )}
 
         {showTVSection && (
           <MediaRail title="TV Shows" titleHref="/tv" className="mb-8" action={<SeeAllLink to="/tv" />}>
-            <PosterCards items={orderForHome(filteredTVShows).slice(0, 10)} from={currentRoute} isLoading={isLoading} />
+            <PosterCards items={tvRail} from={currentRoute} isLoading={isLoading} />
           </MediaRail>
         )}
 
         {showMoviesSection && (
           <MediaRail title="Movies" titleHref="/movies" className="mb-8" action={<SeeAllLink to="/movies" />}>
-            <PosterCards items={orderForHome(filteredMovies).slice(0, 10)} from={currentRoute} isLoading={isLoading} />
+            <PosterCards items={movieRail} from={currentRoute} isLoading={isLoading} />
           </MediaRail>
         )}
         {!isLoading && (normalizedQuery || activeFilter !== 'all') && filteredAnime.length === 0 && filteredTVShows.length === 0 && filteredMovies.length === 0 && (

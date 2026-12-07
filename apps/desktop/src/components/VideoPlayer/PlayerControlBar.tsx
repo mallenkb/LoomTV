@@ -200,7 +200,7 @@ export default function PlayerControlBar({
           className={`group relative h-6 min-w-0 flex-1 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${isLiveStream ? 'cursor-default' : 'cursor-pointer'}`}
         >
           {!preview && !isLiveStream && duration > 0 && (
-            <SeekHoverPreview key={filePath} filePath={filePath} duration={duration} sliderRef={seekSliderRef} visible={showControls} playbackPositionRef={playbackPositionRef} />
+            <SeekHoverPreview key={filePath} filePath={filePath} duration={duration} sliderRef={seekSliderRef} visible={showControls} />
           )}
           {!isLiveStream && (
             <div

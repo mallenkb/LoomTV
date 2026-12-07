@@ -59,7 +59,7 @@ test('every LibVLC async teardown binding has an integer return type for Electro
   for (const binding of bindings) await f.teardown.callLibVlcAsync(runtime.api[binding], 1);
 
   const warmup = loadModule('libvlcWarmup', {
-    electron: {}, 'node:fs': fs, 'node:path': path,
+    electron: {}, 'node:fs': fs, 'node:os': {}, 'node:path': path,
     './libvlcRuntimeConfig.ts': { LIBVLC_INSTANCE_ARGUMENTS: [] },
     './playbackDiagnostics.ts': { recordPlaybackDiagnostic: () => undefined },
     './libvlcTeardown.ts': f.teardown,
@@ -165,7 +165,7 @@ function fixture(sharedInstance: number | null = null) {
   };
   const teardown = loadModule('libvlcTeardown', {}, { setTimeout, clearTimeout }) as typeof import('../src/main/libvlcTeardown.ts');
   const warmup = loadModule('libvlcWarmup', {
-    electron: {}, 'node:fs': fs, 'node:path': path,
+    electron: {}, 'node:fs': fs, 'node:os': {}, 'node:path': path,
     './libvlcRuntimeConfig.ts': { LIBVLC_INSTANCE_ARGUMENTS: [] },
     './playbackDiagnostics.ts': { recordPlaybackDiagnostic: () => undefined },
     './libvlcTeardown.ts': teardown,
@@ -453,6 +453,7 @@ test('re-arm waits for stop and release before creating a player and blocks JS a
   const f = fixture();
   const first = f.start();
   first.session.rearmNativeVideoOutput();
+  assert.equal(f.intervals.size, 0);
   f.poll();
   f.playback.syncLibVlcPlaybackSurface(f.owner as never);
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 3 }), false);
@@ -461,6 +462,7 @@ test('re-arm waits for stop and release before creating a player and blocks JS a
   assert.equal(f.events.filter((event) => event.startsWith('create:')).length, 1);
   await f.complete('player-release');
   assert.equal(f.events.filter((event) => event.startsWith('create:')).length, 2);
+  assert.deepEqual([...f.intervals.values()], [16]);
   assert.equal(f.views.get(1), true);
   for (const fn of f.timeouts) fn();
   f.playback.stopLibVlcPlayback();
@@ -503,16 +505,19 @@ test('replay waits for worker stop and applies the latest seek and pause after p
   const player = f.players.get(first.player);
   assert.ok(player); player.state = 6;
   f.poll();
+  assert.equal(f.intervals.size, 0);
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 4 }), true);
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 9 }), true);
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'set-paused', paused: false }), true);
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'set-volume', volume: 0.5 }), false);
+  assert.equal(f.intervals.size, 0);
   f.poll();
   f.playback.syncLibVlcPlaybackSurface(f.owner as never);
   await flush();
   assert.equal(f.events.filter((event) => event.startsWith('play:')).length, 1);
   await f.complete('stop');
   assert.equal(f.events.filter((event) => event.startsWith('play:')).length, 2);
+  assert.deepEqual([...f.intervals.values()], [16]);
   f.poll();
   assert.ok(f.events.includes(`seek:${first.player}:9000`));
   assert.equal(player.state, 3);
@@ -736,40 +741,86 @@ test('before-quit resumes without blocking the event loop when teardown times ou
   await f.drain();
 });
 
-test('LibVLC warms after the first window is shown, not in the ready event', () => {
+function startupWarmupFixture(memoryGiB = 16) {
   const electronApp = Object.assign(new EventEmitter(), { isReady: () => false });
   const diagnostics: string[] = [];
-  const timers: Array<{ callback: () => void; delay: number }> = [];
-  loadModule('libvlcWarmup', {
+  const timers = new Map<() => void, number>();
+  const releases: number[] = [];
+  let instances = 0;
+  const libraryPath = '/mock/libvlc.dylib';
+  const warmup = loadModule('libvlcWarmup', {
     electron: { app: electronApp, BrowserWindow: { getAllWindows: () => [] } },
-    'node:fs': fs, 'node:path': path,
-    koffi: { load: () => { throw new Error('no libvlc in tests'); } },
+    'node:fs': { statSync: (path: string) => path === libraryPath ? { isFile: () => true, isDirectory: () => false } : undefined },
+    'node:os': { totalmem: () => memoryGiB * 1024 ** 3 }, 'node:path': path,
+    koffi: { load: () => ({ func: (name: string) => name === 'libvlc_new'
+      ? () => ++instances
+      : (handle: number) => { releases.push(handle); } }) },
     './libvlcRuntimeConfig.ts': { LIBVLC_INSTANCE_ARGUMENTS: [] },
     './playbackDiagnostics.ts': { recordPlaybackDiagnostic: (event: string) => { diagnostics.push(event); } },
-    './libvlcTeardown.ts': { callLibVlcAsync: () => Promise.resolve(), trackLibVlcTeardown: () => Promise.resolve() },
+    './libvlcTeardown.ts': {
+      callLibVlcAsync: (fn: (handle: number) => void, handle: number) => Promise.resolve(fn(handle)),
+      trackLibVlcTeardown: (fn: () => Promise<void>) => fn(),
+    },
   }, {
-    process: { platform: 'darwin', arch: 'arm64', env: {} },
-    setTimeout: (callback: () => void, delay: number) => { timers.push({ callback, delay }); return {}; },
-  });
+    process: { platform: 'darwin', arch: 'arm64', env: { LOOMTV_LIBVLC_PATH: libraryPath } },
+    setTimeout: (callback: () => void, delay: number) => { timers.set(callback, delay); return callback; },
+    clearTimeout: (callback: () => void) => { timers.delete(callback); },
+  }) as typeof import('../src/main/libvlcWarmup.ts');
+  const addWindow = () => {
+    let visible = false;
+    const window = Object.assign(new EventEmitter(), { isDestroyed: () => false, isVisible: () => visible });
+    electronApp.emit('browser-window-created', {}, window);
+    return {
+      show: () => { visible = true; window.emit('show'); },
+      close: () => { visible = false; window.emit('closed'); },
+    };
+  };
+  return { electronApp, diagnostics, timers, releases, warmup, libraryPath, addWindow, tick() {
+    for (const callback of [...timers.keys()]) {
+      timers.delete(callback);
+      callback();
+    }
+  } };
+}
 
-  electronApp.emit('ready');
-  assert.deepEqual(diagnostics, []);
-  assert.equal(timers.length, 0);
+test('LibVLC waits for a visible playback window and releases the unused startup instance', async () => {
+  const f = startupWarmupFixture();
+  f.electronApp.emit('ready');
+  assert.deepEqual(f.diagnostics, []);
+  assert.equal(f.timers.size, 0);
 
-  const window = new EventEmitter();
-  electronApp.emit('browser-window-created', {}, window);
-  assert.equal(timers.length, 0);
-  window.emit('show');
-  assert.equal(timers.length, 1);
-  assert.ok(timers[0].delay >= 1_000);
-  assert.deepEqual(diagnostics, []);
+  const window = f.addWindow();
+  assert.equal(f.timers.size, 0);
+  window.show();
+  assert.deepEqual([...f.timers.values()], [2_000]);
+  window.close();
+  assert.equal(f.timers.size, 0);
 
-  // A second window showing must not schedule another warmup.
-  const second = new EventEmitter();
-  electronApp.emit('browser-window-created', {}, second);
-  second.emit('show');
-  assert.equal(timers.length, 1);
+  f.addWindow().show();
+  f.addWindow().show();
+  assert.equal(f.timers.size, 1);
+  f.tick();
+  assert.deepEqual(f.diagnostics, ['vlc.warmup.start', 'vlc.warmup.ready']);
+  assert.deepEqual([...f.timers.values()], [120_000]);
+  f.tick();
+  await flush();
+  assert.deepEqual(f.releases, [1]);
+  assert.equal(f.warmup.getWarmLibVlcInstance(f.libraryPath), 2);
+  assert.equal(f.timers.size, 0);
+});
 
-  timers[0].callback();
-  assert.equal(diagnostics[0], 'vlc.warmup.start');
+test('LibVLC keeps a borrowed startup instance and defers warmup on memory-constrained machines', async () => {
+  const prepared = startupWarmupFixture();
+  prepared.addWindow().show();
+  prepared.tick();
+  assert.equal(prepared.warmup.getWarmLibVlcInstance(prepared.libraryPath), 1);
+  assert.equal(prepared.timers.size, 0);
+  assert.deepEqual(prepared.releases, []);
+  await prepared.warmup.releaseWarmLibVlcRuntime();
+  assert.deepEqual(prepared.releases, [1]);
+
+  const onDemand = startupWarmupFixture(8);
+  onDemand.addWindow().show();
+  assert.equal(onDemand.timers.size, 0);
+  assert.equal(onDemand.warmup.getWarmLibVlcInstance(onDemand.libraryPath), 1);
 });

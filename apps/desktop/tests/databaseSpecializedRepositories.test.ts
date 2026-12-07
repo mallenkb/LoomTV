@@ -284,6 +284,38 @@ test('artwork repository reads existing PNG and new JPEG files with their stored
   assert.ok(fs.existsSync(pngPath));
 });
 
+test('artwork quota evicts oldest rows across batches and keeps the newest rows once there is room', async (t) => {
+  const database = createDatabase();
+  const cacheDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'loomtv-artwork-quota-'));
+  t.after(() => {
+    database.close();
+    fs.rmSync(cacheDirectory, { recursive: true, force: true });
+  });
+  const bytes = Buffer.from('jpeg');
+  const repository = createDatabaseArtworkRepository(database, {
+    cacheDirectory,
+    fetchArtworkBytes: async () => ({
+      bytes, mimeType: 'image/jpeg', byteLength: bytes.length, contentHash: createHash('sha256').update(bytes).digest('hex'),
+    }),
+  });
+  const oldestFile = path.join(cacheDirectory, 'oldest.jpg');
+  fs.writeFileSync(oldestFile, 'x');
+  const recentUrl = 'https://example.com/recent.jpg';
+  const incomingUrl = 'https://example.com/incoming.jpg';
+  const insert = database.prepare("INSERT INTO artwork_cache (source_url, data_url, cache_path, mime_type, byte_length, updated_at) VALUES (?, '', ?, 'image/jpeg', ?, ?)");
+  database.transaction(() => {
+    for (let index = 0; index < 40; index += 1) {
+      insert.run(`https://example.com/${index}.jpg`, index === 0 ? oldestFile : null, 1, index);
+    }
+    insert.run(recentUrl, null, 256 * 1024 * 1024 - bytes.length, 40);
+  })();
+
+  assert.ok(await repository.cacheArtworkSource(incomingUrl));
+  const remaining = database.prepare('SELECT source_url FROM artwork_cache ORDER BY updated_at').pluck().all();
+  assert.deepEqual(remaining, [recentUrl, incomingUrl]);
+  assert.equal(fs.existsSync(oldestFile), false);
+});
+
 test('artwork repository derives resized copies from the cached original and keeps them while the original is in the library', async (t) => {
   const database = createDatabase();
   const cacheDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'loomtv-artwork-resized-'));

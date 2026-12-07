@@ -10,7 +10,7 @@ import type {
 } from './mediaControlProtocol';
 import type {
   LibraryIndexPayload,
-  LibraryIndexUnchanged,
+  LibraryIndexUpdate,
   LibraryItemDetailsPayload,
   LibraryScanMode,
   LibraryScanProgress,
@@ -47,7 +47,7 @@ import type { IpcContract, IpcEventContract } from './ipcContract';
 
 type CompactLibraryBridgeApi = {
   getLibraryIndex: () => Promise<LibraryIndexPayload>;
-  getLibraryIndexIfChanged: (knownFingerprint?: string) => Promise<LibraryIndexPayload | LibraryIndexUnchanged>;
+  getLibraryIndexIfChanged: (knownFingerprint?: string) => Promise<LibraryIndexUpdate>;
   getLibraryItem: (mediaId: string) => Promise<LibraryItemDetailsPayload | null>;
   recordFirstLibraryRender: (timestamp: number) => Promise<boolean>;
 };
@@ -101,12 +101,13 @@ const desktopApi = {
     browse: (request: import('./photoLibrary').PhotoBrowseRequest) => ipcRenderer.invoke('photos:browse', request),
     read: (id: string) => ipcRenderer.invoke('photos:read', id),
   },
-  onMemoryTrim: (callback: () => void) => {
-    const handler = () => callback();
+  onMemoryTrim: (callback: (reason: import('../main/idleMemoryTrim').IdleTrimReason) => void) => {
+    const handler = (_event: unknown, reason: import('../main/idleMemoryTrim').IdleTrimReason) => callback(reason);
     ipcRenderer.on('app:trim-memory', handler);
     return () => ipcRenderer.removeListener('app:trim-memory', handler);
   },
   getLibrary: () => ipcRenderer.invoke('library:get'),
+  desktopPerformance: (action: import('./desktopPerformance').PerformanceAction) => ipcRenderer.invoke('diagnostics:performance', action),
   getLibraryIndex: () => ipcRenderer.invoke('library:get-index'),
   getLibraryIndexIfChanged: (knownFingerprint?: string) => ipcRenderer.invoke('library:get-index-if-changed', knownFingerprint),
   getLibraryItem: (mediaId: string) => ipcRenderer.invoke('library:get-item', mediaId),
@@ -402,6 +403,7 @@ const desktopApi = {
   },
 
   media: {
+    prepareNextEpisode: (filePath: string) => ipcRenderer.invoke('media:prepare-next', filePath),
     probe: (filePath: string) => ipcRenderer.invoke('media:probe', filePath),
     startTranscode: (filePath: string, options?: TranscodeOptions) =>
       ipcRenderer.invoke('media:start-transcode', filePath, options || {}),

@@ -364,6 +364,10 @@ export default function VideoPlayer({
   const hlsTranscodeRestartAttemptsRef = useRef(0);
   const probedDurationRef = useRef(0);
   const probeTracksRef = useRef<MediaTrack[]>([]);
+  const lastNativeTrackProjectionRef = useRef<{
+    source: NonNullable<PlaybackEngineState['tracks']>;
+    displayed: MediaTrack[];
+  } | null>(null);
   const selectedVideoTrackIndexRef = useRef<number | undefined>(undefined);
   const selectedAudioTrackIndexRef = useRef<number | undefined>(undefined);
   /* selectedAudioTrackIndexRef records what we *asked* for, and the engine's
@@ -428,7 +432,13 @@ export default function VideoPlayer({
   const [bufferingPercent, setBufferingPercent] = useState<number | null>(null);
   const [bufferedRanges, setBufferedRanges] = useState<Array<{ start: number; end: number }>>([]);
   const bufferSessionRef = useRef<string | null>(null);
-  useEffect(() => { bufferSessionRef.current = null; setBufferedRanges([]); setBufferingPercent(null); }, [filePath]);
+  const nativeBufferingRef = useRef(false);
+  useEffect(() => {
+    bufferSessionRef.current = null;
+    nativeBufferingRef.current = false;
+    setBufferedRanges([]);
+    setBufferingPercent(null);
+  }, [filePath]);
   useEffect(() => () => resetSurfaceDoubleClickGuard(), [filePath, resetSurfaceDoubleClickGuard]);
   const { showToast } = useToast();
   const [downloadBusy, setDownloadBusy] = useState(false);
@@ -1677,6 +1687,7 @@ export default function VideoPlayer({
     }
     if (bufferSessionRef.current !== state.sessionId) {
       bufferSessionRef.current = state.sessionId;
+      nativeBufferingRef.current = false;
       setBufferedRanges([]);
       setBufferingPercent(null);
     }
@@ -1684,8 +1695,9 @@ export default function VideoPlayer({
     if (ranges) setBufferedRanges(previous => previous.length === ranges.length
       && previous.every((range, index) => range.start === ranges[index].start && range.end === ranges[index].end) ? previous : ranges);
     if (state.diagnostics) {
+      nativeBufferingRef.current = state.diagnostics.buffering === true;
       const reportedPercent = state.diagnostics.bufferingPercent;
-      setBufferingPercent(state.diagnostics.buffering === true && typeof reportedPercent === 'number' && Number.isFinite(reportedPercent)
+      setBufferingPercent(nativeBufferingRef.current && typeof reportedPercent === 'number' && Number.isFinite(reportedPercent)
         ? Math.max(0, Math.min(100, reportedPercent)) : null);
       const hardware = state.diagnostics.hardwareDecode;
       const name = state.diagnostics.hardwareDecoder;
@@ -1766,34 +1778,42 @@ export default function VideoPlayer({
         timingAttempt.metadataReported = true;
         logPlaybackTiming('metadata_loaded', { trackCount: state.tracks.length });
       }
-      const stateEngine = playbackEngineRef.current;
-      const nextTracks: MediaTrack[] = state.tracks.map((track) => ({
-        index: stateEngine?.kind === 'libvlc' ? track.streamIndex ?? track.id : track.id,
-        ...(stateEngine?.kind === 'libvlc' ? { nativeId: track.id } : {}),
-        type: track.type,
-        codec: track.codec,
-        language: track.language,
-        title: track.title,
-        channels: track.channels,
-        default: track.default,
-        forced: track.forced,
-        source: track.source,
-      }));
-      const trackSignature = (tracks: MediaTrack[]) => JSON.stringify(tracks.map((track) => [
-        track.index,
-        track.nativeId,
-        track.type,
-        track.codec,
-        track.language,
-        track.title,
-        track.channels,
-        track.default,
-        track.forced,
-        track.source,
-      ]));
-      if (trackSignature(probeTracksRef.current) !== trackSignature(nextTracks)) {
-        probeTracksRef.current = nextTracks;
-        setMediaTracks(nextTracks);
+      const previous = lastNativeTrackProjectionRef.current;
+      let nextTracks = probeTracksRef.current;
+      // LibVLC reuses its merged track array in position snapshots. Only
+      // rebuild the display list when tracks or the separately probed list change.
+      if (!previous || previous.source !== state.tracks || previous.displayed !== nextTracks) {
+        const isLibVlc = playbackEngineRef.current?.kind === 'libvlc';
+        const reportedTracks: MediaTrack[] = state.tracks.map((track) => ({
+          index: isLibVlc ? track.streamIndex ?? track.id : track.id,
+          ...(isLibVlc ? { nativeId: track.id } : {}),
+          type: track.type,
+          codec: track.codec,
+          language: track.language,
+          title: track.title,
+          channels: track.channels,
+          default: track.default,
+          forced: track.forced,
+          source: track.source,
+        }));
+        const trackSignature = (tracks: MediaTrack[]) => JSON.stringify(tracks.map((track) => [
+          track.index,
+          track.nativeId,
+          track.type,
+          track.codec,
+          track.language,
+          track.title,
+          track.channels,
+          track.default,
+          track.forced,
+          track.source,
+        ]));
+        if (trackSignature(nextTracks) !== trackSignature(reportedTracks)) {
+          nextTracks = reportedTracks;
+          probeTracksRef.current = nextTracks;
+          setMediaTracks(nextTracks);
+        }
+        lastNativeTrackProjectionRef.current = { source: state.tracks, displayed: nextTracks };
       }
 
       if (!nativeInitialTracksAppliedRef.current) {
@@ -1919,7 +1939,7 @@ export default function VideoPlayer({
     }
 
     const pendingSeek = nativeSeekLoadingRef.current;
-    if (pendingSeek && state.status === 'ready' && reportedPosition !== null && !state.diagnostics?.buffering) {
+    if (pendingSeek && state.status === 'ready' && reportedPosition !== null && !nativeBufferingRef.current) {
       const landed = Math.abs(reportedPosition - pendingSeek.target) <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
       if (landed && (!showStreamingLoadingProgress || userPausedRef.current
         || (pendingSeek.landedPosition !== undefined && reportedPosition > pendingSeek.landedPosition + 0.05))) {
@@ -2559,12 +2579,15 @@ export default function VideoPlayer({
         }
 
         const remoteBufferProfile = desktopApi.isRemoteLibraryMode();
+        const deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+        const lowMemory = typeof deviceMemory === 'number' && deviceMemory <= 4;
         const hls = new Hls({
           autoStartLoad: false,
           startPosition: hlsStartPosition,
           maxBufferLength: remoteBufferProfile ? 45 : 20,
           maxMaxBufferLength: remoteBufferProfile ? 90 : 45,
-          backBufferLength: remoteBufferProfile ? 30 : 15,
+          backBufferLength: lowMemory ? 10 : remoteBufferProfile ? 30 : 15,
+          ...(lowMemory ? { maxBufferSize: 32_000_000 } : {}),
           manifestLoadingMaxRetry: 20,
           manifestLoadingRetryDelay: 500,
           fragLoadingMaxRetry: 20,
@@ -4243,6 +4266,19 @@ export default function VideoPlayer({
     && duration - position <= NEXT_EPISODE_PROMPT_REMAINING_SECONDS
     && !isScrubbing,
   );
+  const upcomingPath = showNextEpisodePrompt && !paused && !seekLoading && !askingStillWatching
+    && !isLiveStream && onEpisodeChange && !parseExternalPlaybackReference(filePath) && !parseAddonPlaybackReference(filePath)
+    ? nextEpisodeFile?.filePath : undefined;
+  const preparedEpisode = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!upcomingPath || upcomingPath === filePath || preparedEpisode.current === upcomingPath
+      || desktopApi.isRemoteLibraryMode() || document.hidden || !window.desktopApi?.media?.prepareNextEpisode) return;
+    preparedEpisode.current = upcomingPath;
+    // A speculative probe can fail if the next file moves or is offline.
+    // Normal playback performs its own checks and presents any errors.
+    void window.desktopApi.media.prepareNextEpisode(upcomingPath).catch(() => undefined);
+  }, [filePath, upcomingPath]);
+
   const skipPinnedTargetRef = useRef<{ id: string | null; targetMs: number | null }>({ id: null, targetMs: null });
   const activeMediaSegment = useMemo(
     () => activeSkipSegmentAt(mediaSegments.filter((segment) => skipPromptTypes[segment.type] !== false), position),

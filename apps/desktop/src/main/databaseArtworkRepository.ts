@@ -38,6 +38,7 @@ type ArtworkRepositoryDependencies = {
 
 // Originals that are already narrow enough, so repeat requests skip the read.
 const MAX_UNRESIZABLE_ARTWORK = 2_048;
+const ARTWORK_CACHE_BATCH_SIZE = 32;
 
 const customArtworkRowSchema = z.object({ target: z.string(), data_url: z.string() });
 const customArtworkMapRowSchema = customArtworkRowSchema.extend({ media_id: z.string() });
@@ -186,8 +187,9 @@ export function createDatabaseArtworkRepository(
       // main thread. Legacy/unverifiable rows fail closed and are refetched.
       let byteLength: number;
       let contentHash: string;
-      if (cachePath && fs.existsSync(cachePath)) {
-        ({ byteLength, contentHash } = hashArtworkFile(cachePath));
+      const diskPath = cachePath && fs.existsSync(cachePath) ? cachePath : undefined;
+      if (diskPath) {
+        ({ byteLength, contentHash } = hashArtworkFile(diskPath));
       } else if (row.data_url) {
         const encoded = row.data_url.includes(',') ? row.data_url.slice(row.data_url.indexOf(',') + 1) : '';
         if (!encoded) return null;
@@ -204,12 +206,12 @@ export function createDatabaseArtworkRepository(
         || !/^[a-f0-9]{64}$/.test(row.content_hash || '')
         || row.content_hash !== contentHash
       ) throw new Error('Cached artwork integrity check failed.');
-      if (cachePath && fs.existsSync(cachePath)) {
+      if (diskPath) {
         if (row.data_url) {
           database.prepare("UPDATE artwork_cache SET data_url = '' WHERE source_url = ?")
             .run(sourceUrl);
         }
-        return { cachePath, mimeType: normalizedMimeType, byteLength, contentHash };
+        return { cachePath: diskPath, mimeType: normalizedMimeType, byteLength, contentHash };
       }
       return { dataUrl: row.data_url, mimeType: normalizedMimeType, byteLength, contentHash };
     } catch {
@@ -229,23 +231,27 @@ export function createDatabaseArtworkRepository(
       artworkQuotaRowSchema,
       'artwork cache quota',
     );
-    if (current.count + 1 <= MAX_ENTRIES && current.bytes + incomingBytes <= MAX_TOTAL_BYTES) return;
-    const rows = parseDatabaseRows(
-      database.prepare('SELECT source_url, cache_path, byte_length FROM artwork_cache WHERE source_url <> ? ORDER BY updated_at ASC').all(sourceUrl),
-      artworkCacheEntryRowSchema,
-      'artwork cache entry',
-    );
     let count = current.count;
     let bytes = current.bytes;
+    const overQuota = () => count + 1 > MAX_ENTRIES || bytes + incomingBytes > MAX_TOTAL_BYTES;
+    if (!overQuota()) return;
+    const oldest = database.prepare('SELECT source_url, cache_path, byte_length FROM artwork_cache WHERE source_url <> ? ORDER BY updated_at ASC LIMIT ?');
     const remove = database.prepare('DELETE FROM artwork_cache WHERE source_url = ?');
-    for (const row of rows) {
-      if (count + 1 <= MAX_ENTRIES && bytes + incomingBytes <= MAX_TOTAL_BYTES) break;
-      if (row.cache_path) {
-        try { if (fs.existsSync(row.cache_path)) fs.unlinkSync(row.cache_path); } catch { /* best effort */ }
+    const removeBatch = database.transaction((rows: z.infer<typeof artworkCacheEntryRowSchema>[]) => {
+      for (const row of rows) {
+        if (!overQuota()) break;
+        if (row.cache_path) {
+          try { fs.unlinkSync(row.cache_path); } catch { /* best effort */ }
+        }
+        remove.run(row.source_url);
+        count -= 1;
+        bytes -= row.byte_length;
       }
-      remove.run(row.source_url);
-      count -= 1;
-      bytes -= row.byte_length;
+    });
+    while (overQuota()) {
+      const rows = parseDatabaseRows(oldest.all(sourceUrl, ARTWORK_CACHE_BATCH_SIZE), artworkCacheEntryRowSchema, 'artwork cache entry');
+      if (!rows.length) break;
+      removeBatch(rows);
     }
   }
 
@@ -371,15 +377,18 @@ export function createDatabaseArtworkRepository(
     // half a second after each sync; the full check still runs whenever an
     // image is served, and a file that fails it is fetched again then.
     const existing = new Set<string>();
-    for (const row of rows) {
-      if (!sourceSet.has(row.source_url)) continue;
-      if (row.cache_path) {
-        try {
-          if (fs.statSync(row.cache_path).size === row.byte_length) existing.add(row.source_url);
-        } catch { /* missing file: fetch again */ }
-      } else if (row.inline_data) {
-        existing.add(row.source_url);
-      }
+    for (let offset = 0; offset < rows.length; offset += ARTWORK_CACHE_BATCH_SIZE) {
+      await Promise.all(rows.slice(offset, offset + ARTWORK_CACHE_BATCH_SIZE).map(async (row) => {
+        if (!sourceSet.has(row.source_url)) return;
+        if (row.cache_path) {
+          try {
+            const stat = await fs.promises.stat(row.cache_path);
+            if (stat.size === row.byte_length) existing.add(row.source_url);
+          } catch { /* missing file: fetch again */ }
+        } else if (row.inline_data) {
+          existing.add(row.source_url);
+        }
+      }));
     }
     const pending = sources.filter((source) => !existing.has(source));
     let index = 0;

@@ -42,20 +42,27 @@ test('keys that are not hex digests cannot name a path', (t) => {
   assert.equal(fs.existsSync(path.join(dir, '..', 'escape.jpg')), false);
 });
 
-test('the quota removes the least recently used files first', (t) => {
+test('the quota merges existing files with current saves and reads before eviction', async (t) => {
   const dir = tempDir(t);
-  const cache = createThumbnailCache({ directory: dir });
-  const total = THUMBNAIL_CACHE_LIMITS.entries + 3;
-  for (let i = 1; i <= total; i++) cache.saveCachedThumbnail(key(i), Buffer.from('j'));
-  // Make the first three the oldest.
-  for (let i = 1; i <= 3; i++) {
-    const stem = key(i);
-    const file = path.join(dir, stem.slice(0, 2), `${stem}.jpg`);
-    fs.utimesSync(file, 1, 1);
+  const total = THUMBNAIL_CACHE_LIMITS.entries + 2;
+  const shard = path.join(dir, '00');
+  fs.mkdirSync(shard);
+  for (let i = 1; i <= total; i++) {
+    const file = path.join(shard, `${key(i)}.jpg`);
+    fs.writeFileSync(file, 'j');
+    fs.utimesSync(file, i, i);
   }
-  cache.enforceQuota();
-  for (let i = 1; i <= 3; i++) assert.equal(cache.getCachedThumbnail(key(i)), null);
+  const cache = createThumbnailCache({ directory: dir });
+  const pruning = cache.enforceQuota();
+  assert.ok(cache.getCachedThumbnail(key(1)));
+  cache.saveCachedThumbnail(key(total + 1), Buffer.from('new'));
+  cache.saveCachedThumbnail(key(total + 1), Buffer.from('updated'));
+  assert.equal(await pruning, 3);
+  for (let i = 2; i <= 4; i++) assert.equal(cache.getCachedThumbnail(key(i)), null);
+  assert.ok(cache.getCachedThumbnail(key(1)));
+  assert.ok(cache.getCachedThumbnail(key(5)));
   assert.ok(cache.getCachedThumbnail(key(total)));
+  assert.equal(cache.getCachedThumbnail(key(total + 1))?.bytes.toString(), 'updated');
 });
 
 test('legacy SQLite thumbnails move to files in batches and keep their age', (t) => {
@@ -85,10 +92,14 @@ test('a legacy row read before migration is served and moved', (t) => {
   assert.equal(cache.getCachedThumbnail(key(2))?.bytes.toString(), 'jpeg-2');
 });
 
-test('clear removes every cached thumbnail', (t) => {
+test('clear removes every cached thumbnail and discards a pending inventory scan', async (t) => {
   const dir = tempDir(t);
   const cache = createThumbnailCache({ directory: dir });
   cache.saveCachedThumbnail(key(1), Buffer.from('x'));
+  const pruning = cache.enforceQuota();
   cache.clear();
+  await pruning;
   assert.equal(cache.getCachedThumbnail(key(1)), null);
+  cache.saveCachedThumbnail(key(1), Buffer.from('new'));
+  assert.equal(cache.getCachedThumbnail(key(1))?.bytes.toString(), 'new');
 });

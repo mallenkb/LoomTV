@@ -13,21 +13,16 @@ import { ffprobeStreamType, parseFfprobeOutput } from './ffprobeValidation.ts';
 const execFileAsync = promisify(execFile);
 const pendingProbes = new Map<string, Promise<ProbeResult>>();
 
-function statLocalMediaPath(filePath: string): fs.Stats {
+function validateMediaPath(filePath: string): void {
   if (!filePath || typeof filePath !== 'string') throw new Error('A local file path is required.');
   if (/^[a-z]+:\/\//i.test(filePath)) throw new Error('Remote URLs are not allowed.');
+}
 
-  let stats: fs.Stats;
-  try {
-    stats = fs.statSync(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('Media file does not exist.', { cause: error });
-    }
-    throw error;
+function mediaStatError(error: unknown): never {
+  if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    throw new Error('Media file does not exist.', { cause: error });
   }
-  if (!stats.isFile()) throw new Error('Media path is not a file.');
-  return stats;
+  throw error;
 }
 
 // ffprobe reports frame rates as exact rationals ("24000/1001"). Keeping the
@@ -44,7 +39,12 @@ function parseFrameRate(value?: string): number | undefined {
 }
 
 export function assertLocalMediaPath(filePath: string): string {
-  statLocalMediaPath(filePath);
+  validateMediaPath(filePath);
+  try {
+    if (!fs.statSync(filePath).isFile()) throw new Error('Media path is not a file.');
+  } catch (error) {
+    mediaStatError(error);
+  }
   return filePath;
 }
 
@@ -58,7 +58,9 @@ function cacheProbeResult(cacheKey: string, result: ProbeResult): ProbeResult {
 }
 
 export async function probeMedia(filePath: string): Promise<ProbeResult> {
-  const stats = statLocalMediaPath(filePath);
+  validateMediaPath(filePath);
+  const stats = await fs.promises.stat(filePath).catch(mediaStatError);
+  if (!stats.isFile()) throw new Error('Media path is not a file.');
   const cacheKey = probeCacheKey(filePath, stats);
   const cached = getSharedProbeResult<ProbeResult>(cacheKey, 'media');
   if (cached !== undefined) return cached;

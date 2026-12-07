@@ -1,19 +1,19 @@
 import { app, BrowserWindow } from 'electron';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { LIBVLC_INSTANCE_ARGUMENTS } from './libvlcRuntimeConfig.ts';
 import { recordPlaybackDiagnostic } from './playbackDiagnostics.ts';
 import { callLibVlcAsync, trackLibVlcTeardown } from './libvlcTeardown.ts';
 
 /**
- * Keep one LibVLC instance alive for the lifetime of the desktop process.
+ * Reuse a LibVLC instance between playback sessions.
  *
  * LibVLC discovers and loads its plugin bank inside libvlc_new(). Doing that
  * after the user clicks Play puts module discovery directly on the
- * click-to-first-frame path. Playback sessions borrow this process-lifetime
- * instance, while media descriptors, media players, audio tracks and subtitle
- * state remain session-owned and are released normally between videos.
+ * click-to-first-frame path. Release an unused startup instance after a short
+ * window. Once borrowed, the instance is shared between videos until shutdown.
  */
 
 type NativeValue = string | number | bigint | boolean | null | undefined
@@ -42,6 +42,10 @@ type WarmRuntime = {
 const require = createRequire(__filename);
 let warmRuntime: WarmRuntime | null = null;
 let warmupStarted = false;
+let warmRelease: Promise<void> | null = null;
+let warmExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+let cancelStartupWarmup: (() => void) | null = null;
+const failedWarmReleases = new Set<WarmRuntime>();
 
 function truthy(value: unknown): boolean {
   return ['1', 'true', 'yes', 'on'].includes(String(value || '').trim().toLowerCase());
@@ -59,6 +63,7 @@ function enabled(): boolean {
   if (process.platform !== 'darwin' && process.platform !== 'win32') return false;
   if (truthy(process.env.LOOMTV_DISABLE_EXPERIMENTAL_LIBVLC)) return false;
   if (truthy(process.env.LOOMTV_DISABLE_LIBVLC)) return false;
+  if (explicitBoolean(process.env.LOOMTV_LIBVLC_COMPOSITED_SURFACE) === false) return false;
   const configured = explicitBoolean(process.env.LOOMTV_EXPERIMENTAL_LIBVLC);
   const legacyConfigured = explicitBoolean(process.env.LOOMTV_ENABLE_LIBVLC);
   return configured ?? legacyConfigured ?? true;
@@ -157,19 +162,19 @@ function configuredCandidate(): string[] {
   }
 }
 
-function existingLibraryCandidates(): string[] {
+function* existingLibraryCandidates(): Iterable<string> {
   const candidates = [
     ...configuredCandidate(),
     ...bundledCandidates(),
     ...systemCandidates(),
   ];
-  return [...new Set(candidates)].filter((candidate) => {
+  for (const candidate of new Set(candidates)) {
     try {
-      return fs.statSync(candidate).isFile();
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) yield candidate;
     } catch {
-      return false;
+      // An inaccessible path should not prevent other runtimes from loading.
     }
-  });
+  }
 }
 
 function pluginPathForLibrary(libraryPath: string): string | undefined {
@@ -206,7 +211,7 @@ function normalizedLibraryPath(value: string): string {
 }
 
 function sameLibraryPath(left: string, right: string): boolean {
-  return normalizedLibraryPath(left) === normalizedLibraryPath(right);
+  return left === right || normalizedLibraryPath(left) === normalizedLibraryPath(right);
 }
 
 function loadCandidate(koffi: KoffiRuntime, libraryPath: string): WarmRuntime | null {
@@ -244,14 +249,14 @@ function loadCandidate(koffi: KoffiRuntime, libraryPath: string): WarmRuntime | 
   }
 }
 
-function warmLibVlcRuntime(): boolean {
+function warmLibVlcRuntime(libraryPath?: string): boolean {
   if (warmRuntime) return true;
-  if (warmupStarted || !enabled()) return false;
+  if (warmupStarted || warmRelease || !enabled()) return false;
   warmupStarted = true;
   recordPlaybackDiagnostic('vlc.warmup.start');
   try {
     const koffi = require('koffi') as KoffiRuntime;
-    for (const candidate of existingLibraryCandidates()) {
+    for (const candidate of libraryPath ? [libraryPath] : existingLibraryCandidates()) {
       const loaded = loadCandidate(koffi, candidate);
       if (!loaded) continue;
       warmRuntime = loaded;
@@ -272,45 +277,89 @@ function warmLibVlcRuntime(): boolean {
  * receive a pointer created by another libvlc image.
  */
 export function getWarmLibVlcInstance(libraryPath: string): SharedLibVlcInstance | null {
-  if (!warmRuntime && !warmupStarted) warmLibVlcRuntime();
+  cancelLibVlcStartupWarmup();
+  if (!warmRuntime && !warmupStarted) warmLibVlcRuntime(libraryPath);
   if (!warmRuntime || !sameLibraryPath(warmRuntime.libraryPath, libraryPath)) return null;
+  if (warmExpiryTimer) clearTimeout(warmExpiryTimer);
+  warmExpiryTimer = null;
   return warmRuntime.instance;
 }
 
 export function releaseWarmLibVlcRuntime(): Promise<void> {
+  if (warmExpiryTimer) clearTimeout(warmExpiryTimer);
+  warmExpiryTimer = null;
   const loaded = warmRuntime;
   warmRuntime = null;
-  if (!loaded) return Promise.resolve();
-  return trackLibVlcTeardown(() => callLibVlcAsync(loaded.release, loaded.instance));
+  if (!loaded) return warmRelease ?? Promise.resolve();
+  const pending = trackLibVlcTeardown(() => callLibVlcAsync(loaded.release, loaded.instance));
+  warmRelease = pending;
+  void pending.then(() => { warmRelease = null; }, () => {
+    // Keep the native libraries loaded if the worker could not release the instance.
+    failedWarmReleases.add(loaded);
+    warmRelease = null;
+  });
+  return pending;
 }
 
-// libvlc_new blocks the main thread for ~150 ms. Warming in the ready event
-// delayed the first window by that much, so warm a little after the first
-// window appears instead. Host-only sessions never show a window and warm on
-// first play through getWarmLibVlcInstance.
 const WARMUP_DELAY_AFTER_SHOW_MS = 2_000;
+const UNUSED_WARMUP_LIFETIME_MS = 2 * 60_000;
+const MIN_STARTUP_WARMUP_MEMORY_BYTES = 8 * 1024 ** 3;
+
+export function cancelLibVlcStartupWarmup(): void {
+  cancelStartupWarmup?.();
+  cancelStartupWarmup = null;
+}
 
 function registerWarmup(): void {
   const electronApp = app as (typeof app | undefined);
   if (!electronApp || typeof electronApp.once !== 'function' || typeof electronApp.isReady !== 'function') return;
-  if (!enabled()) return;
-  const scheduleWarmup = () => {
-    setTimeout(() => { warmLibVlcRuntime(); }, WARMUP_DELAY_AFTER_SHOW_MS).unref?.();
-  };
-  const visibleWindow = electronApp.isReady()
+  if (!enabled() || os.totalmem() <= MIN_STARTUP_WARMUP_MEMORY_BYTES) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const pendingWindows = new Map<BrowserWindow, () => void>();
+  const visibleWindow = (electronApp.isReady()
     && typeof BrowserWindow?.getAllWindows === 'function'
-    && BrowserWindow.getAllWindows().some((window) => window.isVisible());
-  if (visibleWindow) {
-    scheduleWarmup();
-    return;
-  }
+    && BrowserWindow.getAllWindows().find((window) => window.isVisible())) || null;
+  const scheduleWarmup = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (![...pendingWindows.keys()].some((window) => !window.isDestroyed() && window.isVisible())) return;
+      cancelLibVlcStartupWarmup();
+      if (!warmLibVlcRuntime()) return;
+      warmExpiryTimer = setTimeout(() => {
+        warmExpiryTimer = null;
+        void releaseWarmLibVlcRuntime().then(() => { warmupStarted = false; }, () => undefined);
+      }, UNUSED_WARMUP_LIFETIME_MS);
+      warmExpiryTimer.unref?.();
+    }, WARMUP_DELAY_AFTER_SHOW_MS);
+    timer.unref?.();
+  };
   const onWindowCreated = (_event: unknown, window: BrowserWindow) => {
-    window.once('show', () => {
-      electronApp.removeListener('browser-window-created', onWindowCreated);
-      if (!warmupStarted) scheduleWarmup();
-    });
+    const onShow = () => scheduleWarmup();
+    const remove = () => {
+      window.removeListener('show', onShow);
+      window.removeListener('closed', remove);
+      pendingWindows.delete(window);
+      if (pendingWindows.size === 0 && timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    pendingWindows.set(window, remove);
+    window.on('show', onShow);
+    window.once('closed', remove);
+  };
+  cancelStartupWarmup = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    electronApp.removeListener('browser-window-created', onWindowCreated);
+    for (const remove of pendingWindows.values()) remove();
   };
   electronApp.on('browser-window-created', onWindowCreated);
+  if (visibleWindow) {
+    onWindowCreated(undefined, visibleWindow);
+    scheduleWarmup();
+  }
 }
 
 registerWarmup();

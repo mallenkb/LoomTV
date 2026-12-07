@@ -317,14 +317,14 @@ export function createLibraryDeliveryProjections(deps: LibraryProjectionDependen
     };
   };
 
-  const libraryIndexForRenderer = (data: LibraryData, revision: number): LibraryIndexPayload => {
+  const libraryIndexForRenderer = (data: LibraryData, revision: number, live?: LibraryFolderStatus[]): LibraryIndexPayload => {
     const libraryFolderGroups = normalizeLibraryFolderGroups(data);
     return {
       catalogVersion: 1,
       revision,
       libraryFolders: flattenLibraryFolders(libraryFolderGroups),
       libraryFolderGroups,
-      libraryFolderStatuses: mergeLibraryFolderStatuses(libraryFolderStatusesFor(libraryFolderGroups), data.libraryFolderStatuses),
+      libraryFolderStatuses: mergeLibraryFolderStatuses(live ?? libraryFolderStatusesFor(libraryFolderGroups), data.libraryFolderStatuses),
       movies: itemsOutsideOtherFolders(data.movies || [], libraryFolderGroups).map(cardForRenderer),
       tvShows: itemsOutsideOtherFolders(data.tvShows || [], libraryFolderGroups).map(cardForRenderer),
       animeShows: itemsOutsideOtherFolders(data.animeShows || [], libraryFolderGroups).map(cardForRenderer),

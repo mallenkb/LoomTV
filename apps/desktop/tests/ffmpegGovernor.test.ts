@@ -95,3 +95,24 @@ test('tool slots cap concurrency and hand released slots to waiters', async () =
   releaseC();
   assert.equal(managedFfmpegCounts().tools, 0);
 });
+
+test('canceling a queued thumbnail removes its waiter without taking a tool slot', async () => {
+  const releaseA = await acquireFfmpegToolSlot('thumbnail');
+  const releaseB = await acquireFfmpegToolSlot('thumbnail');
+  const controller = new AbortController();
+  const canceled = acquireFfmpegToolSlot('thumbnail', controller.signal);
+  const following = acquireFfmpegToolSlot('subtitle extract');
+
+  controller.abort();
+  await assert.rejects(canceled, { name: 'AbortError' });
+  await assert.rejects(acquireFfmpegToolSlot('thumbnail', controller.signal), { name: 'AbortError' });
+  assert.equal(managedFfmpegCounts().queuedTools, 1);
+  assert.equal(managedFfmpegCounts().tools, 2);
+
+  releaseA();
+  const releaseC = await following;
+  assert.equal(managedFfmpegCounts().queuedTools, 0);
+  releaseB();
+  releaseC();
+  assert.equal(managedFfmpegCounts().tools, 0);
+});

@@ -23,6 +23,10 @@ type SharedProbeCacheEntry = {
 const sharedProbeCache = new Map<string, SharedProbeCacheEntry>();
 let sharedProbeCacheBytes = 0;
 
+export function probeCacheStats() {
+  return { entries: sharedProbeCache.size, estimatedBytes: sharedProbeCacheBytes };
+}
+
 export function makeProbeCacheKey(filePath: string, size: number, modifiedAtMs: number): string {
   // JSON tuple encoding avoids collisions with valid paths that themselves
   // contain colons or numeric suffixes.

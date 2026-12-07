@@ -2,10 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import SeekPreviewCache from './SeekPreviewCache';
 import { formatTime } from './helpers';
 
-export default function SeekHoverPreview({ filePath, duration, sliderRef, visible, playbackPositionRef }: {
+export default function SeekHoverPreview({ filePath, duration, sliderRef, visible }: {
   filePath: string;
   visible: boolean;
-  playbackPositionRef: React.RefObject<number>;
   duration: number;
   sliderRef: React.RefObject<HTMLDivElement | null>;
 }) {
@@ -16,23 +15,22 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
   useEffect(() => {
     const previews = new SeekPreviewCache(filePath, duration, () => refresh((value) => value + 1));
     cache.current = previews;
-    previews.request(playbackPositionRef.current);
     return () => { previews.dispose(); cache.current = null; };
-  }, [filePath, duration, playbackPositionRef]);
+  }, [filePath, duration]);
 
   useEffect(() => {
-    if (!visible) setHover(null);
-  }, [visible]);
-
-  useEffect(() => {
-    const slider = sliderRef.current;
-    if (!slider) return;
     let animation: number | null = null;
     const hide = () => {
       if (animation !== null) cancelAnimationFrame(animation);
       animation = null;
+      cache.current?.suspend();
       setHover(null);
     };
+    const slider = sliderRef.current;
+    if (!visible || !slider) {
+      hide();
+      return;
+    }
     const move = (event: PointerEvent) => {
       // The slider captures drag events; this preview never issues seek commands.
       if (event.buttons > 1) { hide(); return; }
@@ -67,7 +65,7 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
       slider.removeEventListener('pointercancel', hide);
       window.removeEventListener('blur', hide);
     };
-  }, [duration, sliderRef]);
+  }, [duration, sliderRef, visible]);
 
   if (!hover || !visible) return null;
   const image = cache.current?.nearest(hover.seconds);

@@ -12,7 +12,14 @@ test('a late timer tick is reported as a stall, normal ticks are not', () => {
   assert.deepEqual(stalls, []);
   now += 100 + 900;
   detector.tick();
-  assert.deepEqual(stalls, [900]);
+  detector.suspend();
+  now += 30_000;
+  detector.tick();
+  now += 10_000;
+  detector.resume();
+  now += 100;
+  detector.tick();
+  assert.deepEqual(stalls, [900], 'machine sleep is not an application stall');
 });
 
 test('the stall log keeps the newest twenty valid entries', () => {

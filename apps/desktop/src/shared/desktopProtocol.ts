@@ -276,6 +276,17 @@ export interface LibraryIndexPayload extends LanLibraryIndexPayload<LibraryCard>
   /** Identifies this exact index for library:get-index-if-changed. */
   fingerprint?: string;
 }
+// Local refreshes can reuse unchanged blocks of the three rendered collections.
+// A changed Others collection or a different profile always gets a full index.
+export type LibraryIndexDelta = Omit<LibraryIndexPayload, 'movies' | 'tvShows' | 'animeShows' | 'others'> & {
+  baseFingerprint: string;
+  fingerprint: string;
+  changes: Record<'movies' | 'tvShows' | 'animeShows', {
+    length: number;
+    blocks: Array<{ offset: number; cards: LibraryCard[] }>;
+  }>;
+};
+export type LibraryIndexUpdate = LibraryIndexPayload | LibraryIndexUnchanged | LibraryIndexDelta;
 /** The renderer already holds the index with this fingerprint. */
 export interface LibraryIndexUnchanged {
   catalogVersion: 1;

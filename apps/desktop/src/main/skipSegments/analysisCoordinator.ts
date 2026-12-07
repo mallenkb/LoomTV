@@ -105,8 +105,10 @@ export function createAnalysisCoordinator(deps: {
     isReady: () => boolean;
     isOnBatteryPower: () => boolean;
     idleSeconds: () => number;
-    onAc: (listener: () => void) => void;
-    onBattery: (listener: () => void) => void;
+    onAc: (listener: () => void) => (() => void) | void;
+    onBattery: (listener: () => void) => (() => void) | void;
+    isThermallyConstrained?: () => boolean;
+    onThermalChange?: (listener: (constrained: boolean) => void) => (() => void) | void;
   };
   activity?: {
     interrupt: () => void;
@@ -115,11 +117,14 @@ export function createAnalysisCoordinator(deps: {
   };
 }) {
   let timer: ReturnType<typeof setInterval> | null = null;
+  let powerListeners: Array<(() => void) | void> = [];
   let onAcPower = true;
+  let thermallyConstrained = false;
   let paused = false;
   let currentJob: SegmentAnalysisJob | null = null;
   let currentGroup: SegmentAnalysisJob[] = [];
   let currentPhaseProgress: SegmentAnalysisPhaseProgress | null = null;
+  let currentPowerInterruption: 'battery' | 'thermal' | null = null;
   let drainPromise: Promise<void> | null = null;
   let manualPreemptionRequested = false;
   let manualNonce = 0;
@@ -250,12 +255,26 @@ export function createAnalysisCoordinator(deps: {
     }
   }
 
-  // Manual scans start as soon as playback is quiet; background work keeps the
-  // original protections (AC power, 5-minute system idle, post-playback grace).
+  function powerRestriction(kind: SegmentAnalysisJob['kind']): 'battery' | 'thermal' | null {
+    if (kind === 'manual') return null;
+    if (!onAcPower) return 'battery';
+    return thermallyConstrained ? 'thermal' : null;
+  }
+
+  function interruptForPowerRestriction(): void {
+    if (!currentJob || currentPowerInterruption) return;
+    const restriction = powerRestriction(currentJob.kind);
+    if (!restriction) return;
+    currentPowerInterruption = restriction;
+    activity.interrupt();
+  }
+
+  // Manual scans start once playback is quiet. Automatic jobs also wait for
+  // AC power, a safe thermal state, and the idle and post-playback windows.
   function jobEligible(job: SegmentAnalysisJob): boolean {
     if (activity.isActive()) return false;
     if (job.kind === 'manual') return true;
-    return onAcPower && runtime.idleSeconds() >= 300 && activity.millisecondsSince() >= 60_000;
+    return !powerRestriction(job.kind) && runtime.idleSeconds() >= 300 && activity.millisecondsSince() >= 60_000;
   }
 
   async function runJobGroup(group: SegmentAnalysisJob[]): Promise<void> {
@@ -308,6 +327,7 @@ export function createAnalysisCoordinator(deps: {
         [...new Set(group.map((job) => job.fileRevision))],
         () => analysisEnabled() && !paused && !manualPreemptionRequested
           && !group.some((job) => cancelledJobs.has(job.jobKey)) && !activity.isActive()
+          && !currentPowerInterruption && !powerRestriction(primary.kind)
           && (primary.kind === 'manual' || runtime.idleSeconds() >= 300),
         (progress) => {
           currentPhaseProgress = progress;
@@ -319,6 +339,7 @@ export function createAnalysisCoordinator(deps: {
       if (group.some((job) => cancelledJobs.has(job.jobKey))) throw new Error('Analysis was cancelled.');
       if (paused) throw new Error('Analysis was paused.');
       if (manualPreemptionRequested) throw new Error('Analysis was interrupted for a manual scan.');
+      if (currentPowerInterruption || powerRestriction(primary.kind)) throw new Error('Analysis was paused for power conditions.');
       if (activity.isActive()) throw new Error('Playback became active; analysis was queued again.');
       if (primary.kind !== 'manual' && runtime.idleSeconds() < 300) {
         throw new Error('The desktop became active; analysis was queued again.');
@@ -341,6 +362,7 @@ export function createAnalysisCoordinator(deps: {
       const pausedByUser = paused;
       const preemptedForManual = manualPreemptionRequested;
       const disabledDuringRun = !analysisEnabled();
+      const powerInterruption = currentPowerInterruption ?? powerRestriction(primary.kind);
       const interrupted = message.toLowerCase().includes('interrupted');
       const pausedForPlayback = activity.isActive() || (interrupted && !preemptedForManual);
       const pausedForForeground = primary.kind !== 'manual' && runtime.idleSeconds() < 300;
@@ -350,14 +372,17 @@ export function createAnalysisCoordinator(deps: {
         else if (preemptedForManual) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending', 'Preempted by manual scan');
         else if (disabledDuringRun) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending', 'Automatic analysis disabled');
         else if (pausedByUser) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending', 'Paused by user');
+        else if (powerInterruption) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending',
+          powerInterruption === 'battery' ? 'Paused on battery power' : 'Paused while the system is too warm');
         else if (pausedForPlayback) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending', 'Paused for playback');
         else if (pausedForForeground) deps.repository.updateSegmentAnalysisJob(job.jobKey, 'pending', 'Paused while LoomTV is in use');
         else deps.repository.updateSegmentAnalysisJob(job.jobKey, 'error', message);
       }
-      if (pausedByUser || pausedForPlayback || pausedForForeground || preemptedForManual || disabledDuringRun) {
+      if (pausedByUser || pausedForPlayback || pausedForForeground || preemptedForManual || disabledDuringRun || powerInterruption) {
         console.info('[skip-segments] job group paused', {
           mediaId: primary.mediaId, season: primary.season, jobs: group.length,
-          reason: preemptedForManual ? 'manual-preemption' : disabledDuringRun ? 'disabled' : pausedByUser ? 'user' : pausedForForeground ? 'foreground' : 'playback',
+          reason: preemptedForManual ? 'manual-preemption' : disabledDuringRun ? 'disabled' : pausedByUser ? 'user'
+            : powerInterruption ?? (pausedForForeground ? 'foreground' : 'playback'),
           durationMs: Date.now() - startedAt,
         });
       } else console.warn(`[skip-segments] ${message}`);
@@ -367,12 +392,13 @@ export function createAnalysisCoordinator(deps: {
       currentJob = null;
       currentGroup = [];
       currentPhaseProgress = null;
+      currentPowerInterruption = null;
     }
   }
 
   // Drain every eligible job now instead of one job per scheduler tick; the
   // 60-second timer is only a heartbeat that retries once gating conditions
-  // (idle, AC, playback quiet) come back.
+  // (idle, AC, thermal state, playback quiet) come back.
   function drain(): Promise<void> {
     if (drainPromise) return drainPromise;
     drainPromise = (async () => {
@@ -551,11 +577,20 @@ export function createAnalysisCoordinator(deps: {
   function start(): void {
     if (timer || !runtime.isReady()) return;
     onAcPower = !runtime.isOnBatteryPower();
+    thermallyConstrained = runtime.isThermallyConstrained?.() ?? false;
     deps.repository.recoverRunningSegmentAnalysisJobs();
     enqueueRecomputeIfNeeded();
     cleanup();
-    runtime.onAc(() => { onAcPower = true; void drain(); });
-    runtime.onBattery(() => { onAcPower = false; });
+    powerListeners = [
+      runtime.onAc(() => { onAcPower = true; void drain(); }),
+      runtime.onBattery(() => { onAcPower = false; interruptForPowerRestriction(); }),
+      runtime.onThermalChange?.((constrained) => {
+        if (thermallyConstrained === constrained) return;
+        thermallyConstrained = constrained;
+        if (constrained) interruptForPowerRestriction();
+        else void drain();
+      }),
+    ];
     timer = setInterval(() => { void tick(); }, 60_000);
     timer.unref?.();
   }
@@ -571,7 +606,12 @@ export function createAnalysisCoordinator(deps: {
     rebuild,
     settingsChanged,
     start,
-    stop: () => { if (timer) clearInterval(timer); timer = null; },
+    stop: () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+      for (const remove of powerListeners) remove?.();
+      powerListeners = [];
+    },
     status,
     tick,
   };

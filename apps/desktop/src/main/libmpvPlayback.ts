@@ -293,6 +293,7 @@ class LibMpvSession {
   private local4kCacheLimited = false;
   private state: MpvPlaybackState = { sessionId: this.id, status: 'starting' };
   private lastSentState: MpvPlaybackState | null = null;
+  private pendingProperties: Partial<MpvPlaybackState> | null = null;
   private diagnostics: MpvPlaybackDiagnostics = {};
   private readonly subtitleSources: Map<string, 'sidecar' | 'opensubtitles'>;
   private afterLoad: unknown[][];
@@ -389,9 +390,14 @@ class LibMpvSession {
       const messages = JSON.parse(output.subarray(0, length).toString('utf8')) as MpvMessage[];
       for (const message of messages) {
         if (this.stopped) break;
+        if (message.event === 'property-change') this.pendingProperties ??= {};
+        else if (message.event === 'start-file' || message.event === 'file-loaded'
+          || message.event === 'end-file' || message.event === 'bridge-error') this.flushProperties();
         this.handle(message);
       }
+      this.flushProperties();
     } catch (error) {
+      this.pendingProperties = null;
       this.fail(error instanceof Error ? error.message : 'libmpv returned an invalid event.');
     }
   }
@@ -499,12 +505,29 @@ class LibMpvSession {
   }
 
   private emit(patch: Partial<MpvPlaybackState>, force = false): void {
-    if (Object.entries(patch).some(([key, value]) => !isDeepStrictEqual(this.state[key as keyof MpvPlaybackState], value))) {
+    const changed = Object.entries(patch).some(([key, value]) => !isDeepStrictEqual(this.state[key as keyof MpvPlaybackState], value));
+    if (changed) {
       this.state = { ...this.state, ...patch, sessionId: this.id };
     }
-    const changed = !isDeepStrictEqual(this.state, this.lastSentState);
-    if (!changed && !force) return;
-    if (changed) {
+    if (this.pendingProperties) {
+      if (changed || force) Object.assign(this.pendingProperties, patch);
+      // The renderer must see the first timestamp after a seek, even if a
+      // later property in this batch replaces that timestamp.
+      if (force) this.flushProperties(true);
+      return;
+    }
+    this.publish(patch, force);
+  }
+
+  private flushProperties(force = false): void {
+    const patch = this.pendingProperties;
+    this.pendingProperties = null;
+    if (patch && Object.keys(patch).length > 0) this.publish(patch, force);
+  }
+
+  private publish(patch: Partial<MpvPlaybackState>, force: boolean): void {
+    if (!force && isDeepStrictEqual(this.state, this.lastSentState)) return;
+    if (this.state.status !== this.lastSentState?.status || this.state.paused !== this.lastSentState?.paused) {
       syncNativePlaybackDisplaySleep(this.id, this.state, () => {
         if (!this.owner.isDestroyed()) {
           this.owner.send('media-control:command', { type: 'pause' }, true);

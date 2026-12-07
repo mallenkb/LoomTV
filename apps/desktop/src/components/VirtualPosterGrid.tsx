@@ -1,5 +1,6 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { observeElementOffset, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
+import { DeferPosterArtworkContext } from '@/contexts/DeferPosterArtworkContext';
 import {
   virtualGridCardHeightDiverges,
   virtualGridItemAttributes,
@@ -10,6 +11,9 @@ import {
 const IS_DEVELOPMENT = (
   import.meta as ImportMeta & { env?: { DEV?: boolean } }
 ).env?.DEV === true;
+const FAST_SCROLL_ENTER_SPEED = 4; // pixels per millisecond
+const FAST_SCROLL_EXIT_SPEED = 2.5;
+const SCROLL_RESET_MS = 80;
 
 type VirtualPosterGridProps<T extends { id: string }> = {
   items: T[];
@@ -32,6 +36,7 @@ export default function VirtualPosterGrid<T extends { id: string }>({
   const [container, setContainer] = useState<HTMLElement | null>(null);
   const [geometry, setGeometry] = useState({ width: 0, margin: 0 });
   const [focusIndex, setFocusIndex] = useState<number | null>(null);
+  const [fastScrolling, setFastScrolling] = useState(false);
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -56,15 +61,37 @@ export default function VirtualPosterGrid<T extends { id: string }>({
   }, []);
   const layout = virtualGridLayout({ containerWidth: geometry.width, minColumnWidth, maxColumnWidth, rowHeight, gap });
   const range = virtualGridRange({ ...layout, itemCount: items.length, containerWidth: geometry.width, scrollTop: 0, viewportHeight: 0 });
+  const getRowKey = useCallback((index: number) => items[index * range.columns]?.id || index, [items, range.columns]);
+  const observePosterScroll = useCallback((
+    instance: Virtualizer<HTMLElement, Element>,
+    onOffsetChange: (offset: number, isScrolling: boolean) => void,
+  ) => {
+    let previousOffset = instance.scrollElement?.scrollTop ?? 0;
+    let previousTime = performance.now();
+    let wasFast = false;
+    return observeElementOffset(instance, (offset, isScrolling) => {
+      const now = performance.now();
+      const speed = Math.abs(offset - previousOffset) / Math.max(16, now - previousTime);
+      const fast = isScrolling && speed >= (wasFast ? FAST_SCROLL_EXIT_SPEED : FAST_SCROLL_ENTER_SPEED);
+      if (fast !== wasFast) setFastScrolling(fast);
+      wasFast = fast;
+      previousOffset = offset;
+      previousTime = now;
+      onOffsetChange(offset, isScrolling);
+    });
+  }, []);
   const virtual = useVirtualizer({
     count: range.totalRows,
     getScrollElement: () => container,
     estimateSize: () => layout.rowHeight,
-    getItemKey: index => items[index * range.columns]?.id || index,
+    getItemKey: getRowKey,
     scrollMargin: geometry.margin,
     overscan: 2,
+    observeElementOffset: observePosterScroll,
+    isScrollingResetDelay: SCROLL_RESET_MS,
   });
   const virtualRows = virtual.getVirtualItems();
+  const visibleRows = virtual.range;
 
   useLayoutEffect(() => {
     if (focusIndex === null) return;
@@ -103,10 +130,10 @@ export default function VirtualPosterGrid<T extends { id: string }>({
     setFocusIndex(next);
   };
 
-  const visibleItemIds = virtualRows
+  const visibleItemIds = IS_DEVELOPMENT ? virtualRows
     .flatMap(row => items.slice(row.index * range.columns, (row.index + 1) * range.columns))
     .map(item => item.id)
-    .join('\u0000');
+    .join('\u0000') : '';
 
   useEffect(() => {
     if (!IS_DEVELOPMENT || warnedAboutCardHeightRef.current) return undefined;
@@ -158,14 +185,17 @@ export default function VirtualPosterGrid<T extends { id: string }>({
             transform: `translateY(${row.start - virtual.options.scrollMargin}px)`,
             gridTemplateColumns: `repeat(${range.columns}, ${range.columnWidth}px)`, gap: layout.gap,
           }}>
-            {items.slice(row.index * range.columns, (row.index + 1) * range.columns).map((item, column) => {
-              const visibleIndex = row.index * range.columns + column;
-              return (
-                <div key={item.id} className="h-full" data-virtual-index={visibleIndex} {...virtualGridItemAttributes(range, visibleIndex, items.length)}>
-                  {renderItem(item)}
-                </div>
-              );
-            })}
+            <DeferPosterArtworkContext.Provider value={Boolean(fastScrolling && visibleRows
+              && (row.index < visibleRows.startIndex || row.index > visibleRows.endIndex))}>
+              {items.slice(row.index * range.columns, (row.index + 1) * range.columns).map((item, column) => {
+                const visibleIndex = row.index * range.columns + column;
+                return (
+                  <div key={item.id} className="h-full" data-virtual-index={visibleIndex} {...virtualGridItemAttributes(range, visibleIndex, items.length)}>
+                    {renderItem(item)}
+                  </div>
+                );
+              })}
+            </DeferPosterArtworkContext.Provider>
           </div>
         ))}
       </div>
