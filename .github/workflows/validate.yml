@@ -460,7 +460,7 @@ jobs:
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ steps.electron-version.outputs.version }}
 
       # Cache only downloaded archives. The fetcher checks each SHA-256 before
-      # extraction and rebuilds the bridge from the current checkout.
+      # extraction and checks the bridge against the current build inputs.
       - name: Restore native runtime archives
         if: runner.os != 'Linux'
         id: native-runtime-cache
@@ -469,12 +469,28 @@ jobs:
           path: ~/.cache/loom-native-runtimes
           key: native-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/native-runtimes.json') }}
 
+      # Use the exact source tree and runner image for final unsigned binaries.
+      # Cargo's dependency cache can still supply crates after a source change.
+      - name: Identify scanner build inputs
+        id: scanner
+        shell: bash
+        env:
+          RECIPE: ${{ hashFiles('rust-toolchain.toml', 'apps/desktop/scripts/build-scanner.cjs', '.cargo/**', 'apps/.cargo/**', 'apps/desktop/.cargo/**') }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD:apps/desktop/native/scanner)
+          echo "id=$tree-${ImageVersion:-$GITHUB_RUN_ID}-${RECIPE:?}" >> "$GITHUB_OUTPUT"
+      - name: Cache unsigned scanner binaries
+        id: scanner-binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/loom-scanner-packages
+          key: scanner-v1-${{ matrix.os }}-${{ runner.arch }}-${{ steps.scanner.outputs.id }}
       - name: Cache Rust scanner build
+        if: steps.scanner-binaries.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: desktop-package
-          cache-workspace-crates: true
-          key: ${{ matrix.os }}-${{ hashFiles('apps/desktop/native/scanner/src/**', 'apps/desktop/scripts/build-scanner.cjs') }}
           workspaces: |
             apps/desktop/native/scanner -> target
 
@@ -505,6 +521,7 @@ jobs:
 
       - name: Build unsigned installers
         env:
+          LOOMTV_UNSIGNED_SCANNER_CACHE: ${{ steps.scanner.outputs.id }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
