@@ -283,6 +283,8 @@ class LibMpvSession {
   private engine: NativePointer = null;
   private host: NativeViewHost | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private pollInterval = 0;
+  private fastPollUntil = 0;
   private eventBuffer: Buffer | null = Buffer.allocUnsafe(2 * 1024 * 1024 + 1);
   private readonly onOwnerDestroyed = () => this.stop();
   private request = 0;
@@ -340,8 +342,7 @@ class LibMpvSession {
       const attached = Number(runtime.api.attach(this.engine, this.host.drawable, error, error.length));
       if (attached < 0) throw new Error(errorText(error, 'The libmpv render surface could not attach.'));
       owner.once('destroyed', this.onOwnerDestroyed);
-      this.timer = setInterval(() => this.poll(), 16);
-      this.timer.unref?.();
+      this.setPollInterval(16);
       this.send(['loadfile', source, 'replace']);
       this.emit({ status: 'loading' });
     } catch (cause) {
@@ -362,6 +363,19 @@ class LibMpvSession {
     ));
     if (result < 0) throw new Error(`libmpv ${String(command[0])} failed: ${errorText(error, 'command rejected')}`);
     return true;
+  }
+
+  private setPollInterval(ms: number): void {
+    if (this.stopped || this.pollInterval === ms) return;
+    if (this.timer) clearInterval(this.timer);
+    this.pollInterval = ms;
+    this.timer = setInterval(() => {
+      this.poll();
+      const idle = this.state.status === 'ready' && this.state.paused
+        && !this.pendingSeekState && !this.diagnostics.buffering && Date.now() >= this.fastPollUntil;
+      this.setPollInterval(idle ? 125 : 16);
+    }, ms);
+    this.timer.unref?.();
   }
 
   private poll(): void {
@@ -579,6 +593,10 @@ class LibMpvSession {
 
   command(command: MpvCommand): boolean {
     if (this.stopped) return false;
+    // Commands go straight to mpv. Drain their replies at the active cadence,
+    // including paused seeks, track changes and the first frame after resume.
+    this.fastPollUntil = Date.now() + 500;
+    this.setPollInterval(16);
     if (command.type === 'set-muted') return this.applyMute(command.muted);
     if (command.type === 'set-video-track') this.suspendedVideoTrackId = null;
     try {

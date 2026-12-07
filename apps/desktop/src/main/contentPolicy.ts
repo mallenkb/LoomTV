@@ -34,10 +34,10 @@ function subtitleMatchesPath(source: string, candidate: string): boolean {
   return Boolean(resolved && sameLocalPath(resolved, candidate));
 }
 
-function profileAccess(profileId: string) {
+function profileAccess(profileId: string, onlyMediaId?: string) {
   const profile = getProfile(profileId);
   const { restrictions, configured } = getProfileRestrictionState(profileId);
-  const canonicalAllows = createProfileCanonicalVideoAccess(profileId);
+  const canonicalAllows = createProfileCanonicalVideoAccess(profileId, onlyMediaId);
   const hasAgePolicy = profile?.type === 'kid' || configured;
   const ageAllows = (ratings: MediaItem['contentRatings']): boolean => {
     if (!profile || restrictions.denyAll) return false;
@@ -86,6 +86,38 @@ function permittedMedia(item: MediaItem, access: ProfileAccess): MediaItem | nul
     episodeCount: episodeKeys.size,
     subtitles: item.subtitles?.filter((subtitle) => subtitleUrls.has(subtitle.url)),
   };
+}
+
+// Index the committed snapshot, never the permission decision. A profile can
+// change its grants while the same library is still in memory.
+const itemIndexes = new WeakMap<LibraryData, Map<string, MediaItem | null>>();
+
+export function findProfileLibraryItem(data: LibraryData, profileId: string, id: string, aliasTarget: string | null): MediaItem | null {
+  let index = itemIndexes.get(data);
+  const collections = [data.movies, data.tvShows, data.animeShows];
+  if (!index) {
+    index = new Map();
+    for (const items of collections) {
+      for (const item of items || []) index.set(item.id, index.has(item.id) ? null : item);
+    }
+    itemIndexes.set(data, index);
+  }
+  const exact = index.get(id);
+  const alias = aliasTarget && aliasTarget !== id ? index.get(aliasTarget) : undefined;
+  if (exact === undefined && alias === undefined) return null;
+  const match = exact === undefined ? alias : alias === undefined ? exact : null;
+  if (match) return permittedMedia(match, profileAccess(profileId, match.id));
+  const access = profileAccess(profileId);
+  // For duplicate IDs or overlapping aliases, keep the first permitted match
+  // in the original movie/show/anime order.
+  for (const items of collections) {
+    for (const item of items || []) {
+      if (item.id !== id && item.id !== aliasTarget) continue;
+      const allowed = permittedMedia(item, access);
+      if (allowed) return allowed;
+    }
+  }
+  return null;
 }
 
 export function filterLibraryForProfile(library: LibraryData, profileId: string): LibraryData {

@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useLibrary, type MediaItem } from '@/contexts/LibraryContext';
 import { useLocation } from '@/lib/navigation';
-import { matchesMediaItem, searchQuery } from '@/lib/search';
+import { createTitleSearchIndex, searchQuery } from '@/lib/search';
 import type { PageSearchFilter } from '@/lib/pageSearch';
 import { mediaMetaLine } from '@/components/MediaPosterCard.helpers';
 import MediaPosterCard from '@/components/MediaPosterCard';
@@ -26,22 +26,30 @@ export default function LocalTitleSearch({ open, onOpenChange, query, onQueryCha
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const resultsId = useId();
-  const deferredQuery = useDeferredValue(query);
+  // The modal owns typing. Apply the final query to the underlying page on
+  // dismissal so it doesn't also filter and sort the library on each key.
+  const [draft, setDraft] = useState(query);
+  const changeOpen = (next: boolean) => {
+    if (!next && draft !== query) onQueryChange(draft);
+    onOpenChange(next);
+  };
+  const deferredQuery = useDeferredValue(draft);
   const normalizedQuery = searchQuery(deferredQuery);
-  const sourceItems = useMemo(() => items ?? [...state.movies, ...state.tvShows, ...state.animeShows],
-    [items, state.movies, state.tvShows, state.animeShows]);
-  const results = useMemo(() => open && normalizedQuery ? sourceItems.filter(item =>
-    (filter === 'all' || item.type === filter) && matchesMediaItem(item, normalizedQuery)) : [],
-  [open, normalizedQuery, sourceItems, filter]);
+  const index = useMemo(() => open
+    ? createTitleSearchIndex(items ?? [...state.movies, ...state.tvShows, ...state.animeShows])
+    : null, [open, items, state.movies, state.tvShows, state.animeShows]);
+  useEffect(() => index?.warm(), [index]);
+  const results = useMemo(() => index && normalizedQuery ? index.search(normalizedQuery, filter) : [],
+    [index, normalizedQuery, filter]);
   const from = `${location.pathname}${location.search}`;
 
   useEffect(() => {
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
   }, [deferredQuery, filter]);
 
-  return <SearchPaletteFrame wide open={open} onOpenChange={onOpenChange} title={title}
+  return <SearchPaletteFrame wide open={open} onOpenChange={changeOpen} title={title}
     description="Search your local movies, series, and anime. Use the arrow keys to navigate results."
-    query={query} onQueryChange={onQueryChange} controls={resultsId} inputRef={inputRef}
+    query={draft} onQueryChange={setDraft} controls={resultsId} inputRef={inputRef}
     onKeyDown={event => {
       const first = resultsRef.current?.querySelector<HTMLAnchorElement>('a[href]');
       if (!first) return;
@@ -50,8 +58,8 @@ export default function LocalTitleSearch({ open, onOpenChange, query, onQueryCha
     }}>
     <SearchFilterTabs items={FILTERS} value={filter} onChange={setFilter} />
     <div ref={resultsRef} id={resultsId} className="min-h-0 overflow-y-auto overscroll-contain p-5"
-      aria-busy={query !== deferredQuery || state.isLoading}
-      onClick={event => { if ((event.target as Element).closest('a[href]')) onOpenChange(false); }}>
+      aria-busy={draft !== deferredQuery || state.isLoading}
+      onClick={event => { if ((event.target as Element).closest('a[href]')) changeOpen(false); }}>
       {!normalizedQuery ? <p role="status" className="px-3 py-6 text-center text-sm text-[var(--loom-muted)]">Type a title to search.</p>
         : results.length ? <VirtualPosterGrid items={results} keyboardNavigation onExitTop={() => inputRef.current?.focus()}
           renderItem={item => <MediaPosterCard item={item} from={from} variant="movies" metaLine={mediaMetaLine(item)} />} />

@@ -3,6 +3,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import {
   createCanonicalMediaAccess,
+  createCanonicalMediaCheck,
   profileAllowsCanonicalMedia,
   registerNativeVideoFunctions,
 } from '../src/native-video-functions.js';
@@ -30,12 +31,17 @@ test('canonical root IDs intersect path grants and scope series playback to its 
   database.prepare('INSERT INTO profile_restrictions VALUES(?,?)').run('viewer', '["selected"]');
   database.prepare('INSERT INTO profile_path_grants VALUES(?,?)').run('viewer', '/videos/family');
   const allows = createCanonicalMediaAccess(database, 'viewer');
+  const detail = createCanonicalMediaCheck(database, 'viewer', 'show');
+  assert.equal(detail('show', '/videos/family/episode-1.mkv'), true);
+  assert.equal(detail('show', '/videos/family/episode-2.mkv'), false);
+  assert.equal(detail('allowed'), false);
   assert.equal(allows('show'), true);
   assert.equal(allows('show', '/videos/family/episode-1.mkv'), true);
   assert.equal(allows('show', '/videos/family/episode-2.mkv'), false);
   assert.equal(profileAllowsCanonicalMedia(database, 'viewer', 'show', '/videos/family/episode-2.mkv'), false);
   database.prepare('UPDATE profile_path_grants SET folder_path=?').run('/videos/elsewhere');
   assert.equal(profileAllowsCanonicalMedia(database, 'viewer', 'show'), false);
+  assert.equal(createCanonicalMediaCheck(database, 'viewer', 'show')('show'), false);
 });
 
 test('empty canonical grants deny every file while absent grants remain unrestricted', (context) => {

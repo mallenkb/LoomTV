@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import BetterSqlite3 from 'better-sqlite3';
 import type { DatabaseSync } from 'node:sqlite';
-import { createCanonicalMediaAccess } from 'loom-media-server-headless/native-persistence';
+import { createCanonicalMediaCheck } from 'loom-media-server-headless/native-persistence';
 import { safeFetch } from './safeFetch.ts';
 import { runBoundedArtworkFetch } from './artworkFetchAdmission.ts';
 import { artworkExtensionForMimeType } from './artworkCache.ts';
@@ -229,14 +229,21 @@ const secureSettingsCodec: SecureSettingsCodec = {
   isCurrentCiphertext: (value) => isLocalSecretCiphertext(Buffer.from(value, 'base64')),
 };
 
-export function createProfileCanonicalVideoAccess(profileId: string): (mediaId: string, locator?: string) => boolean {
-  return createCanonicalMediaAccess(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId);
+export function createProfileCanonicalVideoAccess(profileId: string, onlyMediaId?: string): (mediaId: string, locator?: string) => boolean {
+  return createCanonicalMediaCheck(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, onlyMediaId);
 }
 
 export function resolveCanonicalVideoId(alias: string): string | null {
   const row = canonicalVideoConnection(getDb()).prepare('SELECT media_id FROM media_identity_aliases WHERE alias=? ORDER BY created_at DESC LIMIT 1')
     .get(alias) as {media_id: string} | undefined;
   return row?.media_id || null;
+}
+
+// data_version sees commits from other connections, total_changes sees our
+// own writes (including profile grants, watch history and custom artwork).
+export function desktopCatalogWriteStamp(): string {
+  const db = canonicalVideoConnection(getDb());
+  return `${db.pragma('data_version', { simple: true })}:${db.prepare('SELECT total_changes()').pluck().get()}`;
 }
 
 export function getVideoDatabaseRevision(): string {

@@ -88,10 +88,11 @@ import {
   type EmbeddedTrack,
   type SubtitleTools,
 } from './main/libraryCleanup.ts';
-import { libraryIndexIfChanged } from './main/libraryIndexFingerprint.ts';
+import { readDesktopIndex } from './main/libraryIndexFingerprint.ts';
 import {
   registerResource,
   setResourceRegistryCatalogGeneration,
+  resourceEvictionCount,
 } from './main/resourceRegistry';
 import { isImageFileName, isMacSidecarFile, isSubtitleFileName, isVideoFileName } from './main/fileClassification';
 import { createArtworkFinders } from './main/artworkFinders';
@@ -237,6 +238,7 @@ import {
   eraseAutomaticSegmentCandidates,
   loadLibraryFromDatabase,
   getVideoDatabaseRevision,
+  desktopCatalogWriteStamp,
   resolveCanonicalVideoId,
   remapLibraryMediaReferences,
   recordMetadataRefresh,
@@ -313,6 +315,7 @@ import {
   assertProfileCanAccessPath,
   assertSubtitleCanAccessMediaPath,
   filterLibraryForProfile,
+  findProfileLibraryItem,
   profileRestrictionIdentity,
 } from './main/contentPolicy.ts';
 import {
@@ -1255,18 +1258,15 @@ function libraryForRenderer(data: LibraryData = loadLibrary()): LibraryData {
   return projectLibraryForRenderer(scoped);
 }
 
-function findLibraryItem(data: LibraryData, mediaId: string): MediaItem | null {
-  const canonicalId = resolveCanonicalVideoId(mediaId);
-  for (const collection of [data.movies || [], data.tvShows || [], data.animeShows || []]) {
-    const item = collection.find((candidate) => candidate.id === mediaId || candidate.id === canonicalId);
-    if (item) return item;
-  }
-  return null;
+function findLibraryItem(profileId: string, mediaId: string): MediaItem | null {
+  return findProfileLibraryItem(loadLibrary(), profileId, mediaId, resolveCanonicalVideoId(mediaId));
 }
 
 function compactLibraryIndexForRenderer(revision = libraryMutationVersion) {
-  const profileId = getDesktopActiveProfileId();
-  const data = loadLibrary();
+  return projectDesktopIndex(loadLibrary(), getDesktopActiveProfileId(), revision);
+}
+
+function projectDesktopIndex(data: LibraryData, profileId: string | null, revision: number) {
   const scoped = profileId
     ? filterLibraryForProfile(data, profileId)
     : { ...data, movies: [], tvShows: [], animeShows: [] };
@@ -1275,13 +1275,17 @@ function compactLibraryIndexForRenderer(revision = libraryMutationVersion) {
 
 function compactLibraryIndexIfChanged(knownFingerprint?: string): LibraryIndexPayload | LibraryIndexUnchanged {
   const state = getDesktopActiveProfileState();
-  return libraryIndexIfChanged(compactLibraryIndexForRenderer(), `${state.profileId ?? 'profile:none'}:${state.selectionRevision}`, knownFingerprint);
+  const data = loadLibrary();
+  const scope = JSON.stringify([state.profileId, state.selectionRevision]);
+  const stamp = [libraryMutationVersion, desktopCatalogWriteStamp(), resourceEvictionCount(), getMediaServerPort()].join(':');
+  return readDesktopIndex(data, scope, stamp, knownFingerprint,
+    () => projectDesktopIndex(data, state.profileId, libraryMutationVersion));
 }
 
 function compactLibraryItemForRenderer(mediaId: string, revision = libraryMutationVersion) {
   const profileId = getDesktopActiveProfileId();
   if (!profileId) return null;
-  const item = findLibraryItem(filterLibraryForProfile(loadLibrary(), profileId), mediaId);
+  const item = findLibraryItem(profileId, mediaId);
   return item ? projectLibraryItemForRenderer(item, revision) : null;
 }
 
@@ -1368,7 +1372,7 @@ function compactLibraryItemForLocalNetwork(
   deviceId: string | undefined,
   revision = libraryMutationVersion,
 ) {
-  const item = findLibraryItem(filterLibraryForProfile(loadLibrary(), profileId), mediaId);
+  const item = findLibraryItem(profileId, mediaId);
   if (!item) return null;
   const base = getLanServerBase() || `http://127.0.0.1:${getMediaServerPort()}`;
   const state = deviceId ? getActiveProfileState(deviceId) : null;
@@ -2989,7 +2993,7 @@ export const mediaServerDeps = {
   compactLibraryIndexForLocalNetwork,
   compactLibraryItemForLocalNetwork,
   canProfileAccessMediaId: (profileId: string, mediaId: string) => (
-    findLibraryItem(filterLibraryForProfile(loadLibrary(), profileId), mediaId) !== null
+    findLibraryItem(profileId, mediaId) !== null
   ),
   compactLibraryIndexForRenderer,
   compactLibraryItemForRenderer,
@@ -3188,6 +3192,7 @@ app.whenReady().then(async () => {
   recordPlaybackDiagnostic('desktop.ready');
   applyAppIcon();
   prepareDesktopProfileStartup();
+  recordStartupMark('profileReady');
   try {
     migrateLegacyCredentialStorage();
   } catch (error) {
@@ -3198,6 +3203,7 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('Saved pairing migration will retry on the next launch:', describeErrorForLog(error));
   }
+  recordStartupMark('credentialsReady');
   // A rename batch the app was killed in the middle of is put back before
   // anything reads the library, so files and records agree again.
   try {
@@ -3206,18 +3212,19 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('Interrupted rename recovery will retry on the next launch:', describeErrorForLog(error));
   }
+  recordStartupMark('renameRecoveryDone');
   // Renames made before original names were recorded per file.
   try {
-    {
-      const history = mediaRenameExecutor.history(Number.MAX_SAFE_INTEGER).reverse();
-      const recorded = history.length ? originalNames.backfillFromHistory(history) : 0;
-      if (recorded) console.info(`[rename] Recorded original names for ${recorded} file(s) from rename history.`);
-    }
+    const recorded = originalNames.backfillIfNeeded(() => mediaRenameExecutor.history(Number.MAX_SAFE_INTEGER).reverse());
+    if (recorded) console.info(`[rename] Recorded original names for ${recorded} file(s) from rename history.`);
   } catch (error) {
     console.warn('Original file names will be recorded on the next launch:', describeErrorForLog(error));
   }
 
+  recordStartupMark('originalNamesReady');
   try { libraryCleanup.recoverInterrupted(); } catch (error) { console.warn('[cleanup] Recovery remains pending:', describeErrorForLog(error)); }
+
+  recordStartupMark('cleanupRecoveryDone');
 
   // ── loomtv:// media protocol handlers ───────────────────────────────────────
   // Translates loomtv://localhost/<path>?<query> → http://127.0.0.1:<port>/<path>?<query>
@@ -3274,6 +3281,7 @@ app.whenReady().then(async () => {
   if (!MAIN_WINDOW_DEV_SERVER_URL) {
     await migrateRendererStorage(path.join(packagedRendererRoot(), 'index.html'), USER_DATA_DIR);
   }
+  recordStartupMark('rendererStorageReady');
   // Unified onboarding needs the setup response to choose the setup window.
   // Restored administration can start after the native renderer opens.
   const waitForSetup = await requiresUnifiedDesktopSetup();
