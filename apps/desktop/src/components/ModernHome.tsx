@@ -27,6 +27,7 @@ import {
   type LibraryFilter,
 } from '@/lib/libraryFilters';
 import { useLibraryItemOrder } from '@/lib/libraryItemOrder';
+import { useLibraryFilter } from '@/lib/useLibraryFilter';
 import { excludeOtherFolderMedia } from '@/lib/otherFolderMedia';
 import ContentRatingBadge, { preferredContentRating } from '@/components/ContentRatingBadge';
 import { mediaFormatLabel } from '@/shared/mediaFormat';
@@ -86,21 +87,22 @@ export default function ModernHome() {
   );
   const allItems = useMemo(() => [...animeShows, ...tvShows, ...movies], [animeShows, movies, tvShows]);
   const listState = useMemo(() => createLibraryListState(lists), [lists]);
-  const visibleItems = useMemo(
-    () => allItems.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, allItems, listState, progress],
-  );
+  const matchesFilter = useLibraryFilter(activeFilter, progress, listState);
   const visibleAnimeShows = useMemo(
-    () => animeShows.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, animeShows, listState, progress],
+    () => matchesFilter ? animeShows.filter(matchesFilter) : animeShows,
+    [animeShows, matchesFilter],
   );
   const visibleTVShows = useMemo(
-    () => tvShows.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, progress, tvShows],
+    () => matchesFilter ? tvShows.filter(matchesFilter) : tvShows,
+    [matchesFilter, tvShows],
   );
   const visibleMovies = useMemo(
-    () => movies.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, movies, progress],
+    () => matchesFilter ? movies.filter(matchesFilter) : movies,
+    [matchesFilter, movies],
+  );
+  const visibleItems = useMemo(
+    () => matchesFilter ? [...visibleAnimeShows, ...visibleTVShows, ...visibleMovies] : allItems,
+    [allItems, matchesFilter, visibleAnimeShows, visibleMovies, visibleTVShows],
   );
   const currentRoute = `${location.pathname}${location.search}`;
   const continueWatching = useMemo(
@@ -108,10 +110,11 @@ export default function ModernHome() {
     [progress, visibleItems],
   );
   const savedItems = useMemo(() => {
+    const entries = lists.filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite');
+    if (entries.length === 0) return [];
     const byId = new Map(allItems.map((item) => [item.id, item]));
     const seen = new Set<string>();
-    return lists
-      .filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite')
+    return entries
       .sort((a, b) => b.createdAt - a.createdAt)
       .filter((entry) => {
         if (seen.has(entry.mediaId)) return false;
@@ -122,8 +125,8 @@ export default function ModernHome() {
       .filter((item): item is MediaItem => Boolean(item));
   }, [allItems, lists]);
   const visibleSavedItems = useMemo(
-    () => savedItems.filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState)),
-    [activeFilter, listState, progress, savedItems],
+    () => matchesFilter ? savedItems.filter(matchesFilter) : savedItems,
+    [matchesFilter, savedItems],
   );
   const featuredHeroItems = useMemo(() => {
     const preferredLibrary = visibleAnimeShows.length > 0 ? visibleAnimeShows : visibleTVShows.length > 0 ? visibleTVShows : visibleMovies;
@@ -132,7 +135,7 @@ export default function ModernHome() {
   const usesContinueWatchingHero = theme.modernHeroMode === 'continue-watching' && continueWatching.length > 0;
   const heroItems = usesContinueWatchingHero ? continueWatching.slice(0, 1) : featuredHeroItems;
   const hero = heroItems[activeHeroIndex] || heroItems[0];
-  const heroWatchedByProgress = hero ? matchesLibraryFilter(hero, 'watched', progress) : false;
+  const heroWatchedByProgress = useMemo(() => hero ? matchesLibraryFilter(hero, 'watched', progress) : false, [hero, progress]);
   const heroWatched = heroWatchedByProgress || (hero ? isLocalItemWatched(hero, watchedKeys) : false);
   const myListIds = listState.myListIds;
   const toggleHeroWatched = () => {

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { setTimeout: sleep } = require('node:timers/promises');
 const { fetchReleaseAsset } = require('./github-release-asset.cjs');
 
 const VERSION = '1.6.0';
@@ -33,10 +34,6 @@ function findFile(root, fileName) {
     }
   }
   return null;
-}
-
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 async function downloadArchive(url, name) {

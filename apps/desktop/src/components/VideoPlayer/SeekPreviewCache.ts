@@ -12,10 +12,9 @@ export default class SeekPreviewCache {
   private entries = new Map<number, Preview>();
   private failed = new Set<number>();
   private attempted = new Set<number>();
-  private target = 0;
-  private loading = false;
+  private target: number | null = null;
+  private active: AbortController | null = null;
   private disposed = false;
-  private cancel: (() => void) | null = null;
 
   constructor(
     private filePath: string,
@@ -44,26 +43,28 @@ export default class SeekPreviewCache {
   }
 
   private pump(): void {
-    if (this.disposed || this.loading) return;
+    if (this.disposed || this.active || this.target === null) return;
     const frame = [this.target, this.target + INTERVAL, this.target - INTERVAL].find(
       (time) => time >= 0 && time < this.duration && !this.entries.has(time) && !this.failed.has(time) && !this.attempted.has(time),
     );
     if (frame === undefined) return;
     this.attempted.add(frame);
-    this.loading = true;
-    void this.load(frame).finally(() => {
-      this.loading = false;
+    const active = new AbortController();
+    this.active = active;
+    void this.load(frame, active.signal).finally(() => {
+      if (this.active !== active) return;
+      this.active = null;
       this.pump();
     });
   }
 
-  private async load(frame: number): Promise<void> {
+  private async load(frame: number, signal: AbortSignal): Promise<void> {
     // Released in finally unless it moves into the cache, so a preview that
     // finishes after dispose or fails validation drops its decoded bitmap.
     let pending: HTMLImageElement | null = null;
     try {
       const { url } = await desktopApi.getThumbnail(this.filePath, String(frame), true);
-      if (this.disposed) return;
+      if (signal.aborted) return;
       // An image request supports the authenticated artwork URLs in every
       // desktop mode, including origins that cannot fetch and read the bytes.
       const image = new Image();
@@ -74,19 +75,18 @@ export default class SeekPreviewCache {
           clearTimeout(timeout);
           image.onload = null;
           image.onerror = null;
-          this.cancel = null;
-          if (error) { image.removeAttribute('src'); reject(error); }
+          signal.removeEventListener('abort', cancel);
+          if (error) reject(error);
           else resolve();
         };
+        const cancel = () => finish(new Error('Preview closed.'));
         const timeout = setTimeout(() => finish(new Error('Preview timed out.')), 10_000);
-        this.cancel = () => finish(new Error('Preview closed.'));
-        image.onload = () => finish();
+        signal.addEventListener('abort', cancel, { once: true });
+        image.onload = () => { void image.decode().then(() => finish(), () => finish()); };
         image.onerror = () => finish(new Error('Preview unavailable.'));
         image.src = url;
       });
-      if (this.disposed) return;
-      await image.decode().catch(() => undefined);
-      if (this.disposed) return;
+      if (signal.aborted) return;
       const bytes = image.naturalWidth * image.naturalHeight * 4;
       if (!bytes || bytes > MAX_DECODED_BYTES) throw new Error('Invalid preview dimensions.');
       this.entries.set(frame, { frame, url, image, bytes });
@@ -101,7 +101,7 @@ export default class SeekPreviewCache {
       }
       this.changed();
     } catch {
-      if (!this.disposed) {
+      if (!signal.aborted) {
         if (this.failed.size === 0) console.warn('[player] Seek thumbnail unavailable; retaining the timestamp preview.');
         this.failed.add(frame);
         const oldest = this.failed.values().next().value;
@@ -112,12 +112,18 @@ export default class SeekPreviewCache {
     }
   }
 
+  suspend(): void {
+    this.target = null;
+    this.attempted.clear();
+    this.active?.abort();
+    this.active = null;
+  }
+
   dispose(): void {
     this.disposed = true;
-    this.cancel?.();
+    this.suspend();
     for (const entry of this.entries.values()) entry.image.removeAttribute('src');
     this.entries.clear();
     this.failed.clear();
-    this.attempted.clear();
   }
 }

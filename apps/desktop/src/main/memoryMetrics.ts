@@ -1,15 +1,16 @@
 import { app } from 'electron';
 
 /** Opt-in diagnostics. No media paths, URLs or library data are recorded. */
-export function startMemoryMetrics(): void {
+export function startMemoryMetrics(activity: () => Record<string, unknown>): void {
   if (process.env.LOOM_MEMORY_METRICS !== '1') return;
   const sample = () => {
     try {
       console.info('[memory]', JSON.stringify({
         timestamp: new Date().toISOString(),
         main: process.memoryUsage(),
-        processes: app.getAppMetrics().map(({ pid, type, memory }) => ({
-          pid, type, workingSetBytes: memory.workingSetSize * 1024,
+        activity: activity(),
+        processes: app.getAppMetrics().map(({ pid, type, memory, cpu }) => ({
+          pid, type, cpuPercent: cpu.percentCPUUsage, workingSetBytes: memory.workingSetSize * 1024,
           peakWorkingSetBytes: memory.peakWorkingSetSize * 1024,
         })),
       }));

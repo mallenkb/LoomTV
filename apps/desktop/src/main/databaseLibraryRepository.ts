@@ -1,6 +1,7 @@
 import type BetterSqlite3 from 'better-sqlite3';
 import type { LibraryData, LibraryFolderGroups, ScanCacheEntry } from './appContracts.ts';
 import { customArtworkReference } from './artworkCache.ts';
+import { durableArtworkSource, durableArtworkSources } from './artworkSources.ts';
 import type { EpisodeFile, EpisodeMeta, MediaItem } from './metadata/types.ts';
 import {
   lanCastMemberSchema,
@@ -146,18 +147,6 @@ function flattenFolders(groups: LibraryFolderGroups): string[] {
   return [...groups.movies, ...groups.tvShows, ...groups.anime, ...(groups.others || [])];
 }
 
-function isInlineArtworkSource(source?: string | null): boolean {
-  return /^data:/i.test(source || '');
-}
-
-function durableArtworkSource(source?: string | null): string {
-  return isInlineArtworkSource(source) ? '' : (source || '').trim();
-}
-
-function durableArtworkSources(sources?: string[]): string[] {
-  return Array.from(new Set((sources || []).map(durableArtworkSource).filter(Boolean)));
-}
-
 // Only used for newly decoded database records owned by loadLibrary.
 function finalizeLoadedItem(
   item: MediaItem,
@@ -220,6 +209,23 @@ function hasLibraryData(database: BetterSqlite3.Database): boolean {
   return row.count > 0 || folders.count > 0;
 }
 
+function* scanCacheEntries(database: BetterSqlite3.Database): Iterable<[string, ScanCacheEntry]> {
+  for (const raw of database.prepare('SELECT * FROM scan_cache').iterate()) {
+    const row = parseDatabaseRow(raw, scanCacheRowSchema, 'scan cache');
+    yield [row.folder_path, {
+      version: row.version,
+      folderKind: scanCacheFolderKindSchema.parse(row.folder_kind),
+      signature: row.signature,
+      subtitleProfile: row.subtitle_profile || '',
+      fileCount: row.file_count,
+      itemCount: row.item_count,
+      scannedAt: row.scanned_at,
+      ratingsRefreshedAt: row.ratings_refreshed_at || row.scanned_at,
+      childSignatures: parseChildSignatures(row.child_signatures),
+    }];
+  }
+}
+
 export function loadLibrary(
   database: BetterSqlite3.Database,
   custom: Map<string, Set<string>>,
@@ -271,29 +277,13 @@ export function loadLibrary(
     });
   }
 
-  const scanCacheRows = parseDatabaseRows(database.prepare('SELECT * FROM scan_cache').all(), scanCacheRowSchema, 'scan cache');
-  const scanCache = Object.fromEntries(scanCacheRows.map((row): [string, ScanCacheEntry] => [
-    row.folder_path,
-    {
-      version: row.version,
-      folderKind: scanCacheFolderKindSchema.parse(row.folder_kind),
-      signature: row.signature,
-      subtitleProfile: row.subtitle_profile || '',
-      fileCount: row.file_count,
-      itemCount: row.item_count,
-      scannedAt: row.scanned_at,
-      ratingsRefreshedAt: row.ratings_refreshed_at || row.scanned_at,
-      childSignatures: parseChildSignatures(row.child_signatures),
-    },
-  ]));
-
   const data: LibraryData = {
     movies: [],
     tvShows: [],
     animeShows: [],
     libraryFolders: flattenFolders(folderGroups),
     libraryFolderGroups: folderGroups,
-    scanCache,
+    scanCache: Object.fromEntries(scanCacheEntries(database)),
   };
 
   for (const raw of database.prepare('SELECT * FROM media_items ORDER BY title COLLATE NOCASE ASC').iterate()) {

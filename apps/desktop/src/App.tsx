@@ -415,9 +415,9 @@ function AppShell({
   // Playback and a long-hidden window both release library artwork.
   const windowHiddenLong = useWindowHiddenFor();
   const artworkSuspended = Boolean(nowPlaying) || windowHiddenLong;
-  useEffect(() => window.desktopApi?.onMemoryTrim?.(() => {
+  useEffect(() => window.desktopApi?.onMemoryTrim?.((reason) => {
     // Keep recent details for Back and never cancel active or in-flight reads.
-    trimQueryCache({ maxBytes: 4 * 1024 * 1024, maxEntries: 64 });
+    trimQueryCache(reason === 'pressure' ? { maxBytes: 0, maxEntries: 0 } : { maxBytes: 4 * 1024 * 1024, maxEntries: 64 });
   }), []);
   const [librarySetupOpen, setLibrarySetupOpen] = useState(showFirstRunLibrarySetup);
   const dismissLibrarySetup = useCallback(() => {

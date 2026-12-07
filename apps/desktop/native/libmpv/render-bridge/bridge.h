@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 /* Bump with every ABI change; libmpvPlayback.ts refuses any other value. */
-#define LOOM_MPV_BRIDGE_VERSION 2u
+#define LOOM_MPV_BRIDGE_VERSION 3u
 #ifdef __cplusplus
 extern "C" {
 #endif

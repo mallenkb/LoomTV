@@ -1829,8 +1829,12 @@ export async function startMediaServer(deps: MediaServerDependencies): Promise<n
             ];
         // Thumbnail requests arrive in bursts (one per episode row); the tool
         // queue keeps them to a couple of concurrent ffmpeg processes.
-        acquireFfmpegToolSlot('thumbnail')
+        const queuedThumbnail = new AbortController();
+        const cancelQueuedThumbnail = () => queuedThumbnail.abort();
+        res.once('close', cancelQueuedThumbnail);
+        acquireFfmpegToolSlot('thumbnail', queuedThumbnail.signal)
           .then((release) => {
+            res.off('close', cancelQueuedThumbnail);
             if (res.destroyed || res.writableEnded) {
               release();
               return;
@@ -1841,6 +1845,10 @@ export async function startMediaServer(deps: MediaServerDependencies): Promise<n
                 '-threads', '2', '-filter_threads', '1', ...args,
               ], { stdio: ['ignore', 'pipe', 'pipe'] });
               proc.once('exit', release);
+              const stopThumbnail = () => {
+                if (proc.exitCode === null && !proc.killed) proc.kill('SIGKILL');
+              };
+              res.once('close', stopThumbnail);
               const thumbnailTimeout = setTimeout(() => proc.kill('SIGKILL'), seekPreview ? 15_000 : 30_000);
               thumbnailTimeout.unref();
               const chunks: Buffer[] = [];
@@ -1853,30 +1861,36 @@ export async function startMediaServer(deps: MediaServerDependencies): Promise<n
               });
               proc.once('close', (code) => {
                 clearTimeout(thumbnailTimeout);
+                res.off('close', stopThumbnail);
                 // Hover cancellation must never persist an incomplete JPEG.
                 if (code === 0 && !res.destroyed && cacheKey && outputBytes > 0 && outputBytes <= 2 * 1024 * 1024) {
-                  saveCachedThumbnail(cacheKey, Buffer.concat(chunks), 'image/jpeg');
+                  try {
+                    saveCachedThumbnail(cacheKey, Buffer.concat(chunks), 'image/jpeg');
+                  } catch (error) {
+                    console.warn('[thumbnails] Could not save the thumbnail:', error);
+                  }
                 }
                 chunks.length = 0;
                 safeEndResponse(res);
               });
               proc.once('error', (error) => {
                 clearTimeout(thumbnailTimeout);
+                res.off('close', stopThumbnail);
                 console.error('thumbnail FFmpeg spawn error:', error);
                 release();
                 safeEndResponse(res);
               });
               proc.stderr?.on('data', () => { /* drain stderr so the pipe never stalls */ });
-              res.once('close', () => {
-                if (!proc.killed) proc.kill('SIGKILL');
-              });
             } catch (error) {
               console.error('thumbnail FFmpeg spawn failed:', error);
               release();
               safeEndResponse(res);
             }
           })
-          .catch(() => safeEndResponse(res));
+          .catch(() => {
+            res.off('close', cancelQueuedThumbnail);
+            safeEndResponse(res);
+          });
         return;
       }
 

@@ -44,14 +44,13 @@ export const libraryFilterOptions: LibraryFilterOption[] = [
 ];
 
 export function createLibraryListState(entries: readonly LibraryListEntryLike[]): LibraryListState {
-  return {
-    myListIds: new Set(entries
-      .filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite')
-      .map((entry) => entry.mediaId)),
-    favoriteIds: new Set(entries
-      .filter((entry) => entry.kind === 'favorite')
-      .map((entry) => entry.mediaId)),
-  };
+  const myListIds = new Set<string>();
+  const favoriteIds = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind === 'watchlist' || entry.kind === 'favorite') myListIds.add(entry.mediaId);
+    if (entry.kind === 'favorite') favoriteIds.add(entry.mediaId);
+  }
+  return { myListIds, favoriteIds };
 }
 
 const WATCHED_THRESHOLD = 0.9;
@@ -76,26 +75,7 @@ function movieProgressState(movie: MediaItem, progress: Record<string, StoredPro
   const fraction = progressFraction(stored, movie.localMetadata?.durationSeconds);
   return {
     inProgress: (stored?.position || 0) > 10 && fraction > 0 && fraction < WATCHED_THRESHOLD,
-    watched: isProgressWatched(stored, movie.localMetadata?.durationSeconds),
-  };
-}
-
-function showProgressState(show: TVShow, progress: Record<string, StoredProgress>) {
-  const episodeFiles = show.episodeFiles || [];
-  const episodeStates = episodeFiles.map((file) => {
-    const stored = progressFor(file.filePath, progress);
-    const fraction = progressFraction(stored, file.localMetadata?.durationSeconds);
-    return {
-      inProgress: (stored?.position || 0) > 10 && fraction > 0 && fraction < WATCHED_THRESHOLD,
-      watched: isProgressWatched(stored, file.localMetadata?.durationSeconds),
-    };
-  });
-
-  const watchedCount = episodeStates.filter((state) => state.watched).length;
-  return {
-    inProgress: episodeStates.some((state) => state.inProgress),
-    watched: episodeFiles.length > 0 && watchedCount === episodeFiles.length,
-    partiallyWatched: watchedCount > 0,
+    watched: Boolean(stored?.watched) || fraction >= WATCHED_THRESHOLD,
   };
 }
 
@@ -108,27 +88,29 @@ export function selectContinueWatchingItems(
   items: readonly MediaItem[],
   progress: Record<string, StoredProgress>,
 ): MediaItem[] {
-  return items
-    .map((item) => {
-      const candidates = [
-        { filePath: item.filePath, durationHint: item.localMetadata?.durationSeconds || 0 },
-        ...(item.episodeFiles || []).map((episode) => ({
-          filePath: episode.filePath,
-          durationHint: episode.localMetadata?.durationSeconds || 0,
-        })),
-      ];
-      const latest = candidates
-        .map((candidate) => ({ ...candidate, stored: progress[candidate.filePath] }))
-        .filter((candidate): candidate is typeof candidate & { stored: StoredProgress } => Boolean(candidate.stored))
-        .sort((left, right) => (right.stored.updatedAt || 0) - (left.stored.updatedAt || 0))[0];
-      if (!latest || (latest.stored.updatedAt || 0) <= 0) return null;
-      if ((latest.stored.position || 0) <= 10 || isProgressWatched(latest.stored, latest.durationHint)) return null;
-      return { item, updatedAt: latest.stored.updatedAt || 0 };
-    })
-    .filter((entry): entry is { item: MediaItem; updatedAt: number } => Boolean(entry))
-    .sort((left, right) => right.updatedAt - left.updatedAt)
-    .slice(0, CONTINUE_WATCHING_LIMIT)
-    .map(({ item }) => item);
+  const recent: { item: MediaItem; updatedAt: number }[] = [];
+  for (const item of items) {
+    let latest = progress[item.filePath];
+    let updatedAt = latest?.updatedAt || 0;
+    let durationHint = item.localMetadata?.durationSeconds;
+    if (item.episodeFiles) {
+      for (const episode of item.episodeFiles) {
+        const stored = progress[episode.filePath];
+        if (!stored || (stored.updatedAt || 0) <= updatedAt) continue;
+        latest = stored;
+        updatedAt = stored.updatedAt;
+        durationHint = episode.localMetadata?.durationSeconds;
+      }
+    }
+    if (!latest || updatedAt <= 0) continue;
+    if ((latest.position || 0) <= 10 || isProgressWatched(latest, durationHint)) continue;
+
+    const index = recent.findIndex((entry) => entry.updatedAt < updatedAt);
+    if (index !== -1) recent.splice(index, 0, { item, updatedAt });
+    else if (recent.length < CONTINUE_WATCHING_LIMIT) recent.push({ item, updatedAt });
+    if (recent.length > CONTINUE_WATCHING_LIMIT) recent.pop();
+  }
+  return recent.map(({ item }) => item);
 }
 
 function hasMetadata(item: MediaItem | TVShow): boolean {
@@ -169,9 +151,20 @@ export function matchesLibraryFilter(
     return true;
   }
 
-  const state = showProgressState(item as TVShow, progress);
-  if (filter === 'in-progress') return state.inProgress;
-  if (filter === 'watched') return state.watched;
-  if (filter === 'unwatched') return !state.inProgress && !state.partiallyWatched;
+  const episodeFiles = item.episodeFiles || [];
+  if (filter === 'watched') {
+    return episodeFiles.length > 0 && episodeFiles.every((file) =>
+      isProgressWatched(progressFor(file.filePath, progress), file.localMetadata?.durationSeconds));
+  }
+  if (filter === 'in-progress' || filter === 'unwatched') {
+    const hasActivity = episodeFiles.some((file) => {
+      const stored = progressFor(file.filePath, progress);
+      if (!stored) return false;
+      const fraction = progressFraction(stored, file.localMetadata?.durationSeconds);
+      const inProgress = stored.position > 10 && fraction > 0 && fraction < WATCHED_THRESHOLD;
+      return inProgress || (filter === 'unwatched' && (Boolean(stored.watched) || fraction >= WATCHED_THRESHOLD));
+    });
+    return filter === 'in-progress' ? hasActivity : !hasActivity;
+  }
   return true;
 }

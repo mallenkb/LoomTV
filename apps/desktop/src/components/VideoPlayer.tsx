@@ -9,7 +9,7 @@ import { DEFAULT_RESUME_REWIND_SECONDS, normalizeResumeRewind, resumeRewindTarge
  * Uses the local media server stream for native playback and attempts a
  * one-time H.264/AAC transcode fallback when direct playback fails.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Subtitles, Volume2, VolumeX } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { useSeekFeedback } from './VideoPlayer/useSeekFeedback';
@@ -28,6 +28,7 @@ import {
   type MediaSegment,
   type MediaSegmentType,
 } from '@/lib/desktopApi';
+import { isNetworkLikePath } from '../shared/mediaPath.ts';
 import { isMediaProtocolUrl } from '../shared/mediaProtocol.ts';
 import { isIptvPlaybackReference } from '../shared/iptvPlayback.ts';
 import { isTrustedVideoPageUrl, parseExternalPlaybackReference, videoPageEmbedUrl } from '../shared/externalPlayback.ts';
@@ -181,8 +182,8 @@ function engineTrackId(
     streamIndex,
   });
 }
-const NATIVE_SEEK_GUARD_TIMEOUT_MS = 2500;
-const NATIVE_SEEK_LANDING_TOLERANCE_SECONDS = 1.25;
+// Allow the native seek deadline to settle before accepting an untagged clock.
+const NATIVE_SEEK_GUARD_TIMEOUT_MS = 5500;
 // Suppress duplicate fullscreen signals from click-count and dblclick events.
 const SURFACE_DOUBLE_CLICK_WINDOW_MS = 500;
 
@@ -245,7 +246,7 @@ export default function VideoPlayer({
   isLiveStreamRef.current = isLiveStream;
   const playbackPositionRef = useRef(0);
   const playbackDurationRef = useRef(0);
-  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
+  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, previewPlaybackPosition, setPlaybackProgressAnimation, seekSliderRef, progressFillRef, progressThumbRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
   const pendingAddonRelease = useRef<{ path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   useEffect(() => {
     // The grant belongs to the selected source, not to a decoder attempt.
@@ -315,7 +316,8 @@ export default function VideoPlayer({
   const episodePanelDialogRef = useRef<HTMLDivElement>(null);
   const markerDialogRef = useRef<HTMLElement>(null);
   const surfaceDoubleClickGuardUntilMsRef = useRef(0);
-  const surfaceSingleClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const surfaceClickRef = useRef<{ paused: boolean; position: number } | null>(null);
+  const dismissedPanelRef = useRef(false);
   const hlsRef = useRef<Hls | null>(null);
   const transcodeSessionIdRef = useRef<string | null>(null);
   const pendingSourceSwapRef = useRef<{
@@ -364,8 +366,14 @@ export default function VideoPlayer({
   const hlsTranscodeRestartAttemptsRef = useRef(0);
   const probedDurationRef = useRef(0);
   const probeTracksRef = useRef<MediaTrack[]>([]);
+  const lastNativeTrackProjectionRef = useRef<{
+    engine: PlaybackEngine | null;
+    source: NonNullable<PlaybackEngineState['tracks']>;
+    displayed: MediaTrack[];
+  } | null>(null);
   const selectedVideoTrackIndexRef = useRef<number | undefined>(undefined);
   const selectedAudioTrackIndexRef = useRef<number | undefined>(undefined);
+  const libVlcTrackSelectionRevisionRef = useRef({ audio: 0, video: 0 });
   /* selectedAudioTrackIndexRef records what we *asked* for, and the engine's
      track-list snapshots overwrite it with whatever is actually playing. These
      two keep the request itself, so a snapshot that disagrees can be corrected
@@ -386,8 +394,9 @@ export default function VideoPlayer({
   const initialResumePositionRef = useRef(0);
   const loadedFilePathRef = useRef('');
   const isScrubbingRef = useRef(false);
-  const nativeSeekGuardRef = useRef<{ target: number; expiresAt: number } | null>(null);
-  const nativeSeekLoadingRef = useRef<{ target: number; landedPosition?: number } | null>(null);
+  const nextSeekIdRef = useRef(0);
+  const nativeSeekGuardRef = useRef<{ id: number; expiresAt: number } | null>(null);
+  const nativeSeekLoadingRef = useRef<{ landedPosition?: number } | null>(null);
   const [seekLoading, setSeekLoading] = useState(false);
   useEffect(() => { nativeSeekLoadingRef.current = null; setSeekLoading(false); }, [filePath]);
   const transcodeSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -420,15 +429,20 @@ export default function VideoPlayer({
   const applyResolvedNativePreferencesRef = useRef<(preferences: PlaybackTrackPreferences) => void>(() => undefined);
 
   const resetSurfaceDoubleClickGuard = useCallback((preserveDoubleClickGuard = false) => {
-    if (surfaceSingleClickTimerRef.current) clearTimeout(surfaceSingleClickTimerRef.current);
-    surfaceSingleClickTimerRef.current = null;
+    surfaceClickRef.current = null;
     if (!preserveDoubleClickGuard) surfaceDoubleClickGuardUntilMsRef.current = 0;
   }, []);
 
   const [bufferingPercent, setBufferingPercent] = useState<number | null>(null);
   const [bufferedRanges, setBufferedRanges] = useState<Array<{ start: number; end: number }>>([]);
   const bufferSessionRef = useRef<string | null>(null);
-  useEffect(() => { bufferSessionRef.current = null; setBufferedRanges([]); setBufferingPercent(null); }, [filePath]);
+  const nativeBufferingRef = useRef(false);
+  useEffect(() => {
+    bufferSessionRef.current = null;
+    nativeBufferingRef.current = false;
+    setBufferedRanges([]);
+    setBufferingPercent(null);
+  }, [filePath]);
   useEffect(() => () => resetSurfaceDoubleClickGuard(), [filePath, resetSurfaceDoubleClickGuard]);
   const { showToast } = useToast();
   const [downloadBusy, setDownloadBusy] = useState(false);
@@ -605,7 +619,6 @@ export default function VideoPlayer({
   const [selectedSubtitleTrackIndex, setSelectedSubtitleTrackIndex] = useState(-1);
   const [selectedSecondarySubtitleTrackIndex, setSelectedSecondarySubtitleTrackIndex] = useState(-1);
   const [subtitlesDefaultEnabled, setSubtitlesDefaultEnabled] = useState(subtitlesDefaultEnabledRef.current);
-  const autoplayNextEnabled = true;
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleSettings>(() => subtitleStyleRef.current);
   const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
   const onlinePlaybackKey = JSON.stringify([filePath, currentSeason, currentEpisode, playbackRequestId, activeProfile?.id]);
@@ -1242,9 +1255,7 @@ export default function VideoPlayer({
       ...probeTracks(data).map((track) => ({ ...track, source: 'embedded' as const })),
       ...externalSubtitleTracks,
     ];
-    // The native engine may have already paired ffprobe stream indexes with
-    // LibVLC IDs. Keep those IDs when this parallel probe finishes so a late
-    // metadata response cannot make live track switching unavailable again.
+    // Keep native IDs if this probe arrives after native track discovery.
     const currentTracks = probeTracksRef.current;
     const nextTracks = probedTracks.map((track) => {
       const nativeTrack = currentTracks.find((candidate) =>
@@ -1286,19 +1297,27 @@ export default function VideoPlayer({
   const applyResolvedNativePreferences = useCallback((preferences: PlaybackTrackPreferences) => {
     const engine = playbackEngineRef.current;
     if (!engine || (!nativeInitialTracksAppliedRef.current && probeTracksRef.current.length === 0)) return;
+    if (engine.kind === 'libvlc' && !nativeInitialTracksAppliedRef.current) return;
 
     const tracks = probeTracksRef.current;
     const preferredAudio = preferredTrackIndex(tracks, 'audio', preferences.audio);
-    if (preferredAudio !== null) {
+    if (preferredAudio !== null && (engine.kind !== 'libvlc' || preferredAudio !== desiredAudioTrackIndexRef.current)) {
       desiredAudioTrackIndexRef.current = preferredAudio;
       audioReapplyAttemptsRef.current = 0;
       const nativeAudioId = engineTrackId(engine, tracks, 'audio', preferredAudio);
-      if (engine.kind !== 'libvlc' || nativeAudioId !== null) {
+      const projection = lastNativeTrackProjectionRef.current;
+      const confirmedNativeAudio = projection?.engine === engine
+        ? projection.source.find((track) => track.type === 'audio' && track.selected)
+        : undefined;
+      const shouldSelectAudio = engine.kind === 'libvlc'
+        ? nativeAudioId !== null && preferredAudio !== selectedAudioTrackIndexRef.current
+        : nativeAudioId !== confirmedNativeAudio?.id;
+      if (shouldSelectAudio) {
         void engine.selectAudio(nativeAudioId).catch(() => undefined);
       }
     }
 
-    if (preferences.subtitle === undefined) return;
+    if (preferences.subtitle === undefined || (engine.kind === 'libvlc' && subtitleSelectionExplicitRef.current)) return;
     const preferredSubtitle = preferredTrackIndex(tracks, 'subtitle', preferences.subtitle);
     const selectedSubtitle = torrentSubtitlesOnlyRef.current ? -1 : preferredSubtitle
       ?? (preferences.subtitle.enabled ? firstSubtitleTrackIndex(tracks) : -1);
@@ -1308,19 +1327,7 @@ export default function VideoPlayer({
     setSelectedSubtitleTrackIndex(selectedSubtitle);
     setSubtitlesDefaultEnabled(subtitlesEnabled);
 
-    if (engine.kind === 'libvlc') {
-      const selectedTrack = tracks.find((track) =>
-        track.type === 'subtitle' && track.index === selectedSubtitle,
-      );
-      const nativeSubtitleId = engineTrackId(engine, tracks, 'subtitle', selectedSubtitle);
-      const nativeSubtitleRequired = selectedSubtitle <= -1000
-        || Boolean(selectedTrack && shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec));
-      void engine.selectSubtitle(
-        nativeSubtitleRequired ? nativeSubtitleId : null,
-      ).catch(() => undefined);
-      return;
-    }
-    void engine.selectSubtitle(subtitlesEnabled ? selectedSubtitle : null).catch(() => undefined);
+    if (engine.kind !== 'libvlc') void engine.selectSubtitle(subtitlesEnabled ? selectedSubtitle : null).catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -1390,7 +1397,6 @@ export default function VideoPlayer({
   } = useEpisodeNavigation({
     saveProgress: savePlaybackProgress,
     allowAutomaticNext,
-    autoplayNextEnabled,
     currentEpisode,
     currentSeason,
     duration,
@@ -1671,14 +1677,17 @@ export default function VideoPlayer({
   const handleNativePlaybackState = useCallback((state: PlaybackEngineState) => {
     if (addonRevokedRef.current) return;
     if (!playerActiveRef.current) return;
-    if (state.sessionId) setNativeSessionId(state.sessionId);
+    const engine = playbackEngineRef.current;
+    const isLibVlc = engine?.kind === 'libvlc';
     if (state.videoWidth && state.videoHeight) {
       const width = state.videoWidth;
       const height = state.videoHeight;
       setPlayingVideoSize((previous) => previous?.width === width && previous.height === height ? previous : { width, height });
     }
     if (bufferSessionRef.current !== state.sessionId) {
+      if (state.sessionId) setNativeSessionId(state.sessionId);
       bufferSessionRef.current = state.sessionId;
+      nativeBufferingRef.current = false;
       setBufferedRanges([]);
       setBufferingPercent(null);
     }
@@ -1686,8 +1695,9 @@ export default function VideoPlayer({
     if (ranges) setBufferedRanges(previous => previous.length === ranges.length
       && previous.every((range, index) => range.start === ranges[index].start && range.end === ranges[index].end) ? previous : ranges);
     if (state.diagnostics) {
+      nativeBufferingRef.current = state.diagnostics.buffering === true;
       const reportedPercent = state.diagnostics.bufferingPercent;
-      setBufferingPercent(state.diagnostics.buffering === true && typeof reportedPercent === 'number' && Number.isFinite(reportedPercent)
+      setBufferingPercent(nativeBufferingRef.current && typeof reportedPercent === 'number' && Number.isFinite(reportedPercent)
         ? Math.max(0, Math.min(100, reportedPercent)) : null);
       const hardware = state.diagnostics.hardwareDecode;
       const name = state.diagnostics.hardwareDecoder;
@@ -1701,22 +1711,13 @@ export default function VideoPlayer({
     const reportedPosition = typeof state.position === 'number' ? state.position : null;
     let suppressSeekSnapshot = isScrubbingRef.current;
     if (!suppressSeekSnapshot && seekGuard) {
-      const landed = reportedPosition !== null
-        && Math.abs(reportedPosition - seekGuard.target) <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      const expired = now >= seekGuard.expiresAt;
-      const reportedDuration = state.duration ?? playbackDurationRef.current ?? probedDurationRef.current;
-      const seekExpectedToEnd = reportedDuration > 0
-        && reportedDuration - seekGuard.target <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      const staleEndedState = state.status === 'ended' && !seekExpectedToEnd;
-      if ((landed && state.status === 'ready') || (state.status === 'ended' && seekExpectedToEnd)) {
+      // A previous jump can land within a frame of the new target. Only the
+      // decoder acknowledgement for the latest command can release the clock.
+      const acknowledged = state.seekId === seekGuard.id;
+      if ((state.status === 'ready' && reportedPosition !== null && (acknowledged || now >= seekGuard.expiresAt))
+        || (state.status === 'ended' && acknowledged)) {
         nativeSeekGuardRef.current = null;
-      } else if (expired) {
-        nativeSeekGuardRef.current = null;
-        suppressSeekSnapshot = staleEndedState;
       } else {
-        // LibVLC reports on a polling interval. A snapshot already in flight
-        // before a seek must not pull Loom's optimistic timeline, subtitles,
-        // pause state, or saved progress back to the old position.
         suppressSeekSnapshot = true;
       }
     }
@@ -1727,6 +1728,8 @@ export default function VideoPlayer({
       if (!suppressSeekSnapshot) {
         updatePlaybackSnapshot(nextPosition, nextDuration, {
           forceReact: state.status === 'ended',
+          animateProgress: state.status === 'ready' && reportedPosition !== null
+            && !seekGuard && !nativeBufferingRef.current && state.paused !== true,
         });
       } else if (typeof state.duration === 'number' && state.duration !== playbackDurationRef.current) {
         updatePlaybackSnapshot(playbackPositionRef.current, nextDuration);
@@ -1742,7 +1745,9 @@ export default function VideoPlayer({
       // Native state can briefly report the old playing flag after a user
       // pause. Keep the controls and pause artwork in sync with that intent.
       setPaused(state.paused || userPausedRef.current);
-      if (state.paused && playbackPositionRef.current > 10 && playbackDurationRef.current > 0) {
+      // The opening player can report paused before its first ready state.
+      if (state.paused && (userPausedRef.current || nativeAutoplayIssuedRef.current)
+        && playbackPositionRef.current > 10 && playbackDurationRef.current > 0) {
         void savePlaybackProgress(filePath, playbackPositionRef.current, playbackDurationRef.current);
       }
     }
@@ -1762,40 +1767,78 @@ export default function VideoPlayer({
     }
     if (typeof state.speed === 'number') setPlaybackRate(state.speed);
 
-    if (state.tracks) {
+    if (state.probeData !== undefined) {
+      setProbedVideoSpecs(probeVideoSpecs(state.probeData));
+      const nextDuration = probeDurationSeconds(state.probeData);
+      if (nextDuration > 0) {
+        probedDurationRef.current = nextDuration;
+        if (!playbackDurationRef.current) updatePlaybackSnapshot(playbackPositionRef.current, nextDuration, { forceReact: true });
+      }
+    }
+
+    if (state.tracks && (!isLibVlc || state.tracks.length > 0 || nativeInitialTracksAppliedRef.current)) {
       const timingAttempt = playbackTimingAttemptRef.current;
       if (timingAttempt && !timingAttempt.metadataReported) {
         timingAttempt.metadataReported = true;
         logPlaybackTiming('metadata_loaded', { trackCount: state.tracks.length });
       }
-      const stateEngine = playbackEngineRef.current;
-      const nextTracks: MediaTrack[] = state.tracks.map((track) => ({
-        index: stateEngine?.kind === 'libvlc' ? track.streamIndex ?? track.id : track.id,
-        ...(stateEngine?.kind === 'libvlc' ? { nativeId: track.id } : {}),
-        type: track.type,
-        codec: track.codec,
-        language: track.language,
-        title: track.title,
-        channels: track.channels,
-        default: track.default,
-        forced: track.forced,
-        source: track.source,
-      }));
-      const trackSignature = (tracks: MediaTrack[]) => JSON.stringify(tracks.map((track) => [
-        track.index,
-        track.nativeId,
-        track.type,
-        track.codec,
-        track.language,
-        track.title,
-        track.channels,
-        track.default,
-        track.forced,
-        track.source,
-      ]));
-      if (trackSignature(probeTracksRef.current) !== trackSignature(nextTracks)) {
-        probeTracksRef.current = nextTracks;
-        setMediaTracks(nextTracks);
+      const previous = lastNativeTrackProjectionRef.current;
+      let nextTracks = probeTracksRef.current;
+      // Native selection changes can reuse the same displayed track metadata.
+      if (!previous || previous.engine !== engine || previous.source !== state.tracks || previous.displayed !== nextTracks) {
+        const reportedTracks: MediaTrack[] = state.tracks.map((track) => ({
+          index: isLibVlc ? track.streamIndex ?? track.id : track.id,
+          ...(isLibVlc && !track.metadataOnly ? { nativeId: track.id } : {}),
+          type: track.type,
+          codec: track.codec,
+          language: track.language,
+          title: track.title,
+          channels: track.channels,
+          width: track.probe?.width,
+          height: track.probe?.height,
+          profile: track.probe?.profile,
+          pixelFormat: track.probe?.pixelFormat,
+          default: track.default,
+          forced: track.forced,
+          source: track.source,
+        }));
+        const trackSignature = (tracks: MediaTrack[]) => JSON.stringify(tracks.map((track) => [
+          track.index,
+          track.nativeId,
+          track.type,
+          track.codec,
+          track.language,
+          track.title,
+          track.channels,
+          track.width,
+          track.height,
+          track.profile,
+          track.pixelFormat,
+          track.default,
+          track.forced,
+          track.source,
+        ]));
+        if (trackSignature(nextTracks) !== trackSignature(reportedTracks)) {
+          if (isLibVlc && nativeInitialTracksAppliedRef.current) {
+            // Once ffprobe supplies stream indexes, keep manual selections
+            // tied to the same LibVLC track IDs.
+            const remapTrack = (type: 'audio' | 'subtitle', index: number | undefined): number | undefined => {
+              const nativeId = nextTracks.find((track) => track.type === type && track.index === index)?.nativeId;
+              return nativeId === undefined ? index
+                : reportedTracks.find((track) => track.type === type && track.nativeId === nativeId)?.index ?? index;
+            };
+            desiredAudioTrackIndexRef.current = remapTrack('audio', desiredAudioTrackIndexRef.current);
+            const subtitle = remapTrack('subtitle', selectedSubtitleTrackIndexRef.current) ?? -1;
+            if (subtitle !== selectedSubtitleTrackIndexRef.current) {
+              selectedSubtitleTrackIndexRef.current = subtitle;
+              setSelectedSubtitleTrackIndex(subtitle);
+            }
+          }
+          nextTracks = reportedTracks;
+          probeTracksRef.current = nextTracks;
+          setMediaTracks(nextTracks);
+        }
+        lastNativeTrackProjectionRef.current = { engine, source: state.tracks, displayed: nextTracks };
       }
 
       if (!nativeInitialTracksAppliedRef.current) {
@@ -1834,12 +1877,15 @@ export default function VideoPlayer({
         setSelectedSubtitleTrackIndex(selectedSubtitle);
         const activeEngine = playbackEngineRef.current;
         const nativeVideoId = engineTrackId(activeEngine, nextTracks, 'video', selectedVideo);
-        if (activeEngine?.kind !== 'libvlc' || nativeVideoId !== null) {
+        if (!isLibVlc && nativeVideoId !== selectedVideoTrack?.id) {
           void activeEngine?.selectVideo(nativeVideoId).catch(() => undefined);
         }
         const initialAudioEngine = playbackEngineRef.current;
         const requestedNativeAudio = engineTrackId(initialAudioEngine, nextTracks, 'audio', requestedAudio);
-        if (initialAudioEngine?.kind !== 'libvlc' || requestedNativeAudio !== null) {
+        const shouldSelectAudio = isLibVlc
+          ? requestedNativeAudio !== null && requestedAudio !== engineSelectedAudio
+          : requestedNativeAudio !== selectedAudioTrack?.id;
+        if (shouldSelectAudio) {
           void initialAudioEngine?.selectAudio(requestedNativeAudio).catch(() => undefined);
         }
         if (initialAudioEngine && requestedAudio >= 0 && requestedAudio !== engineSelectedAudio) {
@@ -1859,17 +1905,7 @@ export default function VideoPlayer({
           }, 350);
         }
         const initialSubtitleEngine = playbackEngineRef.current;
-        if (initialSubtitleEngine?.kind === 'libvlc') {
-          const selectedTrack = nextTracks.find((track) =>
-            track.type === 'subtitle' && track.index === selectedSubtitle,
-          );
-          const nativeSubtitleId = engineTrackId(initialSubtitleEngine, nextTracks, 'subtitle', selectedSubtitle);
-          const nativeSubtitleRequired = selectedSubtitle <= -1000
-            || Boolean(selectedTrack && shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec));
-          void initialSubtitleEngine.selectSubtitle(
-            nativeSubtitleRequired ? nativeSubtitleId : null,
-          ).catch(() => undefined);
-        } else {
+        if (!isLibVlc) {
           void initialSubtitleEngine?.selectSubtitle(selectedSubtitle >= 0 ? selectedSubtitle : null).catch(() => undefined);
         }
       } else {
@@ -1918,26 +1954,37 @@ export default function VideoPlayer({
           setSelectedSubtitleTrackIndex(selectedSubtitle);
         }
       }
+      if (isLibVlc) {
+        const preferences = sharedTrackPreferencesRef.current;
+        if (!subtitleSelectionExplicitRef.current && !torrentSubtitlesOnlyRef.current
+          && (preferences.subtitle?.enabled ?? subtitlesDefaultEnabledRef.current)
+          && selectedSubtitleTrackIndexRef.current === -1) {
+          const subtitle = preferredTrackIndex(nextTracks, 'subtitle', preferences.subtitle) ?? firstSubtitleTrackIndex(nextTracks);
+          selectedSubtitleTrackIndexRef.current = subtitle;
+          setSelectedSubtitleTrackIndex(subtitle);
+        }
+        if (state.probeData !== undefined) applyResolvedNativePreferencesRef.current(preferences);
+      }
     }
 
     const pendingSeek = nativeSeekLoadingRef.current;
-    if (pendingSeek && state.status === 'ready' && reportedPosition !== null && !state.diagnostics?.buffering) {
-      const landed = Math.abs(reportedPosition - pendingSeek.target) <= NATIVE_SEEK_LANDING_TOLERANCE_SECONDS;
-      if (landed && (!showStreamingLoadingProgress || userPausedRef.current
-        || (pendingSeek.landedPosition !== undefined && reportedPosition > pendingSeek.landedPosition + 0.05))) {
+    if (!suppressSeekSnapshot && pendingSeek && state.status === 'ready' && reportedPosition !== null && !nativeBufferingRef.current) {
+      if (!showStreamingLoadingProgress || userPausedRef.current
+        || (pendingSeek.landedPosition !== undefined && reportedPosition > pendingSeek.landedPosition + 0.05)) {
         nativeSeekLoadingRef.current = null;
         setSeekLoading(false);
-      } else if (landed && pendingSeek.landedPosition === undefined) {
+      } else if (pendingSeek.landedPosition === undefined) {
         // An engine can acknowledge the seek before a torrent has delivered its data.
         // Wait for its playback clock to advance before dismissing the loader.
         pendingSeek.landedPosition = reportedPosition;
       }
     }
-    const awaitingSeekData = showStreamingLoadingProgress && Boolean(nativeSeekLoadingRef.current);
-    if (['ended', 'error', 'closed'].includes(state.status)) {
+    if ((!suppressSeekSnapshot && state.status === 'ended') || state.status === 'error' || state.status === 'closed') {
+      nativeSeekGuardRef.current = null;
       nativeSeekLoadingRef.current = null;
       setSeekLoading(false);
     }
+    const awaitingSeekData = showStreamingLoadingProgress && Boolean(nativeSeekLoadingRef.current);
 
     // A local seek is already sent directly to the decoder. Its transient
     // loading snapshots must not put the controls into the streaming wait state.
@@ -1949,6 +1996,11 @@ export default function VideoPlayer({
       setStatusMessage(awaitingSeekData ? 'Seeking...' : nativeSeekGuardRef.current ? 'Buffering...' : 'Opening with native player...');
       if (!suppressSeekSnapshot && !awaitingSeekData) setPaused(true);
     } else if (!suppressSeekSnapshot && state.status === 'ready') {
+      const attempt = playbackTimingAttemptRef.current;
+      if (isLibVlc && attempt && !attempt.sourceOpenedReported) {
+        attempt.sourceOpenedReported = true;
+        logPlaybackTiming('source_opened');
+      }
       reportFirstFrame(playbackEngineRef.current?.kind || 'libvlc');
       setPlayerState('ready');
       setStatusMessage('');
@@ -1959,7 +2011,7 @@ export default function VideoPlayer({
       if (!nativeAutoplayIssuedRef.current) {
         nativeAutoplayIssuedRef.current = true;
         if (!userPausedRef.current && state.paused === true) {
-          void playbackEngineRef.current?.play();
+          void playbackEngineRef.current?.play().catch(() => undefined);
         }
       }
     } else if (!suppressSeekSnapshot && state.status === 'ended') {
@@ -1983,7 +2035,7 @@ export default function VideoPlayer({
       setStatusMessage('');
       setErrorMessage(null);
       setPaused(true);
-      if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+      if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
         latestEpisodePlaybackRef.current.autoAdvance();
       }
     } else if (state.status === 'closed') {
@@ -2001,7 +2053,6 @@ export default function VideoPlayer({
     } else if (state.status === 'error') {
       const fallbackPosition = playbackPositionRef.current;
       const failedEngineKind = playbackEngineRef.current?.kind;
-      const engine = playbackEngineRef.current;
       playbackEngineRef.current = null;
       void engine?.destroy();
       setNativePlaybackActive(false);
@@ -2060,7 +2111,7 @@ export default function VideoPlayer({
                 setNativePlaybackActive(true);
                 setNativeEngineKind(fallbackEngine.kind);
                 document.documentElement.classList.add('loom-native-active');
-                setStatusMessage(fallbackEngine.kind === 'mpv' ? 'Opening with libmpv…' : 'Opening with LibVLC…');
+                if (fallbackEngine.kind === 'mpv') setStatusMessage('Opening with libmpv…');
                 setErrorMessage(null);
                 return;
               }
@@ -2124,22 +2175,6 @@ export default function VideoPlayer({
     if (!filePath) return;
     resetSurfaceDoubleClickGuard();
     const loadToken = ++loadTokenRef.current;
-    let nativeMetadataTimer: ReturnType<typeof setTimeout> | undefined;
-    let cancelMetadataWait: (() => void) | undefined;
-    const waitForNativeMetadataWindow = () => new Promise<boolean>((resolve) => {
-      cancelMetadataWait = () => resolve(false);
-      const deadline = performance.now() + 5000;
-      const check = () => {
-        if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return resolve(false);
-        if (playerStateRef.current === 'error') return resolve(false);
-        if (playerStateRef.current === 'ready' || performance.now() >= deadline) {
-          // Give the first frame priority over starting ffprobe. The native
-          // adapter's delayed probe can populate the shared probe cache first.
-          nativeMetadataTimer = setTimeout(() => resolve(true), 300);
-        } else nativeMetadataTimer = setTimeout(check, 50);
-      };
-      check();
-    });
     const loadStartedAtMs = performance.now();
     const source = /^(?:https?|plexserver):/i.test(filePath) || isIptvPlaybackReference(filePath)
       ? 'remote'
@@ -2197,6 +2232,7 @@ export default function VideoPlayer({
     setNativeEngineKind(null);
     nativeAutoplayIssuedRef.current = false;
     nativeInitialTracksAppliedRef.current = false;
+    lastNativeTrackProjectionRef.current = null;
     audioReapplyAttemptsRef.current = 0;
     document.documentElement.classList.remove('loom-native-active');
     updatePlaybackSnapshot(
@@ -2265,7 +2301,11 @@ export default function VideoPlayer({
           && !isMediaProtocolUrl(filePath)
           && !isIptvStream
           && !externalRef && !addonReference;
+        // Give local startup a normal save interval before publishing progress.
+        // A saved resume point can already qualify on the first native sample.
+        if (isLocalFile && !isReloadingSameFile) lastProgressSaveRef.current = Date.now();
         const preferencesPromise = trackPreferencesLoadRef.current.then((loadedPreferences) => {
+          if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return loadedPreferences;
           // Preserve a selection made during this player session if the saved
           // preference request finishes after playback has already started.
           const currentPreferences = sharedTrackPreferencesRef.current;
@@ -2307,6 +2347,7 @@ export default function VideoPlayer({
           const timingAttempt = playbackTimingAttemptRef.current;
           if (timingAttempt) timingAttempt.engine = engine.kind;
           logPlaybackTiming('engine_start_requested');
+          if (engine.kind === 'libvlc') setStatusMessage('Opening with LibVLC...');
           const initialSubtitleStyle = subtitleStyleRef.current;
           let loaded = false;
           try {
@@ -2350,11 +2391,9 @@ export default function VideoPlayer({
             // Native playback should not wait for ffprobe, but the track list
             // still powers Loom's audio and subtitle controls. Resolve it in
             // the background and apply saved preferences once it arrives.
-            if (isLocalFile) {
+            if (isLocalFile && engine.kind !== 'libvlc') {
               void (async () => {
                 const preferences = await preferencesPromise;
-                if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return;
-                if (engine.kind === 'libvlc' && !await waitForNativeMetadataWindow()) return;
                 if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return;
                 const probeResult = await desktopApi.media.probe(filePath);
                 if (!playerActiveRef.current || loadToken !== loadTokenRef.current || !probeResult.ok) return;
@@ -2373,7 +2412,7 @@ export default function VideoPlayer({
             setNativeEngineKind(engine.kind);
             setStreamUrl('');
             document.documentElement.classList.add('loom-native-active');
-            setStatusMessage(`Opening with ${engine.kind}...`);
+            if (engine.kind !== 'libvlc') setStatusMessage(`Opening with ${engine.kind}...`);
             return;
           }
           playbackEngineRef.current = null;
@@ -2409,8 +2448,6 @@ export default function VideoPlayer({
     })();
 
     return () => {
-      if (nativeMetadataTimer) clearTimeout(nativeMetadataTimer);
-      cancelMetadataWait?.();
       loadTokenRef.current += 1;
       sourceLoadTokenRef.current += 1;
       browserStreamGenerationRef.current += 1;
@@ -2561,12 +2598,15 @@ export default function VideoPlayer({
         }
 
         const remoteBufferProfile = desktopApi.isRemoteLibraryMode();
+        const deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+        const lowMemory = typeof deviceMemory === 'number' && deviceMemory <= 4;
         const hls = new Hls({
           autoStartLoad: false,
           startPosition: hlsStartPosition,
           maxBufferLength: remoteBufferProfile ? 45 : 20,
           maxMaxBufferLength: remoteBufferProfile ? 90 : 45,
-          backBufferLength: remoteBufferProfile ? 30 : 15,
+          backBufferLength: lowMemory ? 10 : remoteBufferProfile ? 30 : 15,
+          ...(lowMemory ? { maxBufferSize: 32_000_000 } : {}),
           manifestLoadingMaxRetry: 20,
           manifestLoadingRetryDelay: 500,
           fragLoadingMaxRetry: 20,
@@ -2821,9 +2861,8 @@ export default function VideoPlayer({
       if (creditsCompletionRequested) {
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
         setPaused(true);
-        // Pressing Skip Credits is an explicit request to finish this episode,
-        // so advance even when the optional end-of-episode autoplay toggle is
-        // disabled. Normal, unprompted endings still respect that toggle.
+        // Skip Credits explicitly requests the next episode, bypassing the
+        // still-watching prompt used for natural endings.
         if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
           latestEpisodePlaybackRef.current.scheduleNextEpisode();
         }
@@ -2834,7 +2873,7 @@ export default function VideoPlayer({
       if (nearEnoughToComplete) {
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
         setPaused(true);
-        if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+        if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
           latestEpisodePlaybackRef.current.autoAdvance();
         }
         return;
@@ -2848,7 +2887,7 @@ export default function VideoPlayer({
         latestEpisodePlaybackRef.current.markCurrentEpisodeComplete();
       }
       setPaused(true);
-      if (latestEpisodePlaybackRef.current.autoplayNextEnabled && latestEpisodePlaybackRef.current.nextEpisodeFile) {
+      if (latestEpisodePlaybackRef.current.nextEpisodeFile) {
         latestEpisodePlaybackRef.current.autoAdvance();
       }
     };
@@ -2981,7 +3020,7 @@ export default function VideoPlayer({
 
   // ─── Controls ──────────────────────────────────────────────────────────────
 
-  const togglePlay = useCallback(() => {
+  const togglePlayback = useCallback((resumeRewindSeconds: number) => {
     if (playerState === 'loading') return;
     if (nativePlaybackEndedRef.current && playbackEngineRef.current?.kind !== 'libvlc') {
       nativePlaybackEndedRef.current = false;
@@ -2997,8 +3036,7 @@ export default function VideoPlayer({
       const nextPaused = !wasPaused;
       userPausedRef.current = nextPaused;
       setPaused(nextPaused);
-      if (!nextPaused) nativeSeekGuardRef.current = null;
-      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : rewindOnResumeSeconds)).catch((error) => {
+      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : resumeRewindSeconds)).catch((error) => {
         if (playbackEngineRef.current !== engine || userPausedRef.current !== nextPaused) return;
         userPausedRef.current = wasPaused;
         setPaused(wasPaused);
@@ -3009,13 +3047,13 @@ export default function VideoPlayer({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && rewindOnResumeSeconds > 0) {
+      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && resumeRewindSeconds > 0) {
         // Seek within this source's timeline, including an offset transcode.
         // A discarded earlier segment must not restart the entire stream.
         const position = video.currentTime;
         for (let index = 0; index < video.seekable.length; index += 1) {
           if (position < video.seekable.start(index) || position > video.seekable.end(index)) continue;
-          try { video.currentTime = resumeRewindTarget(position, rewindOnResumeSeconds, video.seekable.start(index)); }
+          try { video.currentTime = resumeRewindTarget(position, resumeRewindSeconds, video.seekable.start(index)); }
           catch (error) { console.warn('[player] Resume rewind unavailable:', error); }
           break;
         }
@@ -3030,7 +3068,9 @@ export default function VideoPlayer({
     userPausedRef.current = true;
     video.autoplay = false;
     video.pause();
-  }, [isLiveStream, playerState, rewindOnResumeSeconds]);
+  }, [isLiveStream, playerState]);
+
+  const togglePlay = useCallback(() => togglePlayback(rewindOnResumeSeconds), [rewindOnResumeSeconds, togglePlayback]);
 
   const persistFinalPlaybackProgress = useCallback(async () => {
     if (playbackEngineRef.current) {
@@ -3293,7 +3333,8 @@ export default function VideoPlayer({
 
   const seekTo = useCallback((targetSeconds: number, options: { restartTranscoded?: boolean; updateSnapshot?: boolean } = {}) => {
     if (isLiveStream) return;
-    const nextPosition = clampSeconds(targetSeconds, duration || undefined);
+    const previousPosition = playbackPositionRef.current;
+    const nextPosition = clampSeconds(targetSeconds, duration || playbackDurationRef.current || undefined);
     if (options.updateSnapshot !== false) {
       updatePlaybackSnapshot(nextPosition, duration || playbackDurationRef.current, { forceReact: true });
     }
@@ -3301,19 +3342,21 @@ export default function VideoPlayer({
     if (playbackEngineRef.current) {
       nativePlaybackEndedRef.current = false;
       const seekGuard = {
-        target: nextPosition,
+        id: ++nextSeekIdRef.current,
         expiresAt: performance.now() + NATIVE_SEEK_GUARD_TIMEOUT_MS,
       };
       nativeSeekGuardRef.current = seekGuard;
-      nativeSeekLoadingRef.current = { target: nextPosition };
+      nativeSeekLoadingRef.current = {};
       setBufferingPercent(null);
       setSeekLoading(true);
       if (showStreamingLoadingProgress) {
         setPlayerState('loading');
         setStatusMessage('Buffering...');
       }
-      void playbackEngineRef.current.seek(nextPosition).catch(() => {
-        if (nativeSeekGuardRef.current === seekGuard) {
+      const engine = playbackEngineRef.current;
+      void engine.seek(nextPosition, { seekId: seekGuard.id }).catch(() => {
+        if (playbackEngineRef.current === engine && nativeSeekGuardRef.current === seekGuard) {
+          updatePlaybackSnapshot(previousPosition, playbackDurationRef.current, { forceReact: true });
           nativeSeekGuardRef.current = null;
           nativeSeekLoadingRef.current = null;
           setSeekLoading(false);
@@ -3488,13 +3531,30 @@ export default function VideoPlayer({
   const { handleProgressKeyDown, handleProgressPointerDown, isScrubbing } = usePlayerScrubbing({
     duration,
     isScrubbingRef,
-    playbackEngineRef,
+    refineKeyframes: nativeEngineKind === 'mpv',
+    getScrubPreview: () => {
+      const engine = playbackEngineRef.current;
+      if (!engine || showStreamingLoadingProgress || isMediaProtocolUrl(filePath)
+        || isNetworkLikePath(filePath) || filePath.startsWith('/private/var/automount/')) return;
+      // Keep previews away from EOF. Only a release at the end should complete
+      // an episode or advance the queue.
+      const lastPreview = Math.max(0, duration - 0.5);
+      return async (target, precise) => {
+        if (playbackEngineRef.current === engine) await engine.seek(Math.min(target, lastPreview), { preview: !precise });
+      };
+    },
     playbackPositionRef,
     scopeKey: filePath,
-    scrubTimeHudRef,
     seekTo,
-    updatePlaybackSnapshot,
+    previewPlaybackPosition,
   });
+
+  useLayoutEffect(() => {
+    setPlaybackProgressAnimation(
+      nativePlaybackActive && !paused && !seekLoading && !isScrubbing && playerState === 'ready' && showControls,
+      playbackRate,
+    );
+  }, [isScrubbing, nativePlaybackActive, paused, playbackRate, playerState, seekLoading, setPlaybackProgressAnimation, showControls]);
 
   const handleVolume = useCallback((v: number) => {
     volumeCommandRef.current = v;
@@ -3653,6 +3713,9 @@ export default function VideoPlayer({
     setSelectedVideoTrackIndex(trackIndex);
     const engine = playbackEngineRef.current;
     if (engine) {
+      const revision = ++libVlcTrackSelectionRevisionRef.current.video;
+      const isCurrent = () => engine.kind !== 'libvlc'
+        || (playbackEngineRef.current === engine && revision === libVlcTrackSelectionRevisionRef.current.video);
       const requestedTrackId = engineTrackId(engine, probeTracksRef.current, 'video', trackIndex);
       if (engine.kind === 'libvlc' && trackIndex >= 0 && requestedTrackId === null) {
         selectedVideoTrackIndexRef.current = previousTrackIndex;
@@ -3661,8 +3724,9 @@ export default function VideoPlayer({
         return;
       }
       void engine.selectVideo(requestedTrackId).then(() => {
-        setErrorMessage(null);
+        if (isCurrent()) setErrorMessage(null);
       }).catch((error) => {
+        if (!isCurrent()) return;
         selectedVideoTrackIndexRef.current = previousTrackIndex;
         setSelectedVideoTrackIndex(previousTrackIndex ?? -1);
         setErrorMessage(error instanceof Error ? error.message : 'LibVLC could not change the video track.');
@@ -3688,6 +3752,9 @@ export default function VideoPlayer({
     setSelectedAudioTrackIndex(trackIndex);
     const engine = playbackEngineRef.current;
     if (engine) {
+      const revision = ++libVlcTrackSelectionRevisionRef.current.audio;
+      const isCurrent = () => engine.kind !== 'libvlc'
+        || (playbackEngineRef.current === engine && revision === libVlcTrackSelectionRevisionRef.current.audio);
       const requestedTrackId = engineTrackId(engine, probeTracksRef.current, 'audio', trackIndex);
       if (engine.kind === 'libvlc' && trackIndex >= 0 && requestedTrackId === null) {
         desiredAudioTrackIndexRef.current = previousTrackIndex;
@@ -3697,8 +3764,9 @@ export default function VideoPlayer({
         return;
       }
       void engine.selectAudio(requestedTrackId).then(() => {
-        setErrorMessage(null);
+        if (isCurrent()) setErrorMessage(null);
       }).catch((error) => {
+        if (!isCurrent()) return;
         desiredAudioTrackIndexRef.current = previousTrackIndex;
         selectedAudioTrackIndexRef.current = previousTrackIndex;
         setSelectedAudioTrackIndex(previousTrackIndex ?? -1);
@@ -3711,7 +3779,8 @@ export default function VideoPlayer({
 
   const selectSubtitleTrack = useCallback((trackIndex: number, temporary = false, onFailure?: () => void) => {
     if (torrentSubtitlesOnlyRef.current && trackIndex !== -1) return;
-    setSubtitleSelectionRevision(++subtitleSelectionRevisionRef.current);
+    const revision = ++subtitleSelectionRevisionRef.current;
+    setSubtitleSelectionRevision(revision);
     setOnlineCaption(null);
     if (selectedSubtitleTrackIndexRef.current === trackIndex
       && subtitlesDefaultEnabledRef.current === (trackIndex >= 0 || trackIndex <= -1000)) return;
@@ -3736,6 +3805,7 @@ export default function VideoPlayer({
     setSelectedSubtitleTrackIndex(trackIndex);
     const engine = playbackEngineRef.current;
     if (engine?.kind === 'libvlc') {
+      const isCurrent = () => playbackEngineRef.current === engine && subtitleSelectionRevisionRef.current === revision;
       const nativeSubtitleRequired = trackIndex <= -1000
         || Boolean(selectedTrack && shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec));
       const requestedTrackId = nativeSubtitleRequired
@@ -3750,8 +3820,9 @@ export default function VideoPlayer({
       }
       libVlcSubtitleFallbackRef.current = nativeSubtitleRequired;
       void engine.selectSubtitle(requestedTrackId).then(() => {
-        setErrorMessage(null);
+        if (isCurrent()) setErrorMessage(null);
       }).catch((error) => {
+        if (!isCurrent()) return;
         selectedSubtitleTrackIndexRef.current = previousTrackIndex;
         setSelectedSubtitleTrackIndex(previousTrackIndex);
         setErrorMessage(error instanceof Error ? error.message : 'LibVLC could not change the subtitle track.');
@@ -3822,12 +3893,32 @@ export default function VideoPlayer({
     setPlaybackRate(1);
   }, []);
 
-  const handleSurfaceClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
+  const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (isPlayerControlTarget(event.target) || playerState === 'error') {
       resetSurfaceDoubleClickGuard();
       return;
     }
-    if (playerState === 'error') {
+    event.preventDefault();
+    event.stopPropagation();
+    // Electron can deliver both click(detail=2) and dblclick, or just one.
+    if (event.type === 'dblclick' && surfaceDoubleClickGuardUntilMsRef.current > Date.now()) {
+      surfaceDoubleClickGuardUntilMsRef.current = 0;
+      return;
+    }
+    const first = surfaceClickRef.current;
+    if (first && first.paused !== userPausedRef.current) {
+      // Undo the first click without applying the normal resume rewind.
+      togglePlayback(0);
+      if (first.paused && !isLiveStream) seekTo(first.position);
+    }
+    toggleFullscreen();
+    if (event.type === 'click') {
+      surfaceDoubleClickGuardUntilMsRef.current = Date.now() + SURFACE_DOUBLE_CLICK_WINDOW_MS;
+    }
+  }, [isLiveStream, playerState, resetSurfaceDoubleClickGuard, seekTo, toggleFullscreen, togglePlayback]);
+
+  const handleSurfaceClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (isPlayerControlTarget(event.target) || playerState === 'error' || dismissedPanelRef.current) {
       resetSurfaceDoubleClickGuard();
       return;
     }
@@ -3837,48 +3928,15 @@ export default function VideoPlayer({
       setShowSidebar(false);
       return;
     }
-    // Some macOS/Electron input paths report the second press through the
-    // click count but do not deliver a reliable `dblclick` event over the
-    // transparent native-video composition. Suppress the following dblclick
-    // so fullscreen toggles exactly once. Delay single clicks until that window closes.
     if (event.detail > 1) {
-      resetSurfaceDoubleClickGuard();
-      if (event.detail === 2) {
-        toggleFullscreen();
-        surfaceDoubleClickGuardUntilMsRef.current = Date.now() + SURFACE_DOUBLE_CLICK_WINDOW_MS;
-      }
-      return;
-    }
-
-    resetSurfaceDoubleClickGuard();
-    surfaceSingleClickTimerRef.current = setTimeout(() => {
-      surfaceSingleClickTimerRef.current = null;
-      togglePlay();
-    }, SURFACE_DOUBLE_CLICK_WINDOW_MS);
-  }, [resetSurfaceDoubleClickGuard, playerState, showMediaPanel, showSidebar, toggleFullscreen, togglePlay]);
-
-  const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
-      resetSurfaceDoubleClickGuard();
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    if (surfaceDoubleClickGuardUntilMsRef.current > Date.now()) {
-      surfaceDoubleClickGuardUntilMsRef.current = 0;
+      if (event.detail === 2) handleSurfaceDoubleClick(event);
       return;
     }
     resetSurfaceDoubleClickGuard();
-    if (playerState !== 'error') toggleFullscreen();
-  }, [resetSurfaceDoubleClickGuard, playerState, toggleFullscreen]);
-
-  const handleSurfaceDoubleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
-      resetSurfaceDoubleClickGuard();
-      return;
-    }
-    handleSurfaceDoubleClick(event);
-  }, [resetSurfaceDoubleClickGuard, handleSurfaceDoubleClick]);
+    if (playerState !== 'ready') return;
+    surfaceClickRef.current = { paused: userPausedRef.current, position: playbackPositionRef.current };
+    togglePlay();
+  }, [handleSurfaceDoubleClick, playerState, resetSurfaceDoubleClickGuard, showMediaPanel, showSidebar, togglePlay]);
 
   const handleRootFocusCapture = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     // Buttons and other plain controls give focus back so every keypress stays
@@ -3905,9 +3963,10 @@ export default function VideoPlayer({
     const target = event.target as HTMLElement | null;
     const isControl = isPlayerControlTarget(event.target);
     const isPanel = Boolean(target?.closest?.('.player-side-panel, [data-player-panel-toggle="true"]'));
-    if (isControl || isPanel) {
-      resetSurfaceDoubleClickGuard();
-    }
+    // The pointerdown closes the panel before click runs. Consume that click
+    // so dismissing a panel does not pause the film underneath it.
+    dismissedPanelRef.current = (showMediaPanel || showSidebar) && !isPanel;
+    if (isControl || isPanel || dismissedPanelRef.current) resetSurfaceDoubleClickGuard();
     if (!showMediaPanel && !showSidebar) return;
     if (isPanel) return;
     setShowMediaPanel(false);
@@ -3919,7 +3978,6 @@ export default function VideoPlayer({
   const runMediaSessionCommand = usePlayerMediaCommands({
     playbackEngineRef,
     videoRef,
-    onNativeResume: () => { nativeSeekGuardRef.current = null; },
     onManualPause: () => { if (videoRef.current && !videoRef.current.paused) browserResumeRewindPendingRef.current = true; },
     paused,
     setPaused,
@@ -4118,8 +4176,9 @@ export default function VideoPlayer({
     const selectedTrack = mediaTracks.find((track) =>
       track.type === 'subtitle' && track.index === selectedSubtitleTrackIndex,
     );
+    if (!nativeInitialTracksAppliedRef.current) return;
     const nativeFallbackAllowed = selectedSubtitleTrackIndex <= -1000
-      || Boolean(selectedTrack && shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec));
+      || Boolean(selectedTrack && (!selectedTrack.codec || shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec)));
     const nativeTrackId = assDialogueSelected && showSubtitleOverlay
       ? assSignsTrack ? engineTrackId(engine, mediaTracks, 'subtitle', assSignsTrack.index) : null
       : nativeFallbackAllowed
@@ -4246,6 +4305,19 @@ export default function VideoPlayer({
     && duration - position <= NEXT_EPISODE_PROMPT_REMAINING_SECONDS
     && !isScrubbing,
   );
+  const upcomingPath = showNextEpisodePrompt && !paused && !seekLoading && !askingStillWatching
+    && !isLiveStream && onEpisodeChange && !parseExternalPlaybackReference(filePath) && !parseAddonPlaybackReference(filePath)
+    ? nextEpisodeFile?.filePath : undefined;
+  const preparedEpisode = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!upcomingPath || upcomingPath === filePath || preparedEpisode.current === upcomingPath
+      || desktopApi.isRemoteLibraryMode() || document.hidden || !window.desktopApi?.media?.prepareNextEpisode) return;
+    preparedEpisode.current = upcomingPath;
+    // A speculative probe can fail if the next file moves or is offline.
+    // Normal playback performs its own checks and presents any errors.
+    void window.desktopApi.media.prepareNextEpisode(upcomingPath).catch(() => undefined);
+  }, [filePath, upcomingPath]);
+
   const skipPinnedTargetRef = useRef<{ id: string | null; targetMs: number | null }>({ id: null, targetMs: null });
   const activeMediaSegment = useMemo(
     () => activeSkipSegmentAt(mediaSegments.filter((segment) => skipPromptTypes[segment.type] !== false), position),
@@ -4437,7 +4509,7 @@ export default function VideoPlayer({
       data-modal-layer="video-player"
       onPointerDownCapture={handleRootPointerDownCapture}
       onClick={handleSurfaceClick}
-      onDoubleClickCapture={handleSurfaceDoubleClickCapture}
+      onDoubleClickCapture={handleSurfaceDoubleClick}
       onFocusCapture={handleRootFocusCapture}
       // Reveal the chrome from anywhere in the player, not just the video
       // surface. The surface excludes the letterboxed margins and sits under
@@ -4610,7 +4682,6 @@ export default function VideoPlayer({
           )}
 
           <SubtitleOverlay
-            paused={paused}
             clockEvents={clockEvents}
             controlsVisible={showControls && playerState !== 'error'}
             cues={activeOnlineCaption?.cues ?? subtitleCues}
@@ -4833,7 +4904,6 @@ export default function VideoPlayer({
           seekSliderRef={seekSliderRef}
           progressFillRef={progressFillRef}
           progressThumbRef={progressThumbRef}
-          scrubTimeHudRef={scrubTimeHudRef}
           currentTimeTextRef={currentTimeTextRef}
           durationTimeTextRef={durationTimeTextRef}
           playbackPositionRef={playbackPositionRef}

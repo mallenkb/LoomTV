@@ -1355,6 +1355,7 @@ export function useSettingsController(activeSection: SettingsSection | null) {
       {section === 'about' && (
         <AboutSettingsSection
           controller={{
+            activeProfile,
             ffmpegStatus,
             updateState,
             isUpdateBusy,

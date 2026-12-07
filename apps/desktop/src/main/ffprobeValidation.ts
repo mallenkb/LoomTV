@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { MediaTrack } from './mediaTypes';
 import { parseRequiredJson } from './runtimeValidation.ts';
 
 const stringRecordSchema = z.record(z.string(), z.string());
@@ -37,4 +38,9 @@ const ffprobeOutputSchema = z.object({
 
 export function parseFfprobeOutput(raw: string) {
   return parseRequiredJson(raw, ffprobeOutputSchema, 'ffprobe output');
+}
+
+export function ffprobeStreamType(value?: string): MediaTrack['type'] {
+  if (value === 'video' || value === 'audio' || value === 'subtitle' || value === 'data') return value;
+  return 'unknown';
 }

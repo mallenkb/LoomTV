@@ -15,3 +15,8 @@ export type CanonicalMediaAccess = ((mediaId: string, locator?: string) => boole
   projectSources(mediaId: string, sourceIds: readonly string[]): CanonicalSourceProjection;
 };
 export function createCanonicalMediaAccess(database: DatabaseSync, profileId: string): CanonicalMediaAccess;
+export function createCanonicalMediaCheck(
+  database: DatabaseSync,
+  profileId: string,
+  onlyMediaId?: string,
+): (mediaId: string, locator?: string) => boolean;

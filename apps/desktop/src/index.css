@@ -340,18 +340,6 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   overflow: hidden;
 }
 
-
-
-
-
-
-.line-clamp-3 {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
 .page-bottom-safe {
   padding-bottom: calc(1.5rem + var(--loom-page-bottom-safe, 0px));
 }
@@ -394,17 +382,6 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   transform-origin: center;
 }
 
-@keyframes player-flash {
-  0%   { opacity: 0; transform: scale(0.7); }
-  20%  { opacity: 1; transform: scale(1.05); }
-  70%  { opacity: 1; transform: scale(1); }
-  100% { opacity: 0; transform: scale(1.2); }
-}
-
-.player-center-flash {
-  animation: player-flash 0.6s ease-out forwards;
-}
-
 @keyframes player-side-panel-in {
   0% {
     opacity: 0;
@@ -439,17 +416,28 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   display: contents;
 }
 
-.loom-player-pill {
+.loom-player-root {
   --loom-player-control-bg: rgb(0 0 0 / 50%);
   --loom-player-control-hover-bg: rgb(0 0 0 / 65%);
 }
 
-.loom-player-pill .loom-player-controls {
-  background-image: linear-gradient(to top, rgb(0 0 0 / 55%), rgb(0 0 0 / 20%), transparent);
+/* Match the fade behind the two rows, including the 12px outer gutter. */
+.loom-player-pill {
+  --loom-control-fade: transparent, rgb(0 0 0 / 20%) 55px, rgb(0 0 0 / 55%) 110px;
 }
 
 .loom-player-pill .loom-player-controls {
+  background-image: linear-gradient(to bottom, var(--loom-control-fade));
   padding: 32px 12px 12px;
+}
+
+.loom-player-pill .loom-player-top-controls::before {
+  content: '';
+  position: absolute;
+  inset: -5rem -1.5rem -58px;
+  z-index: -1;
+  pointer-events: none;
+  background-image: linear-gradient(to top, var(--loom-control-fade));
 }
 
 .loom-player-pill .loom-player-timeline-row {
@@ -548,6 +536,7 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   width: 40px;
 }
 
+.loom-player-top-controls .loom-player-top-control,
 .loom-player-pill .loom-player-controls button {
   background-color: var(--loom-player-control-bg);
   border: 0;
@@ -557,6 +546,7 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   backdrop-filter: blur(24px) saturate(130%);
 }
 
+.loom-player-top-controls button.loom-player-top-control:hover,
 .loom-player-pill .loom-player-controls button:hover {
   background-color: var(--loom-player-control-hover-bg);
   color: white;
@@ -704,12 +694,6 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   .loom-player-pill .loom-player-volume-slider {
     transition: none;
   }
-}
-
-/* Keep every top-player surface frosted even when the utility class is not
-   emitted by the desktop stylesheet. */
-.loom-player-top-controls .loom-player-top-control {
-  backdrop-filter: blur(24px) saturate(130%);
 }
 
 /* Native video is outside Chromium's backdrop. AppKit supplies the measured
@@ -891,24 +875,13 @@ body.platform-darwin .loom-photo-viewer-header {
   --loom-shared-highlight-background: transparent;
 }
 
-.loom-shared-highlight-tabs::before,
-.loom-shared-highlight-season-pills::before {
+.loom-shared-highlight-tabs::before {
   border-radius: 9999px;
 }
 
 .loom-shared-highlight-tabs::after {
   border-radius: 8px;
   background: color-mix(in srgb, var(--loom-active-bg) 70%, white);
-}
-
-.loom-shared-highlight-player-tabs,
-.loom-shared-highlight-player-list {
-  --loom-shared-highlight-background: rgb(255 255 255 / 0.08);
-}
-
-.loom-shared-highlight-player-segmented,
-.loom-shared-highlight-season-pills {
-  --loom-shared-highlight-background: color-mix(in srgb, var(--loom-accent) 24%, transparent);
 }
 
 .loom-modern-category-pill,
@@ -987,15 +960,6 @@ body.platform-darwin .loom-photo-viewer-header {
   outline: none !important;
 }
 
-.loom-modern-search-overlay {
-  background: var(--loom-bg);
-  backdrop-filter: none;
-}
-
-.loom-mobile-search-landing {
-  display: none;
-}
-
 .loom-modern-hero-poster {
   display: none;
 }
@@ -1038,18 +1002,6 @@ body.platform-darwin .loom-photo-viewer-header {
 
 .loom-modal-surface :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select) {
   min-height: 40px;
-}
-
-.loom-modern-search-control {
-  border-color: var(--loom-panel-border);
-  background: var(--loom-panel);
-  color: var(--loom-text);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.28);
-}
-
-.loom-modern-search-control:focus-within {
-  outline: 2px solid var(--loom-focus-ring);
-  outline-offset: 2px;
 }
 
 /* Three layers with different jobs. The horizontal one blends both side edges
@@ -1183,13 +1135,6 @@ body.platform-darwin .loom-photo-viewer-header {
 :root[data-theme="light"][data-home-style="modern"] .loom-modern-home > main > section:first-child > h2 {
   color: #ffffff;
   text-shadow: 0 2px 16px rgba(0, 0, 0, 0.72);
-}
-
-.loom-modern-search-input:focus,
-.loom-modern-search-input:focus-visible {
-  border: 0 !important;
-  box-shadow: none !important;
-  outline: none !important;
 }
 
 /* Modern's rail is fixed, so every page resolves its frame inside the usable
@@ -1808,8 +1753,7 @@ img {
    Keep programmatic, keyboard, and touch scrolling consistent across classic
    pages, Modern Home, and the full-screen library search surface. */
 .loom-page,
-.loom-modern-home,
-.loom-modern-search-overlay {
+.loom-modern-home {
   scroll-behavior: smooth;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
@@ -1982,20 +1926,6 @@ body.platform-darwin .loom-player-is-fullscreen .loom-player-top-controls {
 
 .loom-detail-cover {
   background: var(--loom-sidebar);
-}
-
-/* The season picker is a native select styled as a pill. The shared form-focus
-   rule targets selects, so opt this one back out and use the standard focus
-   outline instead of a boxed control treatment. */
-.loom-season-select {
-  background-image: none;
-}
-
-.loom-app-shell .loom-season-select:focus-visible {
-  border-color: var(--loom-panel-border) !important;
-  outline: 2px solid var(--loom-focus-ring) !important;
-  outline-offset: 2px;
-  box-shadow: none !important;
 }
 
 .loom-detail-cover-image {
@@ -2275,41 +2205,8 @@ body:is(.platform-darwin, .platform-win32, .platform-linux) .loom-detail-page-mo
   text-wrap: balance;
 }
 
-.loom-detail-kicker,
-.loom-detail-hero-summary {
-  display: none;
-}
-
-.loom-detail-page-modern .loom-detail-kicker {
-  display: none;
-  width: fit-content;
-  margin-bottom: 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 0.375rem;
-  background: rgba(255, 255, 255, 0.08);
-  padding: 0.25rem 0.75rem;
-  color: rgba(255, 255, 255, 0.75);
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.18em;
-  line-height: 1rem;
-  text-transform: uppercase;
-}
-
 .loom-detail-page-modern .loom-detail-hero-info > .flex {
   max-width: 46rem;
-}
-
-.loom-detail-page-modern .loom-detail-hero-summary {
-  display: none;
-  max-width: 36rem;
-  margin-top: 1rem;
-  overflow: hidden;
-  color: rgba(255, 255, 255, 0.72);
-  font-size: 1rem;
-  line-height: 1.75rem;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
 }
 
 /* The poster column is part of the layout again, sitting ahead of the title
@@ -2613,45 +2510,18 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   background: var(--loom-settings-card-bg, var(--loom-surface-2));
 }
 
-.settings-panel-soft {
-  border: 1px solid var(--loom-settings-border, var(--loom-border)) !important;
-  border-radius: var(--loom-settings-card-radius, 12px) !important;
-  background: var(--loom-settings-card-bg, var(--loom-surface-2));
-}
-
-.settings-folder-row {
-  border: 1px solid color-mix(in srgb, var(--loom-text) 12%, transparent);
-  background: color-mix(in srgb, var(--loom-surface-3) 32%, transparent);
-}
-
-.settings-network-card {
-  border: 1px solid color-mix(in srgb, var(--loom-text) 12%, transparent);
-}
-
-.settings-action-tile {
-  border: 1px solid var(--loom-settings-border, var(--loom-border)) !important;
-  border-radius: var(--loom-settings-card-radius, 12px) !important;
-  background: var(--loom-settings-card-bg, var(--loom-surface-2));
-}
-
 .loom-settings-tabs {
   border-color: color-mix(in srgb, var(--loom-text) 16%, transparent) !important;
 }
 
 /* Settings groups: one bordered list per group, rows split by hairlines. */
-.loom-settings-page,
-.loom-settings-v2,
-.loom-settings-v3 {
+.loom-settings-page {
   --loom-settings-card-radius: 12px;
   --loom-settings-border: color-mix(in srgb, var(--loom-text) 5%, transparent);
-}
-
-.loom-settings-page,
-.loom-settings-v3 {
   --loom-settings-card-bg: #111111;
 }
 
-:root[data-theme="light"] :is(.loom-settings-page, .loom-settings-v3) {
+:root[data-theme="light"] .loom-settings-page {
   --loom-settings-card-bg: var(--loom-surface);
 }
 
@@ -2678,11 +2548,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 .settings-group-action > button:not([data-variant="default"]):not([data-variant="destructive"]):hover {
   background: var(--loom-surface-3);
   color: var(--loom-text);
-}
-
-.settings-action-tile:hover {
-  border-color: color-mix(in srgb, var(--loom-accent) 42%, var(--loom-border));
-  background: var(--loom-surface-3);
 }
 
 /* Settings uses one restrained edge treatment across panels, tabs, buttons,
@@ -2736,9 +2601,7 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   color: var(--loom-bg) !important;
 }
 
-:root[data-home-style="modern"] .settings-panel,
-:root[data-home-style="modern"] .settings-panel-soft,
-:root[data-home-style="modern"] .settings-action-tile {
+:root[data-home-style="modern"] .settings-panel {
   border-color: var(--loom-panel-border) !important;
   border-radius: var(--loom-settings-card-radius, 12px) !important;
   background: var(--loom-settings-card-bg, color-mix(in srgb, var(--loom-panel) 88%, transparent));
@@ -2746,14 +2609,7 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   backdrop-filter: blur(20px) saturate(125%);
 }
 
-:root[data-home-style="modern"] .settings-folder-row,
-:root[data-home-style="modern"] .settings-network-card {
-  border-color: var(--loom-panel-border) !important;
-  border-radius: 1.125rem !important;
-  background: color-mix(in srgb, var(--loom-surface-3) 46%, transparent);
-}
-
-:root[data-home-style="modern"] .loom-settings-page :where(button:not(.settings-row-button):not(.settings-action-tile), [role="button"]:not(.settings-action-tile):not(.settings-card), input, select) {
+:root[data-home-style="modern"] .loom-settings-page :where(button:not(.settings-row-button), [role="button"]:not(.settings-card), input, select) {
   border-radius: 9999px !important;
 }
 
@@ -2788,7 +2644,7 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   border-radius: 1rem !important;
 }
 
-:root :is(.loom-settings-page, .loom-settings-v2, .loom-settings-v3, .loom-modal-surface) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select, [role="combobox"]) {
+:root :is(.loom-settings-page, .loom-modal-surface) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select, [role="combobox"]) {
   border-radius: 10px !important;
 }
 
@@ -2799,10 +2655,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 /* Classic light-theme cards use a clean white surface. Keep this scoped to
    the card classes so Modern and dark settings retain their existing colors. */
 :root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-panel,
-:root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-panel-soft,
-:root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-action-tile,
-:root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-folder-row,
-:root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-network-card,
 :root[data-theme="light"][data-home-style="default"] .loom-settings-page .settings-group {
   background: #ffffff !important;
 }
@@ -2828,10 +2680,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 
 :root[data-theme="light"][data-home-style="default"] .loom-settings-tabs button {
   border-radius: 0.75rem !important;
-}
-
-:root[data-theme="light"] .theme-color-option-label {
-  color: #000000 !important;
 }
 
 /* Main Settings: open rows, nested panels, badges, and the sticky header. */
@@ -2907,8 +2755,7 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   background: transparent;
 }
 
-.loom-settings-dialog-body .settings-panel,
-.loom-settings-dialog-body .settings-panel-soft {
+.loom-settings-dialog-body .settings-panel {
   border: 0 !important;
   border-radius: 0 !important;
   background: transparent !important;
@@ -2916,11 +2763,11 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   backdrop-filter: none !important;
 }
 
-.loom-settings-dialog-body :is(.settings-panel, .settings-panel-soft) > * {
+.loom-settings-dialog-body .settings-panel > * {
   padding: 0 !important;
 }
 
-.loom-settings-dialog-body :is(.settings-panel, .settings-panel-soft) > * + * {
+.loom-settings-dialog-body .settings-panel > * + * {
   margin-top: 16px;
 }
 
@@ -3016,10 +2863,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   color: #6ee7b7;
 }
 
-.settings-status-unavailable {
-  color: #fcd34d;
-}
-
 .settings-status-error {
   color: #fca5a5;
 }
@@ -3031,10 +2874,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 
 :root[data-theme="light"] .settings-status-available {
   color: #047857;
-}
-
-:root[data-theme="light"] .settings-status-unavailable {
-  color: #b45309;
 }
 
 :root[data-theme="light"] .settings-status-error {
@@ -3052,35 +2891,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 
 :root[data-theme="light"] .settings-destructive-text:hover {
   color: #991b1b;
-}
-
-:root[data-theme="light"] .settings-status-banner-success {
-  background: rgb(16 185 129 / 0.08);
-  color: #047857;
-}
-
-:root[data-theme="light"] .settings-status-banner-warning {
-  background: rgb(245 158 11 / 0.08);
-  color: #92400e;
-}
-
-:root[data-theme="light"] .settings-destructive-panel {
-  background: rgb(239 68 68 / 0.06);
-}
-
-:root[data-theme="light"] .settings-destructive-title,
-:root[data-theme="light"] .settings-destructive-title svg,
-:root[data-theme="light"] .settings-destructive-button {
-  color: #b91c1c !important;
-}
-
-:root[data-theme="light"] .settings-destructive-button {
-  background: rgb(239 68 68 / 0.10);
-}
-
-:root[data-theme="light"] .settings-destructive-button:hover {
-  background: rgb(239 68 68 / 0.16);
-  color: #991b1b !important;
 }
 
 :root[data-theme="light"] .loom-destructive-button {
@@ -3432,15 +3242,12 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
     display: none;
   }
 
-  .settings-panel,
-  .settings-panel-soft {
+  .settings-panel {
     max-width: 100%;
     min-width: 0;
   }
 
-  .loom-settings-detail-open .settings-panel,
-  .loom-settings-detail-open .settings-panel-soft,
-  .loom-settings-detail-open .settings-action-tile {
+  .loom-settings-detail-open .settings-panel {
     border-radius: 12px;
   }
 
@@ -3454,16 +3261,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 
   .loom-settings-detail-open .settings-panel > div:only-child {
     padding: 16px;
-  }
-
-  .loom-settings-detail-open .settings-panel-soft,
-  .loom-settings-detail-open .settings-action-tile {
-    padding: 16px;
-  }
-
-  .settings-panel .min-w-56 {
-    min-width: 0;
-    width: 100%;
   }
 
   .settings-panel .settings-key-row {
@@ -3481,15 +3278,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   .settings-panel .settings-key-row button {
     width: 2.5rem;
     min-width: 0;
-  }
-
-  .settings-panel .settings-key-row-custom {
-    grid-template-columns: minmax(0, 1fr) repeat(3, 2.5rem);
-  }
-
-  .settings-panel .settings-key-row-custom input:first-child {
-    grid-column: 1 / -1;
-    width: 100%;
   }
 
   .settings-panel .settings-key-row-new {
@@ -3549,15 +3337,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   outline-offset: 2px;
 }
 
-/* Modern search is already contained by its floating glass control. Keep the
-   input itself visually quiet even when the shared form focus rule applies. */
-:root[data-home-style="modern"] .loom-modern-search-input:focus,
-:root[data-home-style="modern"] .loom-modern-search-input:focus-visible {
-  border-color: transparent !important;
-  box-shadow: none !important;
-  outline: none !important;
-}
-
 :root[data-theme="light"] .loom-settings-mobile-list button:not(:last-child) {
   border-bottom-color: var(--loom-border);
 }
@@ -3585,11 +3364,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
 
   .loom-detail-hero-fade {
     background: linear-gradient(180deg, rgba(8, 15, 25, 0.08) 0%, rgba(8, 15, 25, 0.42) 32%, color-mix(in srgb, var(--loom-bg) 84%, transparent) 100%);
-  }
-
-  .loom-detail-side-fade-left,
-  .loom-detail-side-fade-right {
-    display: none;
   }
 
   .loom-page .loom-no-drag.fixed:not(.loom-settings-tabs) {
@@ -4551,52 +4325,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
     max-width: clamp(8.75rem, 40.5vw, 11.7rem) !important;
   }
 
-  :root[data-loom-client="browser"] .loom-modern-search-overlay {
-    padding: 8rem 1rem calc(var(--loom-mobile-nav-total) + 1.5rem);
-    background: var(--loom-bg);
-    backdrop-filter: none;
-  }
-
-  :root[data-loom-client="browser"] .loom-modern-search-overlay > div {
-    max-width: none;
-  }
-
-  :root[data-loom-client="browser"] .loom-modern-search-control {
-    height: 4rem;
-    padding-inline: 1rem;
-    border: 0;
-    border-radius: 0.5rem;
-    background: var(--loom-panel);
-    box-shadow: none;
-  }
-
-  :root[data-loom-client="browser"] .loom-modern-search-control input {
-    height: 4rem;
-    padding-inline: 0.75rem;
-    font-size: 1.25rem;
-  }
-
-  :root[data-loom-client="browser"] .loom-modern-search-control .loom-library-search-slot {
-    display: none !important;
-  }
-
-  :root[data-loom-client="browser"] .loom-mobile-search-landing {
-    display: flex;
-    flex-direction: column;
-    gap: 2rem;
-    margin-top: 2.75rem;
-  }
-
-  :root[data-loom-client="browser"] .loom-mobile-search-landing .loom-media-rail-scroller {
-    gap: 1rem;
-    padding-bottom: 0.25rem;
-  }
-
-  :root[data-loom-client="browser"] .loom-mobile-search-landing .loom-poster-link {
-    width: clamp(8.75rem, 40.5vw, 11.7rem) !important;
-    max-width: clamp(8.75rem, 40.5vw, 11.7rem) !important;
-  }
-
   :root[data-loom-client="browser"] .loom-modern-hero-backdrop {
     display: none;
   }
@@ -4812,101 +4540,6 @@ body.platform-darwin .loom-detail-page-modern .loom-detail-back {
   :root[data-loom-client="browser"] .loom-modern-hero-actions {
     justify-content: flex-start;
   }
-}
-
-/* Settings v2: points at the card a search result opened. */
-@keyframes loom-settings-v2-flash {
-  0%, 35% { box-shadow: 0 0 0 2px var(--loom-accent), 0 0 0 8px color-mix(in srgb, var(--loom-accent) 22%, transparent); }
-  100% { box-shadow: 0 0 0 2px transparent, 0 0 0 8px transparent; }
-}
-
-.loom-settings-v2-flash {
-  animation: loom-settings-v2-flash 1.9s ease-out;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .loom-settings-v2-flash {
-    animation: none;
-    box-shadow: 0 0 0 2px var(--loom-accent);
-  }
-}
-
-/* Settings v2 keeps the layout of the approved "K" prototype but takes every
-   color from the active Loom theme, so it follows dark or light mode and the
-   chosen accent color. */
-.loom-settings-v2 {
-  --v2-bg: var(--loom-bg);
-  --v2-side: color-mix(in srgb, var(--loom-surface) 55%, var(--loom-bg));
-  --v2-row: var(--loom-surface);
-  --v2-row-sunk: color-mix(in srgb, var(--loom-surface) 60%, var(--loom-bg));
-  --v2-control: var(--loom-surface-3);
-  --v2-line: color-mix(in srgb, var(--loom-text) 8%, transparent);
-  --v2-control-line: color-mix(in srgb, var(--loom-text) 16%, transparent);
-  --v2-active: var(--loom-active-bg);
-  --v2-active-text: var(--loom-active-text);
-  --v2-text: var(--loom-text);
-  --v2-soft: color-mix(in srgb, var(--loom-text) 80%, transparent);
-  --v2-muted: var(--loom-muted);
-  --v2-faint: var(--loom-faint);
-  --v2-accent: var(--loom-accent);
-  --v2-accent-hover: var(--loom-accent-hover);
-  --v2-on-accent: var(--loom-accent-foreground);
-  --v2-ok: #7bd389;
-  --v2-ok-bg: color-mix(in srgb, #7bd389 12%, var(--loom-surface));
-  --v2-warn-bg: color-mix(in srgb, var(--loom-accent) 10%, var(--loom-surface));
-  --v2-bad: #e5736b;
-  --v2-bad-bg: color-mix(in srgb, #e5736b 12%, var(--loom-surface));
-  --v2-bad-line: color-mix(in srgb, #e5736b 40%, transparent);
-  background: var(--v2-bg);
-  color: var(--v2-text);
-}
-
-:root[data-theme="light"] .loom-settings-v2 {
-  --v2-ok: #15803d;
-  --v2-bad: #b42318;
-}
-
-:root[data-home-style="modern"] .loom-settings-v2:not(.loom-modal-surface) {
-  padding-left: var(--loom-frame-start);
-}
-
-.loom-settings-v2 :where(button, a, input, select, textarea):focus-visible {
-  outline: 2px solid var(--v2-accent);
-  outline-offset: 2px;
-}
-
-/* Add-ons and Live TV reuse their classic controls inside Settings v2; give
-   their panels the prototype's row-card look. */
-.loom-settings-v2-embed {
-  --loom-settings-border: var(--v2-line);
-  --loom-panel: var(--v2-row);
-  --loom-surface-2: var(--v2-row-sunk);
-  --loom-surface-3: var(--v2-active);
-  --loom-bg: var(--v2-bg);
-  --loom-text: var(--v2-text);
-  --loom-muted: var(--v2-muted);
-  --loom-faint: var(--v2-faint);
-  background: transparent !important;
-}
-
-.loom-settings-v2-embed :is(.settings-panel, .settings-panel-soft, .settings-action-tile) {
-  border: 1px solid var(--loom-settings-border, var(--loom-border)) !important;
-  border-radius: var(--loom-settings-card-radius, 12px) !important;
-  background: var(--v2-row) !important;
-  box-shadow: none !important;
-  backdrop-filter: none !important;
-}
-
-.loom-settings-v2-embed :is(.settings-panel, .settings-panel-soft) h3 {
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--v2-muted);
-}
-
-:root .loom-settings-v2-embed.loom-settings-page :where(button, [role="button"], input, select) {
-  border-radius: 10px !important;
 }
 
 /* Buttons follow the theme everywhere, dialogs included: pills on Modern,

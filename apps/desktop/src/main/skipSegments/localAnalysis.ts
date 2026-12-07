@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { inflateSync, deflateSync } from 'node:zlib';
 import { z } from 'zod';
@@ -50,8 +49,7 @@ import type {
   SegmentAnalysisStatus,
 } from './types';
 
-export { FINGERPRINT_ALGORITHM_VERSION } from './fileIdentity.ts';
-import { FINGERPRINT_ALGORITHM_VERSION } from './fileIdentity.ts';
+import { FINGERPRINT_ALGORITHM_VERSION, hashId } from './fileIdentity.ts';
 const SAMPLE_RATE = 11025;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 // Bounded fingerprint parallelism: episodes are independent, but FFmpeg decode
@@ -65,24 +63,18 @@ type AnalysisContext = {
   file: EpisodeFile;
   durationMs: number;
   audioTrack: number;
-  audioLanguage: string;
   fileRevision: string;
 };
 
-function hashId(...values: Array<string | number | null | undefined>): string {
-  return createHash('sha256').update(values.map((value) => String(value ?? '')).join('|')).digest('hex').slice(0, 24);
-}
-
-function audioIdentity(file: EpisodeFile): { index: number; language: string } {
+function analysisAudioTrack(file: EpisodeFile): number {
   const tracks = file.localMetadata?.tracks || [];
   const audio = tracks.find((track) => track.type === 'audio' && track.default)
     || tracks.find((track) => track.type === 'audio');
-  return { index: audio?.index ?? 0, language: audio?.language || 'und' };
+  return audio?.index ?? 0;
 }
 
-async function automaticRevision(filePath: string, durationMs: number, audioTrack: number, audioLanguage: string): Promise<string> {
+async function automaticRevision(filePath: string, durationMs: number, audioTrack: number): Promise<string> {
   const stats = await fs.promises.stat(filePath);
-  void audioLanguage;
   return hashId(path.resolve(filePath), stats.size, Math.round(stats.mtimeMs), durationMs, audioTrack);
 }
 
@@ -387,15 +379,14 @@ export function createLocalSegmentAnalysis(deps: {
       const analyzedFile = await analysisFile(file);
       const durationMs = Math.round((analyzedFile.localMetadata?.durationSeconds || 0) * 1000);
       if (!durationMs) continue;
-      const audio = audioIdentity(analyzedFile);
+      const audioTrack = analysisAudioTrack(analyzedFile);
       if (!analyzedFile.localMetadata?.tracks?.some((track) => track.type === 'audio')) continue;
       result.push({
         item,
         file: analyzedFile,
         durationMs,
-        audioTrack: audio.index,
-        audioLanguage: audio.language,
-        fileRevision: await automaticRevision(file.filePath, durationMs, audio.index, audio.language),
+        audioTrack,
+        fileRevision: await automaticRevision(file.filePath, durationMs, audioTrack),
       });
     }
     return result;
@@ -414,14 +405,13 @@ export function createLocalSegmentAnalysis(deps: {
     });
     const durationMs = Math.round((file.localMetadata?.durationSeconds || 0) * 1000);
     if (!durationMs || !file.localMetadata?.tracks?.some((track) => track.type === 'audio')) return null;
-    const audio = audioIdentity(file);
+    const audioTrack = analysisAudioTrack(file);
     return {
       item,
       file,
       durationMs,
-      audioTrack: audio.index,
-      audioLanguage: audio.language,
-      fileRevision: await automaticRevision(file.filePath, durationMs, audio.index, audio.language),
+      audioTrack,
+      fileRevision: await automaticRevision(file.filePath, durationMs, audioTrack),
     };
   }
 

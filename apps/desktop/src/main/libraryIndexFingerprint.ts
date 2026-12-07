@@ -1,29 +1,110 @@
 import { createHash } from 'node:crypto';
-import type { LibraryIndexPayload, LibraryIndexUnchanged } from '../shared/desktopProtocol';
+import { refreshFolderStatuses } from './libraryFolders.ts';
+import type { LibraryFolderGroups, LibraryFolderStatus } from './appContracts.ts';
+import type { LibraryCard, LibraryIndexDelta, LibraryIndexPayload, LibraryIndexUpdate } from '../shared/desktopProtocol';
 
-/**
- * The renderer refreshes its catalog every 30 seconds and on focus, and most
- * of those refreshes find nothing new. Answer with a fingerprint instead of
- * sending the whole index again. The fingerprint covers the payload itself,
- * because folder status and lastPlayed change without a mutation version,
- * plus the profile scope it was built for.
- */
+const BLOCK_SIZE = 256;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
+
+// Bound the temporary JSON string even on libraries with tens of thousands of
+// titles. Keep only a digest per block between calls, never the cards themselves.
+function blockDigests(cards: LibraryCard[]) {
+  const hashes: string[] = [];
+  for (let offset = 0; offset < cards.length; offset += BLOCK_SIZE) {
+    hashes.push(digest(cards.slice(offset, offset + BLOCK_SIZE)));
+  }
+  return hashes;
+}
+
+function describeIndex(index: LibraryIndexPayload, scope: string) {
+  const { movies, tvShows, animeShows, others, libraryFolderStatuses, ...metadata } = index;
+  const hashes = {
+    movies: blockDigests(movies), tvShows: blockDigests(tvShows), animeShows: blockDigests(animeShows),
+    others: others && blockDigests(others),
+  };
+  // checkedAt changes on every poll. Only changes visible to the user count.
+  const statuses = libraryFolderStatuses?.map(({ checkedAt: _checkedAt, ...status }) => status);
+  return { hashes, fingerprint: digest([scope, metadata, statuses, hashes]) };
+}
+
+type Description = ReturnType<typeof describeIndex>;
+
 export function libraryIndexIfChanged(
   index: LibraryIndexPayload,
   scope: string,
-  knownFingerprint?: string,
-): LibraryIndexPayload | LibraryIndexUnchanged {
-  // checkedAt records when each folder was last looked at, so it differs on
-  // every build; the status itself is what the renderer shows.
-  const comparable = {
-    ...index,
-    libraryFolderStatuses: index.libraryFolderStatuses?.map(({ checkedAt: _checkedAt, ...status }) => status),
-  };
-  const fingerprint = createHash('sha256')
-    .update(`${scope}\n`)
-    .update(JSON.stringify(comparable))
-    .digest('hex')
-    .slice(0, 32);
-  if (knownFingerprint === fingerprint) return { catalogVersion: 1, unchanged: true, fingerprint };
+  known?: string,
+  previous?: Description,
+  { hashes, fingerprint } = describeIndex(index, scope),
+): LibraryIndexUpdate {
+  if (known === fingerprint) return { catalogVersion: 1, unchanged: true, fingerprint };
+  const { movies, tvShows, animeShows, others: _others, ...metadata } = index;
+  const count = movies.length + tvShows.length + animeShows.length;
+  if (previous && known === previous.fingerprint && count >= BLOCK_SIZE * 2
+    && JSON.stringify(hashes.others) === JSON.stringify(previous.hashes.others)) {
+    let sent = 0;
+    function changes(key: keyof LibraryIndexDelta['changes']) {
+      const cards = index[key];
+      const blocks: LibraryIndexDelta['changes']['movies']['blocks'] = [];
+      hashes[key].forEach((hash, i) => {
+        if (previous?.hashes[key][i] === hash) return;
+        const offset = i * BLOCK_SIZE;
+        const slice = cards.slice(offset, offset + BLOCK_SIZE);
+        sent += slice.length;
+        blocks.push({ offset, cards: slice });
+      });
+      return { length: cards.length, blocks };
+    }
+    const delta = { movies: changes('movies'), tvShows: changes('tvShows'), animeShows: changes('animeShows') };
+    if (sent < count / 2) return { ...metadata, baseFingerprint: previous.fingerprint, fingerprint, changes: delta };
+  }
   return { ...index, fingerprint };
+}
+
+function folderHealth(statuses: LibraryIndexPayload['libraryFolderStatuses']): string {
+  // A degraded status is a reachable folder with a recorded scan error.
+  return JSON.stringify(statuses?.map(status => status.state === 'unavailable' ? status.message : null));
+}
+
+type DesktopIndexSource = {
+  scope: string;
+  stamp: string;
+  prepare: () => { groups: LibraryFolderGroups; project: (live: LibraryFolderStatus[]) => LibraryIndexPayload };
+};
+
+export function createDesktopIndexReader(source: () => DesktopIndexSource) {
+  let last: Description & { scope: string; stamp: string; groups: LibraryFolderGroups; health: string } | undefined;
+  return async (known?: string): Promise<LibraryIndexUpdate> => {
+    const previous = last;
+    let current = source();
+    let prepared: ReturnType<DesktopIndexSource['prepare']> | undefined;
+    let groups: LibraryFolderGroups;
+    if (previous && known === previous.fingerprint
+      && previous.scope === current.scope && previous.stamp === current.stamp) {
+      groups = previous.groups;
+    } else {
+      prepared = current.prepare();
+      groups = prepared.groups;
+    }
+    for (;;) {
+      const live = await refreshFolderStatuses(groups);
+      // A grant, profile, port or catalog can change while a share is offline.
+      // Reuse the filesystem results only when the newly scoped paths match.
+      const latest = source();
+      if (latest.scope !== current.scope || latest.stamp !== current.stamp) {
+        current = latest;
+        prepared = undefined;
+      } else if (!prepared && previous && folderHealth(live) === previous.health) {
+        return { catalogVersion: 1, unchanged: true, fingerprint: previous.fingerprint };
+      }
+      prepared ??= current.prepare();
+      if (JSON.stringify(groups) !== JSON.stringify(prepared.groups)) {
+        groups = prepared.groups;
+        continue;
+      }
+      const index = prepared.project(live);
+      const description = describeIndex(index, current.scope);
+      last = { ...description, scope: current.scope, stamp: current.stamp, groups, health: folderHealth(live) };
+      return libraryIndexIfChanged(index, current.scope, known, previous?.scope === current.scope ? previous : undefined, description);
+    }
+  };
 }

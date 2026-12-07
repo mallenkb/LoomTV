@@ -10,6 +10,7 @@ type Listener = (event: { clientX: number; buttons: number }) => void;
 function mountPreview() {
   const listeners = new Map<string, Listener>();
   const slider = {
+    dataset: {} as Record<string, string>,
     getBoundingClientRect: () => ({ left: 10, width: 200 }),
     addEventListener: (name: string, listener: Listener) => { listeners.set(name, listener); },
     removeEventListener: (name: string) => { listeners.delete(name); },
@@ -19,9 +20,11 @@ function mountPreview() {
   let nextFrame = 0;
   const requests: number[] = [];
   let disposed = false;
+  let suspensions = 0;
   class Cache {
     request(seconds: number) { requests.push(seconds); }
     nearest() { return null; }
+    suspend() { suspensions += 1; }
     dispose() { disposed = true; }
   }
 
@@ -77,10 +80,12 @@ function mountPreview() {
     requestAnimationFrame: (callback: () => void) => { const id = ++nextFrame; frames.set(id, callback); return id; },
     cancelAnimationFrame: (id: number) => { frames.delete(id); },
   });
-  const props = { filePath: '/movie.mp4', duration: 100, sliderRef: { current: slider }, visible: true, playbackPositionRef: { current: 12 } };
+  const props = { filePath: '/movie.mp4', duration: 100, sliderRef: { current: slider }, visible: true };
   return {
     listeners,
     requests,
+    props,
+    slider,
     render() {
       cursor = 0;
       effects = [];
@@ -91,13 +96,14 @@ function mountPreview() {
     flushFrame() { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach((callback) => callback()); },
     unmount() { slots.forEach((slot) => slot.cleanup?.()); },
     get disposed() { return disposed; },
+    get suspensions() { return suspensions; },
   };
 }
 
 test('hover and primary-button drag update the preview position, then pointer exit hides it', () => {
   const preview = mountPreview();
   assert.equal(preview.render(), null);
-  assert.deepEqual(preview.requests, [12]);
+  assert.deepEqual(preview.requests, []);
 
   preview.listeners.get('pointermove')?.({ clientX: 60, buttons: 0 });
   preview.flushFrame();
@@ -119,6 +125,41 @@ test('hover and primary-button drag update the preview position, then pointer ex
 
   preview.listeners.get('pointerleave')?.({ clientX: 160, buttons: 0 });
   assert.equal(preview.render(), null);
+  assert.equal(preview.suspensions, 2);
+
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 0 });
+  preview.props.visible = false;
+  assert.equal(preview.render(), null);
+  preview.flushFrame();
+  assert.equal(preview.suspensions, 3);
+  assert.equal(preview.listeners.has('pointermove'), false);
+  assert.deepEqual(preview.requests, [25, 75]);
   preview.unmount();
   assert.equal(preview.disposed, true);
+});
+
+test('native drag renders a timestamp without pulling thumbnails', () => {
+  const preview = mountPreview();
+  preview.render();
+  preview.listeners.get('pointermove')?.({ clientX: 60, buttons: 0 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25]);
+
+  preview.slider.dataset.scrubPreview = 'native';
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 1 });
+  preview.flushFrame();
+  preview.listeners.get('pointermove')?.({ clientX: 210, buttons: 1 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25]);
+  assert.equal(preview.suspensions, 1);
+  const dragged = preview.render();
+  assert.ok(dragged);
+  const [, timestamp] = dragged.props.children as [false, Node];
+  assert.equal(timestamp.props.children, '100s');
+
+  delete preview.slider.dataset.scrubPreview;
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 0 });
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25, 75]);
+  preview.unmount();
 });

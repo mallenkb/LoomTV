@@ -42,23 +42,28 @@ test('keys that are not hex digests cannot name a path', (t) => {
   assert.equal(fs.existsSync(path.join(dir, '..', 'escape.jpg')), false);
 });
 
-test('the quota removes the least recently used files first', (t) => {
+test('the quota merges existing files with current saves and reads before eviction', async (t) => {
   const dir = tempDir(t);
-  const cache = createThumbnailCache({ directory: dir });
-  const sparseSize = Math.floor(THUMBNAIL_CACHE_LIMITS.bytes / 3) + 1;
+  const shard = path.join(dir, '00');
+  fs.mkdirSync(shard);
+  const file = (i: number) => path.join(shard, `${key(i)}.jpg`);
+  // Reach the byte quota with sparse files instead of creating thousands of entries.
+  const sparseSize = Math.floor(THUMBNAIL_CACHE_LIMITS.bytes / 2);
   for (let i = 1; i <= 3; i++) {
-    cache.saveCachedThumbnail(key(i), Buffer.from('j'));
-    const stem = key(i);
-    const file = path.join(dir, stem.slice(0, 2), `${stem}.jpg`);
-    fs.truncateSync(file, sparseSize);
-    fs.utimesSync(file, i, i);
+    fs.writeFileSync(file(i), 'j');
+    if (i > 1) fs.truncateSync(file(i), sparseSize);
+    fs.utimesSync(file(i), i, i);
   }
-  assert.equal(cache.enforceQuota(), 1);
-  assert.equal(cache.getCachedThumbnail(key(1)), null);
-  for (const i of [2, 3]) {
-    const stem = key(i);
-    assert.equal(fs.statSync(path.join(dir, stem.slice(0, 2), `${stem}.jpg`)).size, sparseSize);
-  }
+  const cache = createThumbnailCache({ directory: dir });
+  const pruning = cache.enforceQuota();
+  assert.ok(cache.getCachedThumbnail(key(1)));
+  cache.saveCachedThumbnail(key(4), Buffer.from('new'));
+  cache.saveCachedThumbnail(key(4), Buffer.from('updated'));
+  assert.equal(await pruning, 1);
+  assert.equal(fs.existsSync(file(2)), false);
+  assert.ok(cache.getCachedThumbnail(key(1)));
+  assert.equal(fs.statSync(file(3)).size, sparseSize);
+  assert.equal(cache.getCachedThumbnail(key(4))?.bytes.toString(), 'updated');
 });
 
 test('legacy SQLite thumbnails move to files in batches and keep their age', (t) => {
@@ -88,10 +93,14 @@ test('a legacy row read before migration is served and moved', (t) => {
   assert.equal(cache.getCachedThumbnail(key(2))?.bytes.toString(), 'jpeg-2');
 });
 
-test('clear removes every cached thumbnail', (t) => {
+test('clear removes every cached thumbnail and discards a pending inventory scan', async (t) => {
   const dir = tempDir(t);
   const cache = createThumbnailCache({ directory: dir });
   cache.saveCachedThumbnail(key(1), Buffer.from('x'));
+  const pruning = cache.enforceQuota();
   cache.clear();
+  await pruning;
   assert.equal(cache.getCachedThumbnail(key(1)), null);
+  cache.saveCachedThumbnail(key(1), Buffer.from('new'));
+  assert.equal(cache.getCachedThumbnail(key(1))?.bytes.toString(), 'new');
 });

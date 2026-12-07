@@ -75,7 +75,7 @@ test('bridgeProblems rejects a bridge recorded at another version', () => {
   const current = payload(undefined);
   try {
     const staleProblems = bridge.bridgeProblems(stale, all);
-    assert.ok(staleProblems.some((problem) => /version unknown; the host requires 2/.test(problem)), staleProblems.join('\n'));
+    assert.ok(staleProblems.some((problem) => problem.includes(`version unknown; the host requires ${bridge.expectedBridgeVersion()}`)), staleProblems.join('\n'));
 
     fs.writeFileSync(path.join(current, 'libmpv-inventory.json'), JSON.stringify({
       bridge: { file: bridge.BRIDGE_NAME, sha256: sha256(path.join(current, bridge.BRIDGE_NAME)), version: bridge.expectedBridgeVersion() },

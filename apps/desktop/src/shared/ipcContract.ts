@@ -11,7 +11,7 @@ import type {
   ApiResult,
   LibraryFolderKind,
   LibraryIndexPayload,
-  LibraryIndexUnchanged,
+  LibraryIndexUpdate,
   LibraryItemDetailsPayload,
   LibraryPayload,
   LibraryScanMode,
@@ -134,8 +134,12 @@ export interface IpcContract {
   'library:add-folder': { args: [kind?: LibraryFolderKind]; result: LibraryIndexPayload | null };
   'library:add-folder-path': { args: [kind: LibraryFolderKind, folderPath: string]; result: LibraryIndexPayload };
   'library:get': { args: []; result: LibraryPayload };
+  'diagnostics:performance': {
+    args: [action: import('./desktopPerformance').PerformanceAction];
+    result: import('./desktopPerformance').DesktopPerformance;
+  };
   'library:get-index': { args: []; result: LibraryIndexPayload };
-  'library:get-index-if-changed': { args: [knownFingerprint?: string]; result: LibraryIndexPayload | LibraryIndexUnchanged };
+  'library:get-index-if-changed': { args: [knownFingerprint?: string]; result: LibraryIndexUpdate };
   'library:get-item': { args: [mediaId: string]; result: LibraryItemDetailsPayload | null };
   'startup:library-render': { args: [timestamp: number]; result: boolean };
   'library:pick-folder': { args: [currentPath?: string]; result: string | null };
@@ -171,6 +175,7 @@ export interface IpcContract {
   'media:get-stream-url': { args: [filePath: string, options?: StreamUrlOptions]; result: StreamUrlResult };
   'media:get-subtitle-url': { args: [filePath: string, streamOrdinal?: number]; result: { url: string } };
   'media:get-thumbnail': { args: [filePath: string, time?: string, seekPreview?: boolean]; result: { url: string } };
+  'media:prepare-next': { args: [filePath: string]; result: void };
   'media:probe': { args: [filePath: string]; result: ApiResult<unknown> };
   'media:start-transcode': { args: [filePath: string, options?: TranscodeOptions]; result: ApiResult<TranscodeSession> };
   'media:stop-transcode': { args: [sessionId: string]; result: ApiResult<boolean> };

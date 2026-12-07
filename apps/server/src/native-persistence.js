@@ -8,4 +8,5 @@ export {
   registerNativeVideoFunctions,
   profileAllowsCanonicalMedia,
   createCanonicalMediaAccess,
+  createCanonicalMediaCheck,
 } from './native-video-functions.js';

@@ -80,8 +80,7 @@
     "vite-plus": "catalog:",
     "oxlint": "catalog:",
     "sucrase": "3.35.1",
-    "typescript": "catalog:",
-    "tsrs": "catalog:"
+    "typescript": "catalog:"
   },
   "dependencies": {
     "@loom-media-server/lan-protocol": "workspace:*",
@@ -139,6 +138,11 @@
       ".vite/renderer/**/*",
       "package.json",
       "node_modules/**/*",
+      "!node_modules/**/*.map",
+      "!node_modules/webtorrent/dist/**",
+      "!node_modules/xml2js/lib/xml2js.bc.js",
+      "!node_modules/@node-datachannel/darwin-!(${arch})/**",
+      "!node_modules/{bare-fs,bare-path,bare-url,bufferutil,fs-native-extensions,utf-8-validate,utp-native}/prebuilds/!(${platform}-${arch})/**",
       "!node_modules/better-sqlite3/build/**",
       "!node_modules/better-sqlite3/deps/**",
       "!node_modules/better-sqlite3/src/**",

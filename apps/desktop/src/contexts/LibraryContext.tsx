@@ -10,6 +10,8 @@ import {
 } from './libraryMutationCoordinator';
 import { useProfiles } from './ProfileContext';
 import type {
+  LibraryCard,
+  LibraryIndexDelta,
   WireEpisodeFile,
   WireEpisodeMeta,
   WireLocalMediaDetails,
@@ -139,22 +141,33 @@ interface LibraryState {
   autoSyncIntervalHours: number;
   catalogRevision: number | null;
   catalogTransport: 'compact' | 'legacy';
+  catalogFingerprint?: string;
 }
 
+type LibraryFolderData = {
+  libraryFolders?: string[];
+  libraryFolderGroups?: Partial<LibraryFolderGroups>;
+  libraryFolderStatuses?: LibraryFolderStatus[];
+};
+
+type LibraryData = LibraryFolderData & {
+  movies?: MediaItem[];
+  tvShows?: TVShow[];
+  animeShows?: TVShow[];
+  catalogRevision?: number | null;
+  catalogTransport?: 'compact' | 'legacy';
+  catalogFingerprint?: string;
+};
+
+type LibraryDeltaData = LibraryFolderData & Pick<LibraryState, 'movies' | 'tvShows' | 'animeShows'> & {
+  catalogRevision: number;
+  catalogTransport: 'compact';
+  catalogFingerprint: string;
+};
+
 type LibraryAction =
-  | {
-      type: 'SET_LIBRARY_DATA';
-      payload: {
-        movies?: MediaItem[];
-        tvShows?: TVShow[];
-        animeShows?: TVShow[];
-        libraryFolders?: string[];
-        libraryFolderGroups?: Partial<LibraryFolderGroups>;
-        libraryFolderStatuses?: LibraryFolderStatus[];
-        catalogRevision?: number | null;
-        catalogTransport?: 'compact' | 'legacy';
-      };
-    }
+  | { type: 'SET_LIBRARY_DATA'; payload: LibraryData }
+  | { type: 'SET_LIBRARY_DELTA'; baseFingerprint: string; payload: LibraryDeltaData }
   | { type: 'SET_MOVIES'; payload: MediaItem[] }
   | { type: 'SET_TV_SHOWS'; payload: TVShow[] }
   | { type: 'SET_ANIME_SHOWS'; payload: TVShow[] }
@@ -206,11 +219,21 @@ function reuseIfEqual<T>(current: T, incoming: T): T {
 }
 
 function reconcileMediaItems<T extends MediaItem>(current: T[], incoming: T[]): T[] {
-  if (current === incoming) return current;
-  const currentById = new Map(current.map((item) => [item.id, item]));
+  if (current === incoming || !incoming.length && !current.length) return current;
+  if (!current.length || !incoming.length) return incoming;
+  let currentById: Map<string, T> | undefined;
   let changed = current.length !== incoming.length;
   const reconciled = incoming.map((item, index) => {
-    const existing = currentById.get(item.id);
+    // Sorted catalogs usually retain their order. Allocate an ID map only
+    // if an insertion, removal or sort actually moved a title.
+    let existing = current[index];
+    if (existing?.id !== item.id) {
+      if (!currentById) {
+        currentById = new Map();
+        for (const previous of current) currentById.set(previous.id, previous);
+      }
+      existing = currentById.get(item.id) ?? item;
+    }
     const next = existing && valuesEqual(existing, item) ? existing : item;
     if (next !== current[index]) changed = true;
     return next;
@@ -220,10 +243,14 @@ function reconcileMediaItems<T extends MediaItem>(current: T[], incoming: T[]): 
 
 function libraryReducer(state: LibraryState, action: LibraryAction): LibraryState {
   switch (action.type) {
+    case 'SET_LIBRARY_DELTA':
     case 'SET_LIBRARY_DATA': {
-      const movies = reconcileMediaItems(state.movies, action.payload.movies || []);
-      const tvShows = reconcileMediaItems(state.tvShows, action.payload.tvShows || []);
-      const animeShows = reconcileMediaItems(state.animeShows, action.payload.animeShows || []);
+      const isDelta = action.type === 'SET_LIBRARY_DELTA';
+      if (isDelta && (state.catalogFingerprint !== action.baseFingerprint
+        || (state.catalogRevision !== null && action.payload.catalogRevision < state.catalogRevision))) return state;
+      const movies = isDelta ? action.payload.movies : reconcileMediaItems(state.movies, action.payload.movies || []);
+      const tvShows = isDelta ? action.payload.tvShows : reconcileMediaItems(state.tvShows, action.payload.tvShows || []);
+      const animeShows = isDelta ? action.payload.animeShows : reconcileMediaItems(state.animeShows, action.payload.animeShows || []);
       const libraryFolders = reuseIfEqual(state.libraryFolders, action.payload.libraryFolders || []);
       const libraryFolderGroups = reuseIfEqual(
         state.libraryFolderGroups,
@@ -237,6 +264,7 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
         ? state.catalogRevision
         : action.payload.catalogRevision;
       const catalogTransport = action.payload.catalogTransport ?? state.catalogTransport;
+      const catalogFingerprint = action.payload.catalogFingerprint;
       if (
         movies === state.movies
         && tvShows === state.tvShows
@@ -246,6 +274,7 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
         && libraryFolderStatuses === state.libraryFolderStatuses
         && catalogRevision === state.catalogRevision
         && catalogTransport === state.catalogTransport
+        && catalogFingerprint === state.catalogFingerprint
       ) return state;
       return {
         ...state,
@@ -257,27 +286,28 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
         libraryFolderStatuses,
         catalogRevision,
         catalogTransport,
+        catalogFingerprint,
       };
     }
     case 'SET_MOVIES': {
       const movies = reconcileMediaItems(state.movies, action.payload);
-      return movies === state.movies ? state : { ...state, movies };
+      return movies === state.movies ? state : { ...state, movies, catalogFingerprint: undefined };
     }
     case 'SET_TV_SHOWS': {
       const tvShows = reconcileMediaItems(state.tvShows, action.payload);
-      return tvShows === state.tvShows ? state : { ...state, tvShows };
+      return tvShows === state.tvShows ? state : { ...state, tvShows, catalogFingerprint: undefined };
     }
     case 'SET_ANIME_SHOWS': {
       const animeShows = reconcileMediaItems(state.animeShows, action.payload);
-      return animeShows === state.animeShows ? state : { ...state, animeShows };
+      return animeShows === state.animeShows ? state : { ...state, animeShows, catalogFingerprint: undefined };
     }
     case 'SET_LIBRARY_FOLDERS': {
       const libraryFolders = reuseIfEqual(state.libraryFolders, action.payload);
-      return libraryFolders === state.libraryFolders ? state : { ...state, libraryFolders };
+      return libraryFolders === state.libraryFolders ? state : { ...state, libraryFolders, catalogFingerprint: undefined };
     }
     case 'SET_LIBRARY_FOLDER_GROUPS': {
       const libraryFolderGroups = reuseIfEqual(state.libraryFolderGroups, action.payload);
-      return libraryFolderGroups === state.libraryFolderGroups ? state : { ...state, libraryFolderGroups };
+      return libraryFolderGroups === state.libraryFolderGroups ? state : { ...state, libraryFolderGroups, catalogFingerprint: undefined };
     }
     case 'SET_SCANNING':
       return state.isScanning === action.payload ? state : { ...state, isScanning: action.payload };
@@ -298,10 +328,8 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
   }
 }
 
-function normalizeShows(items: MediaItem[] | undefined): TVShow[] {
-  return (items || []).map((item) => item.seasons
-    ? item as TVShow
-    : { ...item, seasons: [] });
+function normalizeShow(item: MediaItem): TVShow {
+  return item.seasons ? item as TVShow : { ...item, seasons: [] };
 }
 
 interface LibraryContextType {
@@ -433,11 +461,81 @@ function libraryDataFromIndex(index: LibraryIndexPayload) {
     libraryFolderStatuses: index.libraryFolderStatuses,
     catalogRevision: index.revision,
     catalogTransport: 'compact' as const,
+    catalogFingerprint: index.fingerprint,
+  };
+}
+
+function applyCardBlocks<T extends MediaItem>(
+  current: T[],
+  change: LibraryIndexDelta['changes']['movies'],
+  revision: number,
+  convert: (card: LibraryCard, revision: number) => T,
+): T[] | null {
+  const { length, blocks } = change;
+  if (!Number.isSafeInteger(length) || length < 0) return null;
+
+  let next = length === current.length ? undefined : current.slice(0, length);
+  let previousEnd = 0;
+  let covered = Math.min(length, current.length);
+  let currentById: Map<string, T> | undefined;
+
+  for (const { offset, cards } of blocks) {
+    const end = offset + cards.length;
+    if (!Number.isSafeInteger(offset) || offset < previousEnd || offset > covered || end > length || !cards.length) return null;
+    previousEnd = end;
+    covered = Math.max(covered, end);
+
+    cards.forEach((card, position) => {
+      const index = offset + position;
+      let existing: T | undefined = current[index];
+      if (existing?.id !== card.id) {
+        if (!currentById) {
+          currentById = new Map();
+          for (const item of current) currentById.set(item.id, item);
+        }
+        existing = currentById.get(card.id);
+      }
+
+      // The global catalog revision invalidates details. Reuse an unchanged
+      // card even when the block arrived with a newer revision.
+      const item = convert(card, existing?.catalogRevision ?? revision);
+      const reconciled = existing && valuesEqual(item, existing) ? existing : item;
+      if (reconciled === current[index]) return;
+      if (reconciled === item) item.catalogRevision = revision;
+      next ??= current.slice();
+      next[index] = reconciled;
+    });
+  }
+  return covered === length ? next ?? current : null;
+}
+
+function catalogShowFromCard(card: LibraryCard, revision: number): TVShow {
+  return normalizeShow(mediaItemFromCatalogCard(card, revision));
+}
+
+function libraryDataFromDelta(state: LibraryState, delta: LibraryIndexDelta): LibraryDeltaData | null {
+  if (state.catalogFingerprint !== delta.baseFingerprint) return null;
+  const movies = applyCardBlocks(state.movies, delta.changes.movies, delta.revision, mediaItemFromCatalogCard);
+  const tvShows = applyCardBlocks(state.tvShows, delta.changes.tvShows, delta.revision, catalogShowFromCard);
+  const animeShows = applyCardBlocks(state.animeShows, delta.changes.animeShows, delta.revision, catalogShowFromCard);
+  if (!movies || !tvShows || !animeShows) return null;
+  return {
+    movies,
+    tvShows,
+    animeShows,
+    libraryFolders: delta.libraryFolders,
+    libraryFolderGroups: delta.libraryFolderGroups,
+    libraryFolderStatuses: delta.libraryFolderStatuses,
+    catalogRevision: delta.revision,
+    catalogTransport: 'compact',
+    catalogFingerprint: delta.fingerprint,
   };
 }
 
 function findItemInState(state: LibraryState, mediaId: string): MediaItem | null {
-  return [...state.movies, ...state.tvShows, ...state.animeShows].find((item) => item.id === mediaId) || null;
+  return state.movies.find(item => item.id === mediaId)
+    ?? state.tvShows.find(item => item.id === mediaId)
+    ?? state.animeShows.find(item => item.id === mediaId) ?? null;
 }
 
 export function LibraryProvider({ children }: { children: ReactNode }) {
@@ -477,21 +575,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     queryClient.removeQueries({ queryKey: ['detail'] });
   }, [activeProfileId]);
 
-  const applyLibraryData = useCallback((data: {
-    movies?: MediaItem[];
-    tvShows?: MediaItem[];
-    animeShows?: MediaItem[];
-    libraryFolders?: string[];
-    libraryFolderGroups?: Partial<LibraryFolderGroups>;
-    libraryFolderStatuses?: LibraryFolderStatus[];
-    catalogRevision?: number | null;
-    catalogTransport?: 'compact' | 'legacy';
-  }, mutationToken?: LibraryMutationToken) => {
+  const acceptCatalogRevision = useCallback((nextCatalogRevision: number | null, mutationToken?: LibraryMutationToken) => {
     if (activeProfileIdRef.current !== activeProfileId) return false;
     if (!isCurrentLibraryMutation(mutationToken)) return false;
-    const nextCatalogRevision = data.catalogRevision === undefined
-      ? stateRef.current.catalogRevision
-      : data.catalogRevision;
     if (
       libraryProfileIdRef.current === activeProfileId
       && typeof libraryCatalogRevisionRef.current === 'number'
@@ -505,39 +591,94 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     if (nextCatalogRevision === null) queryClient.removeQueries({ queryKey: ['detail'] });
     libraryProfileIdRef.current = activeProfileId;
     libraryCatalogRevisionRef.current = nextCatalogRevision;
+    return true;
+  }, [activeProfileId, clearDetailStateIfScopeChanged, isCurrentLibraryMutation]);
+
+  const applyLibraryData = useCallback((data: Omit<LibraryData, 'tvShows' | 'animeShows'> & {
+    tvShows?: MediaItem[];
+    animeShows?: MediaItem[];
+  }, mutationToken?: LibraryMutationToken) => {
+    const nextCatalogRevision = data.catalogRevision === undefined ? stateRef.current.catalogRevision : data.catalogRevision;
+    if (!acceptCatalogRevision(nextCatalogRevision, mutationToken)) return false;
     dispatch({
       type: 'SET_LIBRARY_DATA',
       payload: {
         ...data,
-        tvShows: normalizeShows(data.tvShows),
-        animeShows: normalizeShows(data.animeShows),
+        tvShows: data.tvShows?.map(normalizeShow),
+        animeShows: data.animeShows?.map(normalizeShow),
       },
     });
     return true;
-  }, [activeProfileId, clearDetailStateIfScopeChanged, isCurrentLibraryMutation]);
+  }, [acceptCatalogRevision]);
 
-  const lastAppliedIndexRef = useRef<{ index: LibraryIndexPayload; compact: ReturnType<typeof libraryDataFromIndex> } | null>(null);
+  // React already owns the reconciled cards. Keep only a token for local
+  // refreshes, and a weak identity for the remote transport's 304 responses.
+  const lastAppliedIndexRef = useRef<{
+    revision: number;
+    fingerprint?: string;
+    identity?: WeakRef<LibraryIndexPayload>;
+  } | null>(null);
   const applyCompactIndex = useCallback((index: LibraryIndexPayload, mutationToken?: LibraryMutationToken) => {
     if (activeProfileIdRef.current !== activeProfileId) return null;
-    // The transport hands back the same object when the host reports the
-    // catalog unchanged; skip re-mapping and reconciling every card.
     const last = lastAppliedIndexRef.current;
-    if (!mutationToken && last?.index === index
+    if (!mutationToken && last?.identity?.deref() === index
       && libraryProfileIdRef.current === activeProfileId
-      && stateRef.current.catalogRevision === index.revision) {
-      return last.compact;
-    }
+      && stateRef.current.catalogRevision === index.revision) return null;
     const compact = libraryDataFromIndex(index);
     if (!applyLibraryData(compact, mutationToken)) return null;
-    lastAppliedIndexRef.current = { index, compact };
+    lastAppliedIndexRef.current = {
+      revision: index.revision,
+      fingerprint: index.fingerprint,
+      identity: index.fingerprint ? undefined : new WeakRef(index),
+    };
     return compact;
   }, [activeProfileId, applyLibraryData]);
 
   const loadPrimaryCatalog = useCallback(async (mutationToken?: LibraryMutationToken) => {
     const requestProfileId = activeProfileId;
-    const index = await desktopApi.getLibraryIndex();
-    if (activeProfileIdRef.current !== requestProfileId) return null;
-    if (!isCurrentLibraryMutation(mutationToken)) return null;
+    const last = lastAppliedIndexRef.current;
+    const requestIsCurrent = () => activeProfileIdRef.current === requestProfileId && isCurrentLibraryMutation(mutationToken);
+    const committed = stateRef.current;
+    // The last accepted response can be ahead of React's committed arrays.
+    // Only advertise a base that both agree is available.
+    const known = !mutationToken && libraryProfileIdRef.current === requestProfileId
+      && last?.revision === committed.catalogRevision && last.fingerprint === committed.catalogFingerprint
+      && !desktopApi.isRemoteLibraryMode()
+      ? last?.fingerprint : undefined;
+    let index = known && window.desktopApi?.getLibraryIndexIfChanged
+      ? await window.desktopApi.getLibraryIndexIfChanged(known)
+      : await desktopApi.getLibraryIndex();
+    if (!requestIsCurrent()) return null;
+
+    if (index && ('changes' in index || 'unchanged' in index)) {
+      const accepted = lastAppliedIndexRef.current;
+      if ('unchanged' in index) {
+        if (known === index.fingerprint && (accepted !== last || stateRef.current.catalogFingerprint === known)) return null;
+      } else {
+        if (libraryProfileIdRef.current === requestProfileId && accepted) {
+          if (index.revision < accepted.revision) return null;
+          if (index.fingerprint === accepted.fingerprint
+            && (accepted !== last || stateRef.current.catalogFingerprint === index.fingerprint)) return null;
+        }
+
+        if (known === index.baseFingerprint && accepted === last && !desktopApi.isRemoteLibraryMode()) {
+          const delta = libraryDataFromDelta(stateRef.current, index);
+          if (delta && acceptCatalogRevision(index.revision, mutationToken)) {
+            dispatch({ type: 'SET_LIBRARY_DELTA', baseFingerprint: index.baseFingerprint, payload: delta });
+            lastAppliedIndexRef.current = { revision: index.revision, fingerprint: index.fingerprint };
+            return delta;
+          }
+        }
+      }
+
+      // Another catalog may have been accepted while the request was in flight.
+      // Re-read without a base and leave any newer accepted catalog in place.
+      index = await desktopApi.getLibraryIndex();
+      if (!requestIsCurrent()) return null;
+      if (!index && accepted) return null;
+      if (lastAppliedIndexRef.current !== accepted
+        && (index?.revision ?? -1) <= (libraryCatalogRevisionRef.current ?? -1)) return null;
+    }
     if (index?.catalogVersion === 1) {
       return applyCompactIndex(index, mutationToken);
     }
@@ -545,11 +686,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     legacyFallbackCountRef.current += 1;
     console.warn(`[catalog] Compact index unavailable; using legacy library payload (fallback ${legacyFallbackCountRef.current}).`);
     const legacy = await desktopApi.getLibrary();
-    if (activeProfileIdRef.current !== requestProfileId) return null;
-    if (!isCurrentLibraryMutation(mutationToken)) return null;
+    if (!requestIsCurrent()) return null;
     const fallback = { ...legacy, catalogRevision: null, catalogTransport: 'legacy' as const };
-    return applyLibraryData(fallback, mutationToken) ? fallback : null;
-  }, [activeProfileId, applyCompactIndex, applyLibraryData, isCurrentLibraryMutation]);
+    if (!applyLibraryData(fallback, mutationToken)) return null;
+    lastAppliedIndexRef.current = null;
+    return fallback;
+  }, [acceptCatalogRevision, activeProfileId, applyCompactIndex, applyLibraryData, isCurrentLibraryMutation]);
 
   const applyScanCatalog = useCallback(async (index: LibraryIndexPayload, mutationToken: LibraryMutationToken) => {
     applyCompactIndex(index, mutationToken);

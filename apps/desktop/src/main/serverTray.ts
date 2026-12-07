@@ -142,7 +142,14 @@ export function createServerTray(options: ServerTrayOptions): Tray | null {
       } catch { /* All other navigation stays blocked. */ }
     });
     window.on('blur', () => window.destroy());
-    window.on('closed', () => { if (trayMenuWindow === window) trayMenuWindow = null; });
+    window.on('closed', () => {
+      if (trayMenuWindow !== window) return;
+      trayMenuWindow = null;
+      if (process.platform !== 'linux' && trayRefreshTimer) {
+        clearInterval(trayRefreshTimer);
+        trayRefreshTimer = null;
+      }
+    });
     return window;
   };
   const fitMenuWindow = async (window: BrowserWindow) => {
@@ -210,16 +217,23 @@ export function createServerTray(options: ServerTrayOptions): Tray | null {
       if (window.isDestroyed()) return;
       window.show();
       window.focus();
+      if (!trayRefreshTimer) {
+        trayRefreshTimer = setInterval(refreshMenu, 3000);
+        trayRefreshTimer.unref();
+      }
     } catch {
       if (serverTray && !serverTray.isDestroyed()) serverTray.popUpContextMenu(nativeMenu(readInfo()));
     } finally {
       opening = false;
     }
   };
-  refreshMenu();
-  // Server readiness and network interfaces can change after tray creation.
-  trayRefreshTimer = setInterval(refreshMenu, 3000);
-  trayRefreshTimer.unref();
+  // Linux owns the native menu. Elsewhere it exists only while the popover
+  // is open, and toggleMenu reads fresh network information on each open.
+  if (process.platform === 'linux') {
+    refreshMenu();
+    trayRefreshTimer = setInterval(refreshMenu, 3000);
+    trayRefreshTimer.unref();
+  }
 
   serverTray.on('click', process.platform === 'darwin' ? () => { void toggleMenu(); } : options.onOpen);
   if (process.platform !== 'linux') serverTray.on('right-click', () => { void toggleMenu(); });

@@ -1,4 +1,4 @@
-import { episodeCode, episodeTitleFromFilePath } from '../../lib/episodeTitles.ts';
+import { episodeTitleFromFilePath } from '../../lib/episodeTitles.ts';
 import { getProgressState } from '../../lib/progress.ts';
 import { desktopApi } from '../../lib/desktopApi.ts';
 import {
@@ -19,9 +19,7 @@ export function cleanEpisodeTitle(raw: string, season: number, episode: number):
   return episodeTitleFromFilePath(raw, undefined, season, episode);
 }
 
-export function epCode(season: number, episode: number): string {
-  return episodeCode(season, episode);
-}
+export { episodeCode as epCode } from '../../lib/episodeCode.ts';
 
 export function formatTime(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return '0:00';

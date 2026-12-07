@@ -5,28 +5,27 @@ import type {
   PlaybackEngineState,
   PlaybackEngineStateListener,
   PlaybackEngineSurface,
+  PlaybackSeekOptions,
   PlaybackStartOptions,
 } from './PlaybackEngine';
+import PlaybackSeekController from './PlaybackSeekController';
 import PlaybackVolumeController from './PlaybackVolumeController';
 import { NativeSessionLease } from './NativeSessionLease';
-
-const SEEK_COALESCE_MS = 16;
 
 export default class MpvPlaybackEngine implements PlaybackEngine {
   readonly kind = 'mpv' as const;
   // Do not claim in-window composition until the native host confirms it.
   surface: PlaybackEngineSurface = 'external-window';
   private readonly lease: NativeSessionLease<MpvStartOptions, PlaybackEngineState>;
+  private readonly seeks = new PlaybackSeekController((command) => this.command(command));
   private readonly volumeController = new PlaybackVolumeController(async (volume, muted, changes) => {
     if (muted && changes.muted) await this.command({ type: 'set-muted', muted });
     if (changes.volume) await this.command({ type: 'set-volume', volume });
     if (!muted && changes.muted) await this.command({ type: 'set-muted', muted });
   });
   private lastState: PlaybackEngineState | null = null;
-  private seekTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingSeekPosition: number | null = null;
-  private lastSeekSentAt = 0;
   private lastPauseCommand: boolean | null = null;
+  private pauseRevision = 0;
   private destroyed = false;
 
   constructor(private listener: PlaybackEngineStateListener | undefined) {
@@ -52,7 +51,8 @@ export default class MpvPlaybackEngine implements PlaybackEngine {
 
   async load(filePath: string, options?: PlaybackStartOptions): Promise<boolean> {
     if (this.destroyed) throw new Error('The native playback engine has been disposed.');
-    this.cancelSeek();
+    this.seeks.reset();
+    this.pauseRevision++;
     this.lastState = null;
     this.lastPauseCommand = null;
     this.volumeController.reset(options?.volume, options?.muted);
@@ -68,67 +68,35 @@ export default class MpvPlaybackEngine implements PlaybackEngine {
     this.listener?.(state);
   }
 
-  private async command(command: PlaybackCommand): Promise<void> {
-    const sessionId = this.sessionId;
-    if (!sessionId || this.destroyed) return;
+  private async command(command: PlaybackCommand, sessionId = this.sessionId): Promise<void> {
+    if (!sessionId || sessionId !== this.sessionId || this.destroyed) return;
     if (!await desktopApi.mpv.command(sessionId, command as MpvCommand)) {
       throw new Error(`The native player rejected ${command.type}.`);
     }
   }
 
   private async setPaused(paused: boolean, rewindSeconds = 0): Promise<void> {
-    if (!paused && this.pendingSeekPosition !== null) {
-      const position = this.pendingSeekPosition;
-      this.cancelSeek();
-      await this.sendSeek(position);
+    const sessionId = this.sessionId;
+    const revision = ++this.pauseRevision;
+    const seek = paused ? null : this.seeks.flush();
+    if (seek) {
+      await seek.catch(() => undefined);
+      if (revision !== this.pauseRevision || sessionId !== this.sessionId) return;
     }
-    if (this.lastPauseCommand === paused && this.lastState?.paused === paused) return Promise.resolve();
+    if (this.lastPauseCommand === paused && this.lastState?.paused === paused) return;
     this.lastPauseCommand = paused;
-    return this.command({ type: 'set-paused', paused, ...(rewindSeconds > 0 ? { rewindSeconds } : {}) }).catch((error) => {
-      this.lastPauseCommand = null;
+    try {
+      await this.command({ type: 'set-paused', paused, ...(rewindSeconds > 0 ? { rewindSeconds } : {}) }, sessionId);
+    } catch (error) {
+      if (revision === this.pauseRevision && sessionId === this.sessionId) this.lastPauseCommand = null;
       throw error;
-    });
-  }
-
-  private reflectSeek(position: number): void {
-    if (!this.lastState) return;
-    this.emitState({ ...this.lastState, position });
-  }
-
-  private sendSeek(position: number): Promise<void> {
-    this.lastSeekSentAt = performance.now();
-    return this.command({ type: 'seek', position });
-  }
-
-  private cancelSeek(): void {
-    if (this.seekTimer) clearTimeout(this.seekTimer);
-    this.seekTimer = null;
-    this.pendingSeekPosition = null;
-    this.lastSeekSentAt = 0;
+    }
   }
 
   play(rewindSeconds = 0): Promise<void> { return this.setPaused(false, rewindSeconds); }
   pause(): Promise<void> { return this.setPaused(true); }
-  seek(position: number): Promise<void> {
-    if (this.destroyed) return Promise.resolve();
-    const target = Math.max(0, Number.isFinite(position) ? position : 0);
-    this.reflectSeek(target);
-    const elapsed = performance.now() - this.lastSeekSentAt;
-    if (!this.seekTimer && elapsed >= SEEK_COALESCE_MS) return this.sendSeek(target);
-    this.pendingSeekPosition = target;
-    if (!this.seekTimer) {
-      this.seekTimer = setTimeout(() => {
-        this.seekTimer = null;
-        const pending = this.pendingSeekPosition;
-        this.pendingSeekPosition = null;
-        if (pending !== null && !this.destroyed) {
-          void this.sendSeek(pending).catch((error) => {
-            console.error('[playback] Deferred native seek failed.', error);
-          });
-        }
-      }, Math.max(0, SEEK_COALESCE_MS - elapsed));
-    }
-    return Promise.resolve();
+  seek(position: number, options?: PlaybackSeekOptions): Promise<void> {
+    return this.destroyed ? Promise.resolve() : this.seeks.seek(position, options);
   }
   setVolume(volume: number): Promise<void> { return this.volumeController.setVolume(volume); }
   setMuted(muted: boolean): Promise<void> { return this.volumeController.setMuted(muted); }
@@ -151,7 +119,7 @@ export default class MpvPlaybackEngine implements PlaybackEngine {
   async destroy(): Promise<void> {
     this.destroyed = true;
     this.listener = undefined;
-    this.cancelSeek();
+    this.seeks.reset();
     this.lastPauseCommand = null;
     this.lastState = null;
     await this.lease.dispose();

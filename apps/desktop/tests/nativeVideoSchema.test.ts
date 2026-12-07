@@ -522,7 +522,11 @@ test('native repositories round-trip library and viewer state through the produc
       episodeFiles: [{ season: 1, episode: 1, filePath: '/library/show/pilot.mkv', thumbnail: 'thumb.jpg', localMetadata: { audioTracks: 2 } }],
     }],
     animeShows: [], libraryFolders: ['/library'],
-    libraryFolderGroups: { movies: ['/library'], tvShows: [], anime: [], others: [] }, scanCache: {},
+    libraryFolderGroups: { movies: ['/library'], tvShows: [], anime: [], others: [] },
+    scanCache: { '/library': {
+      version: 9, folderKind: 'movies' as const, signature: 'root', subtitleProfile: 'en',
+      fileCount: 2, itemCount: 2, scannedAt: 42, childSignatures: { show: 'child' },
+    } },
   };
   saveLibrary(database, data);
   const first = loadLibrary(database, new Map());
@@ -530,6 +534,7 @@ test('native repositories round-trip library and viewer state through the produc
   assert.equal(first?.tvShows[0]?.episodes?.[0]?.summary, 'Episode summary');
   assert.equal(first?.tvShows[0]?.episodeFiles?.[0]?.thumbnail, 'thumb.jpg');
   assert.equal(first?.tvShows[0]?.episodeFiles?.[0]?.localMetadata?.audioTracks, 2);
+  assert.deepEqual(first?.scanCache?.['/library'], { ...data.scanCache['/library'], ratingsRefreshedAt: 42 });
   assert.equal(canonical.prepare('SELECT COUNT(*) count FROM catalog_items').get()?.count, 3);
   assert.equal(canonical.prepare('SELECT COUNT(*) count FROM media_sources WHERE probe_json IS NOT NULL').get()?.count, 0);
   const ownerProfile = getOwnerProfile(database);

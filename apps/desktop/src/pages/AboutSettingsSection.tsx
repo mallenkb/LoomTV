@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { DesktopPerformanceSection } from './DesktopPerformanceSection';
 import { ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ToastProvider';
@@ -8,7 +9,7 @@ import { APP_LICENSE, METADATA_ATTRIBUTIONS, THIRD_PARTY_DEPENDENCIES, isBundled
 import type { SettingsController } from './useSettingsController';
 
 export type AboutController = Pick<SettingsController,
-  'updateState' | 'updateDownloadPercent' | 'isUpdateBusy' | 'updateButtonLabel' |
+  'activeProfile' | 'updateState' | 'updateDownloadPercent' | 'isUpdateBusy' | 'updateButtonLabel' |
   'handleUpdateAction' | 'ffmpegStatus' | 'libvlcAvailability' | 'mpvAvailability' |
   'refreshLibvlcAvailability' | 'refreshMpvAvailability' | 'isRemoteLibraryMode'
 >;
@@ -112,6 +113,10 @@ export default function AboutSettingsSection({ controller }: { controller: About
         {engine('LibVLC', libvlcAvailability)}
         {engine('libmpv', mpvAvailability)}
       </SettingsGroup>
+
+      {controller.activeProfile?.type === 'owner' && !isRemoteLibraryMode && window.desktopApi?.desktopPerformance && (
+        <DesktopPerformanceSection read={window.desktopApi.desktopPerformance} />
+      )}
 
       <SettingsGroup title="Legal">
         <SettingsRow title="The Movie Database (TMDB)" description="This product uses the TMDB API but is not endorsed or certified by TMDB.">

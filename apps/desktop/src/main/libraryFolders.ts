@@ -1,5 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import { isNetworkLikePath } from '../shared/mediaPath.ts';
 import type {
   LibraryData,
   LibraryFolderGroups,
@@ -7,6 +8,7 @@ import type {
   LibraryFolderStatus,
 } from './appContracts.ts';
 
+export { isNetworkLikePath };
 export type { LibraryFolderStatus } from './appContracts.ts';
 
 export function defaultLibraryFolderGroups(): LibraryFolderGroups {
@@ -58,51 +60,53 @@ export function normalizeLibraryFolderGroups(data?: Partial<LibraryData>): Libra
   };
 }
 
-export function isNetworkLikePath(folderPath: string): boolean {
-  const normalized = folderPath.replace(/\\/g, '/');
-  return normalized.startsWith('/Volumes/')
-    || normalized.startsWith('/Network/')
-    || normalized.startsWith('/mnt/')
-    || normalized.startsWith('/media/')
-    || /^\/\/[^/]+\/[^/]+/.test(normalized);
+function folderStatus(folderPath: string, kind: LibraryFolderKind, result: 'available' | 'unreadable' | 'missing'): LibraryFolderStatus {
+  const isNetworkLike = isNetworkLikePath(folderPath);
+  const message = result === 'unreadable' ? 'This path is not a readable folder.'
+    : result === 'available' ? (isNetworkLike ? 'Mounted network folder is available.' : 'Folder is available.')
+    : isNetworkLike ? 'Network folder is unavailable. Reconnect the share, then sync again.'
+    : 'Folder is unavailable. Reconnect or choose a different folder.';
+  return {
+    path: folderPath, kind, state: result === 'available' ? 'available' : 'unavailable',
+    isNetworkLike, checkedAt: Date.now(), message,
+  };
 }
 
 export function getLibraryFolderStatus(folderPath: string, kind: LibraryFolderKind): LibraryFolderStatus {
-  const checkedAt = Date.now();
-  const isNetworkLike = isNetworkLikePath(folderPath);
   try {
-    const stats = fs.statSync(folderPath);
-    if (!stats.isDirectory()) {
-      return {
-        path: folderPath,
-        kind,
-        state: 'unavailable',
-        isNetworkLike,
-        checkedAt,
-        message: 'This path is not a readable folder.',
-      };
-    }
+    if (!fs.statSync(folderPath).isDirectory()) return folderStatus(folderPath, kind, 'unreadable');
     fs.accessSync(folderPath, fs.constants.R_OK);
-    return {
-      path: folderPath,
-      kind,
-      state: 'available',
-      isNetworkLike,
-      checkedAt,
-      message: isNetworkLike ? 'Mounted network folder is available.' : 'Folder is available.',
-    };
+    return folderStatus(folderPath, kind, 'available');
   } catch {
-    return {
-      path: folderPath,
-      kind,
-      state: 'unavailable',
-      isNetworkLike,
-      checkedAt,
-      message: isNetworkLike
-        ? 'Network folder is unavailable. Reconnect the share, then sync again.'
-        : 'Folder is unavailable. Reconnect or choose a different folder.',
-    };
+    return folderStatus(folderPath, kind, 'missing');
   }
+}
+
+// A disconnected share can block stat for seconds. Refresh it off the UI
+// thread, with at most two outstanding filesystem requests per refresh.
+export async function refreshFolderStatuses(groups: LibraryFolderGroups): Promise<LibraryFolderStatus[]> {
+  const folders = (['movies', 'tvShows', 'anime', 'others'] as const)
+    .flatMap(kind => groups[kind].map(folder => ({ folder, kind })));
+  const results: LibraryFolderStatus[] = [];
+  let next = 0;
+  async function inspect() {
+    while (next < folders.length) {
+      const i = next++;
+      const { folder, kind } = folders[i];
+      try {
+        if (!(await fs.promises.stat(folder)).isDirectory()) {
+          results[i] = folderStatus(folder, kind, 'unreadable');
+          continue;
+        }
+        await fs.promises.access(folder, fs.constants.R_OK);
+        results[i] = folderStatus(folder, kind, 'available');
+      } catch {
+        results[i] = folderStatus(folder, kind, 'missing');
+      }
+    }
+  }
+  await Promise.all([inspect(), inspect()]);
+  return results;
 }
 
 /**

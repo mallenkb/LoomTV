@@ -37,31 +37,17 @@ function PauseOverlay({
     : logoSources[logoIndex] || '';
 
   return (
-    <AnimatePresence>
-      {visible && (
-        <motion.div
-          key="pause-overlay"
-          className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
-          aria-hidden="true"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
-        >
+    <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden" aria-hidden="true">
+      <AnimatePresence>
+        {visible && (
           <motion.div
-            className="absolute inset-0"
-            style={{ background: 'linear-gradient(to bottom, rgba(0, 0, 0, 0.15) 0%, rgba(0, 0, 0, 0.3) 40%, rgba(0, 0, 0, 0.65) 75%, rgba(0, 0, 0, 0.65) 100%)' }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
-          />
-          <motion.div
+            key="pause-overlay"
             className={centered ? 'absolute inset-0 flex flex-col items-center justify-center px-6 py-32 text-center text-white' : 'absolute bottom-32 left-6 right-6 flex max-w-2xl flex-col items-start text-white sm:bottom-36'}
-            initial={{ opacity: 0, y: 18, scale: 0.99 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 12, scale: 0.995 }}
-            transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+            style={{ textShadow: '0 1px 4px rgb(0 0 0 / 90%), 0 3px 12px rgb(0 0 0 / 60%)' }}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 4 }}
+            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
           >
             {logoSource ? (
               <img
@@ -118,9 +104,9 @@ function PauseOverlay({
               </span>
             )}
           </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
 

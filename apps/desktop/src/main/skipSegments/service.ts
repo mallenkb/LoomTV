@@ -15,7 +15,7 @@ import type { MetadataProviderIds } from '../mediaTags';
 import type { EpisodeFile, MediaItem } from '../metadata/types';
 import type { ProbeMediaFileResult } from '../mediaProbeFile';
 import { chapterType, normalizeSegment, resolveCandidates, segmentRevision } from './normalize.ts';
-import { mediaFileRevision } from './fileIdentity.ts';
+import { hashId, mediaFileRevision } from './fileIdentity.ts';
 import {
   aniSkipLookupKey,
   fetchAniSkipSegments,
@@ -79,10 +79,6 @@ function skipDbEnabled(deps: { loadSettings?: () => { skipAnalysis?: SkipAnalysi
   } catch {
     return false;
   }
-}
-
-function hashId(...values: Array<string | number | null | undefined>): string {
-  return createHash('sha256').update(values.map((value) => String(value ?? '')).join('|')).digest('hex').slice(0, 24);
 }
 
 function defaultAudioTrack(item: EpisodeFile): number {

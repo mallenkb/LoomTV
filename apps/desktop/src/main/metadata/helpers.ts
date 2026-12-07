@@ -252,7 +252,7 @@ export function uniqueMetadataSearchHits<T>(hits: T[], keyForHit: (hit: T) => st
   });
 }
 
-function episodeKey(episode: Pick<EpisodeMeta, 'season' | 'number'>): string {
+export function episodeKey(episode: Pick<EpisodeMeta, 'season' | 'number'>): string {
   return `${episode.season}-${episode.number}`;
 }
 

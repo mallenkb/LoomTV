@@ -121,6 +121,34 @@ test('disposing during image loading cancels it and stops further preview work',
   assert.deepEqual(requests, ['10']);
 });
 
+test('leaving the seek bar cancels its active frame and allows the same frame on return', async () => {
+  const requests: string[] = [];
+  scope.api.getThumbnail = async (_file, time) => {
+    requests.push(time);
+    return { url: time };
+  };
+  MockImage.instances = [];
+  const cache = new SeekPreviewCache('/movie.mp4', 100, () => undefined);
+  try {
+    cache.request(10);
+    await settle();
+    const canceled = MockImage.instances[0];
+    cache.suspend();
+    await settle();
+    assert.equal(canceled.removed, true);
+    assert.deepEqual(requests, ['10']);
+
+    cache.request(10);
+    await settle();
+    assert.deepEqual(requests, ['10', '10']);
+    MockImage.instances[1].load();
+    await settle();
+    assert.equal(cache.nearest(10)?.frame, 10);
+  } finally {
+    cache.dispose();
+  }
+});
+
 test('a preview that finishes decoding after dispose releases its image', async () => {
   scope.api.getThumbnail = async (_file, time) => ({ url: time });
   MockImage.instances = [];

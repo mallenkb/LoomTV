@@ -32,31 +32,34 @@ function compile(name, dependencies) {
 }
 function fixture(kind) {
   const starts = [], stops = [], states = [], commands = [], probes = [];
-  let receive, unsubscriptions = 0, commandOk = true;
+  let receive, unsubscriptions = 0, commandOk = true, handleCommand, probeResult = {};
   const port = {
     async availability() { return { available: true, enabled: true, surface: 'composited-window' }; },
     start(source, options) { const d = deferred(); starts.push({ ...d, source, options }); return d.promise; },
     async stop(id) { stops.push(id); return true; },
-    async command(id, value) { commands.push({ id, value }); return commandOk; },
+    async command(id, value) { commands.push({ id, value }); return handleCommand ? handleCommand(id, value) : commandOk; },
     onState(listener) { receive = listener; return () => { unsubscriptions++; }; },
   };
   const desktopApi = {
     mpv: port, libvlc: port,
-    media: { async probe(source) { probes.push(source); return { ok: true, data: {} }; } },
+    media: { async probe(source) { probes.push(source); return { ok: true, data: probeResult }; } },
   };
   const volume = compile('PlaybackVolumeController', {});
   const name = kind === 'libvlc' ? 'LibVlcPlaybackEngine' : 'MpvPlaybackEngine';
   const Engine = compile(name, {
     '@/lib/desktopApi': { desktopApi },
     './NativeSessionLease': { NativeSessionLease },
+    './PlaybackSeekController': compile('PlaybackSeekController', {}),
     './PlaybackVolumeController': volume,
-    '../helpers': { probeTracks: () => [] },
+    '../helpers': { probeTracks: (data) => data.tracks || [] },
   }).default;
   const engine = new Engine(state => states.push(state));
   return { engine, port, starts, stops, states, commands, probes,
     emit: state => receive(state),
     get unsubscriptions() { return unsubscriptions; },
     set commandOk(value) { commandOk = value; },
+    set handleCommand(value) { handleCommand = value; },
+    set probeResult(value) { probeResult = value; },
   };
 }
 async function start(f, id = 'active', surface = 'composited-window') {
@@ -104,13 +107,72 @@ for (const kind of ['libvlc', 'mpv']) {
     assert.equal(f.commands.filter(c=>c.value.type==='set-paused').length,2); await f.engine.destroy();
   });
   test(`${kind}: queued seeks are cancelled on destroy`, async () => {
-    const f = fixture(kind); await start(f); await f.engine.seek(1); await f.engine.seek(2); await f.engine.seek(3);
-    await f.engine.destroy(); const count=f.commands.length; await new Promise(r=>setTimeout(r,30));
-    assert.equal(f.commands.length,count);
+    const f = fixture(kind); await start(f);
+    const seeks = Promise.all([f.engine.seek(1), f.engine.seek(2), f.engine.seek(3)]);
+    await f.engine.destroy(); await seeks; await new Promise(r=>setTimeout(r,30));
+    assert.deepEqual(f.commands.map(({ value }) => value.position), [1]);
   });
   test(`${kind}: destroyed engines cannot forward stale seek commands`, async () => {
     const f = fixture(kind); await start(f); await f.engine.destroy(); await f.engine.seek(100);
     assert.equal(f.commands.length,0);
+  });
+  test(`${kind}: the latest exact seek replaces queued previews without reporting a fake position`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    await start(f);
+    f.emit({ sessionId: 'active', status: 'ready', paused: true, position: 5 });
+    f.handleCommand = (_id, command) => command.position === 10 ? first.promise : true;
+
+    const initialPreview = f.engine.seek(10, { preview: true });
+    const waitingPreview = f.engine.seek(20, { preview: true });
+    const firstCommit = f.engine.seek(30, { seekId: 1 });
+    const latestCommit = f.engine.seek(40, { seekId: 2 });
+    assert.deepEqual(f.commands.map(({ value }) => value), [{ type: 'seek', position: 10, preview: true }]);
+    assert.deepEqual(f.states.map(({ position }) => position), [5]);
+
+    first.resolve(true);
+    await Promise.all([initialPreview, waitingPreview, firstCommit, latestCommit]);
+    assert.deepEqual(f.commands.map(({ value }) => value), [
+      { type: 'seek', position: 10, preview: true },
+      { type: 'seek', position: 40, seekId: 2 },
+    ]);
+    f.emit({ sessionId: 'active', status: 'ready', paused: true, position: 40, seekId: 2 });
+    assert.equal(f.states.at(-1).seekId, 2);
+    assert.equal(f.states.at(-1).paused, true);
+    await f.engine.destroy();
+  });
+  test(`${kind}: a rejected exact seek can be retried`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    await start(f);
+    f.handleCommand = (_id, command) => command.position === 10 ? first.promise : command.seekId === 2;
+
+    const preview = f.engine.seek(10, { preview: true });
+    const rejection = assert.rejects(f.engine.seek(20, { seekId: 1 }));
+    first.resolve(true);
+    await Promise.all([preview, rejection]);
+    await f.engine.seek(20, { seekId: 2 });
+    assert.deepEqual(f.commands.map(({ value }) => value.position), [10, 20, 20]);
+    await f.engine.destroy();
+  });
+  test(`${kind}: a pause supersedes a resume waiting on a seek command`, async () => {
+    const f = fixture(kind);
+    const first = deferred();
+    const last = deferred();
+    await start(f);
+    f.handleCommand = (_id, command) => command.type === 'seek'
+      ? (command.position === 10 ? first.promise : last.promise) : true;
+    const initialSeek = f.engine.seek(10);
+    const finalSeek = f.engine.seek(20);
+    const play = f.engine.play();
+    await f.engine.pause();
+    first.resolve(true);
+    last.resolve(true);
+    await Promise.all([initialSeek, finalSeek, play]);
+    assert.deepEqual(f.commands.map(({ value }) => value), [
+      { type: 'seek', position: 10 }, { type: 'set-paused', paused: true }, { type: 'seek', position: 20 },
+    ]);
+    await f.engine.destroy();
   });
 }
 test('libvlc: wrong-surface success is rejected and its allocated session reclaimed', async () => {
@@ -128,4 +190,70 @@ test('libvlc: disposal cancels metadata work scheduled by an early ready event',
   const f=fixture('libvlc'); const p=f.engine.load('movie.mkv'); await settle();
   f.emit({sessionId:'active',status:'ready'}); f.starts[0].resolve({ok:true,sessionId:'active',surface:'composited-window'}); await p;
   await f.engine.destroy(); await new Promise(r=>setTimeout(r,280)); assert.equal(f.probes.length,0);
+});
+
+test('libvlc: an early terminal state rejects startup without reaching the runtime fallback listener', async () => {
+  const f = fixture('libvlc');
+  const loading = f.engine.load('movie.mkv');
+  const rejected = assert.rejects(loading, /could not decode/);
+  await settle();
+  f.emit({ sessionId: 'active', status: 'error', error: 'could not decode' });
+  f.starts[0].resolve({ ok: true, sessionId: 'active', surface: 'composited-window' });
+  await rejected;
+  assert.deepEqual(f.states, []);
+  await f.engine.destroy();
+  assert.deepEqual(f.stops, ['active']);
+});
+
+test('libvlc: positional state omits tracks and probe-only entries are marked', async () => {
+  const f = fixture('libvlc');
+  f.probeResult = { tracks: [{ index: 0, type: 'audio', codec: 'aac' }], durationSeconds: 120 };
+  await start(f);
+  f.emit({ sessionId: 'active', status: 'ready', position: 1 });
+  await new Promise(resolve => setTimeout(resolve, 275));
+  assert.deepEqual(f.probes, ['movie.mkv']);
+  assert.equal(f.states.at(-1).probeData.durationSeconds, 120);
+  assert.equal(f.states.at(-1).tracks[0].metadataOnly, true);
+  f.emit({ sessionId: 'active', status: 'ready', position: 2,
+    tracks: [{ id: 7, type: 'audio', source: 'embedded', selected: true }] });
+  assert.equal(f.states.at(-1).tracks[0].id, 7);
+  assert.equal(f.states.at(-1).tracks[0].streamIndex, 0);
+  assert.equal(f.states.at(-1).tracks[0].metadataOnly, undefined);
+  f.emit({ sessionId: 'active', status: 'ready', position: 3 });
+  assert.equal(f.states.at(-1).tracks, undefined);
+  assert.equal(f.states.at(-1).probeData, undefined);
+  await f.engine.destroy();
+});
+
+test('libvlc: seeks keep only the latest request while native IPC is busy and propagate rejection', async () => {
+  const f = fixture('libvlc');
+  const first = deferred();
+  await start(f);
+  f.handleCommand = (_id, command) => command.position === 10 ? first.promise : false;
+  const initialSeek = f.engine.seek(10);
+  const middleSeek = f.engine.seek(20);
+  const finalSeek = f.engine.seek(30);
+  assert.equal(middleSeek, finalSeek);
+  assert.deepEqual(f.commands.map(({ value }) => value.position), [10]);
+  const rejected = assert.rejects(finalSeek, /could not seek/);
+  first.resolve(true);
+  await initialSeek;
+  await rejected;
+  assert.deepEqual(f.commands.map(({ value }) => value.position), [10, 30]);
+  await f.engine.destroy();
+});
+
+test('libvlc: a duplicate subtitle request shares the in-flight native command', async () => {
+  const f = fixture('libvlc');
+  const selection = deferred();
+  await start(f);
+  f.handleCommand = () => selection.promise;
+  const first = f.engine.selectSubtitle(7);
+  const duplicate = f.engine.selectSubtitle(7);
+  assert.equal(first, duplicate);
+  assert.equal(f.commands.length, 1);
+  selection.resolve(true);
+  await first;
+  assert.deepEqual(f.states, []);
+  await f.engine.destroy();
 });

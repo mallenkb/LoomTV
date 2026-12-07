@@ -184,7 +184,7 @@ int main(int argc, const char **argv) {
                 [value->view.openGLContext update];
                 [value->view.openGLContext makeCurrentContext];
                 for (int staleError = 0; staleError < 16 && glGetError() != GL_NO_ERROR; staleError++) {}
-                [value->view renderFrame];
+                [value->view renderFrame:YES];
                 GLenum renderError = glGetError();
                 if (renderError != GL_NO_ERROR) fprintf(stderr, "Native frame GL error: 0x%x\n", renderError);
                 check(renderError == GL_NO_ERROR, "Presenting the native frame failed.");

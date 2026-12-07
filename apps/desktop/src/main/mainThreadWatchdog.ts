@@ -24,12 +24,19 @@ export function createStallDetector(options: {
   onStall: (durationMs: number) => void;
   thresholdMs?: number;
   tickMs?: number;
-}): { tick: () => void } {
+}) {
   const thresholdMs = options.thresholdMs ?? STALL_THRESHOLD_MS;
   const tickMs = options.tickMs ?? TICK_MS;
   let last = options.now();
+  let suspended = false;
   return {
+    suspend() { suspended = true; },
+    resume() {
+      last = options.now();
+      suspended = false;
+    },
     tick() {
+      if (suspended) return;
       const now = options.now();
       const lateBy = now - last - tickMs;
       last = now;
@@ -51,10 +58,10 @@ export function appendStall(existing: unknown, stall: MainThreadStall): MainThre
 /** The last diagnostic event names what the app was doing (startup or playback). */
 function currentPhase(): string {
   const recent = playbackDiagnostics();
-  return recent[recent.length - 1]?.event || 'idle';
+  return recent.findLast(entry => entry.event !== 'main.stall')?.event ?? 'idle';
 }
 
-export function startMainThreadWatchdog(userDataPath: string): () => void {
+export function startMainThreadWatchdog(userDataPath: string, power: Pick<Electron.PowerMonitor, 'on' | 'off'>): () => void {
   const file = path.join(userDataPath, STALL_FILE_NAME);
   const pending: MainThreadStall[] = [];
   let writeTimer: NodeJS.Timeout | null = null;
@@ -84,9 +91,13 @@ export function startMainThreadWatchdog(userDataPath: string): () => void {
       writeTimer.unref();
     },
   });
+  power.on('suspend', detector.suspend);
+  power.on('resume', detector.resume);
   const timer = setInterval(detector.tick, TICK_MS);
   timer.unref();
   return () => {
+    power.off('suspend', detector.suspend);
+    power.off('resume', detector.resume);
     clearInterval(timer);
     if (writeTimer) clearTimeout(writeTimer);
     void flush();

@@ -4,7 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 
-const startupMarks = ['processStart', 'appReady', 'mediaServerReady', 'windowCreated', 'windowRevealed', 'domContentLoaded', 'firstLibraryRender'] as const;
+const startupMarks = [
+  'processStart', 'appReady', 'profileReady', 'credentialsReady', 'renameRecoveryDone',
+  'originalNamesReady', 'cleanupRecoveryDone', 'mediaServerReady', 'rendererStorageReady',
+  'windowCreated', 'windowRevealed', 'domContentLoaded', 'firstLibraryRender',
+] as const;
 type StartupMark = typeof startupMarks[number];
 const elapsedSchema = z.number().finite().nonnegative();
 const launchSchema = z.object({

@@ -132,6 +132,8 @@ export type MpvPlaybackTrack = {
 
 export type MpvPlaybackState = {
   sessionId: string;
+  /** Last seek whose position the decoder has confirmed. */
+  seekId?: number;
   status: 'starting' | 'loading' | 'ready' | 'ended' | 'error' | 'closed';
   position?: number;
   duration?: number;
@@ -193,7 +195,7 @@ export type MpvStartOptions = {
 
 export type MpvCommand =
   | { type: 'set-paused'; paused: boolean; rewindSeconds?: number }
-  | { type: 'seek'; position: number }
+  | { type: 'seek'; position: number; preview?: boolean; seekId?: number }
   | { type: 'set-volume'; volume: number }
   | { type: 'set-muted'; muted: boolean }
   | { type: 'set-speed'; speed: number }
@@ -276,6 +278,17 @@ export interface LibraryIndexPayload extends LanLibraryIndexPayload<LibraryCard>
   /** Identifies this exact index for library:get-index-if-changed. */
   fingerprint?: string;
 }
+// Local refreshes can reuse unchanged blocks of the three rendered collections.
+// A changed Others collection or a different profile always gets a full index.
+export type LibraryIndexDelta = Omit<LibraryIndexPayload, 'movies' | 'tvShows' | 'animeShows' | 'others'> & {
+  baseFingerprint: string;
+  fingerprint: string;
+  changes: Record<'movies' | 'tvShows' | 'animeShows', {
+    length: number;
+    blocks: Array<{ offset: number; cards: LibraryCard[] }>;
+  }>;
+};
+export type LibraryIndexUpdate = LibraryIndexPayload | LibraryIndexUnchanged | LibraryIndexDelta;
 /** The renderer already holds the index with this fingerprint. */
 export interface LibraryIndexUnchanged {
   catalogVersion: 1;

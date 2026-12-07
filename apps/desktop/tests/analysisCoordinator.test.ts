@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -54,12 +55,21 @@ function harness(library: LibraryData, options?: {
   settingsValue?: AppSettings;
   analyzeBatch?: AnalyzeBatch;
   onInterrupt?: () => void;
+  onBattery?: boolean;
+  thermallyConstrained?: boolean;
 }) {
   const jobs = new Map<string, SegmentAnalysisJob>();
   const inventory = new Map<string, SegmentAnalysisInventory>();
   const batchCalls: Array<{ mediaId: string; season: number; fileRevisions: string[] }> = [];
   let recovered = 0;
   let reset = 0;
+  const powerEvents = new EventEmitter();
+  let batteryPower = options?.onBattery ?? false;
+  let thermallyConstrained = options?.thermallyConstrained ?? false;
+  const subscribe = (eventName: string, listener: (...args: boolean[]) => void) => {
+    powerEvents.on(eventName, listener);
+    return () => { powerEvents.removeListener(eventName, listener); };
+  };
   const repository = {
     cancelSegmentAnalysisJobs: (jobKey?: string, kind?: SegmentAnalysisJob['kind'], preserveWaiting = false) => {
       let changed = 0;
@@ -117,10 +127,22 @@ function harness(library: LibraryData, options?: {
       status: () => ({ enabled: true, available: true, helperPath: '/fpcalc', state: 'idle' }),
     },
     repository,
-    runtime: { isReady: () => true, isOnBatteryPower: () => false, idleSeconds: () => options?.idleSeconds ?? 600, onAc: () => undefined, onBattery: () => undefined },
+    runtime: {
+      isReady: () => true,
+      isOnBatteryPower: () => batteryPower,
+      idleSeconds: () => options?.idleSeconds ?? 600,
+      onAc: (listener) => subscribe('on-ac', listener),
+      onBattery: (listener) => subscribe('on-battery', listener),
+      isThermallyConstrained: () => thermallyConstrained,
+      onThermalChange: (listener) => subscribe('thermal-change', listener),
+    },
     activity: { interrupt: () => options?.onInterrupt?.(), isActive: () => false, millisecondsSince: () => 120_000 },
   });
-  return { coordinator, jobs, inventory, batchCalls, repository, recovered: () => recovered, reset: () => reset };
+  return {
+    coordinator, jobs, inventory, batchCalls, repository, recovered: () => recovered, reset: () => reset,
+    setBatteryPower(value: boolean) { batteryPower = value; powerEvents.emit(value ? 'on-battery' : 'on-ac'); },
+    setThermallyConstrained(value: boolean) { thermallyConstrained = value; powerEvents.emit('thermal-change', value); },
+  };
 }
 
 test('library scan diff queues only new revisions and requeues every waiting job after the third peer', () => {
@@ -192,6 +214,66 @@ test('manual jobs bypass the idle gate while background jobs stay queued', async
     assert.equal([...testHarness.jobs.values()].some((job) => job.kind === 'manual' && job.state === 'complete'), true);
     assert.equal([...testHarness.jobs.values()].some((job) => job.state === 'pending' || job.state === 'running'), false);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+for (const condition of ['battery', 'thermal'] as const) {
+  test(`automatic job requeues on ${condition} pressure and resumes when it clears`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
+    let attempts = 0;
+    let interrupt: (() => void) | undefined;
+    const testHarness = harness(libraryWithEpisodes(directory, 1), {
+      onInterrupt: () => interrupt?.(),
+      analyzeBatch: async (_mediaId, _season, revisions, shouldContinue) => {
+        attempts += 1;
+        if (attempts === 1) {
+          await new Promise<void>((resolve) => { interrupt = resolve; });
+          assert.equal(shouldContinue?.(), false);
+          throw new Error('Analysis was interrupted and queued again.');
+        }
+        return new Map(revisions.map((revision) => [revision, { kind: 'complete', response: { segments: [], revision: 'empty' } }]));
+      },
+    });
+    const setRestriction = condition === 'battery' ? testHarness.setBatteryPower : testHarness.setThermallyConstrained;
+    try {
+      testHarness.coordinator.start();
+      const running = testHarness.coordinator.tick();
+      assert.equal(attempts, 1);
+      setRestriction(true);
+      await running;
+      const paused = [...testHarness.jobs.values()].find((job) => job.kind === 'incremental');
+      assert.equal(paused?.state, 'pending');
+      assert.equal(paused.detail, condition === 'battery' ? 'Paused on battery power' : 'Paused while the system is too warm');
+      await testHarness.coordinator.tick();
+      assert.equal(attempts, 1);
+      setRestriction(false);
+      assert.equal(attempts, 2);
+      await testHarness.coordinator.tick();
+      assert.equal(testHarness.jobs.get(paused.jobKey)?.state, 'complete');
+    } finally {
+      testHarness.coordinator.stop();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+test('automatic jobs wait for power and thermal conditions when the app starts', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
+  const testHarness = harness(libraryWithEpisodes(directory, 1), { onBattery: true, thermallyConstrained: true });
+  try {
+    testHarness.coordinator.start();
+    await testHarness.coordinator.tick();
+    assert.equal(testHarness.batchCalls.length, 0);
+    testHarness.setBatteryPower(false);
+    await testHarness.coordinator.tick();
+    assert.equal(testHarness.batchCalls.length, 0);
+    assert.equal(testHarness.coordinator.enqueueScope({ mode: 'full' }), 1);
+    await testHarness.coordinator.tick();
+    assert.equal(testHarness.batchCalls.length, 1);
+    assert.equal([...testHarness.jobs.values()].find((job) => job.kind === 'manual')?.state, 'complete');
+  } finally {
+    testHarness.coordinator.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('manual work preempts an active background group and resumes through the same drain', async () => {

@@ -1,5 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useArtworkSuspended } from '@/contexts/ArtworkSuspensionContext';
+import { DeferPosterArtworkContext } from '@/contexts/DeferPosterArtworkContext';
 
 // Warm nearby artwork without decoding several offscreen rails on every page
 // mount. Distant artwork releases its decoded image resource.
@@ -68,6 +69,7 @@ export default function SafeArtwork({
   onNearViewportChange,
 }: SafeArtworkProps) {
   const artworkSuspended = useArtworkSuspended();
+  const deferNewArtwork = useContext(DeferPosterArtworkContext);
   const [sourceIndex, setSourceIndex] = useState(0);
   const [loadedSource, setLoadedSource] = useState('');
   const [isNearViewport, setIsNearViewport] = useState(
@@ -82,11 +84,12 @@ export default function SafeArtwork({
   const hasFailedLocalSource = sources.some((source) => failedSourcesRef.current.has(source) && isLocalArtworkSource(source));
   const currentSource = sources[sourceIndex] || '';
   const sourceLoaded = loadedSource === currentSource;
-  const shouldRenderImage = !artworkSuspended && (priority || isNearViewport);
+  const artworkInRange = priority || (isNearViewport && (!deferNewArtwork || Boolean(currentSource && sourceLoaded)));
+  const shouldRenderImage = !artworkSuspended && artworkInRange;
 
   useEffect(() => {
-    onNearViewportChange?.(priority || isNearViewport);
-  }, [isNearViewport, onNearViewportChange, priority]);
+    onNearViewportChange?.(artworkInRange);
+  }, [artworkInRange, onNearViewportChange]);
 
   useEffect(() => {
     const artwork = artworkRef.current;

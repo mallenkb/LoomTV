@@ -8,11 +8,12 @@ import {
 } from '../src/main/idleMemoryTrim.ts';
 
 function harness() {
-  const state = { idle: 0, playing: false, playerOpen: false, active: true };
+  const state = { idle: 0, playing: false, playerOpen: false, active: true, pressure: false };
   const trims: IdleTrimReason[] = [];
   const timers: Array<{ callback: () => void; delayMs: number; cleared: boolean }> = [];
   const trimmer = createIdleMemoryTrimmer({
     idleSeconds: () => state.idle,
+    lowMemory: () => state.pressure,
     isPlaybackActive: () => state.playing,
     isPlayerOpen: () => state.playerOpen,
     isWindowActive: () => state.active,
@@ -95,4 +96,13 @@ test('an inactive window trims after the delay unless it becomes active first', 
   trimmer.windowInactive();
   fire();
   assert.deepEqual(trims, ['hidden']);
+});
+
+test('pressure trims once per sustained low-memory period and ignores transient dips', () => {
+  const { trimmer, trims, state } = harness();
+  for (const pressure of [true, false, true, true, true, false, true, true]) {
+    state.pressure = pressure;
+    trimmer.poll();
+  }
+  assert.deepEqual(trims, ['pressure', 'pressure']);
 });

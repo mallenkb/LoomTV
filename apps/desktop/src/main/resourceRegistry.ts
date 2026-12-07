@@ -19,6 +19,16 @@ const PREVIOUS_CATALOG_GENERATIONS_TO_KEEP = 1;
 const RESOURCE_EXPIRY_MS = 30 * 60 * 1_000;
 const RESOURCE_PRUNE_BATCH_SIZE = 64;
 let currentCatalogGeneration = 0;
+let capacityEvictions = 0;
+
+export function registeredResourceCount(): number {
+  return resources.size;
+}
+
+export function resourceEvictionCount(): number {
+  return capacityEvictions;
+}
+
 let resourcePruneIterator: IterableIterator<[string, RegisteredResource]> | null = null;
 
 function pruneExpiredResources(now = Date.now(), includeGeneration = false): void {
@@ -107,7 +117,7 @@ export function registerResource(
     resources.delete(id);
   } else if (resources.size >= MAX_REGISTERED_RESOURCES) {
     const oldest = resources.keys().next().value;
-    if (oldest) resources.delete(oldest);
+    if (oldest && resources.delete(oldest)) capacityEvictions++;
   }
   resources.set(id, {
     kind,

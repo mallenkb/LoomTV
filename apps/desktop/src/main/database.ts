@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import BetterSqlite3 from 'better-sqlite3';
 import type { DatabaseSync } from 'node:sqlite';
-import { profileAllowsCanonicalMedia, createCanonicalMediaAccess } from 'loom-media-server-headless/native-persistence';
+import { createCanonicalMediaCheck } from 'loom-media-server-headless/native-persistence';
 import { safeFetch } from './safeFetch.ts';
 import { runBoundedArtworkFetch } from './artworkFetchAdmission.ts';
 import { artworkExtensionForMimeType } from './artworkCache.ts';
@@ -229,18 +229,21 @@ const secureSettingsCodec: SecureSettingsCodec = {
   isCurrentCiphertext: (value) => isLocalSecretCiphertext(Buffer.from(value, 'base64')),
 };
 
-export function profileCanReadCanonicalVideo(profileId: string, mediaId: string, locator?: string): boolean {
-  return profileAllowsCanonicalMedia(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, mediaId, locator);
-}
-
-export function createProfileCanonicalVideoAccess(profileId: string): (mediaId: string, locator?: string) => boolean {
-  return createCanonicalMediaAccess(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId);
+export function createProfileCanonicalVideoAccess(profileId: string, onlyMediaId?: string): (mediaId: string, locator?: string) => boolean {
+  return createCanonicalMediaCheck(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, onlyMediaId);
 }
 
 export function resolveCanonicalVideoId(alias: string): string | null {
   const row = canonicalVideoConnection(getDb()).prepare('SELECT media_id FROM media_identity_aliases WHERE alias=? ORDER BY created_at DESC LIMIT 1')
     .get(alias) as {media_id: string} | undefined;
   return row?.media_id || null;
+}
+
+// data_version sees commits from other connections, total_changes sees our
+// own writes (including profile grants, watch history and custom artwork).
+export function desktopCatalogWriteStamp(): string {
+  const db = canonicalVideoConnection(getDb());
+  return `${db.pragma('data_version', { simple: true })}:${db.prepare('SELECT total_changes()').pluck().get()}`;
 }
 
 export function getVideoDatabaseRevision(): string {
@@ -473,7 +476,7 @@ export function loadLibraryFromDatabase(): LibraryData | null {
   const ratings = canonicalVideoConnection(getDb()).prepare(`SELECT json_extract(extension_json,'$.seriesId') series_id,
     series_season season,series_episode episode,
     COALESCE(json_extract(extension_json,'$.contentRatings'),json_extract(extension_json,'$.metadata.contentRatings')) ratings_json
-    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL`).all() as Array<{
+    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL`).iterate() as Iterable<{
       series_id: string; season: number; episode: number; ratings_json: string;
     }>;
   const bySeries = new Map<string, Map<string, MediaItem['contentRatings']>>();
@@ -483,13 +486,15 @@ export function loadLibraryFromDatabase(): LibraryData | null {
     if (!bySeries.has(row.series_id)) bySeries.set(row.series_id, new Map());
     bySeries.get(row.series_id)?.set(`${row.season}:${row.episode}`, contentRatings as MediaItem['contentRatings']);
   }
-  for (const show of [...library.tvShows, ...library.animeShows]) {
-    const episodes = bySeries.get(show.id);
-    if (!episodes) continue;
-    show.episodes = show.episodes?.map((episode) => {
-      const contentRatings = episodes.get(`${episode.season}:${episode.number}`);
-      return contentRatings ? { ...episode, contentRatings } : episode;
-    });
+  for (const shows of [library.tvShows, library.animeShows]) {
+    for (const show of shows) {
+      const ratingsForShow = bySeries.get(show.id);
+      if (!ratingsForShow) continue;
+      for (const episode of show.episodes || []) {
+        const contentRatings = ratingsForShow.get(`${episode.season}:${episode.number}`);
+        if (contentRatings) episode.contentRatings = contentRatings;
+      }
+    }
   }
   return library;
 }
