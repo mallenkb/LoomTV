@@ -9,7 +9,7 @@ import { DEFAULT_RESUME_REWIND_SECONDS, normalizeResumeRewind, resumeRewindTarge
  * Uses the local media server stream for native playback and attempts a
  * one-time H.264/AAC transcode fallback when direct playback fails.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Subtitles, Volume2, VolumeX } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { useSeekFeedback } from './VideoPlayer/useSeekFeedback';
@@ -246,7 +246,7 @@ export default function VideoPlayer({
   isLiveStreamRef.current = isLiveStream;
   const playbackPositionRef = useRef(0);
   const playbackDurationRef = useRef(0);
-  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, previewPlaybackPosition, seekSliderRef, progressFillRef, progressThumbRef, scrubTimeHudRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
+  const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, previewPlaybackPosition, setPlaybackProgressAnimation, seekSliderRef, progressFillRef, progressThumbRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
   const pendingAddonRelease = useRef<{ path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   useEffect(() => {
     // The grant belongs to the selected source, not to a decoder attempt.
@@ -316,7 +316,8 @@ export default function VideoPlayer({
   const episodePanelDialogRef = useRef<HTMLDivElement>(null);
   const markerDialogRef = useRef<HTMLElement>(null);
   const surfaceDoubleClickGuardUntilMsRef = useRef(0);
-  const surfaceSingleClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const surfaceClickRef = useRef<{ paused: boolean; position: number } | null>(null);
+  const dismissedPanelRef = useRef(false);
   const hlsRef = useRef<Hls | null>(null);
   const transcodeSessionIdRef = useRef<string | null>(null);
   const pendingSourceSwapRef = useRef<{
@@ -427,8 +428,7 @@ export default function VideoPlayer({
   const applyResolvedNativePreferencesRef = useRef<(preferences: PlaybackTrackPreferences) => void>(() => undefined);
 
   const resetSurfaceDoubleClickGuard = useCallback((preserveDoubleClickGuard = false) => {
-    if (surfaceSingleClickTimerRef.current) clearTimeout(surfaceSingleClickTimerRef.current);
-    surfaceSingleClickTimerRef.current = null;
+    surfaceClickRef.current = null;
     if (!preserveDoubleClickGuard) surfaceDoubleClickGuardUntilMsRef.current = 0;
   }, []);
 
@@ -1720,6 +1720,8 @@ export default function VideoPlayer({
       if (!suppressSeekSnapshot) {
         updatePlaybackSnapshot(nextPosition, nextDuration, {
           forceReact: state.status === 'ended',
+          animateProgress: state.status === 'ready' && reportedPosition !== null
+            && !seekGuard && !nativeBufferingRef.current && state.paused !== true,
         });
       } else if (typeof state.duration === 'number' && state.duration !== playbackDurationRef.current) {
         updatePlaybackSnapshot(playbackPositionRef.current, nextDuration);
@@ -3002,7 +3004,7 @@ export default function VideoPlayer({
 
   // ─── Controls ──────────────────────────────────────────────────────────────
 
-  const togglePlay = useCallback(() => {
+  const togglePlayback = useCallback((resumeRewindSeconds: number) => {
     if (playerState === 'loading') return;
     if (nativePlaybackEndedRef.current && playbackEngineRef.current?.kind !== 'libvlc') {
       nativePlaybackEndedRef.current = false;
@@ -3018,7 +3020,7 @@ export default function VideoPlayer({
       const nextPaused = !wasPaused;
       userPausedRef.current = nextPaused;
       setPaused(nextPaused);
-      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : rewindOnResumeSeconds)).catch((error) => {
+      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : resumeRewindSeconds)).catch((error) => {
         if (playbackEngineRef.current !== engine || userPausedRef.current !== nextPaused) return;
         userPausedRef.current = wasPaused;
         setPaused(wasPaused);
@@ -3029,13 +3031,13 @@ export default function VideoPlayer({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && rewindOnResumeSeconds > 0) {
+      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && resumeRewindSeconds > 0) {
         // Seek within this source's timeline, including an offset transcode.
         // A discarded earlier segment must not restart the entire stream.
         const position = video.currentTime;
         for (let index = 0; index < video.seekable.length; index += 1) {
           if (position < video.seekable.start(index) || position > video.seekable.end(index)) continue;
-          try { video.currentTime = resumeRewindTarget(position, rewindOnResumeSeconds, video.seekable.start(index)); }
+          try { video.currentTime = resumeRewindTarget(position, resumeRewindSeconds, video.seekable.start(index)); }
           catch (error) { console.warn('[player] Resume rewind unavailable:', error); }
           break;
         }
@@ -3050,7 +3052,9 @@ export default function VideoPlayer({
     userPausedRef.current = true;
     video.autoplay = false;
     video.pause();
-  }, [isLiveStream, playerState, rewindOnResumeSeconds]);
+  }, [isLiveStream, playerState]);
+
+  const togglePlay = useCallback(() => togglePlayback(rewindOnResumeSeconds), [rewindOnResumeSeconds, togglePlayback]);
 
   const persistFinalPlaybackProgress = useCallback(async () => {
     if (playbackEngineRef.current) {
@@ -3529,6 +3533,13 @@ export default function VideoPlayer({
     previewPlaybackPosition,
   });
 
+  useLayoutEffect(() => {
+    setPlaybackProgressAnimation(
+      nativePlaybackActive && !paused && !seekLoading && !isScrubbing && playerState === 'ready' && showControls,
+      playbackRate,
+    );
+  }, [isScrubbing, nativePlaybackActive, paused, playbackRate, playerState, seekLoading, setPlaybackProgressAnimation, showControls]);
+
   const handleVolume = useCallback((v: number) => {
     volumeCommandRef.current = v;
     muteCommandRef.current = { muted: v === 0, until: Date.now() + 1500 };
@@ -3866,12 +3877,32 @@ export default function VideoPlayer({
     setPlaybackRate(1);
   }, []);
 
-  const handleSurfaceClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
+  const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (isPlayerControlTarget(event.target) || playerState === 'error') {
       resetSurfaceDoubleClickGuard();
       return;
     }
-    if (playerState === 'error') {
+    event.preventDefault();
+    event.stopPropagation();
+    // Electron can deliver both click(detail=2) and dblclick, or just one.
+    if (event.type === 'dblclick' && surfaceDoubleClickGuardUntilMsRef.current > Date.now()) {
+      surfaceDoubleClickGuardUntilMsRef.current = 0;
+      return;
+    }
+    const first = surfaceClickRef.current;
+    if (first && first.paused !== userPausedRef.current) {
+      // Undo the first click without applying the normal resume rewind.
+      togglePlayback(0);
+      if (first.paused && !isLiveStream) seekTo(first.position);
+    }
+    toggleFullscreen();
+    if (event.type === 'click') {
+      surfaceDoubleClickGuardUntilMsRef.current = Date.now() + SURFACE_DOUBLE_CLICK_WINDOW_MS;
+    }
+  }, [isLiveStream, playerState, resetSurfaceDoubleClickGuard, seekTo, toggleFullscreen, togglePlayback]);
+
+  const handleSurfaceClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (isPlayerControlTarget(event.target) || playerState === 'error' || dismissedPanelRef.current) {
       resetSurfaceDoubleClickGuard();
       return;
     }
@@ -3881,48 +3912,15 @@ export default function VideoPlayer({
       setShowSidebar(false);
       return;
     }
-    // Some macOS/Electron input paths report the second press through the
-    // click count but do not deliver a reliable `dblclick` event over the
-    // transparent native-video composition. Suppress the following dblclick
-    // so fullscreen toggles exactly once. Delay single clicks until that window closes.
     if (event.detail > 1) {
-      resetSurfaceDoubleClickGuard();
-      if (event.detail === 2) {
-        toggleFullscreen();
-        surfaceDoubleClickGuardUntilMsRef.current = Date.now() + SURFACE_DOUBLE_CLICK_WINDOW_MS;
-      }
-      return;
-    }
-
-    resetSurfaceDoubleClickGuard();
-    surfaceSingleClickTimerRef.current = setTimeout(() => {
-      surfaceSingleClickTimerRef.current = null;
-      togglePlay();
-    }, SURFACE_DOUBLE_CLICK_WINDOW_MS);
-  }, [resetSurfaceDoubleClickGuard, playerState, showMediaPanel, showSidebar, toggleFullscreen, togglePlay]);
-
-  const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
-      resetSurfaceDoubleClickGuard();
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    if (surfaceDoubleClickGuardUntilMsRef.current > Date.now()) {
-      surfaceDoubleClickGuardUntilMsRef.current = 0;
+      if (event.detail === 2) handleSurfaceDoubleClick(event);
       return;
     }
     resetSurfaceDoubleClickGuard();
-    if (playerState !== 'error') toggleFullscreen();
-  }, [resetSurfaceDoubleClickGuard, playerState, toggleFullscreen]);
-
-  const handleSurfaceDoubleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (isPlayerControlTarget(event.target)) {
-      resetSurfaceDoubleClickGuard();
-      return;
-    }
-    handleSurfaceDoubleClick(event);
-  }, [resetSurfaceDoubleClickGuard, handleSurfaceDoubleClick]);
+    if (playerState !== 'ready') return;
+    surfaceClickRef.current = { paused: userPausedRef.current, position: playbackPositionRef.current };
+    togglePlay();
+  }, [handleSurfaceDoubleClick, playerState, resetSurfaceDoubleClickGuard, showMediaPanel, showSidebar, togglePlay]);
 
   const handleRootFocusCapture = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     // Buttons and other plain controls give focus back so every keypress stays
@@ -3949,9 +3947,10 @@ export default function VideoPlayer({
     const target = event.target as HTMLElement | null;
     const isControl = isPlayerControlTarget(event.target);
     const isPanel = Boolean(target?.closest?.('.player-side-panel, [data-player-panel-toggle="true"]'));
-    if (isControl || isPanel) {
-      resetSurfaceDoubleClickGuard();
-    }
+    // The pointerdown closes the panel before click runs. Consume that click
+    // so dismissing a panel does not pause the film underneath it.
+    dismissedPanelRef.current = (showMediaPanel || showSidebar) && !isPanel;
+    if (isControl || isPanel || dismissedPanelRef.current) resetSurfaceDoubleClickGuard();
     if (!showMediaPanel && !showSidebar) return;
     if (isPanel) return;
     setShowMediaPanel(false);
@@ -4494,7 +4493,7 @@ export default function VideoPlayer({
       data-modal-layer="video-player"
       onPointerDownCapture={handleRootPointerDownCapture}
       onClick={handleSurfaceClick}
-      onDoubleClickCapture={handleSurfaceDoubleClickCapture}
+      onDoubleClickCapture={handleSurfaceDoubleClick}
       onFocusCapture={handleRootFocusCapture}
       // Reveal the chrome from anywhere in the player, not just the video
       // surface. The surface excludes the letterboxed margins and sits under
@@ -4667,7 +4666,6 @@ export default function VideoPlayer({
           )}
 
           <SubtitleOverlay
-            paused={paused}
             clockEvents={clockEvents}
             controlsVisible={showControls && playerState !== 'error'}
             cues={activeOnlineCaption?.cues ?? subtitleCues}
@@ -4890,7 +4888,6 @@ export default function VideoPlayer({
           seekSliderRef={seekSliderRef}
           progressFillRef={progressFillRef}
           progressThumbRef={progressThumbRef}
-          scrubTimeHudRef={scrubTimeHudRef}
           currentTimeTextRef={currentTimeTextRef}
           durationTimeTextRef={durationTimeTextRef}
           playbackPositionRef={playbackPositionRef}

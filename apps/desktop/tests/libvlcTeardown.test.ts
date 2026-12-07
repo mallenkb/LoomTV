@@ -335,7 +335,7 @@ test('native pause acknowledgement updates display sleep even when optimistic re
   await f.drain();
 });
 
-test('LibVLC resume and paused seek restore 16 ms polling immediately and report the landed seek', async () => {
+test('paused VLC seeks briefly check for a landing sooner, then restore normal polling', async () => {
   const f = fixture();
   const first = f.start();
   f.poll();
@@ -344,7 +344,7 @@ test('LibVLC resume and paused seek restore 16 ms polling immediately and report
   assert.deepEqual([...f.intervals.values()], [250]);
   const sends = f.sent.length;
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 5 }), true);
-  assert.deepEqual([...f.intervals.values()], [16]);
+  assert.deepEqual([...f.intervals.values()], [6]);
   f.poll();
   assert.equal(f.sent.length, sends + 1);
   assert.equal(f.sent.at(-1)?.position, 5);
@@ -355,7 +355,7 @@ test('LibVLC resume and paused seek restore 16 ms polling immediately and report
   assert.deepEqual([...f.intervals.values()], [250]);
   const samePositionSends = f.sent.length;
   f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 5 });
-  assert.deepEqual([...f.intervals.values()], [16]);
+  assert.deepEqual([...f.intervals.values()], [6]);
   f.poll();
   assert.equal(f.sent.length, samePositionSends + 1);
   assert.equal(f.sent.at(-1)?.position, 5);
@@ -921,7 +921,10 @@ test('resume and rapid seeks never acknowledge an old VLC clock as the new posit
   f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 54, seekId: 4 });
   player.state = 2;
   player.positionMs = 51000;
-  f.advance(800);
+  f.advance(48);
+  f.poll();
+  assert.deepEqual([...f.intervals.values()], [16], 'a slow input must leave the fast seek cadence');
+  f.advance(752);
   f.poll();
   assert.equal(f.sent.at(-1)?.status, 'loading');
   assert.equal(f.sent.at(-1)?.seekId, undefined);

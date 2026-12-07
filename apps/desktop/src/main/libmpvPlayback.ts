@@ -69,8 +69,13 @@ type PendingSeek = {
   positionRequestId?: number;
   sampledPosition?: number | null;
   deadline: number;
+  fastPollUntil: number;
 };
 
+const ACTIVE_POLL_MS = 16;
+const PAUSED_POLL_MS = 125;
+const SEEK_POLL_MS = 4;
+const SEEK_FAST_POLL_WINDOW_MS = 80;
 const SEEK_TIMEOUT_MS = 5000;
 const SEEK_END_MARGIN_SECONDS = 1.25;
 type MpvSeekMode = 'absolute+exact' | 'absolute+keyframes' | 'relative+exact';
@@ -337,6 +342,7 @@ class LibMpvSession {
     this.subtitleSources = new Map((options.subtitleFiles || []).map((file) => [path.resolve(file.path), file.source]));
     this.desiredMuted = options.muted === true;
     this.softMuted = this.desiredMuted;
+    const startSeconds = options.startSeconds ?? 0;
     this.afterLoad = [
       ['set_property', 'volume', Math.max(0, Math.min(1, options.volume ?? 1)) * 100],
       ['set_property', 'mute', options.muted === true],
@@ -346,7 +352,7 @@ class LibMpvSession {
       ...(Number.isFinite(options.audioTrackId) ? [['set_property', 'aid', options.audioTrackId]] : []),
       ...(options.audioDelay !== undefined ? [['set_property', 'audio-delay', options.audioDelay]] : []),
       ...(options.subtitleDelay !== undefined ? [['set_property', 'sub-delay', options.subtitleDelay]] : []),
-      ...(options.startSeconds && options.startSeconds > 0 ? [['seek', options.startSeconds, 'absolute+exact']] : []),
+      ...(startSeconds > 0 ? [['seek', startSeconds, 'absolute+exact']] : []),
       ...(options.subtitleFiles || []).map((file) => ['sub-add', file.path, 'auto']),
     ];
     if (options.subtitleStyle) this.afterLoad.push(...commandList({ type: 'set-subtitle-style', ...options.subtitleStyle }));
@@ -358,7 +364,13 @@ class LibMpvSession {
       const attached = Number(runtime.api.attach(this.engine, this.host.drawable, error, error.length));
       if (attached < 0) throw new Error(errorText(error, 'The libmpv render surface could not attach.'));
       owner.once('destroyed', this.onOwnerDestroyed);
-      this.setPollInterval(16);
+      // Start a local file at the resume point instead of decoding its opening
+      // frames and then flushing the decoder for a second startup.
+      if (startSeconds > 0 && path.isAbsolute(source)
+        && this.trySend(['set_property', 'options/start', String(startSeconds)])) {
+        this.afterLoad = this.afterLoad.filter(([verb]) => verb !== 'seek');
+      }
+      this.setPollInterval(ACTIVE_POLL_MS);
       this.send(['loadfile', source, 'replace']);
       this.emit({ status: 'loading' });
     } catch (cause) {
@@ -390,12 +402,23 @@ class LibMpvSession {
   private sendSeek(position: number, mode: MpvSeekMode, seekId?: number): boolean {
     const requestId = this.submit(['seek', position, mode]);
     if (requestId === null) return false;
+    const now = Date.now();
+    const preview = mode === 'absolute+keyframes';
     this.pendingSeek = {
-      requestId, seekId, preview: mode === 'absolute+keyframes',
+      requestId, seekId, preview,
       target: mode === 'absolute+exact' ? position : undefined,
-      phase: 'queued', deadline: Date.now() + SEEK_TIMEOUT_MS,
+      phase: 'queued', deadline: now + SEEK_TIMEOUT_MS,
+      fastPollUntil: preview ? now : now + SEEK_FAST_POLL_WINDOW_MS,
     };
+    this.setPollInterval(this.nextPollInterval(now));
     return true;
+  }
+
+  private nextPollInterval(now: number): number {
+    if (this.pendingSeek && now < this.pendingSeek.fastPollUntil) return SEEK_POLL_MS;
+    const idle = (this.state.status === 'ready' || this.state.status === 'ended') && this.state.paused
+      && !this.pendingSeek && !this.diagnostics.buffering && now >= this.fastPollUntil;
+    return idle ? PAUSED_POLL_MS : ACTIVE_POLL_MS;
   }
 
   private setPollInterval(ms: number): void {
@@ -404,9 +427,7 @@ class LibMpvSession {
     this.pollInterval = ms;
     this.timer = setInterval(() => {
       this.poll();
-      const idle = (this.state.status === 'ready' || this.state.status === 'ended') && this.state.paused
-        && !this.pendingSeek && !this.diagnostics.buffering && Date.now() >= this.fastPollUntil;
-      this.setPollInterval(idle ? 125 : 16);
+      this.setPollInterval(this.nextPollInterval(Date.now()));
     }, ms);
     this.timer.unref?.();
   }
@@ -458,6 +479,7 @@ class LibMpvSession {
         // time-pos can carry the requested target before any frame has landed.
         // Read it after playback-restart, even when it did not change.
         seek.phase = 'reading-position';
+        if (!seek.preview) seek.fastPollUntil = Date.now() + SEEK_FAST_POLL_WINDOW_MS;
         try { seek.positionRequestId = this.submit(['get_seek_position']) ?? undefined; }
         catch { seek.sampledPosition = null; }
         return;
@@ -715,10 +737,9 @@ class LibMpvSession {
 
   command(command: MpvCommand): boolean {
     if (this.stopped) return false;
-    // Commands go straight to mpv. Drain their replies at the active cadence,
-    // including paused seeks, track changes and the first frame after resume.
-    this.fastPollUntil = Date.now() + 500;
-    this.setPollInterval(16);
+    const now = Date.now();
+    this.fastPollUntil = now + 500;
+    this.setPollInterval(this.nextPollInterval(now));
     if (command.type === 'set-muted') return this.applyMute(command.muted);
     if (command.type === 'set-video-track') this.suspendedVideoTrackId = null;
     try {

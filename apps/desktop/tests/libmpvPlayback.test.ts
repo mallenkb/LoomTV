@@ -11,8 +11,9 @@ import type { MpvCommand, MpvPlaybackState } from '../src/shared/desktopProtocol
 import * as helpers from '../src/main/mpvPlaybackHelpers.ts';
 import { restoreOffscreenTrack } from '../src/main/offscreenVideoRestore.ts';
 
-function fixture(options: { bundledRuntime?: boolean } = {}) {
+function fixture(options: { bundledRuntime?: boolean; source?: string; startSeconds?: number; rejectStart?: boolean } = {}) {
   let nativeLoads = 0;
+  let now = Date.now();
   const sent: Array<Partial<MpvPlaybackState>> = [];
   const powerStates: Array<Pick<MpvPlaybackState, 'status' | 'paused'>> = [];
   const intervals = new Map<() => void, number>();
@@ -27,7 +28,9 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
     api: {
       create: () => 1, attach: () => 0,
       command: (_engine: number, requestId: number, json: string) => {
-        commands.push({ requestId, args: JSON.parse(json) });
+        const args = JSON.parse(json);
+        commands.push({ requestId, args });
+        if (options.rejectStart && args[0] === 'set_property' && args[1] === 'options/start') return -1;
         return 0;
       },
       destroy: Object.assign(() => 0, {
@@ -64,7 +67,7 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   }).outputText;
   const module = { exports: {} };
   vm.runInNewContext(code + '\nmodule.exports.LibMpvSession = LibMpvSession;', {
-    module, exports: module.exports, Buffer, console,
+    module, exports: module.exports, Buffer, console, Date: { now: () => now },
     process: options.bundledRuntime ? { ...process, defaultApp: false, env: {
       ...process.env, LOOMTV_DISABLE_LIBMPV: '',
       LOOMTV_LIBMPV_PATH: '/mock/libmpv', LOOMTV_LIBMPV_BRIDGE_PATH: '/mock/bridge',
@@ -77,7 +80,7 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
     LibMpvSession: new (...args: unknown[]) => { command: (command: MpvCommand) => boolean; stop: () => boolean };
     libMpvRuntimeSummary: () => string;
   };
-  const session = new LibMpvSession(runtime, owner, {}, 'toy.mkv', {}, () => undefined);
+  const session = new LibMpvSession(runtime, owner, {}, options.source ?? 'toy.mkv', { startSeconds: options.startSeconds }, () => undefined);
   const poll = () => { for (const fn of [...intervals.keys()]) fn(); };
   const batch = (...messages: unknown[]) => { queued.push(...messages); poll(); };
   const event = (message: unknown) => batch(message);
@@ -94,7 +97,7 @@ function fixture(options: { bundledRuntime?: boolean } = {}) {
   };
   const land = (position: number) => event({ event: 'get-property-reply', request_id: restart(), data: position });
   return { session, sent, powerStates, intervals, poll, batch, event, property,
-    commands, lastRequest, restart, land,
+    commands, lastRequest, restart, land, advance: (ms: number) => { now += ms; poll(); },
     runtimeSummary: libMpvRuntimeSummary, nativeLoads: () => nativeLoads };
 }
 
@@ -104,6 +107,26 @@ test('startup logging detects bundled mpv without loading native libraries', () 
   assert.match(f.runtimeSummary(), /detected.*loaded on demand/);
   assert.equal(f.nativeLoads(), before);
   f.session.stop();
+});
+
+test('libmpv resumes local files before loading and falls back to the post-load seek when needed', () => {
+  const local = path.resolve('toy.mkv');
+  const remote = 'https://example.com/toy.mkv';
+  const originalStartup = (source: string) => fixture({ source, startSeconds: 7 });
+  const file = originalStartup(local);
+  assert.deepEqual(file.commands.map(({ args }) => args), [
+    ['set_property', 'options/start', '7'], ['loadfile', local, 'replace'],
+  ]);
+  file.event({ event: 'file-loaded' });
+  assert.ok(file.commands.every(({ args }) => args[0] !== 'seek'));
+  file.session.stop();
+
+  for (const f of [originalStartup(remote), fixture({ source: local, startSeconds: 7, rejectStart: true })]) {
+    assert.equal(f.commands.at(-1)?.args[0], 'loadfile');
+    f.event({ event: 'file-loaded' });
+    assert.deepEqual(f.lastRequest('seek').args, ['seek', 7, 'absolute+exact']);
+    f.session.stop();
+  }
 });
 
 test('libmpv combines property changes in one poll and publishes settled seek and EOF samples', () => {
@@ -259,6 +282,26 @@ test('libmpv ignores superseded seek results and lands an exact seek after a pre
   f.session.command({ type: 'set-paused', paused: true });
   f.session.command({ type: 'set-paused', paused: false, rewindSeconds: 4 });
   assert.deepEqual(f.lastRequest('seek').args, ['seek', 15, 'absolute+exact']);
+  f.session.stop();
+});
+
+test('libmpv uses brief fast polls for exact seek submission and its decoded position', () => {
+  const f = fixture();
+  f.event({ event: 'file-loaded' });
+  f.property('pause', true);
+  assert.deepEqual([...f.intervals.values()], [125]);
+  assert.equal(f.session.command({ type: 'seek', position: 4, preview: true }), true);
+  assert.deepEqual([...f.intervals.values()], [16]);
+  assert.equal(f.session.command({ type: 'seek', position: 8, seekId: 1 }), true);
+  assert.deepEqual([...f.intervals.values()], [4]);
+  f.advance(100);
+  assert.deepEqual([...f.intervals.values()], [16]);
+  const request = f.restart();
+  assert.deepEqual([...f.intervals.values()], [4]);
+  f.event({ event: 'get-property-reply', request_id: request, data: 8 });
+  assert.deepEqual([...f.intervals.values()], [16]);
+  f.advance(500);
+  assert.deepEqual([...f.intervals.values()], [125]);
   f.session.stop();
 });
 

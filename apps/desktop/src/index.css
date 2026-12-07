@@ -416,17 +416,28 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   display: contents;
 }
 
-.loom-player-pill {
+.loom-player-root {
   --loom-player-control-bg: rgb(0 0 0 / 50%);
   --loom-player-control-hover-bg: rgb(0 0 0 / 65%);
 }
 
-.loom-player-pill .loom-player-controls {
-  background-image: linear-gradient(to top, rgb(0 0 0 / 55%), rgb(0 0 0 / 20%), transparent);
+/* Match the fade behind the two rows, including the 12px outer gutter. */
+.loom-player-pill {
+  --loom-control-fade: transparent, rgb(0 0 0 / 20%) 55px, rgb(0 0 0 / 55%) 110px;
 }
 
 .loom-player-pill .loom-player-controls {
+  background-image: linear-gradient(to bottom, var(--loom-control-fade));
   padding: 32px 12px 12px;
+}
+
+.loom-player-pill .loom-player-top-controls::before {
+  content: '';
+  position: absolute;
+  inset: -5rem -1.5rem -58px;
+  z-index: -1;
+  pointer-events: none;
+  background-image: linear-gradient(to top, var(--loom-control-fade));
 }
 
 .loom-player-pill .loom-player-timeline-row {
@@ -525,6 +536,7 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   width: 40px;
 }
 
+.loom-player-top-controls .loom-player-top-control,
 .loom-player-pill .loom-player-controls button {
   background-color: var(--loom-player-control-bg);
   border: 0;
@@ -534,6 +546,7 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   backdrop-filter: blur(24px) saturate(130%);
 }
 
+.loom-player-top-controls button.loom-player-top-control:hover,
 .loom-player-pill .loom-player-controls button:hover {
   background-color: var(--loom-player-control-hover-bg);
   color: white;
@@ -681,12 +694,6 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   .loom-player-pill .loom-player-volume-slider {
     transition: none;
   }
-}
-
-/* Keep every top-player surface frosted even when the utility class is not
-   emitted by the desktop stylesheet. */
-.loom-player-top-controls .loom-player-top-control {
-  backdrop-filter: blur(24px) saturate(130%);
 }
 
 /* Native video is outside Chromium's backdrop. AppKit supplies the measured

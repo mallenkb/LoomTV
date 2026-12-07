@@ -37,7 +37,6 @@ function PlayerControlPreview({ style, modern }: { style: AppPlayerControlStyle;
   const seekSliderRef = useRef<HTMLDivElement>(null);
   const progressFillRef = useRef<HTMLDivElement>(null);
   const progressThumbRef = useRef<HTMLDivElement>(null);
-  const scrubTimeHudRef = useRef<HTMLDivElement>(null);
   const currentTimeTextRef = useRef<HTMLSpanElement>(null);
   const durationTimeTextRef = useRef<HTMLSpanElement>(null);
   const playbackPositionRef = useRef(603);
@@ -67,7 +66,6 @@ function PlayerControlPreview({ style, modern }: { style: AppPlayerControlStyle;
           seekSliderRef={seekSliderRef}
           progressFillRef={progressFillRef}
           progressThumbRef={progressThumbRef}
-          scrubTimeHudRef={scrubTimeHudRef}
           currentTimeTextRef={currentTimeTextRef}
           durationTimeTextRef={durationTimeTextRef}
           playbackPositionRef={playbackPositionRef}

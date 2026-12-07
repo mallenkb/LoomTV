@@ -77,10 +77,11 @@ function mountTimeline(native = true, refineKeyframes = false) {
     refinements,
     seeks,
     isScrubbingRef,
-    down(clientX: number) {
+    down(clientX: number, pointerType = 'mouse') {
       handleProgressPointerDown({
         button: 0,
         pointerId: 1,
+        pointerType,
         clientX,
         currentTarget: slider,
         preventDefault: () => undefined,
@@ -124,6 +125,28 @@ test('click paints immediately and seeks once at the released position', () => {
   assert.deepEqual(timeline.seeks, [60]);
   assert.equal(timeline.captured, null);
   assert.equal(timeline.isScrubbingRef.current, false);
+});
+
+test('a local mouse press starts decoding before release without repeating the seek', () => {
+  const timeline = mountTimeline();
+  timeline.down(60);
+  timeline.frame();
+  assert.deepEqual(timeline.seeks, [50]);
+  timeline.pointer('pointerup', 60);
+  assert.deepEqual(timeline.seeks, [50]);
+
+  timeline.down(40);
+  timeline.frame();
+  timeline.pointer('pointercancel');
+  assert.deepEqual(timeline.seeks, [50, 30, 20]);
+
+  timeline.down(110);
+  timeline.frame();
+  timeline.pointer('pointercancel');
+  timeline.down(40, 'touch');
+  timeline.frame();
+  timeline.pointer('pointercancel');
+  assert.deepEqual(timeline.seeks, [50, 30, 20]);
 });
 
 test('native drag coalesces seeks and commits a release outside the track', () => {

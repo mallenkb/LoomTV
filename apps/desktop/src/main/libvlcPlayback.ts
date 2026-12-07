@@ -1042,6 +1042,8 @@ export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWi
 }
 
 const VLC_SEEK_TIMEOUT_MS = 750;
+const VLC_SEEK_POLL_MS = 6;
+const VLC_SEEK_POLL_WINDOW_MS = 48;
 
 function nativeStateStatus(state: number): LibVlcPlaybackState['status'] {
   if (state === 3 || state === 4) return 'ready';
@@ -1766,10 +1768,10 @@ class LibVlcPlaybackSession {
     this.timer = null;
   }
 
-  private resumeFastPolling(): void {
+  private resumeFastPolling(intervalMs = 16): void {
     if (!this.player) return;
     this.fastPollUntil = Date.now() + 750;
-    this.setPollInterval(16);
+    this.setPollInterval(intervalMs);
   }
 
   private seekTo(seconds: number): void {
@@ -1778,7 +1780,9 @@ class LibVlcPlaybackSession {
     // set_time queues a seek. A poll can still see the old clock for a few
     // frames, especially on long GOPs. Do not acknowledge that old timestamp.
     this.pendingSeek = { targetMs, startedAt: Date.now(), retried: false };
-    this.resumeFastPolling();
+    // A paused jump often settles before one normal tick. Look for the
+    // acknowledgement early, keeping previews at the usual playback cadence.
+    this.resumeFastPolling(this.previewing ? 16 : VLC_SEEK_POLL_MS);
   }
 
   private poll(): void {
@@ -1807,6 +1811,8 @@ class LibVlcPlaybackSession {
         return;
       }
       const now = Date.now();
+      if (this.pollIntervalMs === VLC_SEEK_POLL_MS && this.pendingSeek
+        && now - this.pendingSeek.startedAt >= VLC_SEEK_POLL_WINDOW_MS) this.setPollInterval(16);
       if (status === 'ready' && this.inputSettingsPending) {
         // VLC resets both delays on input creation. Set them after opening,
         // including replay and output recreation, when there is a live input.

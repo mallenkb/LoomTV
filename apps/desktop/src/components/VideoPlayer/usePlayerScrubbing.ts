@@ -46,6 +46,8 @@ export function usePlayerScrubbing({
     const requestPreview = getScrubPreview();
     let pendingPosition = positionAt(event.clientX);
     let previewFrame: number | null = null;
+    let pressFrame: number | null = null;
+    let pressedPosition: number | null = null;
     let nativePreviewTimer: ReturnType<typeof setTimeout> | null = null;
     let holdTimer: ReturnType<typeof setTimeout> | null = null;
     let lastPreviewAt = -Infinity;
@@ -56,6 +58,19 @@ export function usePlayerScrubbing({
     bar.dataset.scrubbing = 'true';
     if (requestPreview) bar.dataset.scrubPreview = 'native';
     previewPlaybackPosition(pendingPosition, duration);
+
+    // Let a stationary mouse press start decoding on the next frame. The
+    // release normally comes tens of milliseconds later. Touch, remote media
+    // and the end of an episode stay release-only so a cancel cannot skip it.
+    const grabbedThumb = Math.abs(pendingPosition - originalPosition) * width / duration <= 5;
+    if (requestPreview && event.pointerType === 'mouse' && !grabbedThumb && pendingPosition < duration - 2) {
+      pressFrame = requestAnimationFrame(() => {
+        pressFrame = null;
+        pressedPosition = pendingPosition;
+        isScrubbingRef.current = false;
+        seekTo(pressedPosition);
+      });
+    }
 
     const flushNativePreview = () => {
       nativePreviewTimer = null;
@@ -89,12 +104,18 @@ export function usePlayerScrubbing({
       if (moveEvent.pointerId !== pointerId) return;
       const position = positionAt(moveEvent.clientX);
       if (position === pendingPosition) return;
+      if (pressFrame !== null) {
+        cancelAnimationFrame(pressFrame);
+        pressFrame = null;
+      }
+      isScrubbingRef.current = true;
       pendingPosition = position;
       previewFrame ??= requestAnimationFrame(paintPreview);
     };
 
     const cleanup = () => {
       cleanupScrubRef.current = null;
+      if (pressFrame !== null) cancelAnimationFrame(pressFrame);
       if (previewFrame !== null) cancelAnimationFrame(previewFrame);
       if (nativePreviewTimer !== null) clearTimeout(nativePreviewTimer);
       if (holdTimer !== null) clearTimeout(holdTimer);
@@ -113,7 +134,7 @@ export function usePlayerScrubbing({
 
     const cancelScrub = () => {
       cleanup();
-      if (lastPreviewPosition !== null) seekTo(originalPosition);
+      if (pressedPosition !== null || lastPreviewPosition !== null) seekTo(originalPosition);
     };
 
     const handleCancel = (cancelEvent: PointerEvent) => {
@@ -122,8 +143,10 @@ export function usePlayerScrubbing({
 
     const handleUp = (upEvent: PointerEvent) => {
       if (upEvent.pointerId !== pointerId) return;
+      const target = positionAt(upEvent.clientX);
+      const alreadySent = pressedPosition === target && !isScrubbingRef.current;
       cleanup();
-      seekTo(positionAt(upEvent.clientX));
+      if (!alreadySent) seekTo(target);
     };
 
     cleanupScrubRef.current = cleanup;

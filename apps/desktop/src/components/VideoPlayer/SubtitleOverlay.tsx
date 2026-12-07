@@ -19,7 +19,6 @@ interface SubtitleOverlayProps {
   seekableTimelineRef?: React.RefObject<boolean>;
   style: SubtitleStyleSettings;
   visible: boolean;
-  paused: boolean;
   clockEvents: EventTarget;
   onBlurLayout?: (region: SubtitleBlurRegion | null) => void;
 }
@@ -34,7 +33,6 @@ function SubtitleOverlay({
   seekableTimelineRef,
   style,
   visible,
-  paused,
   clockEvents,
   onBlurLayout,
 }: SubtitleOverlayProps) {
@@ -62,10 +60,11 @@ function SubtitleOverlay({
     }
 
     let frame: number | null = null;
-    const video = videoRef.current;
+    // Native position changes are already delivered by clockEvents. Only the
+    // browser video clock advances independently between events.
+    const video = currentTimeRef ? null : videoRef.current;
     const refresh = () => {
       if (document.hidden) return;
-      const video = videoRef.current;
       const nativeTime = currentTimeRef?.current;
       if (video || (typeof nativeTime === 'number' && Number.isFinite(nativeTime))) {
         // Cues use absolute media time, even when a restarted stream starts at zero.
@@ -84,7 +83,7 @@ function SubtitleOverlay({
     };
     const update = () => {
       refresh();
-      const playing = currentTimeRef ? !paused : video && !video.paused && !video.ended;
+      const playing = video && !video.paused && !video.ended;
       if (!document.hidden && playing) {
         if (frame === null) {
           frame = requestAnimationFrame(() => {
@@ -108,7 +107,7 @@ function SubtitleOverlay({
       clockEvents.removeEventListener('change', update);
       document.removeEventListener('visibilitychange', update);
     };
-  }, [sortedCues, prefixEndTimes, videoRef, currentTimeRef, timelineOffsetRef, seekableTimelineRef, visible, paused, clockEvents, delaySeconds]);
+  }, [sortedCues, prefixEndTimes, videoRef, currentTimeRef, timelineOffsetRef, seekableTimelineRef, visible, clockEvents, delaySeconds]);
 
   const fontSize = Math.round(style.fontSize * style.scale);
   const verticalPosition = Math.max(0, Math.min(100, style.position));

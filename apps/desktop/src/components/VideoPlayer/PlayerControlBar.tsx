@@ -35,7 +35,6 @@ interface PlayerControlBarProps {
   seekSliderRef: React.RefObject<HTMLDivElement | null>;
   progressFillRef: React.RefObject<HTMLDivElement | null>;
   progressThumbRef: React.RefObject<HTMLDivElement | null>;
-  scrubTimeHudRef: React.RefObject<HTMLDivElement | null>;
   currentTimeTextRef: React.RefObject<HTMLSpanElement | null>;
   durationTimeTextRef: React.RefObject<HTMLSpanElement | null>;
   playbackPositionRef: React.RefObject<number>;
@@ -92,7 +91,6 @@ export default function PlayerControlBar({
   seekSliderRef,
   progressFillRef,
   progressThumbRef,
-  scrubTimeHudRef,
   currentTimeTextRef,
   durationTimeTextRef,
   playbackPositionRef,
@@ -201,16 +199,6 @@ export default function PlayerControlBar({
         >
           {!preview && !isLiveStream && duration > 0 && (
             <SeekHoverPreview key={filePath} filePath={filePath} duration={duration} sliderRef={seekSliderRef} visible={showControls} />
-          )}
-          {!isLiveStream && (
-            <div
-              ref={scrubTimeHudRef}
-              aria-hidden="true"
-              className="sr-only"
-              style={{ left: `${progressPct}%` }}
-            >
-              {formatTime(position)} / {formatTime(duration)}
-            </div>
           )}
           <div className="loom-player-timeline-track absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-white/15 shadow-[0_1px_2px_rgba(0,0,0,0.6)] ring-1 ring-black/30 transition-[height] duration-150 group-hover:h-2.5 group-focus-visible:h-2.5 group-data-[scrubbing=true]:h-2.5">
             {!isLiveStream && duration > 0 && bufferedRanges.map((range, index) => {

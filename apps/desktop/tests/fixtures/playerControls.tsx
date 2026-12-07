@@ -44,7 +44,7 @@ function Fixture() {
   const [style, setStyle] = useState<SubtitleStyleSettings>({ ...DEFAULT_SUBTITLE_STYLE });
   const refs = {
     seek: useRef<HTMLDivElement>(null), fill: useRef<HTMLDivElement>(null), thumb: useRef<HTMLDivElement>(null),
-    hud: useRef<HTMLDivElement>(null), current: useRef<HTMLSpanElement>(null), total: useRef<HTMLSpanElement>(null),
+    current: useRef<HTMLSpanElement>(null), total: useRef<HTMLSpanElement>(null),
     position: useRef(200), video: useRef<HTMLVideoElement>(null),
   };
   const [clock] = useState(() => new EventTarget());
@@ -67,7 +67,6 @@ function Fixture() {
             currentTimeRef={refs.position}
             style={style}
             visible
-            paused
             clockEvents={clock}
           />
           <PlayerControlBar
@@ -76,7 +75,6 @@ function Fixture() {
             seekSliderRef={refs.seek}
             progressFillRef={refs.fill}
             progressThumbRef={refs.thumb}
-            scrubTimeHudRef={refs.hud}
             currentTimeTextRef={refs.current}
             durationTimeTextRef={refs.total}
             playbackPositionRef={refs.position}
