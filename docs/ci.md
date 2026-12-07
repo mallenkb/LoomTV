@@ -10,7 +10,7 @@ Changes to shared configuration, the LAN protocol or unknown paths expand covera
 
 Renderer-only drafts compile the renderer and run desktop lint, type checks and performance budgets. Main process and preload changes compile both entry points and run desktop test shards. Native changes run the shards too. Changes to the scanner or its toolchain also run the Rust suite and advisory audit. Shared or unrecognized desktop files expand coverage. Ready PRs still run all workspace tests and package affected desktop changes on Linux, Windows and macOS.
 
-Packaging starts as soon as scope selection finishes. The supply-chain audit runs independently and must pass before merge. Editing `.github/benchmarks/macos.json` in a PR adds a fourth package job on the selected GitHub-hosted runner. Compare its queue and execution times with the normal macOS job for the same commit. The extra job runs the same package and runtime checks and must also pass. Main and release builds keep their normal runner matrix.
+Packaging starts as soon as scope selection finishes. The supply-chain audit runs independently and must pass before merge. For a side-by-side benchmark, select **Compare desktop packaging on macOS 15 and 26** when dispatching a desktop or all-platform run. This adds a fourth package job on macOS 15. Compare its queue and execution times with the normal macOS job for the same commit. The extra job runs the same package and runtime checks and must also pass. Main and release builds keep their normal runner matrix.
 
 ## Local checks
 
@@ -36,6 +36,6 @@ A median increase above 30% and at least 15 seconds over the preceding 10 to 20 
 
 ## Build caches
 
-Ubuntu test jobs verify SHA-256 hashes for FFmpeg and FFprobe before use. The Rust job does the same for the Cargo audit archive and reads fresh advisories. To update these tools, check the upstream release digests and update `scripts/ci-tools.sh`. The script hash invalidates the cache. These Linux test tools stay out of the app.
+Ubuntu test jobs verify SHA-256 hashes for FFmpeg and FFprobe before use. The desktop shards pass both tools to the real media scanner integration test. The Rust job checks the Cargo audit archive against its pinned hash and reads fresh advisories. To update these tools, check the upstream release digests and update `scripts/ci-tools.sh`. The script hash invalidates the cache. These Linux test tools stay out of the app.
 
 The package jobs cache electron-builder tools separately by runner and lockfile. The scanner uses Cargo fingerprints and a source-specific cache. The macOS bridge cache includes compiler and SDK identity. Downloaded native runtime archives retain their checksum checks. Gradle and CocoaPods caches hold dependencies, and the mobile workflows regenerate and compile native projects.

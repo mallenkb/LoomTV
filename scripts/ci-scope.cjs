@@ -9,8 +9,7 @@ const all = ['desktop', 'mobile', 'server', 'tv'];
 function affected(path) {
   if (path.startsWith('apps/desktop/src/headless/')) return ['server', 'desktop'];
   if (path.startsWith('apps/desktop/') || path.startsWith('scripts/desktop-') ||
-      path === 'scripts/run-desktop-tests.cjs' || path === 'rust-toolchain.toml' ||
-      path === '.github/benchmarks/macos.json') return ['desktop'];
+      path === 'scripts/run-desktop-tests.cjs' || path === 'rust-toolchain.toml') return ['desktop'];
   if (path.startsWith('apps/mobile/') || path.startsWith('.github/workflows/mobile-') ||
       path.startsWith('scripts/verify-mobile-') || path === 'scripts/mobile-toolchain.init.gradle') return ['mobile'];
   if (path.startsWith('apps/tv/')) return ['tv'];
@@ -111,13 +110,11 @@ function plan(env, readGit = git) {
   const event = env.GITHUB_EVENT_NAME;
   const mode = event === 'workflow_dispatch' ? env.CI_SCOPE : undefined;
   let scope = route([], null, mode);
-  let runnerBenchmark = false;
   if (event === 'pull_request' || event === 'push') {
     const base = env.BASE_SHA;
     try {
       if (!/^[a-f0-9]{40}$/.test(base)) throw Error('Missing base commit');
       const files = readGit('diff', '--name-only', '--no-renames', '-z', base, 'HEAD').split('\0').filter(Boolean);
-      runnerBenchmark = event === 'pull_request' && files.includes('.github/benchmarks/macos.json');
       scope = route(files, () => lockChanges(readGit('show', base + ':pnpm-lock.yaml'), readGit('show', 'HEAD:pnpm-lock.yaml')));
     } catch (error) {
       console.warn('Using full validation:', error.message.split('\n')[0]);
@@ -138,7 +135,7 @@ function plan(env, readGit = git) {
     full,
     fast,
     container: full && (apps.includes('server') || event === 'push'),
-    runnerBenchmark,
+    runnerBenchmark: event === 'workflow_dispatch' && desktop && env.COMPARE_MACOS === 'true',
   };
 }
 
@@ -149,9 +146,7 @@ function packageMatrix(benchmark) {
     { platform: 'Linux', os: 'ubuntu-latest', artifact: 'loomtv-unsigned-linux' },
   ];
   if (benchmark) {
-    const { candidate } = require('../.github/benchmarks/macos.json');
-    if (!['macos-15', 'macos-26-intel'].includes(candidate)) throw Error('Unsupported macOS benchmark runner');
-    include.push({ platform: candidate, os: candidate, artifact: 'loomtv-unsigned-' + candidate });
+    include.push({ platform: 'macOS 15', os: 'macos-15', artifact: 'loomtv-unsigned-macos-15' });
   }
   return { include };
 }

@@ -15,7 +15,6 @@ test('automatic checks include shared code, both sides of renames and unknown pa
   }
   assert.deepEqual(select(['apps/server/index.js']), ['server', 'desktop']);
   assert.deepEqual(select(['apps/desktop/src/headless/admin.html']), ['server', 'desktop']);
-  assert.deepEqual(select(['.github/benchmarks/macos.json']), ['desktop']);
   assert.equal(plan({ GITHUB_EVENT_NAME: 'merge_group' }).mobile, true);
   const manual = scope => plan({ GITHUB_EVENT_NAME: 'workflow_dispatch', CI_SCOPE: scope });
   const desktop = manual('desktop');
@@ -68,9 +67,10 @@ test('main pushes and merge groups keep release validation coverage', () => {
   for (const scope of [mobile, plan({ GITHUB_EVENT_NAME: 'merge_group' })]) {
     for (const key of ['desktop', 'desktopTests', 'rust', 'mobile', 'full', 'container']) assert.equal(scope[key], true, key);
   }
-  const fixture = () => '.github/benchmarks/macos.json\0';
-  assert.equal(plan({ GITHUB_EVENT_NAME: 'pull_request', BASE_SHA: base }, fixture).runnerBenchmark, true);
-  assert.equal(plan({ GITHUB_EVENT_NAME: 'push', BASE_SHA: base }, fixture).runnerBenchmark, false);
+  const compare = { GITHUB_EVENT_NAME: 'workflow_dispatch', COMPARE_MACOS: 'true' };
+  assert.equal(plan({ ...compare, CI_SCOPE: 'desktop' }).runnerBenchmark, true);
+  assert.equal(plan({ ...compare, CI_SCOPE: 'mobile' }).runnerBenchmark, false);
+  assert.equal(plan({ ...compare, GITHUB_EVENT_NAME: 'push', BASE_SHA: base }, () => 'apps/desktop/index.html').runnerBenchmark, false);
 });
 
 test('desktop lockfile changes stay scoped while shared and optional transitive changes fan out', () => {
