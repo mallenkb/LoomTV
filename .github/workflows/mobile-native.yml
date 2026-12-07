@@ -96,7 +96,7 @@ jobs:
       - name: Verify Android transport admission and stop cleanup
         env:
           LOOMTV_REQUIRE_ANDROID_TRANSPORT_TEST: '1'
-        run: node --test apps/mobile/tests/mobileSecureTransportAndroidSessions.test.mjs
+        run: corepack pnpm --filter @loom-media-server/mobile test:transport:android
 
   mobile-ios-native:
     name: Compile iOS Simulator native target
@@ -138,7 +138,7 @@ jobs:
       - name: Verify native streaming and cancellation
         run: |
           swiftc --version
-          node --test apps/mobile/tests/mobileSecureTransportBackpressure.test.mjs apps/mobile/tests/mobileSecureTransportSessions.test.mjs
+          corepack pnpm --filter @loom-media-server/mobile test:transport:ios
 
       - name: Regenerate iOS project from tracked Expo configuration
         run: corepack pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --platform ios --no-install

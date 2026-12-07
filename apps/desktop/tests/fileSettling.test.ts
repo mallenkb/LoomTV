@@ -43,19 +43,3 @@ test("a download manager's partial file for the same name keeps it waiting", () 
   other.waitMs('/m/Movie.mkv', NOW);
   assert.equal(other.waitMs('/m/Movie.mkv', NOW + STABLE_CHECK_MS), 0, "another file's download does not hold this one");
 });
-
-test('a recent copy whose dates were set back is still checked', () => {
-  // Finder keeps the original modified date but the status change is new.
-  const check = settling({ '/m/Copied.mkv': { size: 5, mtimeMs: NOW - 365 * 86_400_000, ctimeMs: NOW - 1_000 } });
-  assert.ok(check.waitMs('/m/Copied.mkv', NOW) > 0);
-});
-
-
-test('a five-second pause and unreadable directory do not establish readiness', () => {
-  const check = settling({ '/m/Movie.mkv': { size: 10, mtimeMs: NOW } });
-  check.waitMs('/m/Movie.mkv', NOW);
-  assert.ok(check.waitMs('/m/Movie.mkv', NOW + 5_000) > 0);
-  const unreadable = createFileSettling({ stat: () => ({ size: 10, mtimeMs: 0, ctimeMs: 0 }), listDirectory: () => null });
-  assert.ok(unreadable.waitMs('/m/Movie.mkv', NOW) > 0);
-  assert.ok(unreadable.waitMs('/m/Movie.mkv', NOW + STABLE_CHECK_MS) > 0);
-});

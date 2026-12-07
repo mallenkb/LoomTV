@@ -45,17 +45,20 @@ test('keys that are not hex digests cannot name a path', (t) => {
 test('the quota removes the least recently used files first', (t) => {
   const dir = tempDir(t);
   const cache = createThumbnailCache({ directory: dir });
-  const total = THUMBNAIL_CACHE_LIMITS.entries + 3;
-  for (let i = 1; i <= total; i++) cache.saveCachedThumbnail(key(i), Buffer.from('j'));
-  // Make the first three the oldest.
+  const sparseSize = Math.floor(THUMBNAIL_CACHE_LIMITS.bytes / 3) + 1;
   for (let i = 1; i <= 3; i++) {
+    cache.saveCachedThumbnail(key(i), Buffer.from('j'));
     const stem = key(i);
     const file = path.join(dir, stem.slice(0, 2), `${stem}.jpg`);
-    fs.utimesSync(file, 1, 1);
+    fs.truncateSync(file, sparseSize);
+    fs.utimesSync(file, i, i);
   }
-  cache.enforceQuota();
-  for (let i = 1; i <= 3; i++) assert.equal(cache.getCachedThumbnail(key(i)), null);
-  assert.ok(cache.getCachedThumbnail(key(total)));
+  assert.equal(cache.enforceQuota(), 1);
+  assert.equal(cache.getCachedThumbnail(key(1)), null);
+  for (const i of [2, 3]) {
+    const stem = key(i);
+    assert.equal(fs.statSync(path.join(dir, stem.slice(0, 2), `${stem}.jpg`)).size, sparseSize);
+  }
 });
 
 test('legacy SQLite thumbnails move to files in batches and keep their age', (t) => {

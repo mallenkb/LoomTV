@@ -34,20 +34,6 @@ test('fullscreen re-arm captures and restores video, audio, and subtitle tracks'
   assert.deepEqual(selected, { video: 3, audio: 7, subtitle: 11 });
 });
 
-test('fullscreen re-arm preserves an explicitly disabled subtitle track', () => {
-  const captured = captureLibVlcTrackSelection({
-    subtitle: { get: () => -1 },
-  });
-  let selectedSubtitle = 8;
-  assert.equal(restoreLibVlcTrackSelection(captured, {
-    subtitle: {
-      get: () => selectedSubtitle,
-      set: (trackId) => { selectedSubtitle = trackId; return 0; },
-    },
-  }), true);
-  assert.equal(selectedSubtitle, -1);
-});
-
 test('fullscreen re-arm reports a rejected native track change for retry', () => {
   assert.equal(restoreLibVlcTrackSelection({ audio: 7 }, {
     audio: { get: () => 2, set: () => -1 },

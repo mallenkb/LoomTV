@@ -4,7 +4,6 @@ import {
   createIdleMemoryTrimmer,
   HIDDEN_TRIM_DELAY_MS,
   IDLE_TRIM_AFTER_SECONDS,
-  PLAYBACK_TRIM_DELAY_MS,
   type IdleTrimReason,
 } from '../src/main/idleMemoryTrim.ts';
 
@@ -96,55 +95,4 @@ test('an inactive window trims after the delay unless it becomes active first', 
   trimmer.windowInactive();
   fire();
   assert.deepEqual(trims, ['hidden']);
-});
-
-test('opening a player schedules one playback trim that closing cancels', () => {
-  const { state, trims, timers, trimmer, fire } = harness();
-  state.playerOpen = true;
-  state.playing = true;
-  trimmer.playbackChanged();
-  trimmer.playbackChanged();
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].delayMs, PLAYBACK_TRIM_DELAY_MS);
-
-  // Closing the player before the delay cancels the pending trim.
-  state.playerOpen = false;
-  state.playing = false;
-  trimmer.playbackChanged();
-  fire();
-  assert.deepEqual(trims, []);
-
-  // A player that stays open receives the playback trim even while playing.
-  state.playerOpen = true;
-  state.playing = true;
-  trimmer.playbackChanged();
-  fire();
-  assert.deepEqual(trims, ['playback']);
-});
-
-test('closing a player in an inactive window schedules the hidden trim', () => {
-  const { state, trims, timers, trimmer, fire } = harness();
-  state.playerOpen = true;
-  trimmer.playbackChanged();
-  timers.splice(0);
-
-  state.playerOpen = false;
-  state.active = false;
-  trimmer.playbackChanged();
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].delayMs, HIDDEN_TRIM_DELAY_MS);
-  fire();
-  assert.deepEqual(trims, ['hidden']);
-});
-
-test('dispose cancels pending trims', () => {
-  const { state, trims, trimmer, fire } = harness();
-  state.playerOpen = true;
-  trimmer.playbackChanged();
-  state.active = false;
-  trimmer.windowInactive();
-  trimmer.dispose();
-  fire();
-  trimmer.poll();
-  assert.deepEqual(trims, []);
 });

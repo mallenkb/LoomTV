@@ -83,18 +83,3 @@ test('contract: AniSkip mixed-op maps to intro', async () => {
     globalThis.fetch = originalFetch;
   }
 });
-
-test('contract: provider timeout degrades without a player error', async () => {
-  const originalFetch = globalThis.fetch;
-  try {
-    globalThis.fetch = async (_input, init) => new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
-    });
-    assert.equal(
-      (await fetchAniSkipSegments({ ...providerNetwork, malId: '1', episode: 1, durationMs: 1_400_000 })).kind,
-      'error',
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});

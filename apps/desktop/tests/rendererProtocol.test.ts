@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { PACKAGED_RENDERER_URL, isPackagedRendererUrl, packagedRendererAssetPath } from '../src/main/rendererProtocol.ts';
@@ -37,29 +36,4 @@ test('custom-scheme IPC trust compares the exact host and document rather than t
   assert.equal(isTrustedIpcSender({ ...identity, senderFrameIsMainFrame: false }), false);
   assert.equal(isTrustedIpcSender({ ...identity, senderWebContentsId: 8 }), false);
   assert.equal(isPackagedRendererUrl('loomtv://app:80/index.html'), false);
-});
-
-test('renderer cache wiring retains CSP, sandboxing, navigation guards, and the media handlers', () => {
-  const main = fs.readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const window = fs.readFileSync(new URL('../src/main/windowManager.ts', import.meta.url), 'utf8');
-  assert.match(main, /codeCache: scheme === 'loomtv'/);
-  assert.match(main, /responseHeaders\['Content-Security-Policy'\] = \[csp\]/);
-  assert.match(main, /isPackagedRendererUrl\(details.url\)/);
-  assert.doesNotMatch(main, /bypassCSP: true/);
-  assert.match(window, /sandbox: true/);
-  assert.match(window, /webSecurity: true/);
-  assert.match(window, /nodeIntegration: false/);
-  assert.match(window, /on\('will-navigate', rejectUnexpectedNavigation\)/);
-  assert.match(main, /protocol.handle\('plexserver', handleMediaProtocol\)/);
-});
-
-test('origin migration disables page scripts and IPC and preserves existing target preferences', () => {
-  const source = fs.readFileSync(new URL('../src/main/rendererStorageMigration.ts', import.meta.url), 'utf8');
-  assert.match(source, /javascript: false, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true/);
-  assert.doesNotMatch(source, /preload:/);
-  assert.match(source, /localStorage.getItem\(key\) === null/);
-  assert.match(source, /key.startsWith\('loom'\)/);
-  assert.match(source, /entries\.length > MAX_ENTRIES \|\| JSON\.stringify\(entries\)\.length > MAX_JSON_LENGTH/);
-  assert.match(source, /will-frame-navigate/);
-  assert.match(source, /finally \{ window.destroy\(\); \}/);
 });

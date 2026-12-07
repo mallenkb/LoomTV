@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { afterEach } from 'node:test';
-import { isCancelledError, QueryObserver } from '@tanstack/react-query';
+import { isCancelledError, QueryObserver, timeoutManager } from '@tanstack/react-query';
+
+// A detached query can still have a GC timer after the cache has been cleared.
+// Keep the real expiry policy without keeping the test process alive for it.
+timeoutManager.setTimeoutProvider({
+  setTimeout: (callback, delay) => setTimeout(callback, delay).unref(),
+  clearTimeout,
+  setInterval,
+  clearInterval,
+});
 
 // Exercise the production cache and installed TanStack implementation. Only
 // browser storage access is replaced, so tests do not touch user profiles.
@@ -27,14 +35,6 @@ const hooks = registerHooks({
 const { queryClient, trimQueryCache, cachedDesktopRead, invalidateDesktopData, setQueryProfile, queryScope, prefetchLibraryDetails, DETAIL_CACHE_TTL_MS } =
   await import('../src/lib/queryClient.ts');
 hooks.deregister();
-
-// Each test clears its cache explicitly. Browser GC timers can otherwise keep
-// Node alive after cancelled queries have already left the cache.
-const defaults = queryClient.getDefaultOptions();
-queryClient.setDefaultOptions({
-  ...defaults,
-  queries: { ...defaults.queries, gcTime: Infinity },
-});
 
 afterEach(() => {
   queryClient.clear();
@@ -238,7 +238,6 @@ test('expensive reads are limited to four and cancelled queued reads never reach
   assert.equal(await cachedDesktopRead('getThumbnail', ['next'], async () => 'ready'), 'ready');
 });
 
-// Run explicitly with LOOMTV_QUERY_CACHE_BENCHMARK=1, not on every unit-test run.
 test('Discover recovers nested provider reads cancelled by a settings invalidation', async () => {
   let finishOldRead!: (value: string) => void;
   let calls = 0;
@@ -277,35 +276,4 @@ test('oversized provider results reach their caller even when evicted immediatel
   const result = await cachedDesktopRead('requestMetadataProvider', ['large'], async () => 'x'.repeat(5 * 1024 * 1024));
   assert.equal(result.length, 5 * 1024 * 1024);
   assert.equal(queryClient.getQueryCache().getAll().length, 0);
-});
-
-test('cleanup benchmark compares repeated matching with direct eviction', {
-  skip: process.env.LOOMTV_QUERY_CACHE_BENCHMARK !== '1',
-}, t => {
-  const samples: Array<{ entries: number; matchingMs: number; directMs: number }> = [];
-  for (const entries of [160, 1_000, 5_000]) {
-    const timings: number[][] = [[], []];
-    for (let round = 0; round < 5; round += 1) {
-      for (const strategy of [0, 1]) {
-        queryClient.clear();
-        seed(entries);
-        const start = performance.now();
-        if (strategy === 0) {
-          const idle = queryClient.getQueryCache().getAll()
-            .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
-          for (const query of idle.slice(24)) {
-            queryClient.removeQueries({ queryKey: query.queryKey, exact: true });
-          }
-        } else {
-          trimQueryCache();
-        }
-        timings[strategy].push(performance.now() - start);
-        assert.equal(queryClient.getQueryCache().getAll().length, 24);
-      }
-    }
-    const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
-    samples.push({ entries, matchingMs: median(timings[0]), directMs: median(timings[1]) });
-  }
-  // Timing is diagnostic, not a flaky hardware-dependent pass threshold.
-  t.diagnostic(JSON.stringify({ node: process.version, cleanupBenchmark: samples }));
 });

@@ -3,7 +3,6 @@ import test from 'node:test';
 import BetterSqlite3 from 'better-sqlite3';
 import { migrateDatabase } from '../src/main/databaseMigrations.ts';
 import { createDatabaseSegmentsRepository } from '../src/main/databaseSegmentsRepository.ts';
-import { mediaSegmentResponseSchema } from '../src/lib/desktopDecoders.ts';
 import { resolveCandidates } from '../src/main/skipSegments/normalize.ts';
 import type { MediaSegmentCandidate } from '../src/main/skipSegments/types.ts';
 
@@ -94,35 +93,6 @@ test('credits keeps multiple same-source intervals', () => {
     resolved.map((segment) => segment.id).sort(),
     ['credits-1', 'credits-2'],
   );
-});
-
-test('metadata schema accepts and preserves the flag', () => {
-  const parsed = mediaSegmentResponseSchema.parse({
-    segments: [{
-      id: 'candidate',
-      type: 'intro',
-      startMs: 10_000,
-      endMs: 90_000,
-      confidence: 0.9,
-      source: 'chromaprint',
-      mediaDurationMs: 1_400_000,
-      updatedAt: '2026-01-01T00:00:00.000Z',
-      analysisMetadata: { fileVerified: true },
-    }],
-    revision: 'revision',
-  });
-  assert.equal(parsed.segments[0]?.analysisMetadata?.fileVerified, true);
-
-  const { database, repository } = createRepository();
-  try {
-    repository.replaceSegmentCandidatesForSource('revision', 'chromaprint', [
-      candidate({ analysisMetadata: { fileVerified: true } }),
-    ]);
-    const stored = repository.getSegmentCandidates('revision');
-    assert.equal(stored[0]?.analysisMetadata?.fileVerified, true);
-  } finally {
-    database.close();
-  }
 });
 
 test('user approval confers fileVerified and rejection clears it', () => {

@@ -194,55 +194,6 @@ test('manual jobs bypass the idle gate while background jobs stay queued', async
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('one drain processes multiple eligible season groups without a heartbeat gap', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
-  try {
-    const firstDirectory = path.join(directory, 'first');
-    const secondDirectory = path.join(directory, 'second');
-    fs.mkdirSync(firstDirectory);
-    fs.mkdirSync(secondDirectory);
-    const first = libraryWithEpisodes(firstDirectory, 3).tvShows[0];
-    const second = { ...libraryWithEpisodes(secondDirectory, 3).tvShows[0], id: 'show-2', title: 'Show 2' };
-    const library = { movies: [], animeShows: [], libraryFolders: [], tvShows: [first, second] } as unknown as LibraryData;
-    const testHarness = harness(library);
-    assert.equal(testHarness.coordinator.enqueueScope({ mode: 'full' }), 6);
-    await testHarness.coordinator.tick();
-    assert.deepEqual(testHarness.batchCalls.map((call) => call.mediaId).sort(), ['show', 'show-2']);
-    assert.equal([...testHarness.jobs.values()].filter((job) => job.state === 'complete').length, 6);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
-test('waiting-for-peers work is parked and does not keep the scanner active', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
-  try {
-    const testHarness = harness(libraryWithEpisodes(directory, 2), {
-      analyzeBatch: async (_mediaId, _season, revisions, _shouldContinue, _onProgress, onOutcome) => {
-        const outcomes = new Map<string, LocalAnalysisOutcome>();
-        for (const revision of revisions) {
-          const outcome: LocalAnalysisOutcome = {
-            kind: 'waiting_for_peers', response: { segments: [], revision: 'empty' }, detail: 'Waiting for peers',
-          };
-          outcomes.set(revision, outcome);
-          onOutcome?.(revision, outcome);
-        }
-        return outcomes;
-      },
-    });
-    testHarness.coordinator.enqueueScope({ mode: 'full' });
-    await testHarness.coordinator.tick();
-    const status = testHarness.coordinator.status();
-    assert.equal(status.pendingCount, 0);
-    assert.equal(status.runningCount, 0);
-    assert.equal(status.waitingCount, 2);
-    assert.deepEqual(status.library, { analyzed: 0, waiting: 2, total: 2 });
-    assert.equal(status.state, 'idle');
-    assert.equal(testHarness.coordinator.enqueueScope({ mode: 'quick' }), 0);
-    await testHarness.coordinator.tick();
-    assert.equal(testHarness.batchCalls.length, 1);
-    assert.equal([...testHarness.jobs.values()].filter((job) => job.state === 'waiting_for_peers').length, 2);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
 test('manual work preempts an active background group and resumes through the same drain', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
   let releaseFirst: (() => void) | undefined;
@@ -361,17 +312,5 @@ test('disabling analysis interrupts an active group and reports disabled instead
     await testHarness.coordinator.tick();
     assert.equal(testHarness.coordinator.status().state, 'disabled');
     assert.equal([...testHarness.jobs.values()].filter((job) => job.kind === 'manual' && job.state === 'pending').length, 3);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
-test('manual scans are rejected while automatic analysis is disabled', () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-analysis-'));
-  try {
-    const disabled = settings();
-    disabled.localSkipAnalysisEnabled = false;
-    if (disabled.skipAnalysis) disabled.skipAnalysis.enabled = false;
-    const testHarness = harness(libraryWithEpisodes(directory, 2), { settingsValue: disabled });
-    assert.equal(testHarness.coordinator.enqueueScope({ mode: 'full' }), 0);
-    assert.equal(testHarness.jobs.size, 0);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

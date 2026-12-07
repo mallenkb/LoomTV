@@ -169,13 +169,20 @@ test('AniSkip maps OP, ED, mixed markers, recap, and Retry-After', async () => {
   }
 });
 
-test('provider timeout and malformed JSON degrade without a player error', async () => {
+test('provider timeout and malformed JSON degrade without a player error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const originalFetch = globalThis.fetch;
   try {
+    let requestStarted!: () => void;
+    const started = new Promise<void>((resolve) => { requestStarted = resolve; });
     globalThis.fetch = async (_input, init) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      requestStarted();
     });
-    assert.equal((await fetchAniSkipSegments({ ...providerNetwork, malId: '1', episode: 1, durationMs: 1_400_000 })).kind, 'error');
+    const pending = fetchAniSkipSegments({ ...providerNetwork, malId: '1', episode: 1, durationMs: 1_400_000 });
+    await started;
+    t.mock.timers.tick(3_000);
+    assert.equal((await pending).kind, 'error');
     globalThis.fetch = async () => new Response('{bad json', { status: 200 });
     assert.equal((await fetchTheIntroDbSegments({ ...providerNetwork, ids: { tmdbId: '1' }, season: 1, episode: 1, durationMs: 1_400_000 })).kind, 'error');
   } finally {
@@ -242,45 +249,6 @@ test('bounded movie detector preserves a post-credit scene between two credits i
 test('movie detector refuses ordinary ending footage without sustained credit evidence', () => {
   const frames = Array.from({ length: 120 }, (_, index) => movieFrame('scene', index));
   assert.deepEqual(detectMovieCreditIntervals(Buffer.concat(frames.map((frame) => Buffer.from(frame))), 0, 120_000), []);
-});
-
-import fs from 'node:fs';
-
-function loadWindowDetails(): (type: string, durationMs: number) => { startMs: number; durationMs: number } {
-  // localAnalysis.ts pulls electron via database/mediaBinaries, so isolate the
-  // pure windowDetails export without importing the whole module.
-  const source = fs.readFileSync(new URL('../src/main/skipSegments/localAnalysis.ts', import.meta.url), 'utf8');
-  const marker = 'export function windowDetails';
-  const start = source.indexOf(marker);
-  assert.ok(start >= 0, 'windowDetails export missing');
-  // Signature contains a return-type object literal; skip it to reach the body.
-  const returnOpen = source.indexOf('{', start);
-  const returnClose = source.indexOf('}', returnOpen);
-  const bodyOpen = source.indexOf('{', returnClose);
-  assert.ok(bodyOpen > returnClose, 'windowDetails body missing');
-  let depth = 0;
-  let end = bodyOpen;
-  for (let index = bodyOpen; index < source.length; index += 1) {
-    if (source[index] === '{') depth += 1;
-    if (source[index] === '}') {
-      depth -= 1;
-      if (depth === 0) { end = index; break; }
-    }
-  }
-  const body = source.slice(bodyOpen + 1, end);
-  assert.ok(body.includes('outro'), 'windowDetails outro branch missing');
-  return new Function('type', 'durationMs', body) as (type: string, durationMs: number) => { startMs: number; durationMs: number };
-}
-
-test('windowDetails outro is tail bound and capped at 300000 ms', () => {
-  const windowDetails = loadWindowDetails();
-  const long = windowDetails('outro', 1_400_000);
-  assert.equal(long.durationMs, 300_000);
-  assert.equal(long.startMs, 1_100_000);
-  assert.equal(long.startMs + long.durationMs, 1_400_000);
-  const short = windowDetails('outro', 120_000);
-  assert.equal(short.durationMs, 120_000);
-  assert.equal(short.startMs, 0);
 });
 
 test('classifyDetectionConfidence boundaries 0.90 active, 0.80 review, 0.79 discard', () => {

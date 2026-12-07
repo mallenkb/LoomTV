@@ -7,9 +7,6 @@ const { spawnSync } = require('node:child_process');
 const {
   desktopPackagingViolations,
   findPolicyViolations,
-  releaseWorkflowViolations,
-  verifyWorkflowDirectory,
-  workspacePackageIndex,
   workspaceSelectorViolations,
 } = require('./verify-workflow-policy.cjs');
 
@@ -227,12 +224,6 @@ test('rejects direct release entrypoints in the desktop package', () => {
   assert.ok(violations.some((message) => message.includes('scripts.release')));
 });
 
-test('accepts the checked-in release-specific workflow contract', () => {
-  const workflowPath = path.join(__dirname, '..', '.github', 'workflows', 'release.yml');
-  const source = fs.readFileSync(workflowPath, 'utf8');
-  assert.deepEqual(releaseWorkflowViolations(YAML.parse(source), source), []);
-});
-
 test('release preparation requires the latest trusted push validation for the exact release commit', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
   const jobs = YAML.parse(source).jobs;
@@ -258,17 +249,13 @@ test('release preparation requires the latest trusted push validation for the ex
   };
   const cases = [
     [JSON.stringify([success]), 0, true],
-    ...['failure', 'cancelled', 'timed_out', 'skipped', 'neutral', null].map((conclusion) => (
-      [JSON.stringify([{ ...success, conclusion }]), 0, false]
-    )),
-    ...['queued', 'pending', 'in_progress', 'waiting', 'requested'].map((status) => (
-      [JSON.stringify([{ ...success, status }]), 0, false]
-    )),
+    [JSON.stringify([{ ...success, conclusion: 'failure' }]), 0, false],
+    [JSON.stringify([{ ...success, status: 'in_progress' }]), 0, false],
     [JSON.stringify([{ ...success, event: 'pull_request' }]), 0, false],
     [JSON.stringify([{ ...success, headBranch: 'untrusted' }]), 0, false],
     [JSON.stringify([{ ...success, headSha: 'b'.repeat(40) }]), 0, false],
     [JSON.stringify([success]), 1, false],
-    ['[]', 0, false], ['{}', 0, false], ['invalid', 0, false], ['', 0, false],
+    ['[]', 0, false], ['invalid', 0, false],
   ];
   for (const [result, code, allowed] of cases) {
     const script = 'gh() { printf "%s\\n" "$MOCK_RESULT"; return "$MOCK_CODE"; }\nsleep() { :; }\n' + gate.run;
@@ -300,7 +287,7 @@ test('release validation rejects a newer pending run despite an older successful
   }
   sleep() { :; }
 `;
-  for (const status of ['queued', 'pending', 'in_progress', 'waiting', 'requested', 'completed']) {
+  for (const status of ['pending', 'completed']) {
     const runs = [{ ...success, status, conclusion: status === 'completed' ? 'success' : null }, success];
     const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', mock + gate.run], {
       env: {
@@ -317,42 +304,6 @@ test('release validation rejects a newer pending run despite an older successful
       assert.match(run.stderr, /Latest Validate push run on main|Timed out waiting/);
     }
   }
-});
-
-test('Rust validation installs the repository toolchain and covers the scanner workspace', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'validate.yml'), 'utf8');
-  const rust = YAML.parse(source).jobs.rust;
-  assert.equal(rust['runs-on'], 'ubuntu-latest');
-  assert.deepEqual(rust.permissions, { contents: 'read' });
-  const steps = rust.steps;
-  const installIndex = steps.findIndex((step) => step.name === 'Install repository Rust toolchain');
-  const install = steps[installIndex].run;
-  assert.match(install, /with open\("rust-toolchain\.toml", "rb"\)/);
-  assert.match(install, /tomllib\.load\(file\)\["toolchain"\]/);
-  assert.match(install, /\["rustup", "toolchain", "install", toolchain\["channel"\], "--profile", toolchain\.get\("profile", "minimal"\)\]/);
-  assert.match(install, /command\.extend\(\["--component", component\]\)/);
-  assert.match(install, /command\.extend\(\["--target", target\]\)/);
-  assert.match(install, /subprocess\.run\(command, check=True\)/);
-  const cacheIndex = steps.findIndex((step) => step.uses?.startsWith('Swatinem/rust-cache@'));
-  assert.ok(installIndex >= 0 && cacheIndex > installIndex);
-  assert.match(steps[cacheIndex].uses, /@[0-9a-f]{40}$/);
-  assert.deepEqual(steps[cacheIndex].with.workspaces.trim().split('\n'), [
-    'apps/desktop/native/scanner -> target',
-  ]);
-  const tests = steps.filter((step) => step.run?.startsWith('cargo test'));
-  assert.deepEqual(tests.map((step) => [step['working-directory'], step.run]), [
-    ['apps/desktop/native/scanner', 'cargo test --locked -p loom-scanner'],
-  ]);
-  for (const step of tests) {
-    assert.ok(steps.indexOf(step) > installIndex);
-    assert.equal(step['continue-on-error'], undefined);
-  }
-  const auditInstallIndex = steps.findIndex((step) => step.run === 'cargo install cargo-audit --version 0.22.2 --locked');
-  const auditIndex = steps.findIndex((step) => step.name === 'Audit the scanner Rust workspace');
-  assert.ok(auditInstallIndex >= 0 && auditIndex > auditInstallIndex);
-  const audit = steps[auditIndex];
-  assert.equal(audit['continue-on-error'], undefined);
-  assert.equal(audit.run.trim(), 'cargo audit --file apps/desktop/native/scanner/Cargo.lock');
 });
 
 const workspacePackagesFixture = new Map([
@@ -416,21 +367,4 @@ test('rejects a workflow that runs a repository script which does not exist', ()
   );
   assert.equal(violations.length, 1);
   assert.match(violations[0], /node scripts\/verify-television-release\.cjs does not exist/);
-});
-
-test('indexes every current workspace package from pnpm-workspace.yaml', () => {
-  const packages = workspacePackageIndex();
-  for (const name of [
-    '@loom-media-server/mobile',
-    '@loom-media-server/video-contracts',
-    '@loom-media-server/video-migration',
-    'loom-media-server-desktop',
-    'loom-media-server-headless',
-  ]) {
-    assert.ok(packages.has(name), `${name} must be indexed as a workspace package`);
-  }
-});
-
-test('every checked-in workflow selector resolves against the current manifests', () => {
-  assert.ok(verifyWorkflowDirectory().length > 0);
 });

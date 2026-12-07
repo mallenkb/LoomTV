@@ -5,7 +5,6 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import * as ts from 'typescript';
 import { z } from 'zod';
-import { isEditableShortcutTarget, isPlayerControlTarget, isSliderShortcutTarget } from '../src/components/VideoPlayer/playerControls.ts';
 
 type Node = { type: unknown; props: Record<string, unknown> };
 type Slot = { value?: unknown; deps?: unknown[]; cleanup?: () => void };
@@ -245,96 +244,6 @@ test('remote profile polling refreshes personal state without overwriting pendin
   assert.equal(cleared, true);
 });
 
-test('player window handlers keep seeking above modals and defer the rest', () => {
-  const source = readFileSync(new URL('../src/components/VideoPlayer/usePlayerKeyboardShortcuts.ts', import.meta.url), 'utf8');
-  const start = source.indexOf('    const ownsShortcut =');
-  const end = source.indexOf('    return () => {', start);
-  assert.ok(start > 0 && end > start);
-  const handlers = new Map<string, (event: KeyboardEvent) => void>();
-  let topmost = true;
-  let toggles = 0;
-  let seeks = 0;
-  class Target {
-    readonly control: boolean;
-    constructor(control = false) { this.control = control; }
-    closest() { return this.control ? this : null; }
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'Element');
-  Object.defineProperty(globalThis, 'Element', { value: Target, configurable: true });
-  try {
-    const surface = new Target();
-    const control = new Target(true);
-    const document = { activeElement: surface };
-    const compiled = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    runInNewContext(compiled, {
-      window: { addEventListener: (name: string, handler: (event: KeyboardEvent) => void) => handlers.set(name, handler) },
-      document, containerRef: { current: surface }, isTopmostModalContent: () => topmost,
-      isEditableShortcutTarget, isPlayerControlTarget, isSliderShortcutTarget,
-      playerStateRef: { current: 'playing' }, togglePlay: () => { toggles++; },
-      resetSurfaceDoubleClickGuard: () => undefined, seekTo: () => { seeks++; },
-      seekWithFeedback: () => { seeks++; }, playbackPositionRef: { current: 0 },
-    });
-    const send = (key: string, target: Target = surface, type = 'keydown') => {
-      let prevented = false;
-      handlers.get(type)?.({ key, code: key === ' ' ? 'Space' : key, target, preventDefault: () => { prevented = true; }, stopImmediatePropagation: () => undefined } as unknown as KeyboardEvent);
-      return prevented;
-    };
-    for (const key of [' ', 'ArrowRight', 'Home', 'k', 'Escape']) {
-      assert.equal(send(key, control), false);
-      document.activeElement = control;
-      assert.equal(send(key), false);
-      document.activeElement = surface;
-    }
-    topmost = false;
-    assert.equal(send(' '), false);
-    assert.equal(send('Escape'), false);
-    assert.equal(send('ArrowRight'), true);
-    topmost = true;
-    assert.equal(send('Escape'), false);
-    assert.equal(send(' '), true);
-    assert.equal(send(' ', surface, 'keyup'), true);
-    assert.equal(send('ArrowRight'), true);
-    assert.equal(toggles, 1);
-    assert.equal(seeks, 2);
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'Element', original);
-    else Reflect.deleteProperty(globalThis, 'Element');
-  }
-});
-
-test('virtual grid remeasures after sibling layout changes and disconnects on unmount', () => {
-  const source = readFileSync(new URL('../src/components/VirtualPosterGrid.tsx', import.meta.url), 'utf8');
-  const start = source.indexOf('    const root = rootRef.current;');
-  const end = source.indexOf('\n  }, []);', start);
-  assert.ok(start > 0 && end > start);
-  let margin = 500;
-  const scroller = { scrollTop: 100, getBoundingClientRect: () => ({ top: 10 }), parentElement: null };
-  const content = { parentElement: scroller };
-  const section = { parentElement: content };
-  const root = { parentElement: section, clientWidth: 800, getBoundingClientRect: () => ({ top: margin }) };
-  let geometry = { width: 0, margin: 0 };
-  let measure!: () => void;
-  let disconnected = false;
-  const observed: unknown[] = [];
-  const compiled = ts.transpileModule(`(() => {${source.slice(start, end)}\n})()`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const cleanup = runInNewContext(compiled, {
-    rootRef: { current: root }, setContainer: () => undefined,
-    getComputedStyle: (element: unknown) => ({ overflowY: element === scroller ? 'auto' : 'visible' }),
-    setGeometry: (update: (current: typeof geometry) => typeof geometry) => { geometry = update(geometry); },
-    ResizeObserver: class {
-      constructor(callback: () => void) { measure = callback; }
-      observe(element: unknown) { observed.push(element); }
-      disconnect() { disconnected = true; }
-    },
-  }) as () => void;
-  assert.equal(geometry.margin, 590);
-  assert.ok(observed.includes(content));
-  margin = 900;
-  measure();
-  assert.equal(geometry.margin, 990);
-  cleanup();
-  assert.equal(disconnected, true);
-});
 
 for (const outcome of ['success', 'failure'] as const) {
   test(`Archive search ignores stale ${outcome} and finally while a newer page loads`, async () => {

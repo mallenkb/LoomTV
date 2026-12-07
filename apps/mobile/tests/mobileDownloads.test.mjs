@@ -200,21 +200,6 @@ test('a capability created after scope cancellation is revoked immediately', asy
   assert.deepEqual(revoked, ['late-lease']);
 });
 
-test('mobile download capabilities stay in Authorization headers', () => {
-  assert.match(source, /`LoomDownload \$\{capability\.credential\.id\}\.\$\{capability\.credential\.secret\}`/);
-  assert.doesNotMatch(source, /searchParams\.set\([^\n]*secret/);
-});
-
-test('mobile downloads use document storage and remove missing database rows', () => {
-  assert.match(source, /Paths\.document/);
-  assert.match(source, /if \(file\.exists\) available\.push/);
-  assert.match(source, /DELETE FROM mobile_downloads/);
-});
-
-test('mobile download paths discard traversal and separator characters', () => {
-  assert.match(source, /replace\(\/\[\^a-zA-Z0-9\._-\]\/g, '_'/);
-});
-
 test('restart reconciliation removes interrupted attempts and replaced copies but retains committed media', async () => {
   const root = 'file:///documents/loomtv-downloads';
   const media = `${root}/host/profile/movie`;

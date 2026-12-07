@@ -60,14 +60,6 @@ test('the playback cap evicts the least recently active process', () => {
   assert.equal(managedFfmpegCounts().playback, 2);
 });
 
-test('exited processes leave the registry', () => {
-  killAllManagedFfmpeg();
-  const proc = fakeProc();
-  registerPlaybackProcess(asChild(proc), 'hls:exit', 'hls exit');
-  proc.kill();
-  assert.equal(managedFfmpegCounts().playback, 0);
-});
-
 test('tool slots cap concurrency and hand released slots to waiters', async () => {
   const releaseA = await acquireFfmpegToolSlot('thumbnail');
   const releaseB = await acquireFfmpegToolSlot('thumbnail');

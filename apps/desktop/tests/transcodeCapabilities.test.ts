@@ -10,7 +10,6 @@ import { createHeadlessTranscoder } from '../../server/src/transcoder.js';
 import { publicHealthSummary } from '../../server/src/public-api.js';
 import { ffmpegAvailability } from '../src/main/ipcHandlerPolicy.ts';
 import { ffmpegFixture } from '../../../packages/transcode-capabilities/tests/fixtures/ffmpeg.mjs';
-import '../../../packages/transcode-capabilities/tests/transcode-capabilities.test.mjs';
 
 test('canonical health and desktop availability report probing without waiting for FFmpeg', async (t) => {
   clearTranscodeCapabilityCache();

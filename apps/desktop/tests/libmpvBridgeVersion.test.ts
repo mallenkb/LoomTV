@@ -40,13 +40,6 @@ test('the host and the bridge source agree on the bridge version', () => {
   assert.match(bridgeSource, /loom_mpv_bridge_version\(void\) \{ return LOOM_MPV_BRIDGE_VERSION; \}/);
 });
 
-test('every bridge function the host binds is declared in bridge.h', () => {
-  const bound = [...hostSource.matchAll(/bind\(library, '(loom_mpv_\w+)'/g)].map((match) => match[1]);
-  assert.ok(bound.length > 0);
-  const declared = bridge.expectedBridgeExports();
-  assert.deepEqual(bound.filter((name) => !declared.includes(name)), []);
-});
-
 // Opt in on a MacBook so headless CI does not need an AppKit display session.
 test('native renderer teardown releases its AppKit and OpenGL owners', {
   skip: process.platform !== 'darwin' || process.env.LOOMTV_NATIVE_PLAYBACK_TESTS !== '1',

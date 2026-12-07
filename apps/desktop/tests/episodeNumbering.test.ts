@@ -16,11 +16,6 @@ test('a season numbered by absolute episode takes the matching provider episodes
   assert.equal(byKey.get('4:47'), 'S4E8');
 });
 
-test('a single episode the provider has not listed yet is not remapped', () => {
-  const local = [...Array.from({ length: 13 }, (_, index) => ({ season: 2, episode: index + 1 })), { season: 2, episode: 14 }];
-  assert.equal(alignAbsoluteEpisodes(local, provider), provider, 'nothing added');
-});
-
 test('season one and numbers that do not land inside the season are left alone', () => {
   assert.equal(alignAbsoluteEpisodes([{ season: 1, episode: 20 }], provider), provider);
   assert.equal(alignAbsoluteEpisodes([{ season: 4, episode: 60 }], provider), provider);

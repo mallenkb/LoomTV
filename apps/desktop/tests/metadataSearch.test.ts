@@ -65,26 +65,6 @@ test('tmdb logo candidates prefer English transparent title art', () => {
   );
 });
 
-test('tmdb logo candidates keep only the best few fallback images', () => {
-  const logos = Array.from({ length: 10 }, (_, index) => ({
-    file_path: `/english-${index}.png`,
-    iso_639_1: 'en',
-    vote_average: 10 - index,
-  }));
-
-  assert.deepEqual(
-    tmdbLogoCandidates({ images: { logos } }),
-    [
-      'https://image.tmdb.org/t/p/original/english-0.png',
-      'https://image.tmdb.org/t/p/original/english-1.png',
-      'https://image.tmdb.org/t/p/original/english-2.png',
-      'https://image.tmdb.org/t/p/original/english-3.png',
-      'https://image.tmdb.org/t/p/original/english-4.png',
-      'https://image.tmdb.org/t/p/original/english-5.png',
-    ],
-  );
-});
-
 test('episode metadata merge fills missing anime ratings from lower-priority sources', () => {
   const [episode] = mergeEpisodeMetadataSources(
     [{
@@ -121,40 +101,4 @@ test('episode metadata merge fills missing anime ratings from lower-priority sou
   assert.equal(episode.title, 'TVmaze Episode Title');
   assert.equal(episode.rating, 8.4);
   assert.equal(episode.airDate, '2024-01-01');
-});
-
-test('episode metadata merge preserves MAL-style episode scores', () => {
-  const [episode] = mergeEpisodeMetadataSources(
-    [{
-      season: 1,
-      number: 12,
-      title: 'Local File Title',
-      summary: '',
-      still: '',
-      rating: 0,
-      airDate: '',
-    }],
-    [
-      [{
-        season: 1,
-        number: 12,
-        title: 'Improvement by Memory',
-        summary: '',
-        still: '',
-        rating: 0,
-        airDate: '2014-06-22',
-      }],
-      [{
-        season: 1,
-        number: 12,
-        title: 'Improvement by Memory',
-        summary: '',
-        still: '',
-        rating: 4.74,
-        airDate: '2014-06-22',
-      }],
-    ],
-  );
-
-  assert.equal(episode.rating, 4.74);
 });

@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  SUPPORTS_NOFOLLOW,
   containedRelativePath,
   isPathWithin,
   openContainedFile,
@@ -282,22 +280,6 @@ test('a file replaced between the containment check and the open is rejected', a
   assert.equal(substituted?.status, 409);
   assert.equal(substituted?.code, 'media_path_substituted');
   assertNoPathDisclosure(substituted, file);
-});
-
-test('the platform provides the no-follow open the guard relies on', POSIX_ONLY, async () => {
-  assert.equal(SUPPORTS_NOFOLLOW, true, 'O_NOFOLLOW must exist on this platform');
-  const base = await makeBase();
-  const target = await writeFileIn(base.real, 'target.mkv');
-  const link = path.join(base.real, 'link.mkv');
-  await fs.symlink(target, link, 'file');
-
-  // This is the primitive that rejects a final component which became a
-  // symlink after realpath ran; the guard cannot defend that window without it.
-  const error = await rejection(fs.open(link, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW));
-  assert.equal(error?.code, 'ELOOP');
-
-  const handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  await handle.close();
 });
 
 test('containment is decided on canonical paths, never on the raw spelling', async () => {

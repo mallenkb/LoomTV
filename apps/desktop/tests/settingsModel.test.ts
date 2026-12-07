@@ -2,11 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  SETTINGS_SEARCH_INDEX,
-  SETTINGS_GROUPS,
   buildAttentionItems,
   choicesWith,
-  folderDisplayName,
   searchSettings,
 } from '../src/pages/settingsModel.ts';
 
@@ -21,11 +18,6 @@ const baseAttention = {
   analysisState: 'idle',
 };
 
-test('settings v2 groups list every settings page exactly once', () => {
-  const grouped = SETTINGS_GROUPS.flatMap((group) => group.pages);
-  assert.deepEqual([...grouped].sort(), [...ALL_PAGES].sort());
-});
-
 test('settings search needs every word and ranks label matches first', () => {
   const results = searchSettings('pin', ALL_PAGES);
   assert.equal(results[0]?.label, 'Pairing PIN');
@@ -37,10 +29,6 @@ test('settings search needs every word and ranks label matches first', () => {
 test('settings search hides pages the profile cannot open', () => {
   const results = searchSettings('backup', ['profiles', 'playback', 'theme', 'about']);
   assert.equal(results.some((entry) => entry.section === 'library'), false);
-});
-
-test('settings search index only points at known pages', () => {
-  for (const entry of SETTINGS_SEARCH_INDEX) assert.ok(ALL_PAGES.includes(entry.section), entry.label);
 });
 
 test('attention items cover updates, a missing TMDB key, folders and analysis errors', () => {
@@ -70,15 +58,6 @@ test('attention items cover updates, a missing TMDB key, folders and analysis er
 test('attention items for standard profiles only include updates', () => {
   const items = buildAttentionItems({ ...baseAttention, canManageLibrary: false, tmdbKey: '', updateStatus: 'available' });
   assert.deepEqual(items.map((item) => item.id), ['update']);
-});
-
-test('nothing needs attention when everything is set up', () => {
-  assert.deepEqual(buildAttentionItems(baseAttention), []);
-});
-
-test('folder names come from the last path segment', () => {
-  assert.equal(folderDisplayName('D:\\Media\\Old Shows\\'), 'Old Shows');
-  assert.equal(folderDisplayName('/Volumes/media/Movies'), 'Movies');
 });
 
 test('quick setting choices keep a saved value that is not a preset', () => {

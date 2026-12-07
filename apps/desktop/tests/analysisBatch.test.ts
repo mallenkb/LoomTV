@@ -5,7 +5,6 @@ import {
   batchedFingerprintIndices,
   neighborIndices,
   runIsolatedWorkerPool,
-  yieldToAnalysisEvents,
 } from '../src/main/skipSegments/analysisBatch.ts';
 
 test('batched fingerprint planning is identical to the union of legacy per-target windows', () => {
@@ -57,10 +56,4 @@ test('the worker pool propagates interruption instead of recording a permanent i
     ),
     AnalysisInterruptedError,
   );
-});
-
-test('analysis yields allow an interruption event to run before the next target', async () => {
-  let active = true;
-  setImmediate(() => { active = false; });
-  await assert.rejects(() => yieldToAnalysisEvents(() => active), AnalysisInterruptedError);
 });

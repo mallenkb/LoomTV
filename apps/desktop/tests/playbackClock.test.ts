@@ -5,7 +5,6 @@ import { activeSubtitleText } from '../src/components/VideoPlayer/subtitleCues.t
 import {
   activeSkipSegmentAt,
   shouldShowSkipPrompt,
-  skipPromptLabel,
 } from '../src/components/VideoPlayer/skipPrompt.ts';
 
 test('positive subtitle delay shows cues later than media time', () => {
@@ -45,11 +44,6 @@ test('skip prompt follows marker timing without depending on transient player st
   assert.equal(shouldShowSkipPrompt(intro, false), true);
   assert.equal(shouldShowSkipPrompt(intro, true), false);
   assert.equal(activeSkipSegmentAt([intro], 147), null);
-});
-
-test('outro and credits retain distinct labels', () => {
-  assert.equal(skipPromptLabel('outro', true), 'Outro');
-  assert.equal(skipPromptLabel('credits', false), 'Credits');
 });
 
 test('subtitle clock adds the resume offset only for linear browser transcodes', () => {

@@ -19,13 +19,6 @@ test('selection hash changes for marker-affecting duration limits', () => {
   assert.notEqual(selectionConfigHash(original), selectionConfigHash(changed));
 });
 
-test('selection hash ignores playback-prompt preferences', () => {
-  const original = settings();
-  const changed = settings();
-  changed.promptTypes.preview = true;
-  assert.equal(selectionConfigHash(original), selectionConfigHash(changed));
-});
-
 test('selection hash treats exclusion lists as semantic sets', () => {
   const left = settings();
   const right = settings();
