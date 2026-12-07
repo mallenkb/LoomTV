@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { afterEach } from 'node:test';
-import { isCancelledError, QueryObserver } from '@tanstack/react-query';
+import { isCancelledError, QueryObserver, timeoutManager } from '@tanstack/react-query';
+
+// A detached query can still have a GC timer after the cache has been cleared.
+// Keep the real expiry policy without keeping the test process alive for it.
+timeoutManager.setTimeoutProvider({
+  setTimeout: (callback, delay) => setTimeout(callback, delay).unref(),
+  clearTimeout,
+  setInterval,
+  clearInterval,
+});
 
 // Exercise the production cache and installed TanStack implementation. Only
 // browser storage access is replaced, so tests do not touch user profiles.
@@ -26,14 +35,6 @@ const hooks = registerHooks({
 const { queryClient, trimQueryCache, cachedDesktopRead, invalidateDesktopData, setQueryProfile, queryScope, prefetchLibraryDetails, DETAIL_CACHE_TTL_MS } =
   await import('../src/lib/queryClient.ts');
 hooks.deregister();
-
-// Each test clears its cache explicitly. Browser GC timers can otherwise keep
-// Node alive after cancelled queries have already left the cache.
-const defaults = queryClient.getDefaultOptions();
-queryClient.setDefaultOptions({
-  ...defaults,
-  queries: { ...defaults.queries, gcTime: Infinity },
-});
 
 afterEach(() => {
   queryClient.clear();
