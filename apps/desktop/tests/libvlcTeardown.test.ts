@@ -344,7 +344,7 @@ test('paused VLC seeks briefly check for a landing sooner, then restore normal p
   assert.deepEqual([...f.intervals.values()], [250]);
   const sends = f.sent.length;
   assert.equal(f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 5 }), true);
-  assert.deepEqual([...f.intervals.values()], [6]);
+  assert.deepEqual([...f.intervals.values()], [3]);
   f.poll();
   assert.equal(f.sent.length, sends + 1);
   assert.equal(f.sent.at(-1)?.position, 5);
@@ -355,7 +355,7 @@ test('paused VLC seeks briefly check for a landing sooner, then restore normal p
   assert.deepEqual([...f.intervals.values()], [250]);
   const samePositionSends = f.sent.length;
   f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 5 });
-  assert.deepEqual([...f.intervals.values()], [6]);
+  assert.deepEqual([...f.intervals.values()], [3]);
   f.poll();
   assert.equal(f.sent.length, samePositionSends + 1);
   assert.equal(f.sent.at(-1)?.position, 5);
@@ -385,6 +385,7 @@ test('a paused scrub acknowledges only the final short jump, then resumes at tha
   send({ type: 'seek', position: 12, preview: true });
   send({ type: 'seek', position: 12.15, seekId: 1 });
   send({ type: 'seek', position: 12.3, seekId: 2 });
+  assert.deepEqual([...f.intervals.values()], [3], 'the exact release takes over from slower previews');
   f.poll();
   assert.equal(player.positionMs, 12300);
   player.positionMs = 12150;
@@ -894,6 +895,50 @@ test('LibVLC keeps a borrowed startup instance and defers warmup on memory-const
   assert.equal(onDemand.timers.size, 0);
   assert.deepEqual(onDemand.releases, [1]);
   assert.equal(onDemand.warmup.getWarmLibVlcInstance(onDemand.libraryPath), 2);
+});
+
+test('VLC resumes without flushing the first pictures while its opening clock still reports zero', async () => {
+  const f = fixture();
+  const first = f.start(31.125, '/Users/test/episode.mkv');
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  assert.ok(f.mediaOptions.includes(':start-time=31.125'));
+  player.positionMs = 0;
+  player.state = 2;
+  f.poll();
+  player.state = 3;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, undefined);
+  f.advance(260);
+  player.positionMs = 31300;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.position, 31.3);
+  assert.equal(f.events.some(event => event.startsWith('seek:')), false);
+  assert.equal(f.mediaOptions.at(-1), ':start-time=0');
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+});
+
+test('an ignored VLC start time falls back once, and a new jump supersedes resume', async () => {
+  const f = fixture();
+  for (const superseded of [false, true]) {
+    const first = f.start(31, '/Users/test/episode.mkv');
+    const player = f.players.get(first.player);
+    assert.ok(player);
+    player.positionMs = 0;
+    f.poll();
+    if (superseded) f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 9, seekId: 1 });
+    else f.advance(500);
+    f.poll();
+    f.poll();
+    const expected = superseded ? 9 : 31;
+    assert.equal(f.sent.at(-1)?.position, expected);
+    assert.deepEqual(f.events.filter(event => event.startsWith(`seek:${first.player}:`)), [
+      `seek:${first.player}:${expected * 1000}`,
+    ]);
+    f.playback.stopLibVlcPlayback();
+    await f.drain();
+  }
 });
 
 test('resume and rapid seeks never acknowledge an old VLC clock as the new position', async () => {

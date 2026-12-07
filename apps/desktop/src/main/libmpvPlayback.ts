@@ -70,11 +70,13 @@ type PendingSeek = {
   sampledPosition?: number | null;
   deadline: number;
   fastPollUntil: number;
+  pollPositionSoon?: boolean;
 };
 
 const ACTIVE_POLL_MS = 16;
 const PAUSED_POLL_MS = 125;
 const SEEK_POLL_MS = 4;
+const SEEK_POSITION_POLL_MS = 1;
 const SEEK_FAST_POLL_WINDOW_MS = 80;
 const SEEK_TIMEOUT_MS = 5000;
 const SEEK_END_MARGIN_SECONDS = 1.25;
@@ -317,6 +319,9 @@ class LibMpvSession {
   private diagnostics: MpvPlaybackDiagnostics = {};
   private readonly subtitleSources: Map<string, 'sidecar' | 'opensubtitles'>;
   private afterLoad: unknown[][];
+  private deferredStartSeconds = 0;
+  private hasRestarted = false;
+  private appliedSubtitleBlur = 'null';
   // Mute acts on the audio output, after mpv's ~200 ms buffer, so M is instant
   // both ways. The soft \`mute\` property is applied before that buffer, which
   // let a fifth of a second of sound play after M; it is used only until an
@@ -342,20 +347,16 @@ class LibMpvSession {
     this.subtitleSources = new Map((options.subtitleFiles || []).map((file) => [path.resolve(file.path), file.source]));
     this.desiredMuted = options.muted === true;
     this.softMuted = this.desiredMuted;
-    const startSeconds = options.startSeconds ?? 0;
-    this.afterLoad = [
-      ['set_property', 'volume', Math.max(0, Math.min(1, options.volume ?? 1)) * 100],
-      ['set_property', 'mute', options.muted === true],
-      ['set_property', 'speed', Math.max(0.25, Math.min(3, options.speed ?? 1))],
-      ['set_property', 'pause', false],
-      ...(options.audioLanguage ? [['set_property', 'alang', options.audioLanguage]] : []),
-      ...(Number.isFinite(options.audioTrackId) ? [['set_property', 'aid', options.audioTrackId]] : []),
-      ...(options.audioDelay !== undefined ? [['set_property', 'audio-delay', options.audioDelay]] : []),
-      ...(options.subtitleDelay !== undefined ? [['set_property', 'sub-delay', options.subtitleDelay]] : []),
-      ...(startSeconds > 0 ? [['seek', startSeconds, 'absolute+exact']] : []),
-      ...(options.subtitleFiles || []).map((file) => ['sub-add', file.path, 'auto']),
+    const initialProperties = [
+      ['volume', Math.max(0, Math.min(1, options.volume ?? 1)) * 100],
+      ['mute', options.muted === true],
+      ['speed', Math.max(0.25, Math.min(3, options.speed ?? 1))],
+      ...(options.audioLanguage ? [['alang', options.audioLanguage]] : []),
+      ...(Number.isFinite(options.audioTrackId) ? [['aid', options.audioTrackId]] : []),
+      ...(options.audioDelay !== undefined ? [['audio-delay', options.audioDelay]] : []),
+      ...(options.subtitleDelay !== undefined ? [['sub-delay', options.subtitleDelay]] : []),
     ];
-    if (options.subtitleStyle) this.afterLoad.push(...commandList({ type: 'set-subtitle-style', ...options.subtitleStyle }));
+    this.afterLoad = [];
     try {
       const error = Buffer.alloc(1024);
       this.engine = runtime.api.create(runtime.libraryPath, error, error.length) as NativePointer;
@@ -364,11 +365,18 @@ class LibMpvSession {
       const attached = Number(runtime.api.attach(this.engine, this.host.drawable, error, error.length));
       if (attached < 0) throw new Error(errorText(error, 'The libmpv render surface could not attach.'));
       owner.once('destroyed', this.onOwnerDestroyed);
+      // Apply the existing preferences before mpv chooses tracks and opens output.
+      for (const [name, value] of initialProperties) {
+        if (!this.trySend(['set_property', `options/${name}`, value])) this.afterLoad.push(['set_property', name, value]);
+      }
+      for (const file of options.subtitleFiles ?? []) this.afterLoad.push(['sub-add', file.path, 'auto']);
+      if (options.subtitleStyle) this.afterLoad.push(...commandList({ type: 'set-subtitle-style', ...options.subtitleStyle }));
       // Start a local file at the resume point instead of decoding its opening
       // frames and then flushing the decoder for a second startup.
-      if (startSeconds > 0 && path.isAbsolute(source)
-        && this.trySend(['set_property', 'options/start', String(startSeconds)])) {
-        this.afterLoad = this.afterLoad.filter(([verb]) => verb !== 'seek');
+      const startSeconds = options.startSeconds ?? 0;
+      if (startSeconds > 0 && !(path.isAbsolute(source)
+        && this.trySend(['set_property', 'options/start', String(startSeconds)]))) {
+        this.deferredStartSeconds = startSeconds;
       }
       this.setPollInterval(ACTIVE_POLL_MS);
       this.send(['loadfile', source, 'replace']);
@@ -415,6 +423,7 @@ class LibMpvSession {
   }
 
   private nextPollInterval(now: number): number {
+    if (this.pendingSeek?.phase === 'reading-position' && this.pendingSeek.pollPositionSoon) return SEEK_POSITION_POLL_MS;
     if (this.pendingSeek && now < this.pendingSeek.fastPollUntil) return SEEK_POLL_MS;
     const idle = (this.state.status === 'ready' || this.state.status === 'ended') && this.state.paused
       && !this.pendingSeek && !this.diagnostics.buffering && now >= this.fastPollUntil;
@@ -426,6 +435,9 @@ class LibMpvSession {
     if (this.timer) clearInterval(this.timer);
     this.pollInterval = ms;
     this.timer = setInterval(() => {
+      // Check the already-submitted position read early once, then back off
+      // to the normal seek cadence if libmpv has not replied.
+      if (ms === SEEK_POSITION_POLL_MS && this.pendingSeek) this.pendingSeek.pollPositionSoon = false;
       this.poll();
       this.setPollInterval(this.nextPollInterval(Date.now()));
     }, ms);
@@ -462,6 +474,7 @@ class LibMpvSession {
 
   private handle(message: MpvMessage): void {
     if (message.event === 'bridge-error') return this.fail(message.error || 'The libmpv renderer failed.');
+    if (message.event === 'playback-restart') this.hasRestarted = true;
     const seek = this.pendingSeek;
     if (seek) {
       if (message.event === 'command-reply' && message.request_id === seek.requestId) {
@@ -480,8 +493,12 @@ class LibMpvSession {
         // Read it after playback-restart, even when it did not change.
         seek.phase = 'reading-position';
         if (!seek.preview) seek.fastPollUntil = Date.now() + SEEK_FAST_POLL_WINDOW_MS;
-        try { seek.positionRequestId = this.submit(['get_seek_position']) ?? undefined; }
-        catch { seek.sampledPosition = null; }
+        try {
+          seek.positionRequestId = this.submit(['get_seek_position']) ?? undefined;
+          seek.pollPositionSoon = !seek.preview && seek.positionRequestId !== undefined;
+        } catch {
+          seek.sampledPosition = null;
+        }
         return;
       }
       if (message.event === 'get-property-reply' && seek.positionRequestId !== undefined
@@ -502,11 +519,21 @@ class LibMpvSession {
           console.warn(`[playback] libmpv skipped ${String(command[1] ?? command[0])}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      this.emit({ status: 'ready', paused: false });
+      const startSeconds = this.deferredStartSeconds;
+      this.deferredStartSeconds = 0;
+      if (startSeconds > 0 && !this.pendingSeek) {
+        try { this.sendSeek(startSeconds, 'absolute+exact'); }
+        catch (error) { console.warn('[playback] libmpv skipped the initial seek', error); }
+      }
+      return;
+    }
+    if (message.event === 'playback-restart' && this.state.status === 'loading' && !seek) {
+      this.emit({ status: 'ready', paused: this.state.paused ?? false });
       return;
     }
     if (message.event === 'start-file') {
       this.eofReached = false;
+      this.hasRestarted = false;
       return this.emit({ status: 'loading' });
     }
     if (message.event === 'end-file') {
@@ -607,6 +634,7 @@ class LibMpvSession {
     if (!seek) return;
     this.pendingSeek = null;
     let status = this.state.status;
+    if (status === 'loading' && this.hasRestarted) status = 'ready';
     if (position !== undefined) {
       const atEnd = this.eofReached && (this.state.duration === undefined
         || position >= this.state.duration - SEEK_END_MARGIN_SECONDS);
@@ -777,9 +805,12 @@ class LibMpvSession {
     this.host.syncBounds(viewport);
     if (this.engine) {
       const blur = viewport.subtitleBlur;
-      return Number(this.runtime.api.setSubtitleBlur(this.engine, JSON.stringify(blur ? {
+      const layout = JSON.stringify(blur ? {
         ...blur, width: viewport.width, height: viewport.height,
-      } : null))) === 0;
+      } : null);
+      if (layout === this.appliedSubtitleBlur) return true;
+      if (Number(this.runtime.api.setSubtitleBlur(this.engine, layout)) !== 0) return false;
+      this.appliedSubtitleBlur = layout;
     }
     return true;
   }

@@ -66,7 +66,7 @@ typedef struct {
 }
 @property(nonatomic, strong) LMSignal *signal;
 @property(nonatomic, strong) LMSubtitleBlur *subtitleBlur;
-- (void)renderFrame;
+- (void)renderFrame:(BOOL)force;
 - (void)disposeRenderer;
 @end
 
@@ -103,7 +103,7 @@ static void renderUpdate(void *context) {
         if (atomic_exchange(&signal->pending, true)) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             atomic_store(&signal->pending, false);
-            [signal.view renderFrame];
+            [signal.view renderFrame:NO];
         });
     }
 }
@@ -116,7 +116,7 @@ static void renderUpdate(void *context) {
     [self.openGLContext update];
     [self setNeedsDisplay:YES];
 }
-- (void)drawRect:(NSRect)rect { (void)rect; [self renderFrame]; }
+- (void)drawRect:(NSRect)rect { (void)rect; [self renderFrame:YES]; }
 - (void)disposeRenderer {
     NSCAssert(NSThread.isMainThread, @"A libmpv render view must be disposed on AppKit's thread.");
     self.signal.view = nil;
@@ -150,10 +150,13 @@ static void renderUpdate(void *context) {
     if (NSOpenGLContext.currentContext == context) [NSOpenGLContext clearCurrentContext];
     [self clearGLContext];
 }
-- (void)renderFrame {
+- (void)renderFrame:(BOOL)force {
     if (!renderer) return;
     [self.openGLContext makeCurrentContext];
-    api.mpv_render_context_update(renderer);
+    uint64_t update = api.mpv_render_context_update(renderer);
+    // AppKit may draw the frame before the queued mpv update runs. Keep
+    // AppKit's expose redraws and skip the redundant callback presentation.
+    if (!force && !(update & MPV_RENDER_UPDATE_FRAME)) return;
     NSRect pixels = [self convertRectToBacking:self.bounds];
     mpv_opengl_fbo fbo = {0, MAX(1, MIN(32768, (int)pixels.size.width)),
                             MAX(1, MIN(32768, (int)pixels.size.height)), 0};

@@ -1042,8 +1042,8 @@ export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWi
 }
 
 const VLC_SEEK_TIMEOUT_MS = 750;
-const VLC_SEEK_POLL_MS = 6;
-const VLC_SEEK_POLL_WINDOW_MS = 48;
+const VLC_SEEK_POLL_MS = 3;
+const VLC_SEEK_POLL_WINDOW_MS = 24;
 
 function nativeStateStatus(state: number): LibVlcPlaybackState['status'] {
   if (state === 3 || state === 4) return 'ready';
@@ -1076,6 +1076,7 @@ class LibVlcPlaybackSession {
   private stopped = false;
   private ended = false;
   private queuedSeek: number | null = null;
+  private openingResume: { seconds: number; deadline?: number } | null = null;
   private pendingSeek: { targetMs: number; startedAt: number; retried: boolean } | null = null;
   private inputSettingsPending = true;
   private nextTrackRetryAt = 0;
@@ -1157,6 +1158,12 @@ class LibVlcPlaybackSession {
       const platformBinding = libVlcPlatformBinding(process.platform);
       if (!platformBinding) throw new Error('LibVLC playback is not supported on this platform.');
       api.mediaAddOption(media, platformBinding.mediaVoutOption);
+      // Seeking only after play can briefly display the beginning of the film.
+      // Let the demuxer start at the saved time and keep queuedSeek as fallback.
+      if (!isRemoteLocation && resume > 0) {
+        api.mediaAddOption(media, `:start-time=${resume.toFixed(3)}`);
+        this.openingResume = { seconds: resume };
+      }
       // Keep VLC's buffering defaults for mounted shares, removable drives
       // and streams. A short read-ahead is sufficient for local Mac files.
       if (process.platform === 'darwin' && !isRemoteLocation && path.isAbsolute(filePath)
@@ -1416,11 +1423,19 @@ class LibVlcPlaybackSession {
     recordPlaybackDiagnostic('vlc.offscreen', 'video-restored');
   }
 
+  private clearOpeningResume(): void {
+    if (!this.openingResume) return;
+    // The same media descriptor is reused for replay and surface recreation.
+    this.runtime.api.mediaAddOption(this.media, ':start-time=0');
+    this.openingResume = null;
+  }
+
   private rearmNativeVideoOutput(): void {
     if (!this.player || this.stopped || this.ended) return;
     this.resumeOffscreenVideo();
     const api = this.runtime.api;
     const positionMs = Number(api.playerGetTime(this.player));
+    this.clearOpeningResume();
     const previousPlayer = this.player;
     const previousState = Number(api.playerGetState(previousPlayer));
     // Keep the latest user intent while the worker releases the old player.
@@ -1734,6 +1749,7 @@ class LibVlcPlaybackSession {
     const api = this.runtime.api;
     this.stopPolling();
     this.player = null;
+    this.clearOpeningResume();
     this.queuedSeek = position;
     this.pendingSeek = null;
     this.requestedPaused = paused;
@@ -1811,14 +1827,33 @@ class LibVlcPlaybackSession {
         return;
       }
       const now = Date.now();
-      if (this.pollIntervalMs === VLC_SEEK_POLL_MS && this.pendingSeek
-        && now - this.pendingSeek.startedAt >= VLC_SEEK_POLL_WINDOW_MS) this.setPollInterval(16);
+      if (this.pollIntervalMs === VLC_SEEK_POLL_MS && (status !== 'ready'
+        || this.requestedPaused !== (nativeState === 4)
+        || (this.pendingSeek && now - this.pendingSeek.startedAt >= VLC_SEEK_POLL_WINDOW_MS))) {
+        this.setPollInterval(16);
+      }
       if (status === 'ready' && this.inputSettingsPending) {
         // VLC resets both delays on input creation. Set them after opening,
         // including replay and output recreation, when there is a live input.
         this.inputSettingsPending = false;
         if (this.audioDelaySeconds) api.audioSetDelay?.(this.player, Math.round(this.audioDelaySeconds * 1_000_000));
         if (this.subtitleDelaySeconds) api.subtitleSetDelay?.(this.player, Math.round(this.subtitleDelaySeconds * 1_000_000));
+      }
+      if (status === 'ready' && this.openingResume) {
+        const resume = this.openingResume;
+        if (this.queuedSeek === resume.seconds && !this.requestedPaused && this.requestedSeekId === undefined) {
+          // VLC 3 can output the right frames while get_time still returns 0
+          // until its first clock sample (~250 ms). Don't flush it or publish 0.
+          const clock = Number(api.playerGetTime(this.player));
+          resume.deadline ??= now + 500;
+          if (clock <= 0 && now < resume.deadline) {
+            this.emit({ status, paused: false }, nativeState);
+            return;
+          }
+          const offset = clock - resume.seconds * 1_000;
+          if (clock > 0 && offset >= -60 && offset <= 500 * (this.state.speed ?? 1) + 90) this.queuedSeek = null;
+        }
+        this.clearOpeningResume();
       }
       if (status === 'ready' && this.queuedSeek !== null) {
         // Pausing immediately after set_time can discard the seek in VLC 3.
@@ -1874,7 +1909,7 @@ class LibVlcPlaybackSession {
       this.emit({
         status,
         duration: durationMs > 0 ? durationMs / 1_000 : undefined,
-        position: positionMs >= 0 ? positionMs / 1_000 : undefined,
+        position: !this.openingResume && positionMs >= 0 ? positionMs / 1_000 : undefined,
         ...(seek && this.requestedSeekId !== undefined ? { seekId: this.requestedSeekId } : {}),
         // set_pause is asynchronous inside VLC. Do not undo the acknowledged
         // button state with a poll from before the decoder applied the command.
@@ -1963,7 +1998,10 @@ class LibVlcPlaybackSession {
           // set_time calls can leave a paused input on the first position.
           if (this.pendingSeek || this.queuedSeek !== null || (this.inputSettingsPending && nativeState < 3)) {
             this.queuedSeek = position;
-            this.resumeFastPolling();
+            // A final jump replaces the preview on the next tick. Don't wait
+            // a full playback interval once the input and pause state agree.
+            const settled = (nativeState === 3 || nativeState === 4) && this.requestedPaused === (nativeState === 4);
+            this.resumeFastPolling(!this.previewing && settled ? VLC_SEEK_POLL_MS : 16);
             return true;
           }
           this.seekTo(position);

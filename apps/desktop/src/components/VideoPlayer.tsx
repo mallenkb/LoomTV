@@ -367,6 +367,7 @@ export default function VideoPlayer({
   const probedDurationRef = useRef(0);
   const probeTracksRef = useRef<MediaTrack[]>([]);
   const lastNativeTrackProjectionRef = useRef<{
+    engine: PlaybackEngine | null;
     source: NonNullable<PlaybackEngineState['tracks']>;
     displayed: MediaTrack[];
   } | null>(null);
@@ -1304,7 +1305,14 @@ export default function VideoPlayer({
       desiredAudioTrackIndexRef.current = preferredAudio;
       audioReapplyAttemptsRef.current = 0;
       const nativeAudioId = engineTrackId(engine, tracks, 'audio', preferredAudio);
-      if (engine.kind !== 'libvlc' || (nativeAudioId !== null && preferredAudio !== selectedAudioTrackIndexRef.current)) {
+      const projection = lastNativeTrackProjectionRef.current;
+      const confirmedNativeAudio = projection?.engine === engine
+        ? projection.source.find((track) => track.type === 'audio' && track.selected)
+        : undefined;
+      const shouldSelectAudio = engine.kind === 'libvlc'
+        ? nativeAudioId !== null && preferredAudio !== selectedAudioTrackIndexRef.current
+        : nativeAudioId !== confirmedNativeAudio?.id;
+      if (shouldSelectAudio) {
         void engine.selectAudio(nativeAudioId).catch(() => undefined);
       }
     }
@@ -1737,7 +1745,9 @@ export default function VideoPlayer({
       // Native state can briefly report the old playing flag after a user
       // pause. Keep the controls and pause artwork in sync with that intent.
       setPaused(state.paused || userPausedRef.current);
-      if (state.paused && playbackPositionRef.current > 10 && playbackDurationRef.current > 0) {
+      // The opening player can report paused before its first ready state.
+      if (state.paused && (userPausedRef.current || nativeAutoplayIssuedRef.current)
+        && playbackPositionRef.current > 10 && playbackDurationRef.current > 0) {
         void savePlaybackProgress(filePath, playbackPositionRef.current, playbackDurationRef.current);
       }
     }
@@ -1775,7 +1785,7 @@ export default function VideoPlayer({
       const previous = lastNativeTrackProjectionRef.current;
       let nextTracks = probeTracksRef.current;
       // Native selection changes can reuse the same displayed track metadata.
-      if (!previous || previous.source !== state.tracks || previous.displayed !== nextTracks) {
+      if (!previous || previous.engine !== engine || previous.source !== state.tracks || previous.displayed !== nextTracks) {
         const reportedTracks: MediaTrack[] = state.tracks.map((track) => ({
           index: isLibVlc ? track.streamIndex ?? track.id : track.id,
           ...(isLibVlc && !track.metadataOnly ? { nativeId: track.id } : {}),
@@ -1828,7 +1838,7 @@ export default function VideoPlayer({
           probeTracksRef.current = nextTracks;
           setMediaTracks(nextTracks);
         }
-        lastNativeTrackProjectionRef.current = { source: state.tracks, displayed: nextTracks };
+        lastNativeTrackProjectionRef.current = { engine, source: state.tracks, displayed: nextTracks };
       }
 
       if (!nativeInitialTracksAppliedRef.current) {
@@ -1867,12 +1877,15 @@ export default function VideoPlayer({
         setSelectedSubtitleTrackIndex(selectedSubtitle);
         const activeEngine = playbackEngineRef.current;
         const nativeVideoId = engineTrackId(activeEngine, nextTracks, 'video', selectedVideo);
-        if (!isLibVlc) {
+        if (!isLibVlc && nativeVideoId !== selectedVideoTrack?.id) {
           void activeEngine?.selectVideo(nativeVideoId).catch(() => undefined);
         }
         const initialAudioEngine = playbackEngineRef.current;
         const requestedNativeAudio = engineTrackId(initialAudioEngine, nextTracks, 'audio', requestedAudio);
-        if (!isLibVlc || (requestedNativeAudio !== null && requestedAudio !== engineSelectedAudio)) {
+        const shouldSelectAudio = isLibVlc
+          ? requestedNativeAudio !== null && requestedAudio !== engineSelectedAudio
+          : requestedNativeAudio !== selectedAudioTrack?.id;
+        if (shouldSelectAudio) {
           void initialAudioEngine?.selectAudio(requestedNativeAudio).catch(() => undefined);
         }
         if (initialAudioEngine && requestedAudio >= 0 && requestedAudio !== engineSelectedAudio) {
@@ -2288,6 +2301,9 @@ export default function VideoPlayer({
           && !isMediaProtocolUrl(filePath)
           && !isIptvStream
           && !externalRef && !addonReference;
+        // Give local startup a normal save interval before publishing progress.
+        // A saved resume point can already qualify on the first native sample.
+        if (isLocalFile && !isReloadingSameFile) lastProgressSaveRef.current = Date.now();
         const preferencesPromise = trackPreferencesLoadRef.current.then((loadedPreferences) => {
           if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return loadedPreferences;
           // Preserve a selection made during this player session if the saved
