@@ -241,6 +241,7 @@ import {
   updateProfile,
   eraseAutomaticSegmentCandidates,
   loadLibraryFromDatabase,
+  loadLibraryItemFromDatabase,
   getVideoDatabaseRevision,
   desktopCatalogWriteStamp,
   resolveCanonicalVideoId,
@@ -319,6 +320,7 @@ import {
   assertProfileCanAccessPath,
   assertSubtitleCanAccessMediaPath,
   filterLibraryForProfile,
+  filterLibraryItemForProfile,
   findProfileLibraryItem,
   profileRestrictionIdentity,
 } from './main/contentPolicy.ts';
@@ -506,6 +508,8 @@ let libraryMutationVersion = 0;
 const activeScans = new Set<AbortController>();
 let cachedLibrary: LibraryData | null = null;
 let libraryLastReadAt = 0;
+// Scan error messages live on the snapshot. Keep them across an idle eviction.
+let trimmedFolderStatuses: LibraryFolderStatus[] | undefined;
 const desktopPlaybackLeases = new Set<string>();
 
 function advanceLibraryMutationVersion(): void {
@@ -1247,10 +1251,15 @@ function loadLibrary(): LibraryData {
     // A released snapshot can still have live renderer cards and details.
     if (cachedVideoRevision) advanceLibraryMutationVersion();
     cachedLibrary = null;
+    trimmedFolderStatuses = undefined;
     cachedVideoRevision = revision;
   }
   libraryLastReadAt = Date.now();
-  if (!cachedLibrary) cachedLibrary = loadLibraryUncached();
+  if (!cachedLibrary) {
+    cachedLibrary = loadLibraryUncached();
+    if (trimmedFolderStatuses) cachedLibrary.libraryFolderStatuses = trimmedFolderStatuses;
+    trimmedFolderStatuses = undefined;
+  }
   return cachedLibrary;
 }
 
@@ -1283,21 +1292,36 @@ const compactLibraryIndexIfChanged = createDesktopIndexReader(() => {
   return {
     scope: JSON.stringify([profileId, selectionRevision]),
     stamp: JSON.stringify([libraryMutationVersion, getVideoDatabaseRevision(), desktopCatalogWriteStamp(),
-      resourceEvictionCount(), getMediaServerPort()]),
+      resourceEvictionCount(), getMediaServerPort(), LOCAL_ACCESS_TOKEN, getLanHmacSecret()]),
     prepare() {
       const scoped = scopedDesktopLibrary(profileId);
       return {
         groups: normalizeLibraryFolderGroups(scoped),
-        project: (live) => projectLibraryIndexForRenderer(scoped, libraryMutationVersion, live),
+        project: (live, imageExists) => projectLibraryIndexForRenderer(scoped, libraryMutationVersion, live, imageExists),
       };
     },
   };
 });
 
+function findLibraryDetail(profileId: string, mediaId: string): MediaItem | null {
+  // Honor published scan results in memory and let loadLibrary handle revision changes.
+  if (cachedLibrary || !cachedVideoRevision || getVideoDatabaseRevision() !== cachedVideoRevision) {
+    return findLibraryItem(profileId, mediaId);
+  }
+  // After an idle trim, read just the requested title without rebuilding the catalog.
+  const aliasTarget = resolveCanonicalVideoId(mediaId);
+  const exact = loadLibraryItemFromDatabase(mediaId);
+  const alias = aliasTarget && aliasTarget !== mediaId ? loadLibraryItemFromDatabase(aliasTarget) : null;
+  // Overlapping aliases need the full snapshot's original collection order.
+  if (exact && alias) return findLibraryItem(profileId, mediaId);
+  const item = exact ?? alias;
+  return item && filterLibraryItemForProfile(item, profileId);
+}
+
 function compactLibraryItemForRenderer(mediaId: string, revision?: number) {
   const profileId = getDesktopActiveProfileId();
   if (!profileId) return null;
-  const item = findLibraryItem(profileId, mediaId);
+  const item = findLibraryDetail(profileId, mediaId);
   return item ? projectLibraryItemForRenderer(item, revision ?? libraryMutationVersion) : null;
 }
 
@@ -1446,6 +1470,7 @@ function saveLibrary(data: LibraryData): boolean {
     };
     saveLibraryToDatabase(nextLibrary);
     cachedLibrary = nextLibrary;
+    trimmedFolderStatuses = undefined;
     cachedVideoRevision = getVideoDatabaseRevision();
     return true;
   } catch (e) {
@@ -1606,6 +1631,7 @@ function saveLibraryScanCheckpoint(data: LibraryData, scanVersion: number): bool
   try {
     const rowsChanged = saveLibraryScanDeltaToDatabase(delta.changed, delta.removed, cache, commit.aliases, delta.removedFilePaths, data.libraryFolderStatuses);
     cachedLibrary = delta.published;
+    trimmedFolderStatuses = undefined;
     cachedVideoRevision = getVideoDatabaseRevision();
     try {
       importInventory.reconcile(commit.roots);
@@ -3479,6 +3505,7 @@ function releaseInactiveLibrarySnapshot(pressure = false): void {
   if (cachedLibrary && activeScans.size === 0
     && !isPlaybackActivityActive() && !hasNativePlaybackSession() && !isMediaSessionPlaying()
     && (pressure || Date.now() - libraryLastReadAt >= IDLE_TRIM_AFTER_SECONDS * 1_000)) {
+    trimmedFolderStatuses = cachedLibrary.libraryFolderStatuses;
     cachedLibrary = null;
   }
 }

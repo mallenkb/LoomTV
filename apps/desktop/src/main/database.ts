@@ -30,6 +30,7 @@ import { backupDestinationOverlapsLiveDatabase } from './backupDestination.ts';
 import { compactDatabaseIfWasteful, trimFreePages } from './databaseCompaction.ts';
 import {
   loadLibrary as loadLibraryRecord,
+  readLibraryItems,
   remapLibraryMediaReferences as remapLibraryMediaReferencesRecord,
   saveLibraryItem as saveLibraryItemRecord,
   saveLibraryScanDelta as saveLibraryScanDeltaRecord,
@@ -88,7 +89,7 @@ import type {
   ProviderCacheEntry,
 } from './skipSegments/types';
 import { profilesMigrationPending } from './databaseMigrations.ts';
-import { openConsolidatedVideoDatabase, videoDatabaseRevision, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
+import { openConsolidatedVideoDatabase, videoDatabaseRevision, catalogWriteStamp, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
 import {
   clearDeviceProfileSelection as clearDeviceProfileSelectionRecord,
   createProfile as createProfileRecord,
@@ -239,11 +240,8 @@ export function resolveCanonicalVideoId(alias: string): string | null {
   return row?.media_id || null;
 }
 
-// data_version sees commits from other connections, total_changes sees our
-// own writes (including profile grants, watch history and custom artwork).
 export function desktopCatalogWriteStamp(): string {
-  const db = canonicalVideoConnection(getDb());
-  return `${db.pragma('data_version', { simple: true })}:${db.prepare('SELECT total_changes()').pluck().get()}`;
+  return catalogWriteStamp(getDb());
 }
 
 export function getVideoDatabaseRevision(): string {
@@ -471,12 +469,27 @@ export function loadLibraryFromDatabase(): LibraryData | null {
     movies: [], tvShows: [], animeShows: [], libraryFolders: [],
     libraryFolderGroups: { movies: [], tvShows: [], anime: [], others: [] }, scanCache: {},
   };
+  applyEpisodeRatings(library);
+  return library;
+}
+
+export function loadLibraryItemFromDatabase(mediaId: string): MediaItem | null {
+  const db = getDb();
+  return db.transaction(() => {
+    const items = readLibraryItems(db, getArtworkRepository().getCustomArtworkTargets(mediaId), mediaId);
+    if (items.tvShows.length || items.animeShows.length) applyEpisodeRatings(items, mediaId);
+    return items.movies[0] ?? items.tvShows[0] ?? items.animeShows[0] ?? null;
+  })();
+}
+
+function applyEpisodeRatings(library: Pick<LibraryData, 'tvShows' | 'animeShows'>, mediaId?: string): void {
   // Legacy episode rows had no rating column. Keep canonical episode policies
   // available to the native profile filter without changing repository SQL.
   const ratings = canonicalVideoConnection(getDb()).prepare(`SELECT json_extract(extension_json,'$.seriesId') series_id,
     series_season season,series_episode episode,
     COALESCE(json_extract(extension_json,'$.contentRatings'),json_extract(extension_json,'$.metadata.contentRatings')) ratings_json
-    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL`).iterate() as Iterable<{
+    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL
+    ${mediaId === undefined ? '' : "AND json_extract(extension_json,'$.seriesId') = ?"}`).iterate(...(mediaId === undefined ? [] : [mediaId])) as Iterable<{
       series_id: string; season: number; episode: number; ratings_json: string;
     }>;
   const bySeries = new Map<string, Map<string, MediaItem['contentRatings']>>();
@@ -496,7 +509,6 @@ export function loadLibraryFromDatabase(): LibraryData | null {
       }
     }
   }
-  return library;
 }
 
 export function saveLibraryToDatabase(data: LibraryData): void {

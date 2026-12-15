@@ -235,10 +235,27 @@ export function loadLibrary(
   const folderRows = parseDatabaseRows(database.prepare('SELECT path, kind FROM library_folders ORDER BY added_at ASC').all(), folderRowSchema, 'library folder');
   const folderGroups = folderGroupsFromRows(folderRows);
 
+  return {
+    ...readLibraryItems(database, custom),
+    libraryFolders: flattenFolders(folderGroups),
+    libraryFolderGroups: folderGroups,
+    scanCache: Object.fromEntries(scanCacheEntries(database)),
+  };
+}
+
+export function readLibraryItems(
+  database: BetterSqlite3.Database,
+  custom: Map<string, Set<string>>,
+  mediaId?: string,
+): Pick<LibraryData, 'movies' | 'tvShows' | 'animeShows'> {
+  const data: Pick<LibraryData, 'movies' | 'tvShows' | 'animeShows'> = { movies: [], tvShows: [], animeShows: [] };
+  const childFilter = mediaId === undefined ? '' : ' WHERE media_id = ?';
+  const itemFilter = mediaId === undefined ? '' : ' WHERE id = ?';
+  const parameters = mediaId === undefined ? [] : [mediaId];
   // Validate rows as they arrive so raw and validated copies of entire tables
   // do not coexist with the assembled library.
   const seasonsByMedia = new Map<string, SeasonEntry[]>();
-  for (const raw of database.prepare('SELECT * FROM seasons ORDER BY number ASC').iterate()) {
+  for (const raw of database.prepare(`SELECT * FROM seasons${childFilter} ORDER BY number ASC`).iterate(...parameters)) {
     const row = parseDatabaseRow(raw, seasonRowSchema, 'season');
     appendToMap(seasonsByMedia, row.media_id, {
       number: row.number,
@@ -248,7 +265,7 @@ export function loadLibrary(
   }
 
   const episodesByMedia = new Map<string, EpisodeMeta[]>();
-  for (const raw of database.prepare('SELECT * FROM episodes ORDER BY season ASC, number ASC').iterate()) {
+  for (const raw of database.prepare(`SELECT * FROM episodes${childFilter} ORDER BY season ASC, number ASC`).iterate(...parameters)) {
     const row = parseDatabaseRow(raw, episodeRowSchema, 'episode');
     appendToMap(episodesByMedia, row.media_id, {
       season: row.season,
@@ -263,7 +280,7 @@ export function loadLibrary(
   }
 
   const episodeFilesByMedia = new Map<string, EpisodeFile[]>();
-  for (const raw of database.prepare('SELECT * FROM episode_files ORDER BY season ASC, episode ASC').iterate()) {
+  for (const raw of database.prepare(`SELECT * FROM episode_files${childFilter} ORDER BY season ASC, episode ASC`).iterate(...parameters)) {
     const row = parseDatabaseRow(raw, episodeFileRowSchema, 'episode file');
     appendToMap(episodeFilesByMedia, row.media_id, {
       season: row.season,
@@ -277,16 +294,7 @@ export function loadLibrary(
     });
   }
 
-  const data: LibraryData = {
-    movies: [],
-    tvShows: [],
-    animeShows: [],
-    libraryFolders: flattenFolders(folderGroups),
-    libraryFolderGroups: folderGroups,
-    scanCache: Object.fromEntries(scanCacheEntries(database)),
-  };
-
-  for (const raw of database.prepare('SELECT * FROM media_items ORDER BY title COLLATE NOCASE ASC').iterate()) {
+  for (const raw of database.prepare(`SELECT * FROM media_items${itemFilter} ORDER BY title COLLATE NOCASE ASC`).iterate(...parameters)) {
     const row = parseDatabaseRow(raw, mediaItemRowSchema, 'media item');
     const item = finalizeLoadedItem({
       id: row.id,

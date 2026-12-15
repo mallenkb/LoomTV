@@ -111,7 +111,7 @@ export function findProfileLibraryItem(data: LibraryData, profileId: string, id:
   const alias = aliasTarget && aliasTarget !== id ? index.get(aliasTarget) : undefined;
   if (exact === undefined && alias === undefined) return null;
   const match = exact === undefined ? alias : alias === undefined ? exact : null;
-  if (match) return permittedMedia(match, profileAccess(profileId, match.id));
+  if (match) return filterLibraryItemForProfile(match, profileId);
   const access = profileAccess(profileId);
   // For duplicate IDs or overlapping aliases, keep the first permitted match
   // in the original movie/show/anime order.
@@ -123,6 +123,10 @@ export function findProfileLibraryItem(data: LibraryData, profileId: string, id:
     }
   }
   return null;
+}
+
+export function filterLibraryItemForProfile(item: MediaItem, profileId: string): MediaItem | null {
+  return permittedMedia(item, profileAccess(profileId, item.id));
 }
 
 export function filterLibraryForProfile(library: LibraryData, profileId: string): LibraryData {
