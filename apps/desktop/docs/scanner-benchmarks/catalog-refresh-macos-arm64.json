@@ -1,0 +1,72 @@
+{
+  "baseline": "2fad853fecd6dffb51a9fb5900aa17aae425f56b",
+  "platform": "darwin",
+  "arch": "arm64",
+  "kernel": "27.3.0",
+  "cpu": "Apple M5 Pro",
+  "node": "v24.15.0",
+  "fixture": {
+    "movies": 10000,
+    "shows": 2000,
+    "episodes": 40000,
+    "elapsedSecondsPerPoll": 30,
+    "pollsPerRun": 12
+  },
+  "method": "Three interleaved fresh Node processes per variant. Real desktop IPC functions and idle decision, synthetic clock, SQLite fixture, unrestricted policy stub and fixture artwork URLs. Heap measured after garbage collection. No Electron UI, NAS or playback.",
+  "runs": [
+    {
+      "variant": "before",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 12,
+      "meanPollMs": 23.855340333333334,
+      "warmHeapMiB": 72.41056823730469,
+      "detailMs": 196.690334,
+      "detailHeapMiB": 48.827415466308594
+    },
+    {
+      "variant": "after",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 0,
+      "meanPollMs": 0.02954166666666917,
+      "warmHeapMiB": 23.72380828857422,
+      "detailMs": 1.1547919999999294,
+      "detailHeapMiB": 0.0141754150390625
+    },
+    {
+      "variant": "after",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 0,
+      "meanPollMs": 0.031756916666675274,
+      "warmHeapMiB": 23.728355407714844,
+      "detailMs": 0.8377500000000282,
+      "detailHeapMiB": 0.0141754150390625
+    },
+    {
+      "variant": "before",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 12,
+      "meanPollMs": 25.140909750000002,
+      "warmHeapMiB": 72.41020202636719,
+      "detailMs": 218.458666,
+      "detailHeapMiB": 48.82732391357422
+    },
+    {
+      "variant": "before",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 12,
+      "meanPollMs": 24.30232641666666,
+      "warmHeapMiB": 72.41026306152344,
+      "detailMs": 227.37833399999988,
+      "detailHeapMiB": 48.82732391357422
+    },
+    {
+      "variant": "after",
+      "initial": "08d2907f842bb78179c6a12ad8aa5533",
+      "pollBuilds": 0,
+      "meanPollMs": 0.033090249999996026,
+      "warmHeapMiB": 23.72386932373047,
+      "detailMs": 0.8862919999999122,
+      "detailHeapMiB": 0.0141754150390625
+    }
+  ]
+}

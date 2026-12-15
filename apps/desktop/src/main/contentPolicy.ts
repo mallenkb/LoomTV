@@ -34,10 +34,10 @@ function subtitleMatchesPath(source: string, candidate: string): boolean {
   return Boolean(resolved && sameLocalPath(resolved, candidate));
 }
 
-function profileAccess(profileId: string) {
+function profileAccess(profileId: string, onlyMediaId?: string) {
   const profile = getProfile(profileId);
   const { restrictions, configured } = getProfileRestrictionState(profileId);
-  const canonicalAllows = createProfileCanonicalVideoAccess(profileId);
+  const canonicalAllows = createProfileCanonicalVideoAccess(profileId, onlyMediaId);
   const hasAgePolicy = profile?.type === 'kid' || configured;
   const ageAllows = (ratings: MediaItem['contentRatings']): boolean => {
     if (!profile || restrictions.denyAll) return false;
@@ -86,6 +86,10 @@ function permittedMedia(item: MediaItem, access: ProfileAccess): MediaItem | nul
     episodeCount: episodeKeys.size,
     subtitles: item.subtitles?.filter((subtitle) => subtitleUrls.has(subtitle.url)),
   };
+}
+
+export function filterLibraryItemForProfile(item: MediaItem, profileId: string): MediaItem | null {
+  return permittedMedia(item, profileAccess(profileId, item.id));
 }
 
 export function filterLibraryForProfile(library: LibraryData, profileId: string): LibraryData {

@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 
 /** Snapshot root and subfolder grants once for a catalog request.
  * @param {import('node:sqlite').DatabaseSync} database @param {string} profileId
+ * @param {string} [onlyMediaId]
  * @returns {CanonicalMediaAccess} */
-export function createCanonicalMediaAccess(database, profileId) {
+export function createCanonicalMediaAccess(database, profileId, onlyMediaId) {
   const profile = database
     .prepare(`SELECT p.id,r.allowed_root_ids_json FROM profiles p
     LEFT JOIN profile_restrictions r ON r.profile_id=p.id WHERE p.id=?`)
@@ -25,10 +26,11 @@ export function createCanonicalMediaAccess(database, profileId) {
     for (const row of database
       .prepare(`SELECT s.id,s.media_id,s.locator,s.state,json_extract(c.extension_json,'$.seriesId') series_id
     FROM media_sources s JOIN catalog_items c ON c.id=s.media_id
-    WHERE (? IS NULL OR s.root_id IN (SELECT value FROM json_each(?)))
+    WHERE ${onlyMediaId === undefined ? '' : "(c.id=? OR json_extract(c.extension_json,'$.seriesId')=?) AND "}
+      (? IS NULL OR s.root_id IN (SELECT value FROM json_each(?)))
       AND (NOT EXISTS(SELECT 1 FROM profile_path_grants WHERE profile_id=?) OR EXISTS(
         SELECT 1 FROM profile_path_grants WHERE profile_id=? AND loom_contains(folder_path,s.locator)))`)
-      .all(roots, roots, profileId, profileId)) {
+      .all(...(onlyMediaId === undefined ? [] : [onlyMediaId, onlyMediaId]), roots, roots, profileId, profileId)) {
       for (const id of [row.media_id, row.series_id]) {
         if (typeof id !== 'string') continue;
         if (!sources.has(id)) sources.set(id, new Map());

@@ -88,8 +88,9 @@ import {
   type EmbeddedTrack,
   type SubtitleTools,
 } from './main/libraryCleanup.ts';
-import { libraryIndexIfChanged } from './main/libraryIndexFingerprint.ts';
+import { createConditionalLibraryIndex } from './main/libraryIndexFingerprint.ts';
 import {
+  getResourceEvictionVersion,
   registerResource,
   setResourceRegistryCatalogGeneration,
 } from './main/resourceRegistry';
@@ -225,6 +226,7 @@ import {
   getProgress,
   getProfileLists,
   getProfilePreferences,
+  getCatalogProfilePolicy,
   getProfileRestrictions,
   getIptvDatabase,
   getMediaRenameDatabase,
@@ -236,6 +238,7 @@ import {
   updateProfile,
   eraseAutomaticSegmentCandidates,
   loadLibraryFromDatabase,
+  loadLibraryItemFromDatabase,
   getVideoDatabaseRevision,
   resolveCanonicalVideoId,
   remapLibraryMediaReferences,
@@ -313,6 +316,7 @@ import {
   assertProfileCanAccessPath,
   assertSubtitleCanAccessMediaPath,
   filterLibraryForProfile,
+  filterLibraryItemForProfile,
   profileRestrictionIdentity,
 } from './main/contentPolicy.ts';
 import {
@@ -498,6 +502,8 @@ let libraryMutationVersion = 0;
 const activeScans = new Set<AbortController>();
 let cachedLibrary: LibraryData | null = null;
 let libraryLastReadAt = 0;
+// Scan error messages live on the snapshot. Keep them across an idle eviction.
+let trimmedFolderStatuses: LibraryFolderStatus[] | undefined;
 const desktopPlaybackLeases = new Set<string>();
 
 function advanceLibraryMutationVersion(): void {
@@ -1238,12 +1244,18 @@ let cachedVideoRevision = '';
 function loadLibrary(): LibraryData {
   const revision = getVideoDatabaseRevision();
   if (revision !== cachedVideoRevision) {
-    if (cachedLibrary) advanceLibraryMutationVersion();
+    if (cachedVideoRevision) advanceLibraryMutationVersion();
     cachedLibrary = null;
+    trimmedFolderStatuses = undefined;
     cachedVideoRevision = revision;
   }
   libraryLastReadAt = Date.now();
-  if (!cachedLibrary) cachedLibrary = loadLibraryUncached();
+  if (!cachedLibrary) {
+    cachedLibrary = loadLibraryUncached();
+    if (trimmedFolderStatuses) cachedLibrary.libraryFolderStatuses = trimmedFolderStatuses;
+    trimmedFolderStatuses = undefined;
+    conditionalLibraryIndex.invalidate();
+  }
   return cachedLibrary;
 }
 
@@ -1255,8 +1267,9 @@ function libraryForRenderer(data: LibraryData = loadLibrary()): LibraryData {
   return projectLibraryForRenderer(scoped);
 }
 
-function findLibraryItem(data: LibraryData, mediaId: string): MediaItem | null {
-  const canonicalId = resolveCanonicalVideoId(mediaId);
+function findLibraryItem(
+  data: LibraryData, mediaId: string, canonicalId = resolveCanonicalVideoId(mediaId),
+): MediaItem | null {
   for (const collection of [data.movies || [], data.tvShows || [], data.animeShows || []]) {
     const item = collection.find((candidate) => candidate.id === mediaId || candidate.id === canonicalId);
     if (item) return item;
@@ -1264,25 +1277,56 @@ function findLibraryItem(data: LibraryData, mediaId: string): MediaItem | null {
   return null;
 }
 
-function compactLibraryIndexForRenderer(revision = libraryMutationVersion) {
-  const profileId = getDesktopActiveProfileId();
+function scopedRendererLibrary(profileId: string | null) {
   const data = loadLibrary();
-  const scoped = profileId
-    ? filterLibraryForProfile(data, profileId)
-    : { ...data, movies: [], tvShows: [], animeShows: [] };
-  return projectLibraryIndexForRenderer(scoped, revision);
+  return profileId ? filterLibraryForProfile(data, profileId) : { ...data, movies: [], tvShows: [], animeShows: [] };
 }
+
+function compactLibraryIndexForRenderer(revision?: number) {
+  const data = scopedRendererLibrary(getDesktopActiveProfileId());
+  return projectLibraryIndexForRenderer(data, revision ?? libraryMutationVersion);
+}
+
+const conditionalLibraryIndex = createConditionalLibraryIndex((profileId, imageExists) => {
+  const data = scopedRendererLibrary(profileId);
+  return {
+    index: projectLibraryIndexForRenderer(data, libraryMutationVersion, imageExists),
+    recordedStatuses: data.libraryFolderStatuses,
+  };
+});
 
 function compactLibraryIndexIfChanged(knownFingerprint?: string): LibraryIndexPayload | LibraryIndexUnchanged {
-  const state = getDesktopActiveProfileState();
-  return libraryIndexIfChanged(compactLibraryIndexForRenderer(), `${state.profileId ?? 'profile:none'}:${state.selectionRevision}`, knownFingerprint);
+  const { profileId, selectionRevision } = getDesktopActiveProfileState();
+  // SQLite revisions cover titles, sources, roots, seasons and custom artwork. A legacy
+  // last_played write changes a catalog row. Profile progress lives outside the index.
+  // Main-process publications also invalidate in-memory cards and recorded scan errors.
+  // The filter reads the selected profile's kind, age policy and canonical root/path grants.
+  // Local artwork capabilities depend on the port, launch token and resource HMAC secret.
+  // The reader rechecks the scoped folders and any loose image files after idle eviction.
+  return conditionalLibraryIndex.read({
+    profileId, selectionRevision, policy: profileId ? getCatalogProfilePolicy(profileId) : null,
+    databaseRevision: getVideoDatabaseRevision(), mutationVersion: libraryMutationVersion,
+    resourceEvictions: getResourceEvictionVersion(),
+    port: getMediaServerPort(), localToken: LOCAL_ACCESS_TOKEN, artworkSecret: getLanHmacSecret(),
+  }, knownFingerprint);
 }
 
-function compactLibraryItemForRenderer(mediaId: string, revision = libraryMutationVersion) {
+function compactLibraryItemForRenderer(mediaId: string, revision?: number) {
   const profileId = getDesktopActiveProfileId();
   if (!profileId) return null;
-  const item = findLibraryItem(filterLibraryForProfile(loadLibrary(), profileId), mediaId);
-  return item ? projectLibraryItemForRenderer(item, revision) : null;
+  // Use scan updates already published in memory. After idle eviction the
+  // normalized database can serve a single title without repopulating the catalog.
+  const library = getVideoDatabaseRevision() !== cachedVideoRevision ? loadLibrary() : cachedLibrary;
+  const canonicalId = resolveCanonicalVideoId(mediaId);
+  for (const id of new Set([mediaId, canonicalId])) {
+    if (!id) continue;
+    const item = library
+      ? findLibraryItem(library, id, null)
+      : loadLibraryItemFromDatabase(id);
+    const visible = item && filterLibraryItemForProfile(item, profileId);
+    if (visible) return projectLibraryItemForRenderer(visible, revision ?? libraryMutationVersion);
+  }
+  return null;
 }
 
 function getRendererCatalogIdentity(): string {
@@ -1430,6 +1474,7 @@ function saveLibrary(data: LibraryData): boolean {
     };
     saveLibraryToDatabase(nextLibrary);
     cachedLibrary = nextLibrary;
+    conditionalLibraryIndex.invalidate();
     cachedVideoRevision = getVideoDatabaseRevision();
     return true;
   } catch (e) {
@@ -1590,6 +1635,7 @@ function saveLibraryScanCheckpoint(data: LibraryData, scanVersion: number): bool
   try {
     const rowsChanged = saveLibraryScanDeltaToDatabase(delta.changed, delta.removed, cache, commit.aliases, delta.removedFilePaths, data.libraryFolderStatuses);
     cachedLibrary = delta.published;
+    conditionalLibraryIndex.invalidate();
     cachedVideoRevision = getVideoDatabaseRevision();
     try {
       importInventory.reconcile(commit.roots);
@@ -3418,6 +3464,7 @@ function releaseInactiveLibrarySnapshot(): void {
   if (cachedLibrary && activeScans.size === 0
     && !isPlaybackActivityActive() && !hasNativePlaybackSession() && !isMediaSessionPlaying()
     && Date.now() - libraryLastReadAt >= IDLE_TRIM_AFTER_SECONDS * 1_000) {
+    trimmedFolderStatuses = cachedLibrary.libraryFolderStatuses;
     cachedLibrary = null;
   }
 }
