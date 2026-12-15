@@ -19,6 +19,10 @@ const PREVIOUS_CATALOG_GENERATIONS_TO_KEEP = 1;
 const RESOURCE_EXPIRY_MS = 30 * 60 * 1_000;
 const RESOURCE_PRUNE_BATCH_SIZE = 64;
 let currentCatalogGeneration = 0;
+let resourceEvictions = 0;
+
+// A renderer refresh re-registers artwork capabilities displaced by other clients.
+export function getResourceEvictionVersion(): number { return resourceEvictions; }
 let resourcePruneIterator: IterableIterator<[string, RegisteredResource]> | null = null;
 
 function pruneExpiredResources(now = Date.now(), includeGeneration = false): void {
@@ -107,7 +111,10 @@ export function registerResource(
     resources.delete(id);
   } else if (resources.size >= MAX_REGISTERED_RESOURCES) {
     const oldest = resources.keys().next().value;
-    if (oldest) resources.delete(oldest);
+    if (oldest) {
+      resources.delete(oldest);
+      resourceEvictions++;
+    }
   }
   resources.set(id, {
     kind,

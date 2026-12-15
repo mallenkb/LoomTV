@@ -121,6 +121,7 @@ const desktopApi = {
     return () => ipcRenderer.removeListener('library:scan-progress', handler);
   },
   addLibraryFolder: (kind?: 'movies' | 'tvShows' | 'anime' | 'others') => ipcRenderer.invoke('library:add-folder', kind),
+  registerLibraryFolder: (kind: 'movies' | 'tvShows' | 'anime' | 'others', folderPath: string) => ipcRenderer.invoke('library:add-folder-path', kind, folderPath, 'register-only'),
   addLibraryFolderPath: (kind: 'movies' | 'tvShows' | 'anime' | 'others', folderPath: string) => ipcRenderer.invoke('library:add-folder-path', kind, folderPath),
   pickLibraryFolder: (currentPath?: string) => ipcRenderer.invoke('library:pick-folder', currentPath),
   removeLibraryFolder: (folderPath: string) => ipcRenderer.invoke('library:remove-folder', folderPath),

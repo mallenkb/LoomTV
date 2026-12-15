@@ -229,48 +229,6 @@ export function loadLibrary(
   const folderRows = parseDatabaseRows(database.prepare('SELECT path, kind FROM library_folders ORDER BY added_at ASC').all(), folderRowSchema, 'library folder');
   const folderGroups = folderGroupsFromRows(folderRows);
 
-  // Validate rows as they arrive so raw and validated copies of entire tables
-  // do not coexist with the assembled library.
-  const seasonsByMedia = new Map<string, SeasonEntry[]>();
-  for (const raw of database.prepare('SELECT * FROM seasons ORDER BY number ASC').iterate()) {
-    const row = parseDatabaseRow(raw, seasonRowSchema, 'season');
-    appendToMap(seasonsByMedia, row.media_id, {
-      number: row.number,
-      title: row.title,
-      episodeCount: row.episode_count,
-    });
-  }
-
-  const episodesByMedia = new Map<string, EpisodeMeta[]>();
-  for (const raw of database.prepare('SELECT * FROM episodes ORDER BY season ASC, number ASC').iterate()) {
-    const row = parseDatabaseRow(raw, episodeRowSchema, 'episode');
-    appendToMap(episodesByMedia, row.media_id, {
-      season: row.season,
-      number: row.number,
-      title: row.title,
-      summary: row.summary,
-      still: row.still,
-      rating: row.rating,
-      airDate: row.air_date,
-      localMetadata: parseStoredJson(row.local_metadata_json, optionalLocalMetadataSchema, undefined),
-    });
-  }
-
-  const episodeFilesByMedia = new Map<string, EpisodeFile[]>();
-  for (const raw of database.prepare('SELECT * FROM episode_files ORDER BY season ASC, episode ASC').iterate()) {
-    const row = parseDatabaseRow(raw, episodeFileRowSchema, 'episode file');
-    appendToMap(episodeFilesByMedia, row.media_id, {
-      season: row.season,
-      episode: row.episode,
-      filePath: row.file_path,
-      title: row.title || undefined,
-      thumbnail: row.thumbnail ? durableArtworkSource(row.thumbnail) : undefined,
-      still: row.still ? durableArtworkSource(row.still) : undefined,
-      subtitles: parseStoredJson(row.subtitles_json, subtitleArraySchema, []),
-      localMetadata: parseStoredJson(row.local_metadata_json, optionalLocalMetadataSchema, undefined),
-    });
-  }
-
   const scanCacheRows = parseDatabaseRows(database.prepare('SELECT * FROM scan_cache').all(), scanCacheRowSchema, 'scan cache');
   const scanCache = Object.fromEntries(scanCacheRows.map((row): [string, ScanCacheEntry] => [
     row.folder_path,
@@ -287,16 +245,66 @@ export function loadLibrary(
     },
   ]));
 
-  const data: LibraryData = {
-    movies: [],
-    tvShows: [],
-    animeShows: [],
+  return {
+    ...readLibraryItems(database, custom),
     libraryFolders: flattenFolders(folderGroups),
     libraryFolderGroups: folderGroups,
     scanCache,
   };
+}
 
-  for (const raw of database.prepare('SELECT * FROM media_items ORDER BY title COLLATE NOCASE ASC').iterate()) {
+export function readLibraryItems(
+  database: BetterSqlite3.Database,
+  custom: Map<string, Set<string>>,
+  mediaId?: string,
+): Pick<LibraryData, 'movies' | 'tvShows' | 'animeShows'> {
+  const data: Pick<LibraryData, 'movies' | 'tvShows' | 'animeShows'> = { movies: [], tvShows: [], animeShows: [] };
+  const childFilter = mediaId === undefined ? '' : ' WHERE media_id = ?';
+  const itemFilter = mediaId === undefined ? '' : ' WHERE id = ?';
+  const parameters = mediaId === undefined ? [] : [mediaId];
+  // Validate rows as they arrive so raw and validated copies of entire tables
+  // do not coexist with the assembled library.
+  const seasonsByMedia = new Map<string, SeasonEntry[]>();
+  for (const raw of database.prepare(`SELECT * FROM seasons${childFilter} ORDER BY number ASC`).iterate(...parameters)) {
+    const row = parseDatabaseRow(raw, seasonRowSchema, 'season');
+    appendToMap(seasonsByMedia, row.media_id, {
+      number: row.number,
+      title: row.title,
+      episodeCount: row.episode_count,
+    });
+  }
+
+  const episodesByMedia = new Map<string, EpisodeMeta[]>();
+  for (const raw of database.prepare(`SELECT * FROM episodes${childFilter} ORDER BY season ASC, number ASC`).iterate(...parameters)) {
+    const row = parseDatabaseRow(raw, episodeRowSchema, 'episode');
+    appendToMap(episodesByMedia, row.media_id, {
+      season: row.season,
+      number: row.number,
+      title: row.title,
+      summary: row.summary,
+      still: row.still,
+      rating: row.rating,
+      airDate: row.air_date,
+      localMetadata: parseStoredJson(row.local_metadata_json, optionalLocalMetadataSchema, undefined),
+    });
+  }
+
+  const episodeFilesByMedia = new Map<string, EpisodeFile[]>();
+  for (const raw of database.prepare(`SELECT * FROM episode_files${childFilter} ORDER BY season ASC, episode ASC`).iterate(...parameters)) {
+    const row = parseDatabaseRow(raw, episodeFileRowSchema, 'episode file');
+    appendToMap(episodeFilesByMedia, row.media_id, {
+      season: row.season,
+      episode: row.episode,
+      filePath: row.file_path,
+      title: row.title || undefined,
+      thumbnail: row.thumbnail ? durableArtworkSource(row.thumbnail) : undefined,
+      still: row.still ? durableArtworkSource(row.still) : undefined,
+      subtitles: parseStoredJson(row.subtitles_json, subtitleArraySchema, []),
+      localMetadata: parseStoredJson(row.local_metadata_json, optionalLocalMetadataSchema, undefined),
+    });
+  }
+
+  for (const raw of database.prepare(`SELECT * FROM media_items${itemFilter} ORDER BY title COLLATE NOCASE ASC`).iterate(...parameters)) {
     const row = parseDatabaseRow(raw, mediaItemRowSchema, 'media item');
     const item = finalizeLoadedItem({
       id: row.id,

@@ -30,6 +30,7 @@ import { backupDestinationOverlapsLiveDatabase } from './backupDestination.ts';
 import { compactDatabaseIfWasteful, trimFreePages } from './databaseCompaction.ts';
 import {
   loadLibrary as loadLibraryRecord,
+  readLibraryItems,
   remapLibraryMediaReferences as remapLibraryMediaReferencesRecord,
   saveLibraryItem as saveLibraryItemRecord,
   saveLibraryScanDelta as saveLibraryScanDeltaRecord,
@@ -88,7 +89,7 @@ import type {
   ProviderCacheEntry,
 } from './skipSegments/types';
 import { profilesMigrationPending } from './databaseMigrations.ts';
-import { openConsolidatedVideoDatabase, videoDatabaseRevision, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
+import { openConsolidatedVideoDatabase, videoDatabaseRevision, catalogProfilePolicy, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
 import {
   clearDeviceProfileSelection as clearDeviceProfileSelectionRecord,
   createProfile as createProfileRecord,
@@ -233,8 +234,8 @@ export function profileCanReadCanonicalVideo(profileId: string, mediaId: string,
   return profileAllowsCanonicalMedia(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, mediaId, locator);
 }
 
-export function createProfileCanonicalVideoAccess(profileId: string): (mediaId: string, locator?: string) => boolean {
-  return createCanonicalMediaAccess(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId);
+export function createProfileCanonicalVideoAccess(profileId: string, onlyMediaId?: string): (mediaId: string, locator?: string) => boolean {
+  return createCanonicalMediaAccess(canonicalVideoConnection(getDb()) as unknown as DatabaseSync, profileId, onlyMediaId);
 }
 
 export function resolveCanonicalVideoId(alias: string): string | null {
@@ -468,12 +469,27 @@ export function loadLibraryFromDatabase(): LibraryData | null {
     movies: [], tvShows: [], animeShows: [], libraryFolders: [],
     libraryFolderGroups: { movies: [], tvShows: [], anime: [], others: [] }, scanCache: {},
   };
+  applyEpisodeRatings(library);
+  return library;
+}
+
+export function loadLibraryItemFromDatabase(mediaId: string): MediaItem | null {
+  const db = getDb();
+  return db.transaction(() => {
+    const items = readLibraryItems(db, getArtworkRepository().getCustomArtworkTargets(mediaId), mediaId);
+    if (items.tvShows.length || items.animeShows.length) applyEpisodeRatings(items, mediaId);
+    return items.movies[0] ?? items.tvShows[0] ?? items.animeShows[0] ?? null;
+  })();
+}
+
+function applyEpisodeRatings(library: Pick<LibraryData, 'tvShows' | 'animeShows'>, mediaId?: string): void {
   // Legacy episode rows had no rating column. Keep canonical episode policies
   // available to the native profile filter without changing repository SQL.
   const ratings = canonicalVideoConnection(getDb()).prepare(`SELECT json_extract(extension_json,'$.seriesId') series_id,
     series_season season,series_episode episode,
     COALESCE(json_extract(extension_json,'$.contentRatings'),json_extract(extension_json,'$.metadata.contentRatings')) ratings_json
-    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL`).all() as Array<{
+    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL
+    ${mediaId === undefined ? '' : "AND json_extract(extension_json,'$.seriesId') = ?"}`).all(...(mediaId === undefined ? [] : [mediaId])) as Array<{
       series_id: string; season: number; episode: number; ratings_json: string;
     }>;
   const bySeries = new Map<string, Map<string, MediaItem['contentRatings']>>();
@@ -491,7 +507,6 @@ export function loadLibraryFromDatabase(): LibraryData | null {
       return contentRatings ? { ...episode, contentRatings } : episode;
     });
   }
-  return library;
 }
 
 export function saveLibraryToDatabase(data: LibraryData): void {
@@ -745,6 +760,10 @@ export function getProfilePreferences(profileId: string): ProfilePreferences {
 
 export function saveProfilePreferences(profileId: string, patch: ProfilePreferences): ProfilePreferences {
   return saveProfilePreferencesRecord(getDb(), profileId, patch);
+}
+
+export function getCatalogProfilePolicy(profileId: string) {
+  return catalogProfilePolicy(getDb(), profileId);
 }
 
 export function getProfileRestrictionState(profileId: string): { restrictions: ProfileRestrictions; configured: boolean } {

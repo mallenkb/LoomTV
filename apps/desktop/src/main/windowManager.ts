@@ -6,7 +6,7 @@ import { isExpectedAppUrl } from './trustedIpcSender';
 import { installSettingsShortcut } from './openSettings';
 import { recordPlaybackDiagnostic } from './playbackDiagnostics.ts';
 import { recordStartupMark } from './startupTiming.ts';
-import { PACKAGED_RENDERER_URL, isPackagedRendererUrl } from './rendererProtocol.ts';
+import { PACKAGED_RENDERER_ORIGIN, PACKAGED_RENDERER_URL, isPackagedRendererUrl } from './rendererProtocol.ts';
 import { installWindowRepaint } from './windowRepaint.ts';
 
 const MAIN_WINDOW_DEV_SERVER_URL = (() => {
@@ -75,6 +75,10 @@ function presentMainWindow(window: BrowserWindow): void {
 
 export function getMainWindow(): BrowserWindow | null {
   return mainWindow;
+}
+
+export function getRendererAppOrigin(): string {
+  return MAIN_WINDOW_DEV_SERVER_URL ? new URL(MAIN_WINDOW_DEV_SERVER_URL).origin : PACKAGED_RENDERER_ORIGIN;
 }
 
 export function getRendererDevServerUrl(): string | undefined {

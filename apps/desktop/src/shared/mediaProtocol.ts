@@ -17,5 +17,7 @@ export function isMediaProtocolUrl(value: string): boolean {
 }
 
 export function remoteMediaProtocolUrl(route: string): string {
-  return `${PRIMARY_MEDIA_PROTOCOL_SCHEME}://remote${route}`;
+  const resolve = typeof window === 'undefined' ? undefined :
+    (window as Window & { loomRemoteMediaUrl?: (route: string) => string }).loomRemoteMediaUrl;
+  return resolve ? resolve(route) : `${PRIMARY_MEDIA_PROTOCOL_SCHEME}://remote${route}`;
 }

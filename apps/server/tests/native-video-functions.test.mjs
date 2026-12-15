@@ -30,6 +30,10 @@ test('canonical root IDs intersect path grants and scope series playback to its 
   database.prepare('INSERT INTO profile_restrictions VALUES(?,?)').run('viewer', '["selected"]');
   database.prepare('INSERT INTO profile_path_grants VALUES(?,?)').run('viewer', '/videos/family');
   const allows = createCanonicalMediaAccess(database, 'viewer');
+  const scoped = createCanonicalMediaAccess(database, 'viewer', 'show');
+  for (const locator of [undefined, '/videos/family/episode-1.mkv', '/videos/family/episode-2.mkv']) {
+    assert.equal(scoped('show', locator), allows('show', locator));
+  }
   assert.equal(allows('show'), true);
   assert.equal(allows('show', '/videos/family/episode-1.mkv'), true);
   assert.equal(allows('show', '/videos/family/episode-2.mkv'), false);
