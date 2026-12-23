@@ -66,6 +66,7 @@ export default function ModernHome() {
     document.addEventListener('visibilitychange', updateVisibility);
     return () => document.removeEventListener('visibilitychange', updateVisibility);
   }, []);
+  const [choosingFolder, setChoosingFolder] = useState(false);
   const [libraryActionError, setLibraryActionError] = useState('');
   const prefersReducedMotion = useReducedMotion();
   const homeScrollRef = useRef<HTMLDivElement | null>(null);
@@ -151,10 +152,13 @@ export default function ModernHome() {
   };
   const handleAddFolder = async () => {
     setLibraryActionError('');
+    setChoosingFolder(true);
     try {
       await addLibraryFolder('anime');
     } catch (error) {
       setLibraryActionError(libraryMutationMessage(error));
+    } finally {
+      setChoosingFolder(false);
     }
   };
 
@@ -248,10 +252,10 @@ export default function ModernHome() {
           <div className="flex min-h-[22rem] items-center justify-center">
             <div className="max-w-lg text-center">
               <div className="mx-auto grid h-20 w-20 place-items-center rounded-3xl border border-[var(--loom-border)] bg-[var(--loom-surface)]"><FolderPlus className="h-9 w-9 text-[var(--loom-accent)]" /></div>
-              <h1 className="mt-6 text-3xl font-bold">Build your cinematic library</h1>
-              <p className="mt-3 text-sm leading-6 text-[var(--loom-muted)]">Add anime, TV shows, or movies and Loom will turn your collection into a Modern home.</p>
+              <h1 className="mt-6 text-3xl font-bold">{isScanning ? 'Scanning your library' : 'Build your cinematic library'}</h1>
+              <p className="mt-3 text-sm leading-6 text-[var(--loom-muted)]" role="status">{isScanning ? (state.scanProgress > 0 && state.scanProgress < 100 ? `Checking folders · ${state.scanProgress}%` : 'Looking for titles…') : 'Add anime, TV shows, or movies to your library.'}</p>
               {libraryActionError ? <p role="alert" className="mt-4 text-sm text-red-200">{libraryActionError}</p> : null}
-              <Button disabled={isScanning} onClick={() => void handleAddFolder()} className="mt-7 gap-2 rounded-full px-6"><FolderPlus className="h-4 w-4" /> Add a folder</Button>
+              <Button disabled={isScanning || choosingFolder} onClick={() => void handleAddFolder()} className="mt-7 gap-2 rounded-full px-6"><FolderPlus className="h-4 w-4" /> Add a folder</Button>
             </div>
           </div>
         </div>

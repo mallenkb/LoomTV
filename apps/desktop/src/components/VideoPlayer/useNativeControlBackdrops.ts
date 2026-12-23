@@ -2,17 +2,16 @@ import { useEffect, type RefObject } from 'react';
 import type { PlaybackControlBackdrop } from '@/shared/playbackProtocol';
 
 export function useNativeControlBackdrops({
-  containerRef, enabled, showControls, showTopControls, onChange,
+  containerRef, enabled, showControls, onChange,
 }: {
   containerRef: RefObject<HTMLDivElement | null>;
   enabled: boolean;
   showControls: boolean;
-  showTopControls: boolean;
   onChange: (regions: PlaybackControlBackdrop[]) => void;
 }) {
   useEffect(() => {
     const root = containerRef.current;
-    if (!enabled || !root) {
+    if (!enabled || !showControls || !root) {
       onChange([]);
       return;
     }
@@ -52,10 +51,10 @@ export function useNativeControlBackdrops({
       '.loom-player-top-controls', '.loom-player-top-control',
     ].join(','))
       .forEach(element => resize.observe(element));
-    // Dynamic source buttons and episode labels can change the pill positions.
+    // Dynamic playback buttons can change the pill positions.
     const mutation = new MutationObserver(schedule);
     mutation.observe(root, { attributes: true, attributeFilter: ['class'] });
-    root.querySelectorAll('.loom-player-controls, .loom-player-top-controls')
+    root.querySelectorAll('.loom-player-controls')
       .forEach(element => mutation.observe(element, { childList: true, subtree: true }));
     window.addEventListener('resize', schedule);
     schedule();
@@ -65,5 +64,5 @@ export function useNativeControlBackdrops({
       mutation.disconnect();
       window.removeEventListener('resize', schedule);
     };
-  }, [containerRef, enabled, onChange, showControls, showTopControls]);
+  }, [containerRef, enabled, onChange, showControls]);
 }

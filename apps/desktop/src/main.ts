@@ -139,6 +139,7 @@ import {
   getMainWindow,
   getMainWindowIpcIdentity,
   getRendererDevServerUrl,
+  getRendererAppOrigin,
   getTrayIconPath,
   getWindowIconPath,
   isAllowedEmbeddedFrameUrl,
@@ -614,7 +615,7 @@ const LAN_RENDERER_URL = getLanRendererUrl();
 const ALLOWED_CORS_ORIGINS = new Set<string>(
   [
     PACKAGED_RENDERER_ORIGIN,
-    MAIN_WINDOW_DEV_SERVER_URL ? new URL(MAIN_WINDOW_DEV_SERVER_URL).origin : '',
+    getRendererAppOrigin(),
     LAN_RENDERER_URL ? new URL(LAN_RENDERER_URL).origin : '',
   ].filter(Boolean),
 );
@@ -3865,7 +3866,7 @@ async function startDesktop(): Promise<void> {
       if (parsed.hostname === 'media-libraries') {
         const response = await mediaLibrariesService.response(request);
         const origin = request.headers.get('Origin');
-        const rendererOrigin = MAIN_WINDOW_DEV_SERVER_URL ? new URL(MAIN_WINDOW_DEV_SERVER_URL).origin : PACKAGED_RENDERER_ORIGIN;
+        const rendererOrigin = getRendererAppOrigin();
         if (origin === rendererOrigin) response.headers.set('Access-Control-Allow-Origin', origin);
         return response;
       }

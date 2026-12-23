@@ -628,7 +628,6 @@ export default function VideoPlayer({
     containerRef,
     enabled: libVlcSurfaceActive,
     showControls,
-    showTopControls,
     onChange: syncNativeControlBackdrops,
   });
   const toggleFullscreen = useCallback(() => {

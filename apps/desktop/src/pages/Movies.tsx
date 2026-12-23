@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from '@/lib/navigation';
 import { Film } from 'lucide-react';
 import { libraryMutationMessage, useLibrary } from '@/contexts/LibraryContext';
@@ -36,9 +36,25 @@ function MoviesContent() {
   const orderItems = useLibraryItemOrder();
   const listState = useMemo(() => createLibraryListState(lists), [lists]);
   const normalizedQuery = searchQuery(query);
-  const filteredMovies = useMemo(() => orderItems(movies
-    .filter((item) => matchesMediaItem(item, normalizedQuery))
-    .filter((item) => matchesLibraryFilter(item, activeFilter, progress, listState))), [activeFilter, listState, movies, normalizedQuery, orderItems, progress]);
+  const searchItems = useMemo(
+    () => movies.filter(item => matchesLibraryFilter(item, activeFilter, progress, listState)),
+    [movies, activeFilter, progress, listState],
+  );
+  const filteredMovies = useMemo(
+    () => orderItems(searchItems.filter(item => matchesMediaItem(item, normalizedQuery))),
+    [searchItems, normalizedQuery, orderItems],
+  );
+  const gridReady = !isLoading && filteredMovies.length > 0;
+  useEffect(() => {
+    if (!gridReady || document.documentElement.dataset.loomRenderer !== 'webkit') return;
+    // Give the populated grid a paint opportunity before warming the first detail route.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        void import('./MovieDetail').catch(() => { /* Navigation handles load errors. */ });
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [gridReady]);
   const handleAddFolder = async () => {
     setLibraryActionError('');
     try {
@@ -53,7 +69,7 @@ function MoviesContent() {
       title="Movies"
       query={query}
       onQueryChange={setQuery}
-      searchItems={movies.filter(item => matchesLibraryFilter(item, activeFilter, progress, listState))}
+      searchItems={searchItems}
       placeholder="Search movies"
       activeFilter={activeFilter}
       onFilterChange={setActiveFilter}

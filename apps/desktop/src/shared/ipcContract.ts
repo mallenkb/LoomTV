@@ -133,7 +133,7 @@ export interface IpcContract {
   'database:backup': { args: []; result: { ok: boolean; path?: string; error?: string } };
   'database:clear': { args: []; result: LibraryIndexPayload };
   'library:add-folder': { args: [kind?: LibraryFolderKind]; result: LibraryIndexPayload | null };
-  'library:add-folder-path': { args: [kind: LibraryFolderKind, folderPath: string]; result: LibraryIndexPayload };
+  'library:add-folder-path': { args: [kind: LibraryFolderKind, folderPath: string, mode?: 'register-only']; result: LibraryIndexPayload };
   'library:get': { args: []; result: LibraryPayload };
   'diagnostics:performance': {
     args: [action: import('./desktopPerformance').PerformanceAction];

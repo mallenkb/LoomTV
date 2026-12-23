@@ -1,4 +1,5 @@
 import { catalogIndex } from '@/lib/catalogIndex';
+import { useToast } from '../components/ToastProvider';
 import { queryClient } from '@/lib/queryClient';
 import React, { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef, ReactNode, useCallback } from 'react';
 import { desktopApi, type LibraryIndexPayload } from '@/lib/desktopApi';
@@ -539,6 +540,8 @@ function findItemInState(state: LibraryState, mediaId: string): MediaItem | null
 
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const { activeProfile } = useProfiles();
+  const { showToast } = useToast();
+  const reportScanFailure = useCallback(() => showToast({ title: 'Library scan failed', description: 'You can retry the scan in Settings.', tone: 'error' }), [showToast]);
   const [state, dispatch] = useReducer(libraryReducer, initialState);
   const activeProfileId = activeProfile?.id || 'profile:none';
   const activeProfileIdRef = useRef(activeProfileId);
@@ -753,6 +756,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         }
         const latestState = stateRef.current;
         if (payload.revision !== latestState.catalogRevision) {
+          // The host committed a newer catalog (a launch sync, for example)
+          // before this renderer reloaded its index. The details are current,
+          // so show them and catch the index up instead of falling back to the
+          // compact card, which has no file specs.
+          if (typeof latestState.catalogRevision === 'number' && payload.revision > latestState.catalogRevision) {
+            void loadPrimaryCatalog().catch(error => console.warn('Could not load the updated catalog:', error));
+            return payload.item as MediaItem;
+          }
           console.warn('[catalog] Ignored media details from a stale catalog revision.');
           return findItemInState(latestState, mediaId);
         }
@@ -760,7 +771,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         return item;
       });
     return request;
-  }, [activeProfileId, clearDetailStateIfScopeChanged]);
+  }, [activeProfileId, clearDetailStateIfScopeChanged, loadPrimaryCatalog]);
 
   const runLibraryScan = useCallback(async function runScan(mode: LibraryScanMode): Promise<void> {
     if (isScanningRef.current) {
@@ -785,17 +796,22 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_LOADING', payload: false });
       const pendingMode = pendingScanModeRef.current;
       pendingScanModeRef.current = null;
-      if (pendingMode) void runScan(pendingMode).catch(error => console.error('Queued scan failed:', error));
+      if (pendingMode) void runScan(pendingMode).catch(reportScanFailure);
     }
-  }, [applyScanCatalog, beginLibraryMutation, loadPrimaryCatalog]);
+  }, [applyScanCatalog, beginLibraryMutation, loadPrimaryCatalog, reportScanFailure]);
 
   const scanLibrary = () => runLibraryScan('quick');
   const refreshMetadata = () => runLibraryScan('metadata');
   const fullRescanLibrary = () => runLibraryScan('full');
 
   const addLibraryFolder = async (kind: LibraryFolderKind = 'movies') => {
-    const mutationToken = beginLibraryMutation('catalog');
     try {
+      if (window.desktopApi?.registerLibraryFolder) {
+        const folder = await desktopApi.pickLibraryFolder();
+        if (folder && activeProfileIdRef.current === activeProfileId) await addLibraryFolderPath(kind, folder);
+        return;
+      }
+      const mutationToken = beginLibraryMutation('catalog');
       const index = await desktopApi.addLibraryFolder(kind);
       if (index?.catalogVersion === 1) await applyScanCatalog(index, mutationToken);
     } catch (error) {
@@ -809,6 +825,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const addLibraryFolderPath = async (kind: LibraryFolderKind, folder: string) => {
     const mutationToken = beginLibraryMutation('catalog');
     try {
+      if (window.desktopApi?.registerLibraryFolder) {
+        const registered = await desktopApi.registerLibraryFolder(kind, folder);
+        if (activeProfileIdRef.current !== activeProfileId) return;
+        await applyScanCatalog(registered, mutationToken);
+        void runLibraryScan('quick').catch(reportScanFailure);
+        return;
+      }
       const index = await desktopApi.addLibraryFolderPath(kind, folder);
       await applyScanCatalog(index, mutationToken);
     } catch (error) {
@@ -1042,13 +1065,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           dispatch({ type: 'SET_LOADING', payload: false });
           const pendingMode = pendingScanModeRef.current;
           pendingScanModeRef.current = null;
-          if (pendingMode) void runLibraryScan(pendingMode);
+          if (pendingMode) void runLibraryScan(pendingMode).catch(reportScanFailure);
         }
       })();
     }, intervalMs);
 
     return () => window.clearInterval(intervalId);
-  }, [activeProfile?.type, applyScanCatalog, beginLibraryMutation, runLibraryScan, state.autoSyncIntervalHours]);
+  }, [activeProfile?.type, applyScanCatalog, beginLibraryMutation, runLibraryScan, state.autoSyncIntervalHours, reportScanFailure]);
 
   useEffect(() => {
     if (!activeProfile) return undefined;

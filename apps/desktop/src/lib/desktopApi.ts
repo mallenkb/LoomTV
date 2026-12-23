@@ -258,6 +258,7 @@ export type DesktopBridgeApi = {
       scanLibrary: (options?: { force?: boolean; mode?: LibraryScanMode }) => Promise<LibraryIndexPayload>;
       onLibraryScanProgress?: (callback: (progress: LibraryScanProgress) => void) => () => void;
       addLibraryFolder: (kind?: LibraryFolderKind) => Promise<LibraryIndexPayload | null>;
+      registerLibraryFolder?: (kind: LibraryFolderKind, folderPath: string) => Promise<LibraryIndexPayload>;
       addLibraryFolderPath?: (kind: LibraryFolderKind, folderPath: string) => Promise<LibraryIndexPayload>;
       pickLibraryFolder?: (currentPath?: string) => Promise<string | null>;
       removeLibraryFolder: (folderPath: string) => Promise<LibraryIndexPayload>;
@@ -1365,6 +1366,11 @@ const desktopTransport = {
     });
   },
 
+  async registerLibraryFolder(kind: LibraryFolderKind, folderPath: string): Promise<LibraryIndexPayload> {
+    if (window.desktopApi?.registerLibraryFolder) return window.desktopApi.registerLibraryFolder(kind, folderPath);
+    throw new Error('Folders can only be registered on the desktop host.');
+  },
+
   async addLibraryFolderPath(kind: LibraryFolderKind, folderPath: string): Promise<LibraryIndexPayload> {
     if (window.desktopApi?.addLibraryFolderPath) return window.desktopApi.addLibraryFolderPath(kind, folderPath);
     throw new Error('Folders can only be added from the Loom Media Server host desktop app.');
@@ -2405,7 +2411,7 @@ const cachedReads = new Set<string>([
 ] satisfies (keyof typeof desktopTransport)[]);
 const writes = new Set<string>([
   'scanLibrary', 'addLibraryFolder',
-  'addLibraryFolderPath', 'removeLibraryFolder', 'updateLibraryFolder', 'clearAppData',
+  'registerLibraryFolder', 'addLibraryFolderPath', 'removeLibraryFolder', 'updateLibraryFolder', 'clearAppData',
   'saveSettings', 'saveCustomArtwork', 'importCustomArtwork', 'refreshOfficialArtwork',
   'refreshIncompleteMetadata', 'applyOfficialMetadata', 'setProfileListEntry',
   'saveProfilePreferences', 'saveProfileRestrictions', 'approveStremioAddon',
