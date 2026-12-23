@@ -209,7 +209,9 @@ function githubRuns(api = githubApi) {
     try {
       collected.push(githubRun(run, api));
     } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
+      // Only transient GitHub server failures can leave an individual run out.
+      // Authentication, rate limits and local failures need operator attention.
+      if (!(error instanceof ApiError) || !/HTTP 5\d\d\b/.test(error.message)) throw error;
       skipped.push({ id: run.id, message: error.message.split('\n')[0] });
     }
   }
@@ -221,7 +223,13 @@ if (require.main === module) {
   const dir = process.argv[2];
   const { runs, skipped } = dir ? { skipped: [], runs: fs.readdirSync(dir).filter(file => /^\d+\.json$/.test(file))
     .map(file => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))) } : githubRuns();
-  const { markdown, regressions, runnerWarnings } = report(runs);
+  const result = report(runs);
+  const { regressions, runnerWarnings } = result;
+  const coverage = skipped.length
+    ? 'Included ' + runs.length + ' of ' + (runs.length + skipped.length) + ' runs. GitHub could not return runs ' +
+      skipped.map(run => '#' + run.id).join(', ') + ' after three attempts.\n\n'
+    : '';
+  const markdown = coverage + result.markdown;
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown + '\n');
   console.log(markdown);
   const unreadable = skipped.map(run => `Skipped Validate run ${run.id} because GitHub could not return it: ${run.message}`);

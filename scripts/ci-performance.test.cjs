@@ -125,6 +125,11 @@ test('an unreadable run is skipped while a script error or a total outage still 
   assert.throws(() => githubRuns(api([1, 2])), /no readable Validate runs/);
   assert.throws(() => githubRuns(endpoint => {
     if (endpoint.startsWith('actions/workflows/')) return { workflow_runs: listed };
+    if (endpoint.startsWith('actions/runs/2/')) throw new ApiError('gh: Forbidden (HTTP 403)');
+    return [];
+  }), /HTTP 403/);
+  assert.throws(() => githubRuns(endpoint => {
+    if (endpoint.startsWith('actions/workflows/')) return { workflow_runs: listed };
     throw TypeError('bug');
   }), TypeError);
 });
