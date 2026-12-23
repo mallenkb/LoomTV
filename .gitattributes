@@ -1,0 +1,2 @@
+# Unified diffs must preserve whitespace in context and removed lines.
+apps/desktop/native/libvlc/*.patch whitespace=-blank-at-eol

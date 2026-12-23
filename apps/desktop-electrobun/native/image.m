@@ -45,4 +45,3 @@ void *loomImageEncode(void *image, int jpeg, int quality) {
 size_t loomDataSize(void *data) { return [(__bridge NSData *)data length]; }
 const void *loomDataBytes(void *data) { return [(__bridge NSData *)data bytes]; }
 void loomDataRelease(void *data) { if (data) CFRelease(data); }
-
