@@ -114,9 +114,10 @@ import {
 } from './main/scanClassification';
 import { registerIpcHandlers } from './main/ipcHandlers';
 import { createIptvService } from './main/iptv/iptvService.ts';
-import { parseIptvPlaybackReference } from './shared/iptvPlayback.ts';
 import { detectExternalMoves } from './main/scanning/externalMoves.ts';
-import { createRenameExecutor, followScannedMoves, type RenameBatchRecord } from './main/fileRename/renameExecutor.ts';
+import { buildIptvPlaybackReference, parseIptvPlaybackReference } from './shared/iptvPlayback.ts';
+import { createRenameExecutor, followScannedMoves, type LoggedOperation, type RenameBatchRecord } from './main/fileRename/renameExecutor.ts';
+import { organizationPreview } from './main/fileRename/organizationPreview.ts';
 import { createFileSettling } from './main/fileRename/fileSettling.ts';
 import { createOriginalNameStore } from './main/fileRename/originalNames.ts';
 import { assertLibraryPath, createImportInventory, inventoryIdentity, within } from './main/fileRename/importInventory.ts';
@@ -451,6 +452,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const USER_DATA_DIR = app.getPath('userData');
+let libraryServiceOnly = process.argv.includes('--library-service');
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
@@ -1894,6 +1896,69 @@ function removeFolderFromLibrary(data: LibraryData, folderPath: string): Library
 }
 
 const unifiedDesktopSetupHooks: UnifiedDesktopSetupHooks = {
+  desktopActiveProfileId: getDesktopActiveProfileId,
+  desktopSkipMarkers({ id, kind, path, seriesId, seasonNumber, episodeNumber }) {
+    if (kind === 'movie') return skipSegmentService.readManualMarkers({ mediaId: id }, path);
+    if (kind === 'episode' && seriesId && seasonNumber !== undefined && episodeNumber !== undefined) {
+      return skipSegmentService.readManualMarkers({ mediaId: seriesId, season: seasonNumber, episode: episodeNumber }, path);
+    }
+    return Promise.resolve([]);
+  },
+  desktopMediaSources: {
+    summary(profileId) {
+      requireSharedDesktopProfile(profileId);
+      const settings = loadSettings();
+      const preferences = getProfilePreferences(profileId);
+      return {
+        appearance: {
+          mode: preferences.appThemeMode ?? settings.appThemeMode,
+          color: preferences.appThemeColor ?? settings.appThemeColor,
+          homeStyle: preferences.appHomeStyle,
+          sidebarOrder: preferences.sidebarNavOrder ?? settings.sidebarNavOrder,
+          hiddenSidebarItems: preferences.hiddenSidebarItems,
+        },
+        addons: stremioPluginService.listForProfile(profileId).slice(0, 100).map(({ addonId, manifest }) => ({
+          id: addonId,
+          label: manifest.name,
+          version: manifest.version,
+          capabilities: [...manifest.supportedLoomCapabilities],
+          catalogs: manifest.catalogs.slice(0, 100).map(({ id, type, name }) => ({ id, kind: type, label: name || id })),
+        })),
+        liveSources: iptvService.listSources().map(({ id, name, channelCount }) => ({ id, name, channelCount })),
+      };
+    },
+    channels(profileId, sourceId, offset) {
+      requireSharedDesktopProfile(profileId);
+      if (!iptvService.listSources().some((source) => source.id === sourceId)) {
+        throw Object.assign(new Error('That live TV source no longer exists.'), { status: 404, code: 'not_found' });
+      }
+      const page = iptvService.listChannels({ sourceId, offset, limit: 100 });
+      const refs = new Map(page.channels.map(({ channelId }) => [buildIptvPlaybackReference(sourceId, channelId), channelId]));
+      const now = Date.now();
+      const guide = iptvService.guide([...refs.keys()], now - 60 * 60 * 1000, now + 24 * 60 * 60 * 1000);
+      return {
+        sourceId,
+        total: page.total,
+        offset: page.offset,
+        channels: page.channels.map(({ channelId, name, groupTitle, favorite }) => ({ id: channelId, name, group: groupTitle, favorite })),
+        programmes: Object.fromEntries(Object.entries(guide).flatMap(([reference, entries]) => {
+          const id = refs.get(reference);
+          return id ? [[id, entries.slice(0, 48).map(({ title, startMs: start, endMs: end }) => ({ title, start, end }))]] : [];
+        })),
+      };
+    },
+  },
+  fileOrganization: organizationPreview({
+    ownerProfileId: () => profileSummaries().find((profile) => profile.type === 'owner')?.id ?? '',
+    roots: () => flattenLibraryFolders(normalizeLibraryFolderGroups(loadLibrary())),
+    plan: () => mediaRenameExecutor.plan(),
+    inventory: () => importInventory,
+    history: (limit, offset) => mediaRenameExecutor.history(limit, offset),
+    batch: (id) => mediaRenameExecutor.record(id),
+    apply: (ids) => mediaRenameHandlers.applyMediaRenames(ids),
+    undo: (id) => mediaRenameExecutor.undo(id),
+    restore: (id, approved) => mediaRenameHandlers.restoreLibraryOriginal(id, approved),
+  }),
   async testMetadata({ provider, apiKey }) {
     const [result] = await testMetadataKeys({ [provider]: apiKey });
     return result || { ok: false, code: 'provider_error', message: `${provider} did not return a test result.` };
@@ -1942,6 +2007,12 @@ const unifiedDesktopSetupHooks: UnifiedDesktopSetupHooks = {
     await cacheArtworkNow(loadLibrary());
   },
 };
+
+function requireSharedDesktopProfile(profileId: string): void {
+  if (getDesktopActiveProfileState().profileId !== profileId) {
+    throw Object.assign(new Error('Select the same profile in LoomTV and this client to view saved sources.'), { status: 409, code: 'conflict' });
+  }
+}
 
 // ─── Window ───────────────────────────────────────────────────────────────────
 
@@ -2306,23 +2377,29 @@ const mediaRenameHandlers = {
       issues: plan.issues,
     };
   },
-  restoreLibraryOriginal: async (id: string) => {
+  restoreLibraryOriginal: async (id: string, approved?: readonly LoggedOperation[]) => {
     if (transferActive || cleanupShouldWait() || libraryCleanupRunning) throw new Error('Wait for playback, scanning, and cleanup to finish before restoring.');
-    libraryCleanup.recoverInterrupted();
+    if (!approved) libraryCleanup.recoverInterrupted();
     if (libraryCleanup.hasPending()) throw new Error('A cleanup transfer needs recovery. Review cleanup history before restoring this import.');
     const record = importInventory.get(id);
     if (!record || record.removedAt) throw new Error('This import is no longer available. History cannot restore a deleted video.');
     const roots = flattenLibraryFolders(normalizeLibraryFolderGroups(loadLibrary()));
     if (!roots.some((root) => path.resolve(root) === record.root)) throw new Error("Reconnect this import's library before restoring it.");
+    if (approved) {
+      if (mediaRenameExecutor.hasPending()) throw new Error('An unfinished rename needs recovery in Electron.');
+      if (record.entries.some((entry) => entry.held)) throw new Error('Restore files held in cleanup storage from Electron.');
+    }
     const result = await libraryJobs.run('Restore original paths', async signal => {
       requireOwner();
+      if (!approved) {
       importInventory.requestRestore(id);
       const complete = await withTransfers(signal, false, checkpoint =>
         libraryCleanup.restoreImportAsync(record, checkpoint));
       signal.throwIfAborted();
       requireOwner();
       if (!complete || cleanupShouldWait()) throw new Error('Restore interrupted. Review the files already restored before retrying.');
-      return mediaRenameExecutor.restoreOriginal(id);
+      }
+      return mediaRenameExecutor.restoreOriginal(id, approved);
     });
     for (const entry of importInventory.get(id)?.entries || []) {
       if (entry.held) result.issues.push({ path: entry.original, reason: 'The held file could not be restored. Check cleanup history for its recovery status.' });
@@ -2333,7 +2410,8 @@ const mediaRenameHandlers = {
     try {
       const scanVersion = libraryMutationVersion;
       const scanned = await scanLibrary(loadLibrary(), { mode: 'quick', backgroundMetadataRefresh: false });
-      saveLibraryFromScan(scanned, scanVersion);
+      const saved = saveLibraryFromScan(scanned, scanVersion);
+      if (approved && !saved) result.issues.push({ path: record.root, reason: 'Files were restored. Run a library scan to refresh the catalog.' });
     } catch (error) {
       result.issues.push({ path: record.root, reason: `Files were restored, but library refresh needs retrying: ${describeErrorForLog(error)}` });
     }
@@ -3713,7 +3791,7 @@ async function startBackgroundServices(): Promise<void> {
   await cleanupOldTranscodes();
 }
 
-app.whenReady().then(async () => {
+async function startDesktop(): Promise<void> {
   recordStartupMark('appReady');
   app.once('will-quit', startMainThreadWatchdog(app.getPath('userData'), powerMonitor));
   void startProviderHealthStore(app.getPath('userData'));
@@ -3827,7 +3905,7 @@ app.whenReady().then(async () => {
   recordStartupMark('rendererStorageReady');
   // Unified onboarding needs the setup response to choose the setup window.
   // Restored administration can start after the native renderer opens.
-  const waitForSetup = await requiresUnifiedDesktopSetup();
+  const waitForSetup = !getUnifiedDesktopServerState().ready && await requiresUnifiedDesktopSetup();
   unifiedServerStartup = startDesktopPresentation({
     waitForSetup,
     waitForRenderer: waitForFirstLibraryRender,
@@ -3878,10 +3956,12 @@ app.whenReady().then(async () => {
   void startBackgroundServices().catch((error) => {
     console.error('Loom background startup failed:', error);
   });
-}).catch((error) => {
+}
+
+function startupFailed(error: unknown): void {
   console.error('Failed to start Loom Media Server:', error);
   // Without this the app bounces in the Dock and disappears with no reason.
-  dialog.showErrorBox(
+  if (!libraryServiceOnly) dialog.showErrorBox(
     'Loom could not start',
     `${describeErrorForLog(error)}\n\nDetails are in the log. Quit any other copy of Loom and try again.`,
   );
@@ -3889,13 +3969,28 @@ app.whenReady().then(async () => {
   // instance lock. This is especially important when a native dependency
   // (such as better-sqlite3) has not been rebuilt for the current Electron ABI.
   app.exit(1);
-});
+}
 
-app.on('second-instance', () => {
-  if (isUpdateInstalling()) return;
-  if (!app.isReady()) return;
-  if (isAppShuttingDown) return;
-  presentPrimaryWindow();
+let desktopStartup: Promise<void> | undefined;
+function startDesktopOnce(): Promise<void> {
+  return desktopStartup ??= startDesktop();
+}
+
+app.whenReady().then(async () => {
+  if (!libraryServiceOnly) return startDesktopOnce();
+  const state = await startUnifiedDesktopServer(unifiedDesktopSetupHooks);
+  if (!state.ready) throw new Error(state.error || 'The existing desktop library could not start.');
+}).catch(startupFailed);
+
+app.on('second-instance', (_, argv) => {
+  if (argv.includes('--library-service') || isUpdateInstalling() || isAppShuttingDown) return;
+  if (libraryServiceOnly) {
+    libraryServiceOnly = false;
+    if (process.platform === 'darwin') app.setActivationPolicy('regular');
+    void app.whenReady().then(startDesktopOnce).catch(startupFailed);
+    return;
+  }
+  if (app.isReady()) presentPrimaryWindow();
 });
 
 app.on('window-all-closed', () => {

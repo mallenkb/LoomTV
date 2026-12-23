@@ -236,11 +236,11 @@ export function createSkipSegmentService(deps: {
     return durationMs >= limits.minSeconds * 1000 && durationMs <= limits.maxSeconds * 1000;
   }
 
-  async function contextFor(request: MediaSegmentRequest): Promise<SegmentContext | null> {
+  async function contextFor(request: MediaSegmentRequest, expectedPath?: string): Promise<SegmentContext | null> {
     const item = findItem(deps.loadLibrary(), String(request.mediaId || ''));
     if (!item) return null;
     if (item.type === 'movie') {
-      if (!item.filePath || !fs.existsSync(item.filePath)) return null;
+      if (!item.filePath || (expectedPath && path.resolve(item.filePath) !== path.resolve(expectedPath)) || !fs.existsSync(item.filePath)) return null;
       const episodeFile: EpisodeFile = {
         season: 0,
         episode: 0,
@@ -273,7 +273,7 @@ export function createSkipSegmentService(deps: {
       (request.season === undefined || file.season === Number(request.season))
       && (request.episode === undefined || file.episode === Number(request.episode)),
     );
-    if (!episodeFile || !fs.existsSync(episodeFile.filePath)) return null;
+    if (!episodeFile || (expectedPath && path.resolve(episodeFile.filePath) !== path.resolve(expectedPath)) || !fs.existsSync(episodeFile.filePath)) return null;
     const probe = episodeFile.localMetadata
       ? { localMetadata: episodeFile.localMetadata }
       : await deps.probeMediaFile(episodeFile.filePath);
@@ -315,9 +315,9 @@ export function createSkipSegmentService(deps: {
     replaceSegmentCandidatesForSource(context.fileRevision, 'chapter', candidates);
   }
 
-  function resolvedSegmentsForContext(context: SegmentContext): MediaSegment[] {
+  function segmentCandidatesForContext(context: SegmentContext): MediaSegmentCandidate[] {
     const current = getSegmentCandidates(context.fileRevision);
-    if (current.some((candidate) => candidate.source === 'manual')) return resolveCandidates(current);
+    if (current.some((candidate) => candidate.source === 'manual')) return current;
     const currentReleaseKey = releaseKey(
       context.filePath,
       context.durationMs,
@@ -327,7 +327,23 @@ export function createSkipSegmentService(deps: {
     const compatibleManual = getManualSegmentCandidates(context.mediaId, context.season, context.episode)
       .filter((candidate) => candidate.releaseKey === currentReleaseKey)
       .map((candidate) => ({ ...candidate, fileRevision: context.fileRevision, filePath: context.filePath }));
-    return resolveCandidates([...current, ...compatibleManual]);
+    return [...current, ...compatibleManual];
+  }
+
+  function resolvedSegmentsForContext(context: SegmentContext): MediaSegment[] {
+    return resolveCandidates(segmentCandidatesForContext(context));
+  }
+
+  async function readManualMarkers(request: MediaSegmentRequest, expectedPath: string) {
+    const context = await contextFor(request, expectedPath);
+    if (!context) return [];
+    return resolveCandidates(segmentCandidatesForContext(context).filter((candidate) => candidate.source === 'manual'))
+      .flatMap(({ type: kind, startMs, endMs }) => {
+        const end = Math.min(endMs ?? context.durationMs, context.durationMs);
+        return Number.isSafeInteger(startMs) && Number.isSafeInteger(end) && startMs >= 0 && startMs < end
+          ? [{ kind, startMs, endMs: end }]
+          : [];
+      }).slice(0, 128);
   }
 
   function applyProviderSegments(
@@ -627,5 +643,5 @@ export function createSkipSegmentService(deps: {
     return { segments, revision: segmentRevision(segments) };
   }
 
-  return { getSegments, warmLibrary, saveManualSegment, deleteManualSegment, undoManualSegment };
+  return { getSegments, warmLibrary, readManualMarkers, saveManualSegment, deleteManualSegment, undoManualSegment };
 }

@@ -39,6 +39,12 @@ export interface Probe {
   width?: number; height?: number; videoCodec?: string; audioCodec?: string; hdr?: boolean;
   tracks: unknown[]; chapters?: unknown[]; probedAt?: number;
 }
+export interface SkipMarker { kind: string; startMs: number; endMs: number }
+export interface MarkerRecord { revision: number; markers: SkipMarker[] }
+export interface CatalogMetadata {
+  title: string; summary: string; year: number | null; genres: string[];
+  match?: { imdbId: string; rating: number | null };
+}
 export interface Media {
   id: string; rootId: string; path: string; relativePath: string; type: string; title: string;
   kind: CatalogKind; extension: string; available: boolean; indexedAt: number;
@@ -48,6 +54,8 @@ export interface Media {
   sizeBytes?: number; modifiedAtMs?: number; localMetadata?: Probe | Record<string, unknown>;
   contentRatings?: Record<string, { minimumAge: number }>;
   summary?: string; rating?: number; genres?: string[]; providerIds?: Record<string, string>;
+  hasArtwork?: boolean;
+  metadataOverride?: CatalogMetadata;
   subtitleSidecars?: { id: string; path: string; relativeName: string; format: string; codec: string;
     language?: string; title?: string; forced: boolean; default: boolean; origin: string;
     sizeBytes?: number; modifiedAtMs?: number }[];
@@ -135,11 +143,18 @@ export interface AdminStore {
   nativeOwnerPasswordPending?(): boolean;
   configureNativeOwner?(name: string,credentials: {salt: string; hash: string}): unknown;
   readAdminState(): unknown; replaceAdminState(state: AdminState, options?: { catalogUnchanged?: boolean }): unknown;
+  replaceLoginState?(state: AdminState): unknown;
   updateScanState?(scan: Scan): unknown;
   updateBackupState?(state: BackupStatus): unknown; appendOperationalLog?(entry: OperationalLog): unknown;
   exportCanonicalSnapshot?(): CanonicalStateSnapshot;
   restoreCanonicalSnapshot?(snapshot: unknown, now: number): unknown;
   catalogRevision?(): string | number;
+  saveCatalogMetadata?(id: string, metadata: CatalogMetadata): boolean;
+  readSkipMarkers?(id: string): MarkerRecord;
+  saveSkipMarkers?(id: string, record: MarkerRecord): boolean;
+  catalogPoster?(id: string, backdrop?: boolean): string | null;
+  catalogArtworkSources?(id: string, backdrop?: boolean): string[];
+  saveCatalogPoster?(id: string, poster: string, backdrop?: boolean): boolean;
   listMediaSources?(id: string): MediaSourceSummary[];
   listMediaSourcesByMedia?(): Map<string, MediaSourceSummary[]>;
   readMediaSource?(id: string, sourceId?: string): MediaSource | null;

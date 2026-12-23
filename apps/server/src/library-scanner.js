@@ -352,6 +352,8 @@ export function createHeadlessLibraryScanner({ loadState, saveState, saveScanPro
   /** @type {WeakMap<ScanMediaRecord[], {length: number; byId: Map<string, ScanMediaRecord>}>} */
   const itemIndexes = new WeakMap();
   return {
+    isScanning() { return activeScan !== null; },
+
     async listItems() {
       const state = await loadState();
       return Array.isArray(state.catalog) ? state.catalog : [];

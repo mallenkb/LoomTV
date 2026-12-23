@@ -1785,6 +1785,9 @@ export function createHeadlessMediaService({
     getCacheQuotaHealth() {
       return cacheQuota.snapshot();
     },
+    hasPlaybackSessions() {
+      return playbackRegistry.list(now()).some((entry) => entry.action === 'direct' || entry.action === 'hls');
+    },
     async listSessions() {
       return playbackRegistry.list(now()).filter((entry) => entry.action === 'direct' || entry.action === 'hls').map((entry) => {
         const session = sessions.get(entry.id);

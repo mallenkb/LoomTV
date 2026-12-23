@@ -11,6 +11,15 @@ const userData = configuredUserDataDir
   ? path.resolve(configuredUserDataDir)
   : path.join(app.getPath('appData'), 'LoomTV');
 app.setPath('userData', userData);
+if (process.argv.includes('--library-service')) {
+  if (process.platform === 'darwin') app.setActivationPolicy('prohibited');
+  // A service launch may only serve a library already initialized by Electron.
+  if (!require('node:fs').existsSync(path.join(userData, 'loomtv-canonical.sqlite'))) {
+    console.error('Open LoomTV to set up a library before starting its background service.');
+    app.exit(1);
+    return;
+  }
+}
 
 // The library is checked for damage before the window opens. Reading a cold file
 // page by page made that check several times slower, so pull it into the disk

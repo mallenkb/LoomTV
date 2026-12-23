@@ -1040,6 +1040,43 @@ async function canonicalService(t, options = {}) {
   return { dataDir, store, service, principal };
 }
 
+test('sign-in accepts or rejects credentials while another connection writes library state', async (t) => {
+  let libraryWrites = 0;
+  const { dataDir, store, service, principal } = await canonicalService(t, {
+    loginDelay: async () => second.writeMeta('library-revision', ++libraryWrites),
+  });
+  const second = createCanonicalStateStore({ dataDir });
+  await second.start();
+  t.after(() => second.stop());
+
+  const session = await service.createSession({ password: OWNER_PASSWORD });
+  assert.equal((await service.authenticateRequest(bearer(session.adminToken))).id, principal.id);
+  await assert.rejects(service.createSession({ password: 'wrong-password' }), { code: 'invalid_credentials' });
+  assert.equal(libraryWrites, 2);
+  assert.equal(store.readMeta('library-revision'), '2');
+  assert.ok(store.readAdminState().loginAttempts.some((entry) => entry.failures === 1));
+});
+
+test('sign-in rechecks account changes committed during password verification', async (t) => {
+  let checks = 0;
+  const { dataDir, store, service, principal } = await canonicalService(t, {
+    loginDelay: async () => {
+      if (++checks !== 1) return;
+      const current = second.readAdminState();
+      second.replaceAdminState({ ...current, users: current.users.map((user) => ({ ...user, disabled: true })) });
+    },
+  });
+  const user = await service.createUser({ name: 'Reader', password: 'reader-passphrase' }, principal);
+  const second = createCanonicalStateStore({ dataDir });
+  await second.start();
+  t.after(() => second.stop());
+
+  await assert.rejects(service.createSession({ username: user.name, password: 'reader-passphrase', address: '127.0.0.1' }), { code: 'invalid_credentials' });
+  assert.equal(checks, 2);
+  assert.ok(store.readAdminState().sessions.every((session) => session.userId !== user.id));
+  assert.equal(store.readAdminState().users.find((row) => row.id === user.id).disabled, true);
+});
+
 test('sole profile managers cannot be removed or disabled and unrelated profile writes remain usable', async (t) => {
   const { store, service, principal } = await canonicalService(t);
   const user = await service.createUser({ name: 'Sole manager', password: 'sole-manager-password' }, principal);
@@ -1199,11 +1236,18 @@ test('a standalone server never issues native owner sessions', async () => {
   await fs.rm(dataDir, { recursive: true, force: true });
 });
 
-test('no HTTP route exposes native owner session creation', async () => {
+test('only the token-gated desktop handoff route exposes native owner session creation', async () => {
   const sources = await Promise.all(['public-api.js', 'admin-api.js', 'server.js', 'web-app.js'].map(async (name) => (
     fs.readFile(new URL(`../src/${name}`, import.meta.url), 'utf8').catch(() => '')
   )));
   const callers = sources.map((source, index) => [index, (source.match(/createNativeOwnerSession|createDesktopOwnerSession/g) || []).length]);
-  // server.js defines the in-process method; nothing else may call it.
-  assert.deepEqual(callers.filter(([, count]) => count > 0).map(([index]) => index), [2]);
+  // server.js defines the in-process method. public-api.js may call it once,
+  // from the desktop handoff route, after the per-run loopback token check.
+  assert.deepEqual(callers.filter(([, count]) => count > 0), [[0, 1], [2, 2]]);
+  const publicApi = sources[0];
+  const route = publicApi.slice(publicApi.indexOf("segments[1] === 'desktop-handoff'"));
+  const call = route.indexOf('createNativeOwnerSession');
+  assert.ok(call > 0, 'the call sits in the handoff route');
+  assert.ok(route.indexOf('desktopHandoffChannel?.enabled') < call, 'the route exists only on a desktop-hosted server');
+  assert.ok(route.indexOf('desktopHandoffChannel.isTrustedRequest(req)') < call, 'the token check runs first');
 });

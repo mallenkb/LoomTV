@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, ImagePlus, Lock, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, ImagePlus, Lock, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useLocation, useNavigate } from '@/lib/navigation';
 import { cn } from '@/lib/utils';
 import { useProfiles } from '@/contexts/ProfileContext';
@@ -553,6 +553,50 @@ function AddProfileCard({ onClick }: { onClick: () => void }) {
   );
 }
 
+function AdministratorPasswordField({ confirm = false, value, onChange }: {
+  confirm?: boolean;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const [visible, setVisible] = useState(false);
+  const label = confirm ? 'Confirm administrator password' : 'Administrator password';
+  const action = `${visible ? 'Hide' : 'Show'} ${confirm ? 'password confirmation' : 'administrator password'}`;
+  const Icon = visible ? EyeOff : Eye;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={id} className="text-xs font-semibold uppercase tracking-wide text-[var(--loom-muted)]">{label}</label>
+      <div className="relative">
+        <input
+          id={id}
+          type={visible ? 'text' : 'password'}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          autoComplete="new-password"
+          autoCapitalize="none"
+          spellCheck={false}
+          minLength={confirm ? undefined : 8}
+          maxLength={256}
+          aria-describedby={confirm ? 'loom-server-password-validation' : 'loom-server-password-purpose loom-server-password-validation'}
+          className="w-full rounded-lg border border-[var(--loom-surface-3)] bg-[var(--loom-surface-2)] py-2.5 pl-3 pr-12 text-base text-[var(--loom-text)] outline-none transition-colors focus:border-[var(--loom-accent)]"
+        />
+        <button
+          type="button"
+          aria-label={action}
+          aria-controls={id}
+          title={action}
+          onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }}
+          onClick={() => setVisible((previous) => !previous)}
+          className="absolute inset-y-0 right-0 grid w-11 place-items-center rounded-lg text-[var(--loom-muted)] hover:text-[var(--loom-text)] focus-visible:outline-2 focus-visible:outline-[var(--loom-accent)]"
+        >
+          <Icon className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+      {!confirm && <span className="text-xs text-[var(--loom-muted)]">Use 8 to 256 characters.</span>}
+    </div>
+  );
+}
+
 function ProfileDetailEditor({ target, onClose, setupMode = false }: { target: EditorTarget; onClose: () => void; setupMode?: boolean }) {
   const {
     activeProfile,
@@ -831,32 +875,8 @@ function ProfileDetailEditor({ target, onClose, setupMode = false }: { target: E
                   {unifiedServer.error}
                 </p>
               )}
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--loom-muted)]">Administrator password</span>
-                <input
-                  type="password"
-                  value={serverPassword}
-                  onChange={(event) => setServerPassword(event.target.value)}
-                  autoComplete="new-password"
-                  minLength={8}
-                  maxLength={256}
-                  aria-describedby="loom-server-password-purpose loom-server-password-validation"
-                  className="rounded-lg border border-[var(--loom-surface-3)] bg-[var(--loom-surface-2)] px-3 py-2.5 text-base text-[var(--loom-text)] outline-none transition-colors focus:border-[var(--loom-accent)]"
-                />
-                <span className="text-xs text-[var(--loom-muted)]">Use 8 to 256 characters.</span>
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--loom-muted)]">Confirm administrator password</span>
-                <input
-                  type="password"
-                  value={serverPasswordConfirm}
-                  onChange={(event) => setServerPasswordConfirm(event.target.value)}
-                  autoComplete="new-password"
-                  maxLength={256}
-                  aria-describedby="loom-server-password-validation"
-                  className="rounded-lg border border-[var(--loom-surface-3)] bg-[var(--loom-surface-2)] px-3 py-2.5 text-base text-[var(--loom-text)] outline-none transition-colors focus:border-[var(--loom-accent)]"
-                />
-              </label>
+              <AdministratorPasswordField value={serverPassword} onChange={setServerPassword} />
+              <AdministratorPasswordField confirm value={serverPasswordConfirm} onChange={setServerPasswordConfirm} />
               {/* One persistent region so typing announces politely instead of
                   firing a fresh assertive alert on every threshold crossing. */}
               <p

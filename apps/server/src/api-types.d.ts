@@ -40,6 +40,13 @@ export interface PublicApiOptions {
   proxyPolicy?: ReturnType<typeof import('./trusted-proxy.js').createTrustedProxyPolicy>;
   castSessions?: ReturnType<typeof import('./cast-session-registry.js').createCastSessionRegistry>;
   desktopSetupChannel?: ReturnType<typeof import('./desktop-setup-channel.js').createDesktopSetupChannel>;
+  /** Set only on a desktop-hosted server; enables POST /api/v1/auth/desktop-handoff. */
+  desktopHandoffChannel?: ReturnType<typeof import('./desktop-setup-channel.js').createDesktopSetupChannel> | null;
+  desktopActiveProfileId?: (() => string | null) | undefined;
   pickFolder?: CanonicalRuntimeOptions['pickFolder'];
+  fileOrganization?: CanonicalRuntimeOptions['fileOrganization'];
+  desktopMediaSources?: CanonicalRuntimeOptions['desktopMediaSources'];
+  desktopSkipMarkers?: CanonicalRuntimeOptions['desktopSkipMarkers'];
+  runFileOrganization?: (req: ApiRequest, execute: () => Promise<{message: string}>) => Promise<{message: string}>;
   deploymentMode?: 'standalone' | 'desktop-hosted';
 }

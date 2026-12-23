@@ -522,8 +522,8 @@ export class MobileLanTimeoutError extends Error {
 }
 
 async function mobileFetch(
-  input: Parameters<typeof fetch>[0],
-  init: Parameters<typeof fetch>[1] = {},
+  input: string,
+  init: RequestInit = {},
   timeoutMs: number = MOBILE_LAN_TIMEOUT_MS.standard,
   fetchImpl: FetchImplementation = fetch,
 ): Promise<Response> {
@@ -535,7 +535,7 @@ async function mobileFetch(
   else callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   try {
-    return await fetchImpl(input as string, { ...init, signal: controller.signal });
+    return await fetchImpl(input, { ...init, signal: controller.signal });
   } catch (error) {
     if (timedOut) throw new MobileLanTimeoutError(timeoutMs);
     throw error;

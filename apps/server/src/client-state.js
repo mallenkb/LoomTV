@@ -464,7 +464,7 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
         throw Object.assign(new Error('The active profile is locked.'), { status: 403, code: 'profile_locked' });
       }
     }
-    return restrictedProfileContext(state, accountId, profile, assignment, media, {
+    return restrictedProfileContext(state, profile, assignment, media, {
       deviceId: normalizedDeviceId, selectionRevision: selection.revision,
     }, mediaAccess);
   };
@@ -473,7 +473,7 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
   const scopedContext = (state, accountId, profileId, media, deviceId, mediaAccess) => {
     const { profile, assignment } = requireProfile(state, profileId, accountId, false);
     const restrictions = state.profileRestrictions.find((item) => item.profileId === profile.id) || null;
-    return restrictedProfileContext(state, accountId, profile, assignment, media, {
+    return restrictedProfileContext(state, profile, assignment, media, {
       deviceId: String(deviceId || `invitation:${profileId}`).slice(0, 128),
       selectionRevision: Number(restrictions?.revision || 0),
     }, mediaAccess);

@@ -109,7 +109,7 @@ function performStep(operation: LoggedOperation): void {
   }
 }
 
-function inverted(operations: readonly LoggedOperation[]): LoggedOperation[] {
+export function invertRenameOperations(operations: readonly LoggedOperation[]): LoggedOperation[] {
   return [...operations].reverse().map(invert);
 }
 
@@ -503,6 +503,7 @@ function performOnDisk(operations: readonly LoggedOperation[], onStep: (complete
 export function createRenameExecutor(deps: RenameExecutorDeps) {
   // Kept across runs: a file still being written is looked at again shortly.
   const settling = createFileSettling();
+  const hasPending = (): boolean => Boolean(deps.getDatabase().prepare('SELECT 1 FROM media_rename_journal LIMIT 1').get());
   const lockedTargets = (): Map<string, string> => new Map(
     (deps.getDatabase().prepare('SELECT file_path, rejected_name FROM media_rename_locks').all() as Array<{ file_path: string; rejected_name: string }>)
       .map((row) => [row.file_path, row.rejected_name.toLowerCase()]),
@@ -579,7 +580,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
     // Persist the rollback boundary before touching disk. Removing each restored
     // step makes recovery restartable even if a second crash interrupts rollback.
     save.run(JSON.stringify(remaining), remaining.length, id);
-    const validate = deps.inventory?.operationValidator(inverted(remaining));
+    const validate = deps.inventory?.operationValidator(invertRenameOperations(remaining));
     while (remaining.length > 0) {
       const operation = remaining[remaining.length - 1];
       if (stepIsOnDisk(operation)) {
@@ -609,7 +610,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
   ): void {
     if (deps.isScanRunning()) throw new RenameError('A library scan is running. Try again when it finishes.');
     const database = deps.getDatabase();
-    if (database.prepare('SELECT 1 FROM media_rename_journal LIMIT 1').get()) {
+    if (hasPending()) {
       throw new RenameError('An unfinished rename needs recovery. Restore access to the affected files and restart LoomTV before renaming again.');
     }
     deps.prepareOriginalNames?.();
@@ -732,6 +733,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
 
   return {
     plan,
+    hasPending,
 
     /**
      * Rename the chosen preview entries. The plan is rebuilt from the current
@@ -823,10 +825,16 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
       return { batchId, renamed: affectedVideos.size };
     },
 
-    restoreOriginal(id: string): { restored: number; issues: Array<{ path: string; reason: string }> } {
+    restoreOriginal(id: string, approved?: readonly LoggedOperation[]): { restored: number; issues: Array<{ path: string; reason: string }> } {
       if (!deps.inventory) throw new RenameError('Original inventories are unavailable.');
-      deps.inventory.requestRestore(id);
+      if (!approved) deps.inventory.requestRestore(id);
       const planned = deps.inventory.preview(id);
+      if (approved) {
+        if (planned.issues.length || JSON.stringify(planned.operations) !== JSON.stringify(approved)) {
+          throw new RenameError('The original restore plan changed. Open a new preview before trying again.');
+        }
+        deps.inventory.requestRestore(id);
+      }
       const record = deps.inventory.get(id);
       const firstMove = planned.operations.find((operation) => operation.role === 'video');
       if (record && firstMove) {
@@ -854,7 +862,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
       const batch = readBatch(batchId);
       if (!batch) throw new RenameError('That rename could not be found.');
       if (batch.undoneAt) throw new RenameError('That rename was already undone.');
-      const reversal = inverted(batch.operations);
+      const reversal = invertRenameOperations(batch.operations);
       execute(reversal, batchId, 'undo', (database) => {
         const now = Date.now();
         database.prepare('UPDATE media_rename_batches SET undone_at = ? WHERE id = ?').run(now, batchId);

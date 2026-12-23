@@ -20,7 +20,7 @@
 // Mac architectures on an Apple silicon runner, or x64 on Windows on ARM) and
 // fails if any of them has no runtimes.
 //
-// Usage: node scripts/fetch-native-runtimes.cjs [--required]
+// Usage: node scripts/fetch-native-runtimes.cjs [--required] [--runtime=<id>]
 //
 // Environment:
 //   LOOMTV_SKIP_NATIVE_RUNTIME_FETCH=1   keep whatever is in resources/ (local runtime work)
@@ -227,7 +227,8 @@ function packagedArchs(platform) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const unknown = args.filter((arg) => arg !== '--required');
+  const requestedRuntime = args.find((arg) => arg.startsWith('--runtime='))?.slice('--runtime='.length);
+  const unknown = args.filter((arg) => arg !== '--required' && !(requestedRuntime && arg === `--runtime=${requestedRuntime}`));
   if (unknown.length > 0) throw new Error(`Unknown argument: ${unknown.join(' ')}`);
   const required = args.includes('--required');
 
@@ -254,7 +255,8 @@ async function main() {
     console.warn(`[native-runtimes] ${message} LibVLC, libmpv, and the bundled FFmpeg will be unavailable; playback falls back to Chromium or HLS, using a system FFmpeg if one is installed.`);
   }
 
-  const runtimes = forPlatform.filter((runtime) => runtime.archs.some((arch) => archs.includes(arch)));
+  const runtimes = forPlatform.filter((runtime) => (!requestedRuntime || runtime.id === requestedRuntime) && runtime.archs.some((arch) => archs.includes(arch)));
+  if (requestedRuntime && !runtimes.length) throw new Error(`Runtime ${requestedRuntime} does not match this target.`);
   for (const runtime of runtimes) {
     if (isInstalled(runtime)) continue;
     const archive = await verifiedArchive(manifest, runtime);
