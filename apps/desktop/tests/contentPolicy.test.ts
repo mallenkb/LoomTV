@@ -27,6 +27,7 @@ test('indexed paths keep episode and subtitle scope and check current grants', (
     subtitles: [subtitle(firstSubtitle), subtitle(secondSubtitle)],
   } as MediaItem;
   let allowedPath = first;
+  let grantReads = 0;
   const dependencies: Record<string, unknown> = {
     'node:path': path,
     './profileService.ts': { ProfileError: Error },
@@ -34,6 +35,7 @@ test('indexed paths keep episode and subtitle scope and check current grants', (
       getProfile: () => ({ type: 'standard' }),
       getProfileRestrictionState: () => ({ configured: false, restrictions: { allowedFolders: ['/library/show'] } }),
       createProfileCanonicalVideoAccess(profileId: string, onlyMediaId: string) {
+        grantReads++;
         assert.equal(profileId, 'viewer');
         assert.equal(onlyMediaId, show.id);
         return (id: string, locator?: string) => id === onlyMediaId && (locator === undefined || locator === allowedPath);
@@ -58,7 +60,20 @@ test('indexed paths keep episode and subtitle scope and check current grants', (
   assert.throws(() => access('/library/show/unknown.mkv'));
   assert.throws(() => accessSubtitle(first, secondSubtitle));
 
+  const before = grantReads;
+  const check = policy.createProgressPathCheck(library, 'viewer');
+  assert.equal(check('/library/show/./first.mkv'), true);
+  assert.equal(check(firstSubtitle), true);
+  assert.equal(check(second), false);
+  assert.equal(check(secondSubtitle), false);
+  assert.equal(check('/library/show/unknown.mkv'), false);
+  assert.equal(grantReads, before + 1);
+
   allowedPath = second;
+  const next = policy.createProgressPathCheck(library, 'viewer');
+  assert.equal(next(first), false);
+  assert.equal(next(second), true);
+  assert.equal(grantReads, before + 2);
   assert.throws(() => access(first));
   assert.throws(() => access(firstSubtitle));
   accessSubtitle(second, secondSubtitle);

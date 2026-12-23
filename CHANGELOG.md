@@ -4,6 +4,10 @@ This page is the release index for LoomTV. Each version links to its full notes.
 
 ## Recent releases
 
+### [2.0.45](docs/releases/v2.0.45.md)
+
+LoomTV can refresh changed folders in the background and track files you move outside the app.
+
 ### [2.0.44](docs/releases/v2.0.44.md)
 
 Direct playback resumes at the saved frame. The player responds faster to clicks and seeks, and the desktop app uses less memory when idle.

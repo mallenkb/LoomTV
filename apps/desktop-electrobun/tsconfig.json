@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": ["bun", "node", "electron"],
+    "strict": true,
+    "allowJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts", "./sdk-contract.d.ts"],
+      "@/*": ["../desktop/src/*"]
+    }
+  },
+  "include": ["src", "scripts", "*.config.ts"]
+}

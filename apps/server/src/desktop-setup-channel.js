@@ -13,6 +13,12 @@ import { isIP } from 'node:net';
  */
 
 const DESKTOP_SETUP_HEADER = 'x-loomtv-desktop-setup';
+/**
+ * The per-run token the desktop host publishes to other apps of the same OS
+ * user, in its 0600 endpoint descriptor. It only exchanges for an expiring
+ * owner session, so it is a separate token from the setup channel's.
+ */
+export const DESKTOP_HANDOFF_HEADER = 'x-loomtv-desktop-handoff';
 const MIN_TOKEN_BYTES = 32;
 
 /** @param {unknown} value */
@@ -28,8 +34,8 @@ function isLoopbackAddress(value) {
   return false;
 }
 
-/** @param {{ token?: string, clientAddress?: (req: import('node:http').IncomingMessage) => string }} options */
-export function createDesktopSetupChannel({ token, clientAddress } = {}) {
+/** @param {{ token?: string, header?: string, clientAddress?: (req: import('node:http').IncomingMessage) => string }} options */
+export function createDesktopSetupChannel({ token, header = DESKTOP_SETUP_HEADER, clientAddress } = {}) {
   const configured = typeof token === 'string' && Buffer.byteLength(token.trim()) >= MIN_TOKEN_BYTES
     ? token.trim()
     : null;
@@ -52,11 +58,12 @@ export function createDesktopSetupChannel({ token, clientAddress } = {}) {
      */
     isTrustedRequest(req) {
       if (!configured || !req) return false;
-      const presented = Array.isArray(req.headers?.[DESKTOP_SETUP_HEADER])
+      const presented = Array.isArray(req.headers?.[header])
         ? ''
-        : String(req.headers?.[DESKTOP_SETUP_HEADER] || '');
+        : String(req.headers?.[header] || '');
       if (!presented) return false;
-      if (!isLoopbackAddress(addressOf(req))) return false;
+      // Both the socket peer and the proxy-resolved client must be loopback.
+      if (!isLoopbackAddress(req.socket?.remoteAddress) || !isLoopbackAddress(addressOf(req))) return false;
       return timingSafeEqual(digest(configured), digest(presented));
     },
   };

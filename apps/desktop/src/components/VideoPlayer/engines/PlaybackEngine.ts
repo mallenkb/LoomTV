@@ -20,6 +20,8 @@ export interface PlaybackEngine {
   seek(seconds: number, options?: PlaybackSeekOptions): Promise<void>;
   setVolume(volume: number): Promise<void>;
   setMuted(muted: boolean): Promise<void>;
+  stepFrame?(direction: -1 | 1): Promise<void>;
+  shapeAudio?(enabled: boolean, normalize: boolean): Promise<void>;
   setSpeed(speed: number): Promise<void>;
   selectVideo(trackId: number | null): Promise<void>;
   selectAudio(trackId: number | null): Promise<void>;

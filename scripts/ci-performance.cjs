@@ -146,10 +146,33 @@ function report(runs) {
   return { markdown: rows.join('\n'), regressions, runnerWarnings };
 }
 
+class ApiError extends Error {}
+
+function pause(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function gh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+// GitHub sometimes answers large job listings with a 502.
+function readWithRetry(args, read = gh, wait = pause) {
+  for (const delay of [2000, 5000, null]) {
+    try {
+      return read(args);
+    } catch (error) {
+      const message = String(error.stderr || error.message).trim();
+      if (delay === null || !/HTTP 5\d\d/.test(message)) throw new ApiError(message);
+      wait(delay);
+    }
+  }
+}
+
 function githubApi(endpoint, pageKey) {
   const args = ['api', 'repos/' + process.env.GITHUB_REPOSITORY + '/' + endpoint];
   if (pageKey) args.push('--paginate', '--slurp');
-  const result = JSON.parse(execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+  const result = JSON.parse(readWithRetry(args));
   if (pageKey === true) return result.flat();
   return pageKey ? result.flatMap(page => page[pageKey]) : result;
 }
@@ -180,16 +203,36 @@ function githubRun(run, api) {
 function githubRuns(api = githubApi) {
   const runs = api('actions/workflows/validate.yml/runs?status=completed&per_page=60').workflow_runs;
   if (!runs.length) throw Error('No completed Validate runs found');
-  return runs.map(run => githubRun(run, api));
+  const collected = [];
+  const skipped = [];
+  for (const run of runs) {
+    try {
+      collected.push(githubRun(run, api));
+    } catch (error) {
+      // Only transient GitHub server failures can leave an individual run out.
+      // Authentication, rate limits and local failures need operator attention.
+      if (!(error instanceof ApiError) || !/HTTP 5\d\d\b/.test(error.message)) throw error;
+      skipped.push({ id: run.id, message: error.message.split('\n')[0] });
+    }
+  }
+  if (!collected.length) throw Error('GitHub returned no readable Validate runs: ' + skipped[0].message);
+  return { runs: collected, skipped };
 }
 
 if (require.main === module) {
   const dir = process.argv[2];
-  const runs = dir ? fs.readdirSync(dir).filter(file => /^\d+\.json$/.test(file))
-    .map(file => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))) : githubRuns();
-  const { markdown, regressions, runnerWarnings } = report(runs);
+  const { runs, skipped } = dir ? { skipped: [], runs: fs.readdirSync(dir).filter(file => /^\d+\.json$/.test(file))
+    .map(file => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))) } : githubRuns();
+  const result = report(runs);
+  const { regressions, runnerWarnings } = result;
+  const coverage = skipped.length
+    ? 'Included ' + runs.length + ' of ' + (runs.length + skipped.length) + ' runs. GitHub could not return runs ' +
+      skipped.map(run => '#' + run.id).join(', ') + ' after three attempts.\n\n'
+    : '';
+  const markdown = coverage + result.markdown;
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown + '\n');
   console.log(markdown);
-  for (const warning of [...regressions, ...runnerWarnings]) console.log('::warning::' + warning);
+  const unreadable = skipped.map(run => `Skipped Validate run ${run.id} because GitHub could not return it: ${run.message}`);
+  for (const warning of [...regressions, ...runnerWarnings, ...unreadable]) console.log('::warning::' + warning);
 }
-module.exports = { report, measurements, percentile, githubRuns };
+module.exports = { report, measurements, percentile, githubRuns, readWithRetry, ApiError };

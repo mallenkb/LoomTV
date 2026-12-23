@@ -6,7 +6,8 @@ import { isExpectedAppUrl } from './trustedIpcSender';
 import { installSettingsShortcut } from './openSettings';
 import { recordPlaybackDiagnostic } from './playbackDiagnostics.ts';
 import { recordStartupMark } from './startupTiming.ts';
-import { PACKAGED_RENDERER_URL, isPackagedRendererUrl } from './rendererProtocol.ts';
+import { createStartupReveal, setCurrentStartupReveal } from './startupReveal.ts';
+import { PACKAGED_RENDERER_ORIGIN, PACKAGED_RENDERER_URL, isPackagedRendererUrl } from './rendererProtocol.ts';
 import { installWindowRepaint } from './windowRepaint.ts';
 
 const MAIN_WINDOW_DEV_SERVER_URL = (() => {
@@ -22,6 +23,7 @@ const MAIN_WINDOW_NAME =
   typeof MAIN_WINDOW_VITE_NAME === 'string' && MAIN_WINDOW_VITE_NAME ? MAIN_WINDOW_VITE_NAME : 'main_window';
 
 let mainWindow: BrowserWindow | null = null;
+let mainWindowRevealPending = false;
 export type MainWindowIpcIdentity = Readonly<{
   webContentsId: number;
   expectedAppUrl: string;
@@ -77,6 +79,10 @@ export function getMainWindow(): BrowserWindow | null {
   return mainWindow;
 }
 
+export function getRendererAppOrigin(): string {
+  return MAIN_WINDOW_DEV_SERVER_URL ? new URL(MAIN_WINDOW_DEV_SERVER_URL).origin : PACKAGED_RENDERER_ORIGIN;
+}
+
 export function getRendererDevServerUrl(): string | undefined {
   return MAIN_WINDOW_DEV_SERVER_URL;
 }
@@ -114,6 +120,9 @@ export function getTrayIconPath(): string | null {
 
 export function createWindow(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    // macOS also reports the launch itself as an activation. The window that
+    // is still loading shows itself once it has something to show.
+    if (mainWindowRevealPending) return;
     presentMainWindow(mainWindow);
     return;
   }
@@ -167,20 +176,18 @@ export function createWindow(): void {
     expectedAppUrl,
   });
 
-  // `ready-to-show` is not guaranteed for every transparent/accelerated
-  // renderer startup (especially after a Vite reload). Keep it as the fast
-  // path, but also reveal on the first completed document load and via a short
-  // timeout so the app cannot remain as an invisible process with a live
-  // renderer.
-  let revealed = false;
-  const revealWindow = (): void => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (!revealed) {
-      revealed = true;
+  // Presenting the window also takes focus, so it happens exactly once.
+  const createdWindow = mainWindow;
+  mainWindowRevealPending = true;
+  const reveal = createStartupReveal({
+    present: () => {
+      if (createdWindow.isDestroyed()) return;
+      mainWindowRevealPending = false;
       recordPlaybackDiagnostic('desktop.window.revealed');
-    }
-    presentMainWindow(mainWindow);
-  };
+      presentMainWindow(createdWindow);
+    },
+  });
+  setCurrentStartupReveal(reveal);
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   const rejectUnexpectedNavigation = (details: { preventDefault: () => void; url: string; isMainFrame: boolean }): void => {
@@ -196,12 +203,13 @@ export function createWindow(): void {
   mainWindow.webContents.on('will-navigate', rejectUnexpectedNavigation);
   mainWindow.webContents.on('will-redirect', rejectUnexpectedNavigation);
   mainWindow.webContents.on('will-frame-navigate', rejectUnexpectedFrameNavigation);
-  mainWindow.on('ready-to-show', () => {
-    revealWindow();
-  });
-
-  mainWindow.webContents.once('did-finish-load', revealWindow);
-  setTimeout(revealWindow, 1500).unref();
+  // `ready-to-show` is not guaranteed for every transparent window, so a
+  // finished load counts as painted too.
+  mainWindow.once('ready-to-show', reveal.painted);
+  mainWindow.webContents.once('did-finish-load', reveal.painted);
+  // A pairing prompt can show the window before the page is ready.
+  mainWindow.once('show', reveal.force);
+  mainWindow.webContents.once('render-process-gone', reveal.force);
 
   let rendererUrl = PACKAGED_RENDERER_URL;
   if (MAIN_WINDOW_DEV_SERVER_URL) {
@@ -214,10 +222,10 @@ export function createWindow(): void {
   // A failed load also emits did-fail-load; this keeps the rejection handled.
   mainWindow.loadURL(rendererUrl).catch((error: unknown) => {
     console.error('[window] Could not load the renderer:', error);
+    reveal.force();
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
-    revealWindow();
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const platformClass = `platform-${process.platform}`;
     void mainWindow.webContents.executeJavaScript(
@@ -239,13 +247,14 @@ export function createWindow(): void {
   screen.on('display-removed', sendPrimaryDisplayHeight);
   screen.on('display-metrics-changed', sendPrimaryDisplayHeight);
 
-  const createdWindow = mainWindow;
   mainWindow.on('closed', () => {
+    reveal.dispose();
     screen.removeListener('display-added', sendPrimaryDisplayHeight);
     screen.removeListener('display-removed', sendPrimaryDisplayHeight);
     screen.removeListener('display-metrics-changed', sendPrimaryDisplayHeight);
     if (mainWindow !== createdWindow) return;
     mainWindow = null;
+    mainWindowRevealPending = false;
     mainWindowIpcIdentity = null;
   });
 }

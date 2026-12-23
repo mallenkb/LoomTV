@@ -251,9 +251,14 @@ export type DesktopBridgeApi = {
       getLibraryIndexIfChanged?: (knownFingerprint?: string) => Promise<LibraryIndexUpdate>;
       getLibraryItem?: (mediaId: string) => Promise<LibraryItemDetailsPayload | null>;
       recordFirstLibraryRender?: (timestamp: number) => Promise<boolean>;
+      /** True when the window is already on screen. */
+      beginStartupReveal?: () => Promise<boolean>;
+      completeStartupReveal?: () => Promise<void>;
+      requestLibrarySync?: () => Promise<void>;
       scanLibrary: (options?: { force?: boolean; mode?: LibraryScanMode }) => Promise<LibraryIndexPayload>;
       onLibraryScanProgress?: (callback: (progress: LibraryScanProgress) => void) => () => void;
       addLibraryFolder: (kind?: LibraryFolderKind) => Promise<LibraryIndexPayload | null>;
+      registerLibraryFolder?: (kind: LibraryFolderKind, folderPath: string) => Promise<LibraryIndexPayload>;
       addLibraryFolderPath?: (kind: LibraryFolderKind, folderPath: string) => Promise<LibraryIndexPayload>;
       pickLibraryFolder?: (currentPath?: string) => Promise<string | null>;
       removeLibraryFolder: (folderPath: string) => Promise<LibraryIndexPayload>;
@@ -286,12 +291,14 @@ export type DesktopBridgeApi = {
       listMediaRenames?: (offset?: number) => Promise<MediaRenameBatch[]>;
       getMediaRenameRecord?: (batchId: string) => Promise<MediaRenameRecord | null>;
       getOriginalFileName?: (filePath: string) => Promise<string | null>;
-      libraryCleanupHistory?: () => Promise<LibraryCleanupBatch[]>;
-      restoreLibraryCleanup?: (batchId: string) => Promise<{ restored: number; skipped: number }>;
+      maintainLibrary?: (request: import('../shared/maintenance').MaintenanceRequest) => Promise<import('../shared/maintenance').MaintenanceReport>;
+      libraryCleanupHistory?: (offset?:number,search?:string) => Promise<LibraryCleanupBatch[]>;
+      restoreLibraryCleanup?: (batchId: string, index?: number) => Promise<{ restored: number; skipped: number }>;
       undoMediaRename?: (batchId: string) => Promise<MediaRenameBatch[]>;
       mediaRenameStatus?: () => Promise<MediaRenameStatus>;
       libraryEpisodeUpdates?: () => Promise<LibraryEpisodeUpdates>;
       libraryHealth?: () => Promise<LibraryHealthReport>;
+      onCatalogChanged?: (callback:()=>void)=>()=>void;
       onLibraryFilesOrganized?: (callback: (result: { renamed: number }) => void) => () => void;
       onLibraryEpisodeUpdatesChanged?: (callback: () => void) => () => void;
       listIptvChannels?: (request: IptvChannelRequest) => Promise<IptvChannelPage>;
@@ -413,6 +420,7 @@ export type DesktopBridgeApi = {
         onState: (callback: (state: MpvPlaybackState) => void) => () => void;
       };
       libvlc?: {
+        diagnostics?: (sessionId: string) => Promise<import('../shared/libvlcDiagnostics').LibVlcMetrics | null>;
         availability: () => Promise<LibVlcAvailability>;
         refreshAvailability: () => Promise<LibVlcAvailability>;
         start: (filePath: string, options?: PlaybackStartOptions) => Promise<LibVlcStartResult>;
@@ -1358,6 +1366,11 @@ const desktopTransport = {
     });
   },
 
+  async registerLibraryFolder(kind: LibraryFolderKind, folderPath: string): Promise<LibraryIndexPayload> {
+    if (window.desktopApi?.registerLibraryFolder) return window.desktopApi.registerLibraryFolder(kind, folderPath);
+    throw new Error('Folders can only be registered on the desktop host.');
+  },
+
   async addLibraryFolderPath(kind: LibraryFolderKind, folderPath: string): Promise<LibraryIndexPayload> {
     if (window.desktopApi?.addLibraryFolderPath) return window.desktopApi.addLibraryFolderPath(kind, folderPath);
     throw new Error('Folders can only be added from the Loom Media Server host desktop app.');
@@ -1462,14 +1475,19 @@ const desktopTransport = {
     return window.desktopApi.listMediaRenames(offset);
   },
 
-  async libraryCleanupHistory(): Promise<LibraryCleanupBatch[]> {
-    if (!window.desktopApi?.libraryCleanupHistory) return [];
-    return window.desktopApi.libraryCleanupHistory();
+  async maintainLibrary(request: import('../shared/maintenance').MaintenanceRequest) {
+    if (isRemoteDesktopMode() || !window.desktopApi?.maintainLibrary) throw new Error('Open Loom on the computer that owns this library.');
+    return window.desktopApi.maintainLibrary(request);
   },
 
-  async restoreLibraryCleanup(batchId: string): Promise<{ restored: number; skipped: number }> {
+  async libraryCleanupHistory(offset=0,search=''): Promise<LibraryCleanupBatch[]> {
+    if (!window.desktopApi?.libraryCleanupHistory) return [];
+    return window.desktopApi.libraryCleanupHistory(offset,search);
+  },
+
+  async restoreLibraryCleanup(batchId: string, index?: number): Promise<{ restored: number; skipped: number }> {
     if (!window.desktopApi?.restoreLibraryCleanup) throw new Error('Restoring cleaned files is only available in the desktop app.');
-    return window.desktopApi.restoreLibraryCleanup(batchId);
+    return window.desktopApi.restoreLibraryCleanup(batchId, index);
   },
 
   /** The file's name before LoomTV first renamed it, or null. */
@@ -2269,6 +2287,11 @@ const desktopTransport = {
   },
 
   libvlc: {
+    async diagnostics(sessionId: string) {
+      if (isRemoteDesktopMode()) return null;
+      return window.desktopApi?.libvlc?.diagnostics?.(sessionId) ?? null;
+    },
+
     async availability(): Promise<LibVlcAvailability> {
       if (isRemoteDesktopMode() || !window.desktopApi?.libvlc) {
         return {
@@ -2388,7 +2411,7 @@ const cachedReads = new Set<string>([
 ] satisfies (keyof typeof desktopTransport)[]);
 const writes = new Set<string>([
   'scanLibrary', 'addLibraryFolder',
-  'addLibraryFolderPath', 'removeLibraryFolder', 'updateLibraryFolder', 'clearAppData',
+  'registerLibraryFolder', 'addLibraryFolderPath', 'removeLibraryFolder', 'updateLibraryFolder', 'clearAppData',
   'saveSettings', 'saveCustomArtwork', 'importCustomArtwork', 'refreshOfficialArtwork',
   'refreshIncompleteMetadata', 'applyOfficialMetadata', 'setProfileListEntry',
   'saveProfilePreferences', 'saveProfileRestrictions', 'approveStremioAddon',

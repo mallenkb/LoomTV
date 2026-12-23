@@ -19,10 +19,12 @@ Source: <https://download.videolan.org/pub/videolan/vlc/3.0.23/macosx/vlc-3.0.23
 
 Archive SHA-256: `ec01530ce69d849dd057fba8876e68ac39bf279dc28de4e9c04e4aec11fc98db`
 
-Both macOS payloads replace `libvideotoolbox_plugin.dylib` with a build of the
-same VLC 3.0.23 source that carries Loom's 4K HEVC VideoToolbox patch
-(`apps/desktop/native/libvlc`). The Intel plugin is built with
-`arch -x86_64 bash build-videotoolbox-fix.sh` on Apple silicon.
+LoomTV rebuilds the macOS VideoToolbox and Core Animation output plugins
+from the [VLC 3.0.23 source archive](https://download.videolan.org/pub/videolan/vlc/3.0.23/vlc-3.0.23.tar.xz).
+The modifications add support for incomplete 4K HEVC headers, report decoder
+acceleration, and present frames through AVFoundation or a pool of IOSurfaces. The
+`loom_vlc_events.dylib` helper collects playback events. The patches, helper
+source and build scripts are in `apps/desktop/native/libvlc`.
 
 Windows artifact: `vlc-3.0.21-win64.exe`
 

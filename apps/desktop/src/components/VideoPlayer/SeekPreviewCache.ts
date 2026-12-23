@@ -10,6 +10,7 @@ type Preview = { frame: number; url: string; image: HTMLImageElement; bytes: num
 // queued. Let the active frame finish so fast dragging cannot starve previews.
 export default class SeekPreviewCache {
   private entries = new Map<number, Preview>();
+  private decodedBytes = 0;
   private failed = new Set<number>();
   private attempted = new Set<number>();
   private target: number | null = null;
@@ -24,7 +25,8 @@ export default class SeekPreviewCache {
 
   request(seconds: number): void {
     const target = Math.floor(Math.max(0, Math.min(this.duration - 0.1, seconds)) / INTERVAL) * INTERVAL;
-    if (target !== this.target) this.attempted.clear();
+    if (target === this.target || !Number.isFinite(target)) return;
+    this.attempted.clear();
     this.target = target;
     const cached = this.entries.get(this.target);
     if (cached) {
@@ -39,12 +41,19 @@ export default class SeekPreviewCache {
     for (const entry of this.entries.values()) {
       if (!nearest || Math.abs(entry.frame - seconds) < Math.abs(nearest.frame - seconds)) nearest = entry;
     }
-    return nearest;
+    return nearest && Math.abs(nearest.frame - seconds) <= INTERVAL * 2 ? nearest : null;
   }
 
   private pump(): void {
     if (this.disposed || this.active || this.target === null) return;
-    const frame = [this.target, this.target + INTERVAL, this.target - INTERVAL].find(
+    // Size speculative work from the target bitmap. A large target may
+    // leave space for one neighbour, or none. Never evict it for a prefetch.
+    const target = this.entries.get(this.target);
+    const capacity = target ? Math.floor(MAX_DECODED_BYTES / target.bytes) : 3;
+    const candidates = [this.target];
+    if (capacity > 1 && this.target + INTERVAL < this.duration) candidates.push(this.target + INTERVAL);
+    if (capacity > candidates.length && this.target >= INTERVAL) candidates.push(this.target - INTERVAL);
+    const frame = candidates.find(
       (time) => time >= 0 && time < this.duration && !this.entries.has(time) && !this.failed.has(time) && !this.attempted.has(time),
     );
     if (frame === undefined) return;
@@ -64,7 +73,7 @@ export default class SeekPreviewCache {
     let pending: HTMLImageElement | null = null;
     try {
       const { url } = await desktopApi.getThumbnail(this.filePath, String(frame), true);
-      if (signal.aborted) return;
+      if (signal.aborted || this.target === null || Math.abs(this.target - frame) > INTERVAL) return;
       // An image request supports the authenticated artwork URLs in every
       // desktop mode, including origins that cannot fetch and read the bytes.
       const image = new Image();
@@ -82,22 +91,30 @@ export default class SeekPreviewCache {
         const cancel = () => finish(new Error('Preview closed.'));
         const timeout = setTimeout(() => finish(new Error('Preview timed out.')), 10_000);
         signal.addEventListener('abort', cancel, { once: true });
-        image.onload = () => { void image.decode().then(() => finish(), () => finish()); };
+        image.onload = () => {
+          const bytes = image.naturalWidth * image.naturalHeight * 4;
+          if (!bytes || bytes > MAX_DECODED_BYTES) {
+            finish(new Error('Invalid preview dimensions.'));
+            return;
+          }
+          void image.decode().then(() => finish(), () => finish());
+        };
         image.onerror = () => finish(new Error('Preview unavailable.'));
         image.src = url;
       });
-      if (signal.aborted) return;
+      if (signal.aborted || this.target === null || Math.abs(this.target - frame) > INTERVAL) return;
       const bytes = image.naturalWidth * image.naturalHeight * 4;
-      if (!bytes || bytes > MAX_DECODED_BYTES) throw new Error('Invalid preview dimensions.');
+      const target = this.entries.get(this.target);
+      if (target && target.bytes + bytes > MAX_DECODED_BYTES) return;
       this.entries.set(frame, { frame, url, image, bytes });
+      this.decodedBytes += bytes;
       pending = null;
-      let total = [...this.entries.values()].reduce((sum, entry) => sum + entry.bytes, 0);
-      while (this.entries.size > MAX_ENTRIES || total > MAX_DECODED_BYTES) {
-        const oldest = this.entries.entries().next().value;
-        if (!oldest) break;
-        total -= oldest[1].bytes;
-        oldest[1].image.removeAttribute('src');
-        this.entries.delete(oldest[0]);
+      for (const [key, entry] of this.entries) {
+        if (this.entries.size <= MAX_ENTRIES && this.decodedBytes <= MAX_DECODED_BYTES) break;
+        if (key === this.target) continue;
+        this.decodedBytes -= entry.bytes;
+        entry.image.removeAttribute('src');
+        this.entries.delete(key);
       }
       this.changed();
     } catch {
@@ -119,11 +136,16 @@ export default class SeekPreviewCache {
     this.active = null;
   }
 
-  dispose(): void {
-    this.disposed = true;
+  trim(): void {
     this.suspend();
     for (const entry of this.entries.values()) entry.image.removeAttribute('src');
     this.entries.clear();
+    this.decodedBytes = 0;
     this.failed.clear();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.trim();
   }
 }

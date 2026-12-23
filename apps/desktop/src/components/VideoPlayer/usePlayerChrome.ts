@@ -18,9 +18,10 @@ export function usePlayerChrome(
   syncNativeViewport?: () => Promise<boolean>,
 ) {
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hideAtRef = useRef(0);
   const pausedRef = useRef(paused);
   const [showControls, setShowControls] = useState(true);
-  const [showTopControls, setShowTopControls] = useState(true);
+  if (paused && !showControls) setShowControls(true);
   const [fullscreen, setFullscreen] = useState(false);
   const fullscreenRef = useRef<boolean | null>(null);
   const fullscreenReadyRafRef = useRef<number | null>(null);
@@ -33,17 +34,24 @@ export function usePlayerChrome(
     pausedRef.current = paused;
   }, [paused]);
 
-  const resetHideTimer = useCallback(() => {
-    setShowControls(true);
-    setShowTopControls(true);
-    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = setTimeout(() => {
-      if (!pausedRef.current) {
-        setShowControls(false);
-        setShowTopControls(false);
-      }
+  const scheduleHide = useCallback(() => {
+    if (pausedRef.current) return;
+    // Extend the deadline instead of recreating a timer on every pointer move.
+    hideAtRef.current = performance.now() + CONTROLS_HIDE_MS;
+    if (hideTimerRef.current !== null) return;
+    hideTimerRef.current = setTimeout(function checkDeadline() {
+      hideTimerRef.current = null;
+      if (pausedRef.current) return;
+      const remaining = hideAtRef.current - performance.now();
+      if (remaining > 0) hideTimerRef.current = setTimeout(checkDeadline, Math.ceil(remaining));
+      else setShowControls(false);
     }, CONTROLS_HIDE_MS);
   }, []);
+
+  const resetHideTimer = useCallback(() => {
+    setShowControls(true);
+    scheduleHide();
+  }, [scheduleHide]);
 
   const handlePointerMove = useCallback(() => resetHideTimer(), [resetHideTimer]);
 
@@ -57,16 +65,16 @@ export function usePlayerChrome(
 
   useEffect(() => {
     if (paused) {
-      setShowControls(true);
-      setShowTopControls(true);
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      if (hideTimerRef.current !== null) clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
       return;
     }
-    resetHideTimer();
-  }, [paused, resetHideTimer]);
+    scheduleHide();
+  }, [paused, scheduleHide]);
 
   useEffect(() => () => {
-    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    if (hideTimerRef.current !== null) clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = null;
     if (fullscreenReadyRafRef.current !== null) cancelAnimationFrame(fullscreenReadyRafRef.current);
     fullscreenReadyResolverRef.current?.(false);
     fullscreenReadyResolverRef.current = null;
@@ -98,12 +106,12 @@ export function usePlayerChrome(
       const commitViewport = syncNativeViewport?.() ?? Promise.resolve(true);
       void commitViewport.then(async (viewportCommitted) => {
         let transitionCommitted = false;
+        if (!viewportCommitted) return false;
         if (nativeFullscreenTransitionRef.current) {
-          nativeFullscreenTransitionRef.current = false;
           transitionCommitted = await desktopApi.libvlc.setFullscreenTransition(false, true);
           if (!transitionCommitted) return false;
+          nativeFullscreenTransitionRef.current = false;
         }
-        if (!viewportCommitted) return false;
         // Ending the guarded transition already applies the final viewport and
         // rebinds the drawable. A second immediate rebind can restart the macOS
         // vout transaction and introduce the very flash this handshake avoids.
@@ -144,7 +152,12 @@ export function usePlayerChrome(
       // only an embedded video surface; it must follow the renderer rather
       // than replacing fullscreen with simple pre-Lion window takeover.
       if (nativeSurfaceActive) {
-        void waitForNativeSurfaceReady().finally(releaseFullscreenToggle);
+        void waitForNativeSurfaceReady().then(async ready => {
+          if (!ready && nativeFullscreenTransitionRef.current) {
+            nativeFullscreenTransitionRef.current = false;
+            await desktopApi.libvlc.setFullscreenTransition(false, false).catch(() => false);
+          }
+        }).finally(releaseFullscreenToggle);
       } else {
         releaseFullscreenToggle();
       }
@@ -212,7 +225,7 @@ export function usePlayerChrome(
     handlePointerMove,
     resetHideTimer,
     showControls,
-    showTopControls,
+    showTopControls: showControls,
     toggleFullscreen,
   };
 }

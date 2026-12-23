@@ -7,8 +7,9 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync } from 'node:sqlite';
 import BetterSqlite3 from 'better-sqlite3';
 import { initializeCanonicalSchema, profileAllowsCanonicalMedia } from 'loom-media-server-headless/native-persistence';
+import { loadLibrary, readLibraryItems } from '../src/main/databaseLibraryRepository.ts';
 import { migrateDatabase } from '../src/main/databaseMigrations.ts';
-import { canonicalVideoConnection, openConsolidatedVideoDatabase } from '../src/main/consolidatedVideoDatabase.ts';
+import { canonicalVideoConnection, catalogWriteStamp, openConsolidatedVideoDatabase, videoDatabaseRevision } from '../src/main/consolidatedVideoDatabase.ts';
 import { migrationBackupForRecovery, restoreVideoDatabase } from '../src/main/videoDatabaseRecovery.ts';
 import { importLegacyVideoJson } from '../src/main/legacyVideoJson.ts';
 
@@ -216,6 +217,64 @@ test('first desktop migration publishes one canonical database and restarts with
   try { assert.equal(canonicalVideoConnection(reopened).prepare('SELECT COUNT(*) count FROM native_storage_migrations').get()?.count,1); }
   finally { reopened.close(); }
   assert.ok(!fs.readdirSync(directory).some(name=>name.startsWith('.video-consolidation-')));
+});
+
+test('single-title reads through canonical views match the full catalog for a movie and series', (context) => {
+  const { directory, legacy, canonical } = fixture(context);
+  legacy.close();
+  canonical.close();
+  const connection = openConsolidatedVideoDatabase(directory);
+  try {
+    connection.prepare("INSERT INTO media_items(id,type,title,file_path) VALUES('0042','tv','Show','/native/show')").run();
+    connection.prepare("INSERT INTO episode_files(media_id,season,episode,file_path) VALUES('0042',1,1,'/native/show/pilot.mkv')").run();
+    const artwork = new Map([['0042', new Set(['poster'])]]);
+    const full = loadLibrary(connection, artwork);
+    assert.ok(full);
+    const movie = full.movies[0];
+    assert.ok(movie);
+    const show = full.tvShows.find(item => item.id === '0042');
+    assert.equal(show?.episodeFiles?.length, 1);
+    assert.deepEqual(readLibraryItems(connection, artwork, movie.id), { movies: [movie], tvShows: [], animeShows: [] });
+    assert.deepEqual(readLibraryItems(connection, artwork, '0042'), { movies: [], tvShows: [show], animeShows: [] });
+    assert.deepEqual(readLibraryItems(connection, artwork, '42'), { movies: [], tvShows: [], animeShows: [] });
+  } finally {
+    connection.close();
+  }
+});
+
+test('catalog inputs track canonical grants and custom artwork on an existing desktop database', (context) => {
+  const { directory, legacy, canonical, ownerId } = fixture(context);
+  legacy.close();
+  canonical.close();
+  const initial = openConsolidatedVideoDatabase(directory);
+  // An installation consolidated before custom artwork had revision triggers.
+  initial.exec('DROP TRIGGER video_catalog_custom_artwork_update');
+  initial.close();
+  const connection = openConsolidatedVideoDatabase(directory);
+  try {
+    const raw = canonicalVideoConnection(connection);
+    const stamp = () => catalogWriteStamp(connection);
+    const before = stamp();
+    raw.prepare(`INSERT INTO profile_restrictions(profile_id,payload_json,revision) VALUES(?,'{"maximumAge":18}',1)
+      ON CONFLICT(profile_id) DO UPDATE SET payload_json=excluded.payload_json`).run(ownerId);
+    const configured = stamp();
+    assert.notEqual(configured, before);
+    raw.prepare(`UPDATE profile_restrictions SET payload_json='{"maximumAge":12}' WHERE profile_id=?`).run(ownerId);
+    const age = stamp();
+    assert.notEqual(age, configured);
+    raw.prepare("UPDATE profile_restrictions SET allowed_root_ids_json='[]' WHERE profile_id=?").run(ownerId);
+    const roots = stamp();
+    assert.notEqual(roots, age);
+    raw.prepare('INSERT INTO profile_path_grants(profile_id,folder_path) VALUES(?,?)').run(ownerId, '/native/kids');
+    assert.notEqual(stamp(), roots);
+
+    raw.prepare("INSERT INTO custom_artwork(media_id,target,data_url,updated_at) VALUES('desktop-id','poster','first',1)").run();
+    const revision = videoDatabaseRevision(connection);
+    raw.prepare("UPDATE custom_artwork SET data_url='second' WHERE media_id='desktop-id'").run();
+    assert.notEqual(videoDatabaseRevision(connection), revision);
+  } finally {
+    connection.close();
+  }
 });
 
 test('JSON-only migration preserves legacy input and native scan-cache metadata', (context) => {

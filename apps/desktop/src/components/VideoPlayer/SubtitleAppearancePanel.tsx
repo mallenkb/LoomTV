@@ -143,6 +143,10 @@ export default function SubtitleAppearancePanel({ style, updateStyle, applyPrese
                   onKeyDown={event => event.stopPropagation()}
                   aria-valuetext={`${Math.abs(timing.delay).toFixed(2)} seconds ${timing.delay < 0 ? 'earlier' : timing.delay > 0 ? 'later' : 'offset'}`} />
               )}
+              {timing?.align && <div className="space-y-1">
+                <button type="button" className="rounded-lg bg-white/10 px-3 py-2 text-xs text-white" onClick={timing.align}>Auto-sync to embedded subtitles</button>
+                <p role="status" className="text-xs text-white/70">{timing.message || 'Uses matching dialogue in the same language.'}</p>
+              </div>}
               {/* Fine-tunes the position presets; the slider reads as height above the bottom edge. */}
               <RulerSlider label="Height" min={0} max={MAX_SUBTITLE_HEIGHT_PERCENT} step={1}
                 value={Math.round(100 - style.position)}

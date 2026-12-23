@@ -46,6 +46,8 @@ type Runtime = {
   bridgePath: string;
   libraryPath: string;
   api: BridgeApi;
+  // False once a bridge without set_property_async rejects the verb.
+  asyncPropertySet?: boolean;
 };
 type NativeTeardown = {
   runtime: Runtime;
@@ -75,6 +77,8 @@ type PendingSeek = {
 
 const ACTIVE_POLL_MS = 16;
 const PAUSED_POLL_MS = 125;
+// Matches the LibVLC surface.
+const SURFACE_HOLD_AFTER_STOP_MS = 200;
 const SEEK_POLL_MS = 4;
 const SEEK_POSITION_POLL_MS = 1;
 const SEEK_FAST_POLL_WINDOW_MS = 80;
@@ -88,7 +92,7 @@ const pendingNativeTeardowns = new Set<Promise<void>>();
 const retainedFailedTeardowns = new Set<NativeTeardown>();
 let shutdown: Promise<void> | null = null;
 
-function scheduleNativeTeardown(runtime: Runtime, engine: NativePointer, host: NativeViewHost | null): void {
+function scheduleNativeTeardown(runtime: Runtime, engine: NativePointer, host: NativeViewHost | null, heldUntil = 0): void {
   const teardown = { runtime, engine, host };
   // Stop all main-thread access before the worker can consume the handle.
   const pending = Promise.resolve().then(() => new Promise<void>((resolve, reject) => {
@@ -103,7 +107,10 @@ function scheduleNativeTeardown(runtime: Runtime, engine: NativePointer, host: N
   })).then(() => {
     // The worker first detaches the AppKit renderer, then shuts down mpv.
     // Keep both the bridge library and parent host alive until it completes.
-    teardown.host?.destroy();
+    // A surface still held under the repainting renderer goes once that ends.
+    const heldFor = heldUntil - Date.now();
+    if (heldFor > 0) setTimeout(() => host?.destroy(), heldFor);
+    else host?.destroy();
   }, (error) => {
     // An FFI error leaves handle ownership uncertain. Keep its library and
     // parent alive until process exit rather than freeing a view still in use.
@@ -263,6 +270,14 @@ function commandList(command: Exclude<MpvCommand, { type: 'seek' }>): unknown[][
     case 'set-paused': return [['set_property', 'pause', command.paused]];
     case 'set-volume': return [['set_property', 'volume', Math.max(0, Math.min(1, command.volume)) * 100]];
     case 'set-muted': return [['set_property', 'mute', command.muted]];
+    case 'step-frame': return [['set_property', 'pause', true], [command.direction === 1 ? 'frame-step' : 'frame-back-step']];
+    case 'voice': {
+      const filters = [
+        ...(command.enabled ? ['lavfi=[equalizer=f=2400:t=q:w=1:g=4]'] : []),
+        ...(command.normalize ? ['lavfi=[dynaudnorm=f=150:g=5:p=0.9]'] : []),
+      ];
+      return [['set_property', 'af', filters.join(',')]];
+    }
     case 'set-speed': return [['set_property', 'speed', Math.max(0.25, Math.min(3, command.speed))]];
     case 'set-video-track': return [['set_property', 'vid', command.trackId ?? 'no']];
     case 'set-audio-track': return [['set_property', 'aid', command.trackId ?? 'no']];
@@ -343,6 +358,7 @@ class LibMpvSession {
     private readonly source: string,
     options: MpvStartOptions,
     private readonly onStopped: (session: LibMpvSession) => void,
+    engine: NativePointer,
   ) {
     this.subtitleSources = new Map((options.subtitleFiles || []).map((file) => [path.resolve(file.path), file.source]));
     this.desiredMuted = options.muted === true;
@@ -359,8 +375,9 @@ class LibMpvSession {
     this.afterLoad = [];
     try {
       const error = Buffer.alloc(1024);
-      this.engine = runtime.api.create(runtime.libraryPath, error, error.length) as NativePointer;
-      if (!this.engine) throw new Error(errorText(error, 'libmpv could not create a playback core.'));
+      // createLibMpvEngine already built the core on a worker thread.
+      this.engine = engine;
+      if (!this.engine) throw new Error('libmpv could not create a playback core.');
       this.host = createNativeViewHost(loadKoffi(), ownerWindow);
       const attached = Number(runtime.api.attach(this.engine, this.host.drawable, error, error.length));
       if (attached < 0) throw new Error(errorText(error, 'The libmpv render surface could not attach.'));
@@ -405,6 +422,24 @@ class LibMpvSession {
 
   private send(command: unknown[]): boolean {
     return this.submit(command) !== null;
+  }
+
+  /**
+   * Pause without waiting for mpv's core thread. The synchronous property
+   * set blocked Electron's main thread 30-50 ms per toggle. The UI already
+   * shows the new state, and mpv reports the real one as a pause property
+   * change. Bridges built before set_property_async keep the old call.
+   */
+  private sendPause(paused: boolean): boolean {
+    if (this.runtime.asyncPropertySet !== false) {
+      try {
+        return this.send(['set_property_async', 'pause', paused]);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('Unsupported playback command')) throw error;
+        this.runtime.asyncPropertySet = false;
+      }
+    }
+    return this.send(['set_property', 'pause', paused]);
   }
 
   private sendSeek(position: number, mode: MpvSeekMode, seekId?: number): boolean {
@@ -777,7 +812,7 @@ class LibMpvSession {
         if (!command.paused && rewind > 0 && (this.state.duration || 0) > 0) {
           try { this.sendSeek(-rewind, 'relative+exact'); } catch { /* Resume even if rewind is rejected. */ }
         }
-        const applied = commandList(command).every((entry) => this.send(entry));
+        const applied = this.sendPause(command.paused);
         if (applied && command.paused) this.resumeRewindPending = this.pendingSeek === null;
         return applied;
       }
@@ -841,10 +876,17 @@ class LibMpvSession {
     const host = this.host;
     this.engine = null;
     this.host = null;
+    // The renderer needs a frame or two to repaint over the outgoing video.
+    // Hiding the surface first shows the desktop through the window.
+    const holdMs = process.platform === 'darwin' ? SURFACE_HOLD_AFTER_STOP_MS : 0;
+    const hide = () => {
+      try { host?.setVisible(false); } catch (error) { console.warn('[playback] libmpv cleanup failed', error); }
+    };
+    if (holdMs > 0) setTimeout(hide, holdMs);
+    else hide();
     for (const cleanup of [
-      () => host?.setVisible(false),
       () => releaseNativePlaybackDisplaySleep(this.id),
-      () => scheduleNativeTeardown(this.runtime, engine, host),
+      () => scheduleNativeTeardown(this.runtime, engine, host, Date.now() + holdMs),
       () => this.onStopped(this),
     ]) {
       try { cleanup(); } catch (error) { console.warn('[playback] libmpv cleanup failed', error); }
@@ -865,7 +907,25 @@ class LibMpvSession {
 
 let currentSession: LibMpvSession | null = null;
 
-export function startLibMpvPlayback(owner: WebContents, source: string, options: MpvStartOptions = {}, lifecycle: { onDispose?: () => void } = {}) {
+/**
+ * Build a libmpv core on a koffi worker thread. dlopen, option parsing and
+ * mpv_initialize took ~300 ms, and the bridge documents loom_mpv_create as
+ * worker-only; on Electron's main thread that froze clicks while opening.
+ */
+function createLibMpvEngine(runtime: Runtime): Promise<NativePointer> {
+  const error = Buffer.alloc(1024);
+  return new Promise((resolve, reject) => {
+    runtime.api.create.async(runtime.libraryPath, error, error.length, (cause, result) => {
+      if (cause) reject(cause);
+      else if (!result) reject(new Error(errorText(error, 'libmpv could not create a playback core.')));
+      else resolve(result as NativePointer);
+    });
+  });
+}
+
+let startGeneration = 0;
+
+export async function startLibMpvPlayback(owner: WebContents, source: string, options: MpvStartOptions = {}, lifecycle: { onDispose?: () => void } = {}) {
   if (shutdown) return { ok: false, error: 'libmpv is shutting down.' };
   if (disabled()) return { ok: false, error: libMpvAvailability().reason };
   const runtime = loadRuntime();
@@ -873,11 +933,25 @@ export function startLibMpvPlayback(owner: WebContents, source: string, options:
   if (!runtime) return { ok: false, error: cachedWarning || 'libmpv is unavailable.' };
   if (!ownerWindow || ownerWindow.isDestroyed()) return { ok: false, error: 'The LoomTV window is unavailable.' };
   currentSession?.stop();
+  currentSession = null;
+  const generation = ++startGeneration;
+  let engine: NativePointer;
+  try {
+    engine = await createLibMpvEngine(runtime);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'libmpv could not start.' };
+  }
+  // A newer start, a quit or a closed window wins over this one. The core has
+  // no renderer yet, so the worker teardown only shuts it down.
+  if (generation !== startGeneration || shutdown || owner.isDestroyed() || ownerWindow.isDestroyed()) {
+    scheduleNativeTeardown(runtime, engine, null);
+    return { ok: false, error: 'This libmpv start was replaced by a newer request.' };
+  }
   try {
     const session = new LibMpvSession(runtime, owner, ownerWindow, source, options, (stopped) => {
       if (currentSession === stopped) currentSession = null;
       lifecycle.onDispose?.();
-    });
+    }, engine);
     currentSession = session;
     return { ok: true, sessionId: session.id, surface: 'composited-window' as const };
   } catch (error) {

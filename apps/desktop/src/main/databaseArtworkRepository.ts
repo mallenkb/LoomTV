@@ -159,9 +159,13 @@ export function createDatabaseArtworkRepository(
     return result;
   }
 
-  function getCustomArtworkTargets(): Map<string, Set<string>> {
+  function getCustomArtworkTargets(mediaId?: string): Map<string, Set<string>> {
     const result = new Map<string, Set<string>>();
-    for (const raw of database.prepare("SELECT media_id, target FROM custom_artwork WHERE data_url <> ''").iterate()) {
+    const sql = "SELECT media_id, target FROM custom_artwork WHERE data_url <> ''";
+    const rows = mediaId === undefined
+      ? database.prepare(sql).iterate()
+      : database.prepare(sql + ' AND media_id = ?').iterate(mediaId);
+    for (const raw of rows) {
       const row = parseDatabaseRow(raw, customArtworkTargetRowSchema, 'custom artwork target');
       let targets = result.get(row.media_id);
       if (!targets) {

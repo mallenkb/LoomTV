@@ -29,8 +29,11 @@ export function usePlaybackProgressDisplay(
   const durationTimeTextRef = useRef<HTMLSpanElement>(null);
   const showRemainingTimeRef = useRef(false);
   const lastPositionUiUpdateRef = useRef(0);
+  const publishedPositionRef = useRef(0);
+  const publishedDurationRef = useRef(0);
   const previewPositionRef = useRef<number | null>(null);
   const progressRateRef = useRef(0);
+  const controlsVisibleRef = useRef(true);
   const reducedMotionRef = useRef(false);
   const renderedProgressPositionRef = useRef(0);
   const progressSampleRef = useRef<ProgressSample | null>(null);
@@ -87,6 +90,9 @@ export function usePlaybackProgressDisplay(
   }, []);
 
   const syncPlaybackUi = useCallback((nextPosition: number, nextDuration: number) => {
+    // Hidden controls are inert. The clock and captions still receive every
+    // sample, and revealing the controls paints the latest confirmed time.
+    if (!controlsVisibleRef.current) return;
     const shownPosition = clampSeconds(previewPositionRef.current ?? nextPosition, nextDuration || undefined);
     const paintedPosition = progressAnimationRef.current ? renderedProgressPositionRef.current : shownPosition;
     paintProgress(paintedPosition, nextDuration);
@@ -99,9 +105,10 @@ export function usePlaybackProgressDisplay(
     syncPlaybackUi(playbackPositionRef.current, playbackDurationRef.current);
   }, [cancelProgressFrame, playbackPositionRef, playbackDurationRef, syncPlaybackUi]);
 
-  const setPlaybackProgressAnimation = useCallback((playing: boolean, speed: number) => {
-    const rate = playing && Number.isFinite(speed) && speed > 0 ? speed : 0;
-    if (rate === progressRateRef.current) return;
+  const setPlaybackProgressAnimation = useCallback((playing: boolean, speed: number, controlsVisible = true) => {
+    const rate = playing && controlsVisible && Number.isFinite(speed) && speed > 0 ? speed : 0;
+    if (rate === progressRateRef.current && controlsVisible === controlsVisibleRef.current) return;
+    controlsVisibleRef.current = controlsVisible;
     progressRateRef.current = rate;
     resetProgressAnimation();
   }, [resetProgressAnimation]);
@@ -190,7 +197,7 @@ export function usePlaybackProgressDisplay(
         }
         syncPlaybackLabels(safePosition, safeDuration);
       }
-    } else {
+    } else if (changed || options.forceReact || progressSampleRef.current) {
       cancelProgressFrame();
       progressSampleRef.current = null;
       syncPlaybackUi(safePosition, safeDuration);
@@ -198,9 +205,16 @@ export function usePlaybackProgressDisplay(
     if (changed) clockEvents.dispatchEvent(new Event('change'));
 
     if (options.forceReact || now - lastPositionUiUpdateRef.current >= POSITION_UI_UPDATE_INTERVAL_MS) {
+      if (safePosition === publishedPositionRef.current && safeDuration === publishedDurationRef.current) return;
       lastPositionUiUpdateRef.current = now;
-      setPosition(safePosition);
-      setDuration(safeDuration);
+      if (safePosition !== publishedPositionRef.current) {
+        publishedPositionRef.current = safePosition;
+        setPosition(safePosition);
+      }
+      if (safeDuration !== publishedDurationRef.current) {
+        publishedDurationRef.current = safeDuration;
+        setDuration(safeDuration);
+      }
     }
   }, [animateProgressFrame, cancelProgressFrame, clockEvents, isLiveStreamRef, paintProgress,
     playbackDurationRef, playbackPositionRef, syncPlaybackLabels, syncPlaybackUi]);

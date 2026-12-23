@@ -4,13 +4,23 @@ In GitHub Actions choose **Validate → Run workflow** and select **desktop**, *
 
 ## Pull requests
 
-Draft PRs get early feedback. Marking one ready triggers a fresh run. The **Fast feedback** job checks the affected source. **Full validation** waits for the entire workspace suite and all applicable native builds, audits and package checks. A failure, cancellation or unexpected skip blocks that check. The main push still builds the desktop packages for the existing release workflow. A desktop-only change does not start Gradle or Xcode mobile builds.
+Draft PRs get early feedback. Marking one ready triggers a fresh run. The **Fast feedback** job checks the affected source. **Full validation** waits for the entire workspace suite and all applicable native builds, audits and package checks. A failure, cancellation or unexpected skip blocks that check. A desktop-only change does not start Gradle or Xcode mobile builds.
+
+`CHANGELOG.md`, `README.md` and files under `docs/` add no builds of their own. A PR that changes only those files still runs the workspace and desktop test suites.
 
 Changes to shared configuration, the LAN protocol or unknown paths expand coverage. If Git cannot compare the base, or the lockfile graph cannot be resolved, the workflow runs all checks. Update `scripts/ci-scope.cjs` and its tests when workspace dependencies change.
 
 Renderer-only drafts compile the renderer and run desktop lint, type checks and performance budgets. Main process and preload changes compile both entry points and run desktop test shards. Native changes run the shards too. Changes to the scanner or its toolchain also run the Rust suite and advisory audit. Shared or unrecognized desktop files expand coverage. Ready PRs still run all workspace tests and package affected desktop changes on Linux, Windows and macOS.
 
 Packaging starts as soon as scope selection finishes. The supply-chain audit runs independently and must pass before merge. For a side-by-side benchmark, select **Compare desktop packaging on macOS 15 and 26** when dispatching a desktop or all-platform run. This adds a fourth package job on macOS 15. Compare its queue and execution times with the normal macOS job for the same commit. The extra job runs the same package and runtime checks and must also pass. Main and release builds keep their normal runner matrix.
+
+## Pushes to main
+
+A merge to `main` reuses jobs that its pull request already passed. `scripts/ci-reuse.cjs` finds the passing PR run for the merged head, reads the commit that run tested and compares its Git tree with `main`. The trees must be identical. **Fast feedback** and the supply-chain audit always run. So does any required job the PR skipped, such as desktop packaging after a mobile-only PR.
+
+Squash merges, rebase merges and direct pushes run every applicable check. So does a merge more than seven days after the PR run, because the artifact naming the tested commit has expired. To force every check on `main`, dispatch **Validate** with the **all** scope. The release workflow only accepts the push run.
+
+The Android and iOS jobs each build the Release configuration, which is the one that ships. They also check the mobile configuration and run the native transport tests.
 
 ## Local checks
 
@@ -30,7 +40,7 @@ Each file runs in an isolated process. The seed controls file order. The runner 
 
 ## Timing reports
 
-**CI performance trends** runs on weekdays and on demand. It samples the last 60 completed Validate runs. First-attempt feedback and job timings show how the checks performed. Time to green starts at the original run creation and includes waits between attempts. The report lists cancellations separately, links to affected jobs and warns when GitHub reports a runner acquisition failure or a job waits at least ten minutes.
+**CI performance trends** runs on Mondays and on demand. It samples the last 60 completed Validate runs. It retries GitHub server errors, then skips a run it still cannot read and adds a warning. First-attempt feedback and job timings show how the checks performed. Time to green starts at the original run creation and includes waits between attempts. The report lists cancellations separately, links to affected jobs and warns when GitHub reports a runner acquisition failure or a job waits at least ten minutes.
 
 A median increase above 30% and at least 15 seconds over the preceding 10 to 20 observations adds a warning for the last five samples. Timing warnings leave correctness checks unchanged.
 

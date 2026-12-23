@@ -183,6 +183,7 @@ test('profile lists and progress filter stale media identifiers after a profile 
 
   const progressStart = source.indexOf("reqUrl.pathname === '/api/v2/progress' && req.method === 'GET'");
   const progressBody = source.slice(progressStart, source.indexOf("reqUrl.pathname === '/api/v2/playback-track-preferences'", progressStart));
-  assert.match(progressBody, /assertProfileCanAccessPath\(profileId, storedPath\)/);
+  assert.match(progressBody, /deps\.createProgressPathCheck\(profileId\)/);
+  assert.match(progressBody, /if \(!canReadProgress\(storedPath\)\) return \[\]/);
   assert.match(progressBody, /assertProfileCanAccessPath\(profileId, file\)/);
 });

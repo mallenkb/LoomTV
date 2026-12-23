@@ -1,3 +1,4 @@
+import { desktopWork } from './desktopWorker.ts';
 import { app, dialog, nativeImage } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -30,6 +31,7 @@ import { backupDestinationOverlapsLiveDatabase } from './backupDestination.ts';
 import { compactDatabaseIfWasteful, trimFreePages } from './databaseCompaction.ts';
 import {
   loadLibrary as loadLibraryRecord,
+  readLibraryItems,
   remapLibraryMediaReferences as remapLibraryMediaReferencesRecord,
   saveLibraryItem as saveLibraryItemRecord,
   saveLibraryScanDelta as saveLibraryScanDeltaRecord,
@@ -88,7 +90,7 @@ import type {
   ProviderCacheEntry,
 } from './skipSegments/types';
 import { profilesMigrationPending } from './databaseMigrations.ts';
-import { openConsolidatedVideoDatabase, videoDatabaseRevision, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
+import { openConsolidatedVideoDatabase, videoDatabaseRevision, catalogWriteStamp, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
 import {
   clearDeviceProfileSelection as clearDeviceProfileSelectionRecord,
   createProfile as createProfileRecord,
@@ -239,11 +241,8 @@ export function resolveCanonicalVideoId(alias: string): string | null {
   return row?.media_id || null;
 }
 
-// data_version sees commits from other connections, total_changes sees our
-// own writes (including profile grants, watch history and custom artwork).
 export function desktopCatalogWriteStamp(): string {
-  const db = canonicalVideoConnection(getDb());
-  return `${db.pragma('data_version', { simple: true })}:${db.prepare('SELECT total_changes()').pluck().get()}`;
+  return catalogWriteStamp(getDb());
 }
 
 export function getVideoDatabaseRevision(): string {
@@ -471,12 +470,27 @@ export function loadLibraryFromDatabase(): LibraryData | null {
     movies: [], tvShows: [], animeShows: [], libraryFolders: [],
     libraryFolderGroups: { movies: [], tvShows: [], anime: [], others: [] }, scanCache: {},
   };
+  applyEpisodeRatings(library);
+  return library;
+}
+
+export function loadLibraryItemFromDatabase(mediaId: string): MediaItem | null {
+  const db = getDb();
+  return db.transaction(() => {
+    const items = readLibraryItems(db, getArtworkRepository().getCustomArtworkTargets(mediaId), mediaId);
+    if (items.tvShows.length || items.animeShows.length) applyEpisodeRatings(items, mediaId);
+    return items.movies[0] ?? items.tvShows[0] ?? items.animeShows[0] ?? null;
+  })();
+}
+
+function applyEpisodeRatings(library: Pick<LibraryData, 'tvShows' | 'animeShows'>, mediaId?: string): void {
   // Legacy episode rows had no rating column. Keep canonical episode policies
   // available to the native profile filter without changing repository SQL.
   const ratings = canonicalVideoConnection(getDb()).prepare(`SELECT json_extract(extension_json,'$.seriesId') series_id,
     series_season season,series_episode episode,
     COALESCE(json_extract(extension_json,'$.contentRatings'),json_extract(extension_json,'$.metadata.contentRatings')) ratings_json
-    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL`).iterate() as Iterable<{
+    FROM catalog_items WHERE media_kind='episode' AND ratings_json IS NOT NULL
+    ${mediaId === undefined ? '' : "AND json_extract(extension_json,'$.seriesId') = ?"}`).iterate(...(mediaId === undefined ? [] : [mediaId])) as Iterable<{
       series_id: string; season: number; episode: number; ratings_json: string;
     }>;
   const bySeries = new Map<string, Map<string, MediaItem['contentRatings']>>();
@@ -496,7 +510,6 @@ export function loadLibraryFromDatabase(): LibraryData | null {
       }
     }
   }
-  return library;
 }
 
 export function saveLibraryToDatabase(data: LibraryData): void {
@@ -1443,6 +1456,39 @@ export function removePluginArtworkForAddon(addonId: string): number {
 export async function cacheLibraryArtwork(data: LibraryData | string[]): Promise<void> {
   await getArtworkRepository().cacheLibraryArtwork(data);
 }
+export function snapshotDirectory(): string {
+  return path.join(app.getPath('userData'), 'Library snapshots');
+}
+
+export async function snapshotBeforeChange(compress = false): Promise<void> {
+  const folder = snapshotDirectory();
+  await fs.promises.mkdir(folder, { recursive: true, mode: 0o700 });
+  const db = getDb();
+  const bytes =
+    Number(db.pragma('page_size', { simple: true })) * Number(db.pragma('page_count', { simple: true }));
+  const disk = await fs.promises.statfs(folder);
+  if (disk.bavail * disk.bsize < bytes * (compress ? 2.1 : 1.1) + 64 * 1024 * 1024)
+    throw new Error('Insufficient free space for a verified snapshot. No library changes were made.');
+  const filename = path.join(folder, 'loom-' + Date.now() + '-' + randomUUID() + '.sqlite');
+  const partial = filename + '.partial';
+  await fs.promises.writeFile(partial, '', { flag: 'wx', mode: 0o600 });
+  try {
+    await db.backup(partial);
+    await desktopWork({ kind: compress ? 'pack' : 'verify', file: partial });
+    if (!compress) {
+      const file = await fs.promises.open(partial, 'r');
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await fs.promises.rename(partial, filename);
+    }
+  } finally {
+    await fs.promises.rm(partial, { force: true });
+  }
+}
+
 export async function backupDatabase(): Promise<{ ok: boolean; path?: string; error?: string }> {
   const result = await dialog.showSaveDialog({
     title: 'Back Up LoomTV Database',
@@ -1522,6 +1568,8 @@ export function clearDatabase(): ProfileRecord {
   const now = Date.now();
   database.transaction(() => {
     database.exec(`
+    DROP TABLE IF EXISTS desktop_metadata_edits;
+    DROP TABLE IF EXISTS desktop_manual_roots;
     DELETE FROM music_roots;
     DELETE FROM audiobooks_roots;
     DELETE FROM books_roots;

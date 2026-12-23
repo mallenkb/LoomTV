@@ -112,6 +112,7 @@ export interface IpcContract {
   'photos:cancel': { args: [rootId: string]; result: void };
   'photos:browse': { args: [request: PhotoBrowseRequest]; result: Awaited<ReturnType<PhotoLibraryApi['browse']>> };
   'photos:read': { args: [photoId: string]; result: string };
+  'libvlc:diagnostics': { args: [sessionId: string]; result: import('./libvlcDiagnostics').LibVlcMetrics | null };
   'libvlc:availability': { args: []; result: LibVlcAvailability };
   'libvlc:refresh-availability': { args: []; result: LibVlcAvailability };
   'libvlc:start': { args: [filePath: string, options?: PlaybackStartOptions]; result: LibVlcStartResult };
@@ -132,7 +133,7 @@ export interface IpcContract {
   'database:backup': { args: []; result: { ok: boolean; path?: string; error?: string } };
   'database:clear': { args: []; result: LibraryIndexPayload };
   'library:add-folder': { args: [kind?: LibraryFolderKind]; result: LibraryIndexPayload | null };
-  'library:add-folder-path': { args: [kind: LibraryFolderKind, folderPath: string]; result: LibraryIndexPayload };
+  'library:add-folder-path': { args: [kind: LibraryFolderKind, folderPath: string, mode?: 'register-only']; result: LibraryIndexPayload };
   'library:get': { args: []; result: LibraryPayload };
   'diagnostics:performance': {
     args: [action: import('./desktopPerformance').PerformanceAction];
@@ -142,9 +143,13 @@ export interface IpcContract {
   'library:get-index-if-changed': { args: [knownFingerprint?: string]; result: LibraryIndexUpdate };
   'library:get-item': { args: [mediaId: string]; result: LibraryItemDetailsPayload | null };
   'startup:library-render': { args: [timestamp: number]; result: boolean };
+  'startup:painted': { args: []; result: void };
+  'startup:begin-reveal': { args: []; result: boolean };
+  'startup:complete-reveal': { args: []; result: void };
   'library:pick-folder': { args: [currentPath?: string]; result: string | null };
   'library:remove-folder': { args: [folderPath: string]; result: LibraryIndexPayload };
   'library:update-folder': { args: [folderPath: string, nextFolderPath: string, kind: LibraryFolderKind]; result: LibraryIndexPayload };
+  'library:request-sync': { args: []; result: void };
   'library:scan': { args: [options?: { force?: boolean; mode?: LibraryScanMode }]; result: LibraryIndexPayload };
   'library:imports': { args: [offset?: number]; result: LibraryImportSummary[] };
   'library:original-preview': { args: [importId: string]; result: LibraryOriginalPreview };
@@ -154,8 +159,9 @@ export interface IpcContract {
   'library:rename-history': { args: [offset?: number]; result: MediaRenameBatch[] };
   'library:rename-record': { args: [batchId: string]; result: MediaRenameRecord | null };
   'library:original-file-name': { args: [filePath: string]; result: string | null };
-  'library:cleanup-history': { args: []; result: LibraryCleanupBatch[] };
-  'library:cleanup-restore': { args: [batchId: string]; result: { restored: number; skipped: number } };
+  'library:maintenance': { args: [request: import('./maintenance').MaintenanceRequest]; result: import('./maintenance').MaintenanceReport };
+  'library:cleanup-history': { args: [offset?:number,search?:string]; result: LibraryCleanupBatch[] };
+  'library:cleanup-restore': { args: [batchId: string, index?: number]; result: { restored: number; skipped: number } };
   'library:rename-undo': { args: [batchId: string]; result: MediaRenameBatch[] };
   'library:rename-status': { args: []; result: MediaRenameStatus };
   'library:episode-updates': { args: []; result: LibraryEpisodeUpdates };
@@ -296,6 +302,7 @@ export interface IpcEventContract {
   'mpv:state': { args: [state: MpvPlaybackState] };
   /** Main requests unused UI cache cleanup after playback starts or during inactivity. */
   'app:trim-memory': { args: [reason: import('../main/idleMemoryTrim.ts').IdleTrimReason] };
+  'library:catalog-changed': {args:[]};
   'library:files-organized': { args: [result: { renamed: number }] };
   'library:episode-updates-changed': { args: [] };
 }

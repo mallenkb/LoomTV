@@ -40,7 +40,12 @@ export function titleSeenKeys(item: Pick<MediaItem, 'type' | 'title' | 'year' | 
 }
 
 export function episodeSeenKeys(item: Pick<MediaItem, 'type' | 'title' | 'year' | 'providerIds'>, season: number, episode: number): string[] {
-  return titleSeenKeys(item).map((key) => `${key}|s${season}e${episode}`);
+  return episodeKeysForTitle(titleSeenKeys(item), season, episode);
+}
+
+function episodeKeysForTitle(keys: readonly string[], season: number, episode: number): string[] {
+  const suffix = `|s${season}e${episode}`;
+  return keys.map((key) => key + suffix);
 }
 
 /** The first-seen date under any of a thing's keys. */
@@ -55,15 +60,25 @@ export function lookupFirstSeen(seen: ReadonlyMap<string, FirstSeen>, keys: read
 
 type Candidate = { keys: string[]; title: boolean; fileTime: number | null };
 
-function candidates(items: readonly MediaItem[], fileTime: (filePath: string) => number | null): Candidate[] {
-  const out: Candidate[] = [];
+function* candidates(items: readonly MediaItem[], fileTime?: (filePath: string) => number | null): Generator<Candidate> {
   for (const item of items) {
-    const files = item.type === 'movie' ? [] : item.episodeFiles || [];
-    const times = files.map((file) => fileTime(file.filePath)).filter((time): time is number => Boolean(time));
-    out.push({ keys: titleSeenKeys(item), title: true, fileTime: item.type === 'movie' ? fileTime(item.filePath) : times.length ? Math.min(...times) : null });
-    for (const file of files) out.push({ keys: episodeSeenKeys(item, file.season, file.episode), title: false, fileTime: fileTime(file.filePath) });
+    const keys = titleSeenKeys(item);
+    if (item.type === 'movie') {
+      yield { keys, title: true, fileTime: fileTime?.(item.filePath) ?? null };
+      continue;
+    }
+    const files = item.episodeFiles || [];
+    // Backfill uses the earliest episode for the show and the same reads for each episode.
+    const times = fileTime ? files.map((file) => fileTime(file.filePath)) : undefined;
+    let earliest: number | null = null;
+    if (times) {
+      for (const time of times) if (time && (earliest === null || time < earliest)) earliest = time;
+    }
+    yield { keys, title: true, fileTime: earliest };
+    for (const [index, file] of files.entries()) {
+      yield { keys: episodeKeysForTitle(keys, file.season, file.episode), title: false, fileTime: times?.[index] ?? null };
+    }
   }
-  return out;
 }
 
 /**
@@ -81,18 +96,15 @@ export function recordFirstSeen(
     if (row.present === 1) known.set(row.seen_key, { at: row.first_seen_at, bulk: row.bulk === 1 });
   }
   const backfill = rows.length === 0;
-  const current = candidates(items, options.fileTime);
-  const currentKeys = new Set(current.flatMap((candidate) => candidate.keys));
   // Only a completed scan can confirm absence. Reads and partial scans cannot.
-  const absent = options.reconcilePresence
-    ? [...known.keys()].filter((key) => !currentKeys.has(key))
-    : [];
+  const currentKeys = options.reconcilePresence ? new Set<string>() : null;
   // Things never seen under any key are new; things seen under some keys
   // just get their other keys filled in with the same date.
   const fresh: Candidate[] = [];
   const aliases: Array<{ key: string; seen: FirstSeen }> = [];
   const claimed = new Set<string>();
-  for (const candidate of current) {
+  for (const candidate of candidates(items, backfill ? options.fileTime : undefined)) {
+    if (currentKeys) for (const key of candidate.keys) currentKeys.add(key);
     const seen = lookupFirstSeen(known, candidate.keys);
     if (seen) {
       for (const key of candidate.keys) if (!known.has(key)) aliases.push({ key, seen });
@@ -101,6 +113,7 @@ export function recordFirstSeen(
       fresh.push(candidate);
     }
   }
+  const absent = currentKeys ? [...known.keys()].filter((key) => !currentKeys.has(key)) : [];
   if (!fresh.length && !aliases.length && !absent.length) return known;
 
   const newTitles = fresh.filter((candidate) => candidate.title).length;

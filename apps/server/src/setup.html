@@ -1021,6 +1021,14 @@
         }
       });
 
+      if (window.__loomGpui === true && window.top === window && typeof window.__loomAttachSetup === 'function') {
+        const attach = window.__loomAttachSetup;
+        delete window.__loomAttachSetup;
+        try {
+          attach({ $, state, api, createOwner, signInToResume, requireSignIn, needsSignIn, loadRoots,
+            removeRoot, persistStep, enterStep, saveMetadata, finish, onBack, showError, LIBRARY_SECTIONS, METADATA_PROVIDERS });
+        } catch { /* The hosted setup remains available. */ }
+      }
       void boot();
     })();
   </script>

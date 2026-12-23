@@ -60,14 +60,22 @@ overrides:
   # Expo SDK 58 still requests older affected majors of these build tools.
   'glob@13': 14.0.6
   'glob@14': 14.0.6
-  'minimatch@10': 11.0.8
-  'minimatch@11': 11.0.8
+  'minimatch@10': 11.0.10
+  'minimatch@11': 11.0.10
   'cross-spawn@6': 6.0.8
   'cross-spawn@7': 7.1.1
   'terser@5': 5.51.3
   'ws@7': 7.5.14
   'ws@8': 8.23.0
-  node-forge: 1.4.3
+  node-forge: 1.4.4
+  'semver@6': 6.3.2
+  'semver@7': 7.8.6
+  # Patched css-what and domutils need css-select 7. react-native-svg uses only
+  # its default export, which is unchanged.
+  'react-native-svg>css-select': 7.0.0
+  # Expo reads Xcode plists through simple-plist. Keep Electron's signing tools
+  # on the plist release they declare.
+  'simple-plist>plist': 5.2.2
   # 0.32.3 falls back to a broken source build when its release binary is unavailable.
   'webrtc-polyfill>node-datachannel': 0.33.6
   '@expo/metro-config>postcss': 8.5.23

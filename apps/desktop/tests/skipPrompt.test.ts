@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeSkipSegmentAt, buildSkipAction, pinVisibleTarget, skipPromptLabel, timelineSegmentBands } from '../src/components/VideoPlayer/skipPrompt.ts';
+import { activeSkipSegmentAt, buildSkipAction, extendSkipThroughOverlaps, pinVisibleTarget, skipPromptLabel, timelineSegmentBands } from '../src/components/VideoPlayer/skipPrompt.ts';
 
 test('unknown client segment types are ignored and labels have a safe fallback', () => {
   const segment = activeSkipSegmentAt([{ type: 'commercial', startMs: 0, endMs: 60_000, mediaDurationMs: 60_000 }], 10);
@@ -45,4 +45,30 @@ test('timeline bands scale markers to the player duration and draw broad ranges 
   assert.ok(Math.abs(credits.leftPct - (1_420 / 1_500) * 100) < 1e-9);
   assert.ok(Math.abs(credits.leftPct + credits.widthPct - 100) < 1e-9, 'an open-ended range stops at the player duration');
   assert.equal(bands[1].leftPct, 0);
+});
+
+test('skip lands after a recap that sits inside an intro', () => {
+  const segments = [
+    { type: 'intro', startMs: 36_000, endMs: 126_000, mediaDurationMs: 1_471_000 },
+    { type: 'recap', startMs: 67_814, endMs: 112_904, mediaDurationMs: 1_471_000 },
+  ];
+  assert.equal(extendSkipThroughOverlaps(segments, 112_904), 126_000);
+});
+
+test('skip follows an ending into an overlapping preview but never into credits', () => {
+  const segments = [
+    { type: 'outro', startMs: 1_300_000, endMs: 1_390_000, mediaDurationMs: 1_470_000 },
+    { type: 'preview', startMs: 1_380_000, endMs: 1_410_000, mediaDurationMs: 1_470_000 },
+    { type: 'credits', startMs: 1_405_000, endMs: null, mediaDurationMs: 1_470_000 },
+  ];
+  assert.equal(extendSkipThroughOverlaps(segments, 1_390_000), 1_410_000);
+});
+
+test('skip leaves touching or disabled markers alone', () => {
+  const touching = [
+    { type: 'recap', startMs: 0, endMs: 60_000, mediaDurationMs: 1_000_000 },
+    { type: 'intro', startMs: 60_000, endMs: 150_000, mediaDurationMs: 1_000_000 },
+  ];
+  assert.equal(extendSkipThroughOverlaps(touching, 60_000), 60_000);
+  assert.equal(extendSkipThroughOverlaps([], 60_000), 60_000);
 });

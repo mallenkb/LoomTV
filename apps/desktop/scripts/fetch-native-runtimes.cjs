@@ -20,7 +20,7 @@
 // Mac architectures on an Apple silicon runner, or x64 on Windows on ARM) and
 // fails if any of them has no runtimes.
 //
-// Usage: node scripts/fetch-native-runtimes.cjs [--required]
+// Usage: node scripts/fetch-native-runtimes.cjs [--required] [--runtime=<id>]
 //
 // Environment:
 //   LOOMTV_SKIP_NATIVE_RUNTIME_FETCH=1   keep whatever is in resources/ (local runtime work)
@@ -37,6 +37,7 @@ const { sha256File } = require('./file-digest.cjs');
 const { fetchReleaseAsset } = require('./github-release-asset.cjs');
 const { spawnSync } = require('node:child_process');
 const { ensureBridge } = require('./libmpv-bridge.cjs');
+const { ensureMacVlcPlugins } = require('./libvlc-plugins.cjs');
 
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
 const RESOURCES_ROOT = path.join(DESKTOP_ROOT, 'resources');
@@ -226,7 +227,8 @@ function packagedArchs(platform) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const unknown = args.filter((arg) => arg !== '--required');
+  const requestedRuntime = args.find((arg) => arg.startsWith('--runtime='))?.slice('--runtime='.length);
+  const unknown = args.filter((arg) => arg !== '--required' && !(requestedRuntime && arg === `--runtime=${requestedRuntime}`));
   if (unknown.length > 0) throw new Error(`Unknown argument: ${unknown.join(' ')}`);
   const required = args.includes('--required');
 
@@ -253,12 +255,29 @@ async function main() {
     console.warn(`[native-runtimes] ${message} LibVLC, libmpv, and the bundled FFmpeg will be unavailable; playback falls back to Chromium or HLS, using a system FFmpeg if one is installed.`);
   }
 
-  const runtimes = forPlatform.filter((runtime) => runtime.archs.some((arch) => archs.includes(arch)));
+  const runtimes = forPlatform.filter((runtime) => (!requestedRuntime || runtime.id === requestedRuntime) && runtime.archs.some((arch) => archs.includes(arch)));
+  if (requestedRuntime && !runtimes.length) throw new Error(`Runtime ${requestedRuntime} does not match this target.`);
   for (const runtime of runtimes) {
     if (isInstalled(runtime)) continue;
     const archive = await verifiedArchive(manifest, runtime);
     install(runtime, archive);
     console.log(`[native-runtimes] Installed ${runtime.id} into resources/${runtime.destination}.`);
+  }
+  for (const runtime of runtimes.filter(candidate => candidate.id.startsWith('libvlc-darwin-'))) {
+    try {
+      await ensureMacVlcPlugins(
+        path.join(RESOURCES_ROOT, runtime.destination), runtime.archs[0],
+        path.join(STAMP_ROOT, runtime.id + '-plugins.json'),
+        () => verifiedArchive({ baseUrl: 'https://download.videolan.org/pub/videolan/vlc/3.0.23/' }, {
+          archive: 'vlc-3.0.23.tar.xz',
+          size: 26486988,
+          sha256: 'e891cae6aa3ccda69bf94173d5105cbc55c7a7d9b1d21b9b21666e69eff3e7e0',
+        }),
+      );
+    } catch (error) {
+      if (required) throw error;
+      console.warn('[libvlc] Keeping current plugins for ' + runtime.id + ': ' + error.message);
+    }
   }
   for (const runtime of runtimes.filter((candidate) => candidate.id.startsWith('libmpv-darwin-'))) {
     if (process.platform !== 'darwin') {

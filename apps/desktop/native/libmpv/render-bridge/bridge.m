@@ -30,6 +30,7 @@
  X(int, mpv_initialize, (mpv_handle *)) \
  X(int, mpv_set_option_string, (mpv_handle *, const char *, const char *)) \
  X(int, mpv_set_property_string, (mpv_handle *, const char *, const char *)) \
+ X(int, mpv_set_property_async, (mpv_handle *, uint64_t, const char *, mpv_format, void *)) \
  X(int, mpv_get_property_async, (mpv_handle *, uint64_t, const char *, mpv_format)) \
  X(int, mpv_command_async, (mpv_handle *, uint64_t, const char **)) \
  X(int, mpv_observe_property, (mpv_handle *, uint64_t, const char *, mpv_format)) \
@@ -63,10 +64,25 @@ typedef struct {
 @public LMApi api;
 @public mpv_render_context *renderer;
 @public _Atomic(int) renderError;
+// Frames render and present on renderQueue, never on AppKit's thread:
+// flushBuffer waits on a window-server round trip that held Electron's main
+// thread for most of every frame while a video opened. AppKit's thread only
+// records the target size and visibility below and updates the context
+// under CGLLockContext.
+@public dispatch_queue_t renderQueue;
+@public _Atomic(bool) renderQueued;
+@public _Atomic(bool) forceQueued;
+@public _Atomic(bool) skipRendering;
+@public _Atomic(int) targetWidth;
+@public _Atomic(int) targetHeight;
+@public _Atomic(bool) disposed;
 }
 @property(nonatomic, strong) LMSignal *signal;
 @property(nonatomic, strong) LMSubtitleBlur *subtitleBlur;
+@property(nonatomic, strong) NSOpenGLContext *renderContext;
 - (void)renderFrame:(BOOL)force;
+- (void)scheduleRender:(BOOL)force;
+- (void)updateTargetMetrics;
 - (void)disposeRenderer;
 @end
 
@@ -100,36 +116,102 @@ static void *getProc(void *context, const char *name) {
 static void renderUpdate(void *context) {
     @autoreleasepool {
         LMSignal *signal = (__bridge LMSignal *)context;
-        if (atomic_exchange(&signal->pending, true)) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            atomic_store(&signal->pending, false);
-            [signal.view renderFrame:NO];
-        });
+        [signal.view scheduleRender:NO];
     }
 }
 @implementation LMView
 - (BOOL)isOpaque { return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (void)update {
+    // AppKit calls this on its thread when the drawable changes. The render
+    // queue may be presenting with the same context.
+    NSOpenGLContext *context = self.renderContext ?: self.openGLContext;
+    CGLContextObj cgl = context.CGLContextObj;
+    if (cgl) CGLLockContext(cgl);
+    [super update];
+    if (cgl) CGLUnlockContext(cgl);
+}
 - (void)reshape {
     [super reshape];
-    [self.openGLContext update];
-    [self setNeedsDisplay:YES];
+    [self update];
+    [self updateTargetMetrics];
+    [self scheduleRender:YES];
 }
-- (void)drawRect:(NSRect)rect { (void)rect; [self renderFrame:YES]; }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    NSWindow *window = self.window;
+    if (window) {
+        for (NSNotificationName name in @[NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification,
+                                          NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeBackingPropertiesNotification]) {
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowStateChanged:) name:name object:window];
+        }
+    }
+    [self updateTargetMetrics];
+}
+- (void)windowStateChanged:(NSNotification *)notification {
+    (void)notification;
+    [self updateTargetMetrics];
+    [self scheduleRender:YES];
+}
+// AppKit's thread only. The render queue reads these values atomically.
+- (void)updateTargetMetrics {
+    NSRect pixels = [self convertRectToBacking:self.bounds];
+    atomic_store(&targetWidth, MAX(1, MIN(32768, (int)pixels.size.width)));
+    atomic_store(&targetHeight, MAX(1, MIN(32768, (int)pixels.size.height)));
+    NSWindow *window = self.window;
+    atomic_store(&skipRendering, !window || !window.isVisible || window.isMiniaturized);
+}
+- (void)drawRect:(NSRect)rect { (void)rect; [self scheduleRender:YES]; }
+// Any thread. Coalesces mpv update callbacks and AppKit expose requests.
+- (void)scheduleRender:(BOOL)force {
+    if (!renderQueue || atomic_load(&disposed)) return;
+    if (force) atomic_store(&forceQueued, true);
+    if (atomic_exchange(&renderQueued, true)) return;
+    __weak LMView *weakView = self;
+    dispatch_async(renderQueue, ^{
+        LMView *view = weakView;
+        if (!view) return;
+        atomic_store(&view->renderQueued, false);
+        BOOL forced = atomic_exchange(&view->forceQueued, false);
+        [view renderFrame:forced];
+        // A pooled GCD thread must not keep the context alive after close.
+        [NSOpenGLContext clearCurrentContext];
+    });
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
 - (void)disposeRenderer {
     NSCAssert(NSThread.isMainThread, @"A libmpv render view must be disposed on AppKit's thread.");
     self.signal.view = nil;
-    NSOpenGLContext *context = self.openGLContext;
-    [context makeCurrentContext];
-    if (renderer) {
-        api.mpv_render_context_set_update_callback(renderer, NULL, NULL);
-        api.mpv_render_context_free(renderer);
-        renderer = NULL;
-    }
-    [self.subtitleBlur dispose];
+    atomic_store(&disposed, true);
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    NSOpenGLContext *context = self.renderContext ?: self.openGLContext;
+    // Free the renderer on the queue that draws with it, after any frame in
+    // flight. The render queue never waits on AppKit's thread.
+    dispatch_block_t release = ^{
+        CGLContextObj cgl = context.CGLContextObj;
+        if (cgl) CGLLockContext(cgl);
+        [context makeCurrentContext];
+        if (self->renderer) {
+            self->api.mpv_render_context_set_update_callback(self->renderer, NULL, NULL);
+            self->api.mpv_render_context_free(self->renderer);
+            self->renderer = NULL;
+        }
+        [self.subtitleBlur dispose];
+        if (cgl) CGLUnlockContext(cgl);
+    };
+    if (renderQueue) {
+        dispatch_sync(renderQueue, ^{
+            release();
+            [NSOpenGLContext clearCurrentContext];
+        });
+    } else release();
     self.subtitleBlur = nil;
     self.signal = nil;
+    [context makeCurrentContext];
     if (context && self.window) {
         // AppKit can cache the last presented backing pair after GL detaches.
         // Retire the full-size image while this hidden view still has a window.
@@ -149,29 +231,38 @@ static void renderUpdate(void *context) {
     // Detach both owners so closing releases the Retina drawable and buffers.
     if (NSOpenGLContext.currentContext == context) [NSOpenGLContext clearCurrentContext];
     [self clearGLContext];
+    self.renderContext = nil;
 }
+// Runs on the render queue, or directly in the bridge's own tests. Every
+// use of the GL context holds its CGL lock.
 - (void)renderFrame:(BOOL)force {
-    if (!renderer) return;
-    [self.openGLContext makeCurrentContext];
-    uint64_t update = api.mpv_render_context_update(renderer);
-    // AppKit may draw the frame before the queued mpv update runs. Keep
-    // AppKit's expose redraws and skip the redundant callback presentation.
-    if (!force && !(update & MPV_RENDER_UPDATE_FRAME)) return;
-    NSRect pixels = [self convertRectToBacking:self.bounds];
-    mpv_opengl_fbo fbo = {0, MAX(1, MIN(32768, (int)pixels.size.width)),
-                            MAX(1, MIN(32768, (int)pixels.size.height)), 0};
-    int flip = 1, block = 0;
-    int skip = !self.window || !self.window.isVisible || self.window.isMiniaturized;
-    mpv_render_param params[] = {
-        {LM_GL_FBO, &fbo}, {LM_FLIP_Y, &flip},
-        {LM_BLOCK_FOR_TARGET_TIME, &block}, {LM_SKIP_RENDERING, &skip}, {0, NULL}
-    };
-    int result = api.mpv_render_context_render(renderer, params);
-    if (result < 0) { atomic_store(&renderError, result); return; }
-    if (!skip) {
-        [self.subtitleBlur renderWidth:fbo.w height:fbo.h];
-        [self.openGLContext flushBuffer];
-        api.mpv_render_context_report_swap(renderer);
+    NSOpenGLContext *context = self.renderContext ?: self.openGLContext;
+    CGLContextObj cgl = context.CGLContextObj;
+    if (!renderer || !cgl) return;
+    CGLLockContext(cgl);
+    @try {
+        if (!renderer) return;
+        [context makeCurrentContext];
+        uint64_t update = api.mpv_render_context_update(renderer);
+        // AppKit may ask for a frame before the queued mpv update runs. Keep
+        // its expose redraws and skip the redundant callback presentation.
+        if (!force && !(update & MPV_RENDER_UPDATE_FRAME)) return;
+        mpv_opengl_fbo fbo = {0, atomic_load(&targetWidth), atomic_load(&targetHeight), 0};
+        int flip = 1, block = 0;
+        int skip = atomic_load(&skipRendering) ? 1 : 0;
+        mpv_render_param params[] = {
+            {LM_GL_FBO, &fbo}, {LM_FLIP_Y, &flip},
+            {LM_BLOCK_FOR_TARGET_TIME, &block}, {LM_SKIP_RENDERING, &skip}, {0, NULL}
+        };
+        int result = api.mpv_render_context_render(renderer, params);
+        if (result < 0) { atomic_store(&renderError, result); return; }
+        if (!skip) {
+            [self.subtitleBlur renderWidth:fbo.w height:fbo.h];
+            [context flushBuffer];
+            api.mpv_render_context_report_swap(renderer);
+        }
+    } @finally {
+        CGLUnlockContext(cgl);
     }
 }
 @end
@@ -277,7 +368,14 @@ LM_EXPORT int loom_mpv_attach(void *opaque, void *parent, char *error, size_t ca
                 if (!view || !view.openGLContext) { result = -1; copyError(error, capacity, @"Could not create the libmpv render view."); return; }
                 view->api = engine->api;
                 view.subtitleBlur = [LMSubtitleBlur new];
+                view.renderContext = view.openGLContext;
                 atomic_init(&view->renderError, 0);
+                atomic_init(&view->renderQueued, false);
+                atomic_init(&view->forceQueued, false);
+                atomic_init(&view->skipRendering, true);
+                atomic_init(&view->targetWidth, 1);
+                atomic_init(&view->targetHeight, 1);
+                atomic_init(&view->disposed, false);
                 view.wantsBestResolutionOpenGLSurface = YES;
                 view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
                 [view.openGLContext makeCurrentContext];
@@ -290,7 +388,11 @@ LM_EXPORT int loom_mpv_attach(void *opaque, void *parent, char *error, size_t ca
                 atomic_init(&signal->pending, false);
                 view.signal.view = view;
                 [host addSubview:view positioned:NSWindowBelow relativeTo:nil];
-                [view.openGLContext update];
+                [view update];
+                [view updateTargetMetrics];
+                // Created last: a failed attach above never queues a frame.
+                view->renderQueue = dispatch_queue_create("app.loomtv.mpv-render",
+                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
                 engine->api.mpv_render_context_set_update_callback(view->renderer, renderUpdate, (__bridge void *)view.signal);
             } @catch (NSException *exception) {
                 result = -1;
@@ -311,7 +413,7 @@ static BOOL allowedCommand(NSArray *args) {
     NSString *verb = args[0];
     // Authorization and typed property validation belong to the desktop host.
     // No script loading, shell commands, runtime reconfiguration or new windows.
-    return [@[@"set_property", @"seek", @"loadfile", @"sub-add", @"stop", @"get_seek_position"] containsObject:verb];
+    return [@[@"set_property", @"set_property_async", @"seek", @"loadfile", @"sub-add", @"stop", @"get_seek_position"] containsObject:verb];
 }
 LM_EXPORT int loom_mpv_command(void *opaque, uint64_t request, const char *json, char *error, size_t capacity) {
     @autoreleasepool {
@@ -347,6 +449,14 @@ LM_EXPORT int loom_mpv_command(void *opaque, uint64_t request, const char *json,
         if ([args[0] isEqual:@"set_property"]) {
             code = strings.count == 3
                 ? engine->api.mpv_set_property_string(engine->player, argv[1], argv[2])
+                : MPV_ERROR_INVALID_PARAMETER;
+        } else if ([args[0] isEqual:@"set_property_async"]) {
+            // mpv_set_property_string waits for the core thread, which held
+            // Electron's main thread 30-50 ms on every pause. The async form
+            // copies the value and reports failure as set-property-reply.
+            char *value = (char *)argv[2];
+            code = strings.count == 3
+                ? engine->api.mpv_set_property_async(engine->player, request, argv[1], MPV_FORMAT_STRING, &value)
                 : MPV_ERROR_INVALID_PARAMETER;
         } else {
             code = engine->api.mpv_command_async(engine->player, request, argv);
@@ -495,8 +605,11 @@ LM_EXPORT int loom_mpv_set_subtitle_blur(void *opaque, const char *json) {
         mainSync(^{
             LMView *view = engine->view;
             if (!view || !view->renderer) return;
-            [view.subtitleBlur setLayout:layout];
-            [view setNeedsDisplay:YES];
+            LMSubtitleBlur *blur = view.subtitleBlur;
+            // The render queue reads the layout while drawing.
+            if (view->renderQueue) dispatch_async(view->renderQueue, ^{ [blur setLayout:layout]; });
+            else [blur setLayout:layout];
+            [view scheduleRender:YES];
             result = 0;
         });
         return result;

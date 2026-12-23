@@ -147,11 +147,21 @@ export function createLanSecurity(deps: LanSecurityDeps) {
     return createHash('sha256').update(token).digest('hex');
   }
 
+  // Building the library index signs every artwork URL. Reading the secret
+  // through loadSettings() re-parsed and decrypted the settings row per URL,
+  // 20-30 ms of main-thread time per library refresh, including during
+  // playback. The secret is generated once, so a short cache is safe.
+  const HMAC_SECRET_CACHE_MS = 30_000;
+  let cachedHmacSecret: { value: string; at: number } | null = null;
   function getLanHmacSecret(): string {
+    const now = Date.now();
+    if (cachedHmacSecret && now - cachedHmacSecret.at < HMAC_SECRET_CACHE_MS) return cachedHmacSecret.value;
     const secret = loadSettings().localNetworkHmacSecret;
     if (typeof secret !== 'string' || !/^[0-9a-f]{32,}$/i.test(secret)) {
+      cachedHmacSecret = null;
       throw new Error('The local-network signing secret is unavailable or invalid.');
     }
+    cachedHmacSecret = { value: secret, at: now };
     return secret;
   }
 

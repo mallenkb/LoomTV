@@ -22,8 +22,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Validate tracked Android build policy
+        run: pnpm mobile:verify-android-config
+      - name: Validate mobile release configuration
+        run: pnpm mobile:verify-release-config
       - name: Generate hardened Android project
         run: pnpm --filter @loom-media-server/mobile exec expo prebuild --clean --platform android --no-install
+      - name: Validate generated Android project
+        run: pnpm mobile:verify-android-config -- --require-generated
       - name: Verify regenerated release invariants
         run: node scripts/verify-mobile-release-boundaries.mjs
 
@@ -41,7 +47,13 @@ jobs:
         working-directory: apps/mobile/android
         run: |
           chmod +x ./gradlew
-          ./gradlew --init-script "$GITHUB_WORKSPACE/scripts/mobile-toolchain.init.gradle" assembleRelease
+          ./gradlew --init-script "$GITHUB_WORKSPACE/scripts/mobile-toolchain.init.gradle" assembleRelease --no-daemon --stacktrace
+
+      # This test compiles against the Kotlin toolchain Gradle just downloaded.
+      - name: Verify Android transport admission and stop cleanup
+        env:
+          LOOMTV_REQUIRE_ANDROID_TRANSPORT_TEST: '1'
+        run: pnpm --filter @loom-media-server/mobile test:transport:android
 
       - name: Save Gradle dependencies and distributions
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
@@ -67,6 +79,12 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Validate mobile release configuration
+        run: pnpm mobile:verify-release-config
+      - name: Verify native streaming and cancellation
+        run: |
+          swiftc --version
+          pnpm --filter @loom-media-server/mobile test:transport:ios
       - name: Run mobile source contracts
         run: pnpm --filter @loom-media-server/mobile test
       - name: Typecheck mobile source with platform compiler fallback

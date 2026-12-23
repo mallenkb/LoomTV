@@ -100,6 +100,8 @@ export default class MpvPlaybackEngine implements PlaybackEngine {
   }
   setVolume(volume: number): Promise<void> { return this.volumeController.setVolume(volume); }
   setMuted(muted: boolean): Promise<void> { return this.volumeController.setMuted(muted); }
+  stepFrame(direction: -1 | 1): Promise<void> { return this.command({ type: 'step-frame', direction }); }
+  shapeAudio(enabled: boolean, normalize: boolean): Promise<void> { return this.command({ type: 'voice', enabled, normalize }); }
   setSpeed(speed: number): Promise<void> { return this.command({ type: 'set-speed', speed }); }
   selectVideo(trackId: number | null): Promise<void> { return this.command({ type: 'set-video-track', trackId }); }
   selectAudio(trackId: number | null): Promise<void> { return this.command({ type: 'set-audio-track', trackId }); }

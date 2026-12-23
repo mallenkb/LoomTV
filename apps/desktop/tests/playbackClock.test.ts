@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { absoluteMediaSeconds, playerSecondsForAbsolute, subtitleCueSeconds, subtitleMediaSeconds } from '../src/components/VideoPlayer/playbackClock.ts';
+import { absoluteMediaSeconds, playerSecondsForAbsolute, subtitleBoundaryDelay, subtitleCueSeconds, subtitleMediaSeconds } from '../src/components/VideoPlayer/playbackClock.ts';
 import { activeSubtitleText } from '../src/components/VideoPlayer/subtitleCues.ts';
 import {
   activeSkipSegmentAt,
   shouldShowSkipPrompt,
 } from '../src/components/VideoPlayer/skipPrompt.ts';
+
+test('video captions wake only at nearby cue edges while playback advances', () => {
+  const playing = { paused: false, ended: false, seeking: false, readyState: 4, playbackRate: 2 };
+  assert.equal(subtitleBoundaryDelay(0, 0.5, playing), 250);
+  assert.equal(subtitleBoundaryDelay(0, 0.001, playing), 8);
+  assert.equal(subtitleBoundaryDelay(0, 60, playing), undefined);
+  assert.equal(subtitleBoundaryDelay(0, Infinity, playing), undefined);
+  for (const state of [{ paused: true }, { ended: true }, { seeking: true }, { readyState: 2 }, { playbackRate: 0 }]) {
+    assert.equal(subtitleBoundaryDelay(0, 0.5, { ...playing, ...state }), undefined);
+  }
+});
 
 test('positive subtitle delay shows cues later than media time', () => {
   assert.equal(subtitleCueSeconds(10, 1.25), 8.75);

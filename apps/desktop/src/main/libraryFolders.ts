@@ -84,6 +84,14 @@ export function getLibraryFolderStatus(folderPath: string, kind: LibraryFolderKi
 
 // A disconnected share can block stat for seconds. Refresh it off the UI
 // thread, with at most two outstanding filesystem requests per refresh.
+// The renderer can display compact, profile-filtered cards while macOS or
+// Windows is still waiting for a network volume. Never assume it is online.
+export function checkingFolders(groups: LibraryFolderGroups): LibraryFolderStatus[] {
+  return (['movies','tvShows','anime','others'] as const).flatMap(kind => groups[kind].map(folder => ({
+    ...folderStatus(folder, kind, 'missing'), message: 'Checking drive availability…',
+  })));
+}
+
 export async function refreshFolderStatuses(groups: LibraryFolderGroups): Promise<LibraryFolderStatus[]> {
   const folders = (['movies', 'tvShows', 'anime', 'others'] as const)
     .flatMap(kind => groups[kind].map(folder => ({ folder, kind })));
@@ -120,7 +128,7 @@ export function mergeLibraryFolderStatuses(
 ): LibraryFolderStatus[] {
   if (!recorded?.length) return live;
   const degraded = new Map(recorded
-    .filter((status) => status.state === 'degraded')
+    .filter((status) => status.state === 'degraded' || status.message?.startsWith('The previously populated folder is empty.'))
     .map((status) => [`${status.kind}\0${status.path}`, status]));
   return live.map((status) => {
     const scan = status.state === 'available' ? degraded.get(`${status.kind}\0${status.path}`) : undefined;

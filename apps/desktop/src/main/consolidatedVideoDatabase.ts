@@ -11,7 +11,7 @@ import {
   registerNativeVideoFunctions,
 } from 'loom-media-server-headless/native-persistence';
 import { migrateDatabase } from './databaseMigrations.ts';
-import { createNativeVideoSchema, nativeVideoSql, nativeVideoTables, repairNativeMovieProjection } from './nativeVideoSchema.ts';
+import { createNativeVideoSchema, nativeVideoSql, nativeVideoTables, installVideoRevisionTriggers, repairNativeMovieProjection } from './nativeVideoSchema.ts';
 import { importLegacyVideoJson } from './legacyVideoJson.ts';
 
 const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -796,6 +796,8 @@ export function openConsolidatedVideoDatabase(dataDir: string, evidenceDir = dat
 
 /** Keep repository contracts while every core query addresses canonical views. */
 function nativeDatabaseFacade(database: BetterSqlite3.Database): BetterSqlite3.Database {
+  // This desktop extension exists after consolidation, including on older installations.
+  installVideoRevisionTriggers(database, ['custom_artwork']);
   const facade = new Proxy(database, {
     get(target, property) {
       if (property === 'prepare')
@@ -816,6 +818,13 @@ function nativeDatabaseFacade(database: BetterSqlite3.Database): BetterSqlite3.D
   });
   rawConnections.set(facade, database);
   return facade;
+}
+
+// data_version sees commits from other connections, total_changes sees our
+// own writes (including profile grants, watch history and custom artwork).
+export function catalogWriteStamp(database: BetterSqlite3.Database): string {
+  const db = canonicalVideoConnection(database);
+  return `${db.pragma('data_version', { simple: true })}:${db.prepare('SELECT total_changes()').pluck().get()}`;
 }
 
 export function videoDatabaseRevision(database: BetterSqlite3.Database): string {

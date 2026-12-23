@@ -1,0 +1,48 @@
+[package]
+name = "loom-desktop-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+live-viewer-test = []
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+libloading = "0.8"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "rustls-tls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+x509-cert = { version = "0.2", default-features = false }
+async-channel = "2"
+getrandom = "0.3"
+gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders", "font-kit", "x11", "windows-manifest"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+dirs = "6"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+url = "2"
+resvg = { version = "0.45", default-features = false }
+smallvec = "1"
+wry = "=0.53.5"
+gpui-animation = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSView"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
+
+[build-dependencies]
+cc = "1"
+
+# Patched for element backdrop blur (see vendor/gpui/LOOM_PATCHES.md).
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

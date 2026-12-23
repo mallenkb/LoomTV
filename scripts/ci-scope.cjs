@@ -4,9 +4,16 @@ const { execFileSync } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
 const { posix } = require('node:path');
+const { findReusableJobs } = require('./ci-reuse.cjs');
 
 const all = ['desktop', 'mobile', 'server', 'tv'];
+// No build or test reads these files. Other root documents may ship with an app.
+function documentation(path) {
+  return path.startsWith('docs/') || path === 'CHANGELOG.md' || path === 'README.md';
+}
+
 function affected(path) {
+  if (documentation(path)) return [];
   if (path.startsWith('apps/desktop/src/headless/')) return ['server', 'desktop'];
   if (path.startsWith('apps/desktop/') || path.startsWith('scripts/desktop-') ||
       path === 'scripts/run-desktop-tests.cjs' || path === 'rust-toolchain.toml') return ['desktop'];
@@ -93,9 +100,10 @@ function route(paths, lock, mode) {
     desktopScopes.add(scope);
     scanner ||= scope === 'desktop' || file.startsWith('apps/desktop/native/scanner/') || file === 'rust-toolchain.toml';
   }
-  const apps = result.size ? [...result] : all;
+  const documentsOnly = !mode && paths.length > 0 && paths.every(documentation);
+  const apps = result.size || documentsOnly ? [...result] : all;
   const desktop = desktopScopes.size === 1 ? [...desktopScopes][0] : 'desktop';
-  return { apps, desktop, scanner: scanner || ((mode || !result.size) && apps.includes('desktop')) };
+  return { apps, desktop, scanner: scanner || ((mode || !result.size) && apps.includes('desktop')), documentsOnly };
 }
 
 function select(paths, lock, mode) {
@@ -126,7 +134,8 @@ function plan(env, readGit = git) {
   const mobile = apps.includes('mobile');
   const full = (!mode || mode === 'all') && !(event === 'pull_request' && env.DRAFT === 'true');
   let fast = 'all';
-  if (apps.length === 1) fast = apps[0] === 'desktop' ? scope.desktop : apps[0];
+  if (scope.documentsOnly) fast = 'docs';
+  else if (apps.length === 1) fast = apps[0] === 'desktop' ? scope.desktop : apps[0];
   return {
     desktop,
     desktopTests: full || (desktop && fast !== 'desktop-renderer'),
@@ -154,6 +163,16 @@ function packageMatrix(benchmark) {
 if (require.main === module) {
   const result = plan(process.env);
   result.packages = JSON.stringify(packageMatrix(result.runnerBenchmark));
+  result.reused = '[]';
+  if (process.env.GITHUB_EVENT_NAME === 'push') {
+    try {
+      const { jobs, reason } = findReusableJobs();
+      console.log(reason + '. Reusing: ' + (jobs.join(', ') || 'nothing'));
+      result.reused = JSON.stringify(jobs);
+    } catch (error) {
+      console.warn('Running every check:', error.message.split('\n')[0]);
+    }
+  }
   console.log(result);
   for (const [name, value] of Object.entries(result)) appendFileSync(process.env.GITHUB_OUTPUT, name + '=' + value + '\n');
 }

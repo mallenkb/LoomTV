@@ -37,6 +37,9 @@ let identity: LanTlsIdentity | null = null;
 let origin = '';
 let bootstrapSecret: string | null = null;
 let desktopSetupToken = '';
+// Published only in the 0600 endpoint descriptor. A new value each run makes
+// any copy from an earlier run useless.
+let desktopHandoffToken = '';
 // The in-process host issues a normal expiring session. Neither the owner
 // password nor a bearer credential needs to be saved on disk.
 const nativeOwner = createNativeOwnerSession({
@@ -82,6 +85,11 @@ function configuredDataDir(): string | null {
 }
 
 export type UnifiedDesktopSetupHooks = {
+  fileOrganization?: Parameters<typeof createCanonicalServerHost>[0]['fileOrganization'];
+  desktopMediaSources?: Parameters<typeof createCanonicalServerHost>[0]['desktopMediaSources'];
+  desktopSkipMarkers?: Parameters<typeof createCanonicalServerHost>[0]['desktopSkipMarkers'];
+  /** The profile this app has open; a local handoff session starts on it when it has no PIN. */
+  desktopActiveProfileId?: () => string | null;
   testMetadata?: (input: { provider: string; apiKey: string }) => Promise<{ ok: boolean; code?: string; message?: string }> | { ok: boolean; code?: string; message?: string };
   saveMetadata?: (input: { keys: Record<string, string>; skipped: boolean }) => Promise<void> | void;
   complete?: (input: {
@@ -230,10 +238,21 @@ function installCanonicalCertificatePin(): void {
 }
 
 export function getUnifiedDesktopServerState(): UnifiedDesktopServerState {
-  return {
-    ...state,
-    ownerConfigured: state.ownerConfigured && (!state.ready || !host || !host.nativeOwnerPasswordPending()),
-  };
+  try {
+    return {
+      ...state,
+      ownerConfigured: state.ownerConfigured && (!state.ready || !host || !host.nativeOwnerPasswordPending()),
+    };
+  } catch (error) {
+    // Status is polled by the tray. A failed read must not advertise a healthy
+    // host or throw from the poll timer. The next poll retries the same host.
+    return {
+      enabled: state.enabled,
+      ready: false,
+      ownerConfigured: false,
+      error: error instanceof Error ? error.message : 'The server database could not be read.',
+    };
+  }
 }
 
 export async function waitForUnifiedDesktopServerState(): Promise<UnifiedDesktopServerState> {
@@ -256,12 +275,28 @@ async function ensureCanonicalProfile(name: string): Promise<void> {
   });
 }
 
+// Local clients can authenticate the existing HTTPS endpoint without opening
+// the catalog database or reading the server's private key.
+function publishLiveDesktopEndpoint(dataDir: string, address: string, certificatePem: string, handoffToken: string): void {
+  const destination = path.join(dataDir, 'live-desktop-server.json');
+  const temporary = destination + '.' + randomBytes(8).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ version: 1, origin: address, certificatePem, ...(handoffToken ? { handoffToken } : {}) }), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, destination);
+  } catch {
+    console.warn('[unified desktop] Could not publish the local server address.');
+  } finally {
+    try { fs.unlinkSync(temporary); } catch { /* The rename removed it. */ }
+  }
+}
+
 export function startUnifiedDesktopServer(setupHooks: UnifiedDesktopSetupHooks = {}): Promise<UnifiedDesktopServerState> {
   startup ??= startServer(setupHooks);
   return startup;
 }
 
 async function startServer(setupHooks: UnifiedDesktopSetupHooks): Promise<UnifiedDesktopServerState> {
+  const { fileOrganization, desktopMediaSources, desktopSkipMarkers, desktopActiveProfileId, ...desktopSetupHooks } = setupHooks;
   if (!enabledByEnvironment()) {
     state = { enabled: false, ready: false, ownerConfigured: false };
     return getUnifiedDesktopServerState();
@@ -287,6 +322,7 @@ async function startServer(setupHooks: UnifiedDesktopSetupHooks): Promise<Unifie
       ? loadOrCreateBootstrapSecret(dataDir)
       : null;
     desktopSetupToken = randomBytes(48).toString('base64url');
+    desktopHandoffToken = randomBytes(48).toString('base64url');
     const sourceAssets = path.resolve(app.getAppPath(), '../server/src');
     const desktopAssets = path.resolve(app.getAppPath(), 'src/headless');
     const packagedAsset = (name: string, developmentPath: string) => (
@@ -322,6 +358,10 @@ async function startServer(setupHooks: UnifiedDesktopSetupHooks): Promise<Unifie
       certificateFingerprint: tlsIdentity.certFingerprint,
       bootstrapSecret: bootstrapSecret || undefined,
       desktopSetupToken,
+      desktopHandoffToken,
+      desktopActiveProfileId: () => {
+        try { return desktopActiveProfileId?.() ?? null; } catch { return null; }
+      },
       pickFolder: async () => {
         const result = await dialog.showOpenDialog({
           title: 'Choose a library folder',
@@ -330,9 +370,12 @@ async function startServer(setupHooks: UnifiedDesktopSetupHooks): Promise<Unifie
         return result.canceled ? null : result.filePaths[0] || null;
       },
       setupHooks: {
-        ...setupHooks,
+        ...desktopSetupHooks,
         ownerCreated: (session) => { nativeOwner.set(session); },
       },
+      fileOrganization,
+      desktopMediaSources,
+      desktopSkipMarkers,
       adminHtmlPath: packagedAsset('admin.html', path.join(desktopAssets, 'admin.html')),
       adminIconsPath: packagedAsset('lucide-icons.svg', path.join(desktopAssets, 'lucide-icons.svg')),
       webAppHtmlPath: packagedAsset('web-app.html', path.join(sourceAssets, 'web-app.html')),
@@ -370,6 +413,8 @@ async function startServer(setupHooks: UnifiedDesktopSetupHooks): Promise<Unifie
     setupRequired = setup.required;
     if (setup.ownerConfigured) removeBootstrapSecret(dataDir);
     if (setup.ownerConfigured) await nativeOwner.token();
+    // Hand off only after an owner exists; before that there is no session to share.
+    publishLiveDesktopEndpoint(dataDir, origin, tlsIdentity.certificatePem, setup.ownerConfigured ? desktopHandoffToken : '');
     state = {
       enabled: true,
       ready: true,
@@ -449,6 +494,7 @@ export async function stopUnifiedDesktopServer(): Promise<void> {
   identity = null;
   nativeOwner.reset();
   desktopSetupToken = '';
+  desktopHandoffToken = '';
   setupRequired = false;
   state = { ...state, ready: false };
   await current?.stop();

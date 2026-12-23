@@ -6,6 +6,7 @@ const { parse } = require('yaml');
 
 const EXPECTED_TEST_WORKSPACES = Object.freeze([
   'apps/desktop',
+  'apps/desktop-electrobun',
   'apps/mobile',
   'apps/server',
   'apps/tv',

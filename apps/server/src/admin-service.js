@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { sharedKdfLimiter } from './kdf-admission.js';
+import { catalogMetadata } from './catalog-metadata.js';
 import { createHeadlessLibraryScanner } from './library-scanner.js';
 import { normalizeIpAddress } from './trusted-proxy.js';
 import {
@@ -664,6 +665,8 @@ function normalizeState(raw, recoverScan = true) {
           }
           : {}),
         ...(typeof entry.summary === 'string' ? { summary: entry.summary.slice(0, 20_000) } : {}),
+        ...(entry.hasArtwork === true ? { hasArtwork: true } : {}),
+        ...(entry.metadataOverride === undefined ? {} : { metadataOverride: catalogMetadata(entry.metadataOverride) ?? undefined }),
         ...(Number.isFinite(entry.rating) ? { rating: Number(entry.rating) } : {}),
         ...(Array.isArray(entry.genres) ? { genres: entry.genres
           .filter((genre) => typeof genre === 'string' && genre.length <= 128).slice(0, 128) } : {}),
@@ -807,11 +810,21 @@ export function createHeadlessAdminService(options) {
     }
   }
 
+  // The catalog and roots known to match the store, so a save that only changes
+  // accounts or sessions does not rewrite every item.
+  /** @type {{catalog: Media[] | null; roots: string}} */
+  let persisted = { catalog: null, roots: '' };
   /** @param {AdminState} state */
-  async function saveState(state) {
+  async function saveState(state, loginOnly = false) {
     writeQueue = writeQueue.catch(() => undefined).then(async () => {
       if (stateStore) {
-        stateStore.replaceAdminState(state);
+        if (loginOnly && stateStore.replaceLoginState) stateStore.replaceLoginState(state);
+        else {
+        const rootKey = JSON.stringify(state.roots);
+        const catalogUnchanged = persisted.catalog === state.catalog && persisted.roots === rootKey;
+        stateStore.replaceAdminState(state, { catalogUnchanged });
+        persisted = { catalog: catalogUnchanged ? state.catalog : null, roots: rootKey };
+        }
         return;
       }
       await fs.mkdir(dataDir, { recursive: true });
@@ -954,6 +967,7 @@ export function createHeadlessAdminService(options) {
           const raw = stateStore.readAdminState();
           const state = carryAdminWriteRevision(normalizeState(raw, !hasLoadedCanonicalState), raw);
           hasLoadedCanonicalState = true;
+          persisted = { catalog: state.catalog, roots: JSON.stringify(state.roots) };
           return state;
         })
         : fs.readFile(statePath, 'utf8').then((contents) => normalizeState(JSON.parse(contents))))
@@ -1011,6 +1025,17 @@ export function createHeadlessAdminService(options) {
     }
   }
 
+  // Reuse the projection until the catalog itself changes.
+  /** @typedef {import('./library-scanner.js').ScannerState['catalog']} ScannerCatalog */
+  /** @type {{source: Media[]; length: number; value: ScannerCatalog} | null} */
+  let projection = null;
+  /** @param {Media[]} catalog @param {(item: Media) => ScannerCatalog[number]} project */
+  const projectedCatalog = (catalog, project) => {
+    if (projection?.source !== catalog || projection.length !== catalog.length) {
+      projection = { source: catalog, length: catalog.length, value: catalog.map(project) };
+    }
+    return projection.value;
+  };
   const scanner = createHeadlessLibraryScanner({
     // Checkpoints update the scan counters only. The full catalog is written
     // once, when the scan completes.
@@ -1029,7 +1054,7 @@ export function createHeadlessAdminService(options) {
     loadState: async () => {
       const state = await loadState();
       return {
-        catalog: state.catalog.map((item) => ({
+        catalog: projectedCatalog(state.catalog, (item) => ({
           id: item.id,
           rootId: item.rootId,
           path: item.path,
@@ -1056,6 +1081,15 @@ export function createHeadlessAdminService(options) {
           ...(item.year !== undefined ? { year: item.year } : {}),
           ...(item.animeLikely !== undefined ? { animeLikely: item.animeLikely } : {}),
           ...(item.series ? { series: item.series } : {}),
+          ...(item.hasArtwork ? { hasArtwork: true } : {}),
+          ...(item.summary !== undefined ? { summary: item.summary } : {}),
+          ...(item.rating !== undefined ? { rating: item.rating } : {}),
+          ...(item.genres !== undefined ? { genres: item.genres } : {}),
+          ...(item.providerIds !== undefined ? { providerIds: item.providerIds } : {}),
+          ...(item.metadataOverride !== undefined ? { metadataOverride: item.metadataOverride } : {}),
+          ...(item.createdAt !== undefined ? { createdAt: item.createdAt } : {}),
+          ...(item.updatedAt !== undefined ? { updatedAt: item.updatedAt } : {}),
+          ...(item.legacyIds !== undefined ? { legacyIds: item.legacyIds } : {}),
         })),
         roots: state.roots,
         scan: state.scan,
@@ -1289,7 +1323,7 @@ export function createHeadlessAdminService(options) {
   }
 
   /** @param {AdminState} state @param {Principal} principal @param {string | null} [deviceId] */
-  async function issueToken(state, principal, deviceId = null) {
+  async function issueToken(state, principal, deviceId = null, loginOnly = false) {
     enforceSessionPolicy(state, principal, deviceId);
     const token = randomBytes(32).toString('base64url');
     const previousSessions = state.sessions;
@@ -1309,9 +1343,94 @@ export function createHeadlessAdminService(options) {
       expiresAt: Date.now() + ADMIN_TOKEN_TTL_MS,
     };
     state.sessions.push(session);
-    await saveState(state);
+    await saveState(state, loginOnly);
     await Promise.all(removed.map((entry) => notifyAuthenticationSessionRevoked(entry.id, 'auth_session_expired')));
     return { adminToken: token, expiresAt: session.expiresAt, user: principalView(principal) };
+  }
+
+  /** @param {Record<string, unknown>} input */
+  async function createSession(input) {
+    const state = await loadState();
+    const identity = typeof input.username === 'string' ? input.username.trim() : '';
+    if (typeof input.password !== 'string' || input.password.length > 256) {
+      throw invalidInput('The account password is invalid.');
+    }
+    const address = requestAddress(input.address);
+    const requestedDeviceId = typeof input.deviceId === 'string' && input.deviceId.trim()
+      ? input.deviceId.trim().slice(0, MAX_DEVICE_ID_LENGTH)
+      : null;
+    const match = userByName(state, identity || 'owner');
+    const deviceId = requestedDeviceId && match?.principal
+      ? await options.pairingService?.resolveBoundDevice(match.principal.id, requestedDeviceId)
+      : null;
+    const keys = loginKeys(identity || 'owner', address, match);
+    const now = Date.now();
+    reconcileIdentityAttempts(state, keys, now);
+    const retryAfter = loginLock(state, keys.identityCandidates, now);
+    if (retryAfter) {
+      await saveState(state, true);
+      throw Object.assign(new Error('Too many sign-in attempts. Try again later.'), {
+        status: 429,
+        code: 'login_locked',
+        retryAfter,
+      });
+    }
+
+    // Count attempts still being checked against the lock budget, so a
+    // concurrent burst cannot run more password checks than the lock allows.
+    const inFlight = inFlightLogins.get(keys.identity) || 0;
+    if (loginFailureCount(state, keys.identity, now) + inFlight >= MAX_LOGIN_ATTEMPTS) {
+      throw Object.assign(new Error('Another sign-in attempt for this account is still being checked. Try again shortly.'), {
+        status: 429, code: 'login_in_progress', retryAfter: 1,
+      });
+    }
+    inFlightLogins.set(keys.identity, inFlight + 1);
+    const failuresBeforeAttempt = loginFailureGeneration;
+    const credential = match?.record ? { id: match.record.id, salt: match.record.salt, hash: match.record.hash } : null;
+    let passwordValid;
+    try {
+      await loginDelay(loginThrottleDelayMs(loginFailureCount(state, keys.address, now)));
+      const password = /** @type {string} */ (input.password);
+      passwordValid = await kdfLimiter.run(() => (credential
+        ? verifyPassword(password, credential.salt, credential.hash)
+        : scrypt(password, 'loomtv-invalid-login-salt', PASSWORD_BYTES).then(() => false)));
+    } finally {
+      const remaining = (inFlightLogins.get(keys.identity) || 1) - 1;
+      if (remaining > 0) inFlightLogins.set(keys.identity, remaining); else inFlightLogins.delete(keys.identity);
+    }
+    const currentMatch = userByName(state, identity || 'owner');
+    if (passwordValid && (!credential || !currentMatch || currentMatch.record.id !== credential.id
+      || currentMatch.record.salt !== credential.salt || currentMatch.record.hash !== credential.hash)) {
+      throw Object.assign(new Error('The account credentials changed. Sign in again.'), {
+        status: 409, code: 'credentials_changed',
+      });
+    }
+    if (!currentMatch || !passwordValid || (currentMatch.type === 'user' && currentMatch.record.disabled)) {
+      const completedAt = Date.now();
+      rememberLoginFailure(state, { identity: keys.identity, address: keys.address }, completedAt);
+      await saveState(state, true);
+      await appendLog('warn', 'Rejected sign-in attempt.', { identity: identity || 'owner' });
+      const lockedRetryAfter = loginLock(state, keys.identityCandidates, Date.now());
+      throw Object.assign(new Error(lockedRetryAfter
+        ? 'Too many sign-in attempts. Try again later.'
+        : 'The account name or password is incorrect.'), {
+        status: lockedRetryAfter ? 429 : 401,
+        code: lockedRetryAfter ? 'login_locked' : 'invalid_credentials',
+        ...(lockedRetryAfter ? { retryAfter: lockedRetryAfter } : {}),
+      });
+    }
+    if (!isLocalNetworkAddress(address) && !hasPermission(currentMatch.principal, 'remote.access')) {
+      throw Object.assign(new Error('Remote access is not enabled for this account.'), {
+        status: 403, code: 'remote_access_disabled',
+      });
+    }
+    // A valid login clears its identity failures, but not failures shared by
+    // every client behind the same address. The latter decay as a throttle;
+    // they never create a global hard lock for a NAT or reverse proxy.
+    clearLoginAttempts(state, keys.identityCandidates, failuresBeforeAttempt);
+    // issueToken checks current policy and records the session before its
+    // first await, so a credential reset cannot slip between these steps.
+    return issueToken(state, currentMatch.principal, deviceId, true);
   }
 
   /** @param {Request} req @returns {Promise<Principal | null>} */
@@ -1584,8 +1703,9 @@ export function createHeadlessAdminService(options) {
       }
     },
 
-    // In-process desktop host only. There is deliberately no HTTP route for
-    // obtaining an owner session without the account password.
+    // In-process desktop host only. The one HTTP path to it is the desktop
+    // handoff route, which a desktop-hosted server enables with a per-run token
+    // that only loopback clients of the same OS user can read.
     async createNativeOwnerSession() {
       const state = await loadState();
       if (!state.owner) throw Object.assign(new Error('Configure the owner before requesting native access.'), {
@@ -1607,87 +1727,16 @@ export function createHeadlessAdminService(options) {
 
     /** @param {Record<string, unknown>} input */
     async createSession(input) {
-      const state = await loadState();
-      const identity = typeof input.username === 'string' ? input.username.trim() : '';
-      if (typeof input.password !== 'string' || input.password.length > 256) {
-        throw invalidInput('The account password is invalid.');
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await createSession(input);
+        } catch (error) {
+          if (errorCode(error) !== 'login_state_changed') throw error;
+          // Recheck credentials, throttling and session limits against the committed rows.
+          statePromise = undefined;
+          if (attempt >= 3) throw error;
+        }
       }
-      const address = requestAddress(input.address);
-      const requestedDeviceId = typeof input.deviceId === 'string' && input.deviceId.trim()
-        ? input.deviceId.trim().slice(0, MAX_DEVICE_ID_LENGTH)
-        : null;
-      const match = userByName(state, identity || 'owner');
-      const deviceId = requestedDeviceId && match?.principal
-        ? await options.pairingService?.resolveBoundDevice(match.principal.id, requestedDeviceId)
-        : null;
-      const keys = loginKeys(identity || 'owner', address, match);
-      const now = Date.now();
-      reconcileIdentityAttempts(state, keys, now);
-      const retryAfter = loginLock(state, keys.identityCandidates, now);
-      if (retryAfter) {
-        await saveState(state);
-        throw Object.assign(new Error('Too many sign-in attempts. Try again later.'), {
-          status: 429,
-          code: 'login_locked',
-          retryAfter,
-        });
-      }
-
-      // Count attempts still being checked against the lock budget, so a
-      // concurrent burst cannot run more password checks than the lock allows.
-      const inFlight = inFlightLogins.get(keys.identity) || 0;
-      if (loginFailureCount(state, keys.identity, now) + inFlight >= MAX_LOGIN_ATTEMPTS) {
-        throw Object.assign(new Error('Another sign-in attempt for this account is still being checked. Try again shortly.'), {
-          status: 429, code: 'login_in_progress', retryAfter: 1,
-        });
-      }
-      inFlightLogins.set(keys.identity, inFlight + 1);
-      const failuresBeforeAttempt = loginFailureGeneration;
-      const credential = match?.record ? { id: match.record.id, salt: match.record.salt, hash: match.record.hash } : null;
-      let passwordValid;
-      try {
-        await loginDelay(loginThrottleDelayMs(loginFailureCount(state, keys.address, now)));
-        const password = /** @type {string} */ (input.password);
-        passwordValid = await kdfLimiter.run(() => (credential
-          ? verifyPassword(password, credential.salt, credential.hash)
-          : scrypt(password, 'loomtv-invalid-login-salt', PASSWORD_BYTES).then(() => false)));
-      } finally {
-        const remaining = (inFlightLogins.get(keys.identity) || 1) - 1;
-        if (remaining > 0) inFlightLogins.set(keys.identity, remaining); else inFlightLogins.delete(keys.identity);
-      }
-      const currentMatch = userByName(state, identity || 'owner');
-      if (passwordValid && (!credential || !currentMatch || currentMatch.record.id !== credential.id
-        || currentMatch.record.salt !== credential.salt || currentMatch.record.hash !== credential.hash)) {
-        throw Object.assign(new Error('The account credentials changed. Sign in again.'), {
-          status: 409, code: 'credentials_changed',
-        });
-      }
-      if (!currentMatch || !passwordValid || (currentMatch.type === 'user' && currentMatch.record.disabled)) {
-        const completedAt = Date.now();
-        rememberLoginFailure(state, { identity: keys.identity, address: keys.address }, completedAt);
-        await saveState(state);
-        await appendLog('warn', 'Rejected sign-in attempt.', { identity: identity || 'owner' });
-        const lockedRetryAfter = loginLock(state, keys.identityCandidates, Date.now());
-        throw Object.assign(new Error(lockedRetryAfter
-          ? 'Too many sign-in attempts. Try again later.'
-          : 'The account name or password is incorrect.'), {
-          status: lockedRetryAfter ? 429 : 401,
-          code: lockedRetryAfter ? 'login_locked' : 'invalid_credentials',
-          ...(lockedRetryAfter ? { retryAfter: lockedRetryAfter } : {}),
-        });
-      }
-      if (!isLocalNetworkAddress(address) && !hasPermission(currentMatch.principal, 'remote.access')) {
-        throw Object.assign(new Error('Remote access is not enabled for this account.'), {
-          status: 403, code: 'remote_access_disabled',
-        });
-      }
-      // A valid login clears its identity failures, but not failures shared by
-      // every client behind the same address. The latter decay as a throttle;
-      // they never create a global hard lock for a NAT or reverse proxy.
-      clearLoginAttempts(state, keys.identityCandidates, failuresBeforeAttempt);
-      // issueToken checks current policy and records the session before its
-      // first await, so a credential reset cannot slip between these steps.
-      return issueToken(state, currentMatch.principal, deviceId);
     },
 
     /** @param {Principal | null | undefined} [principal] */
@@ -2068,6 +2117,8 @@ export function createHeadlessAdminService(options) {
       return scan;
     },
 
+    isLibraryScanRunning() { return scanner.isScanning(); },
+
     /** @param {{ rootId?: string, mode?: string }} input @param {Principal | null | undefined} [principal] */
     async startLibraryScan(input, principal) {
       ensurePrincipalPermission(principal, 'library.manage');
@@ -2083,6 +2134,53 @@ export function createHeadlessAdminService(options) {
     },
 
     catalogRevision() { return stateStore?.catalogRevision?.() ?? null; },
+
+    /** @param {string} id @param {import('./server-admin-types.js').CatalogMetadata} metadata @param {Principal} principal */
+    saveCatalogMetadata(id, metadata, principal) {
+      ensurePrincipalPermission(principal, 'library.manage');
+      if (!stateStore?.saveCatalogMetadata) {
+        throw Object.assign(new Error('Metadata editing requires canonical library storage.'), { status: 503, code: 'state_unavailable' });
+      }
+      return stateStore.saveCatalogMetadata(id, metadata);
+    },
+
+    /** @param {string} id @param {Principal} principal */
+    readSkipMarkers(id, principal) {
+      ensurePrincipalPermission(principal, 'library.read');
+      return stateStore?.readSkipMarkers?.(id) ?? { revision: 0, markers: [] };
+    },
+
+    /** @param {string} id @param {import('./server-admin-types.js').MarkerRecord} record @param {Principal} principal */
+    saveSkipMarkers(id, record, principal) {
+      ensurePrincipalPermission(principal, 'library.manage');
+      if (!stateStore?.saveSkipMarkers) {
+        throw Object.assign(new Error('Skip markers require canonical library storage.'), { status: 503, code: 'state_unavailable' });
+      }
+      return stateStore.saveSkipMarkers(id, record);
+    },
+
+    /** @param {string} id @param {Principal} principal @param {boolean} [backdrop] */
+    catalogPoster(id, principal, backdrop = false) {
+      ensurePrincipalPermission(principal, 'library.read');
+      return stateStore?.catalogPoster?.(id, backdrop) ?? null;
+    },
+
+    /** @param {string} id @param {Principal} principal @param {boolean} [backdrop] */
+    catalogArtworkSources(id, principal, backdrop = false) {
+      ensurePrincipalPermission(principal, 'library.read');
+      return stateStore?.catalogArtworkSources?.(id, backdrop) ?? [];
+    },
+
+    canSaveCatalogPoster() { return typeof stateStore?.saveCatalogPoster === 'function'; },
+
+    /** @param {string} id @param {string} poster @param {Principal} principal @param {boolean} [backdrop] */
+    saveCatalogPoster(id, poster, principal, backdrop = false) {
+      ensurePrincipalPermission(principal, 'library.manage');
+      if (!stateStore?.saveCatalogPoster) {
+        throw Object.assign(new Error('Artwork editing requires canonical library storage.'), { status: 503, code: 'state_unavailable' });
+      }
+      return stateStore.saveCatalogPoster(id, poster, backdrop);
+    },
 
     /** @param {Principal | null | undefined} [principal] */
     async listLibraryItems(principal) {
@@ -2167,6 +2265,7 @@ export function createHeadlessAdminService(options) {
         chapters: Array.isArray(probe.chapters) ? probe.chapters.slice(0, 10_000) : [],
         probedAt: Number(probe.probedAt) || Date.now(),
       };
+      projection = null;
       await saveState(state);
       return item.localMetadata;
     },
@@ -2454,6 +2553,7 @@ export function createHeadlessAdminService(options) {
         if (stateStore?.restoreCanonicalSnapshot) {
           await stateStore.restoreCanonicalSnapshot(envelope.data, restoredAt);
           canonicalRestored = true;
+          persisted = { catalog: null, roots: '' };
           replacement = normalizeState(stateStore.readAdminState());
         } else {
           replacement = normalizeState({ ...envelope.data, sessions: [], loginAttempts: [] });

@@ -2,17 +2,17 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type BetterSqlite3 from 'better-sqlite3';
-import { isImageFileName, isSubtitleFileName, isVideoFileName, normalizedArtworkBaseName, subtitleMatchesVideo } from './fileClassification.ts';
+import { isImageFileName, isSubtitleFileName, isVideoFileName, normalizedArtworkBaseName, subtitleAssociationKeys } from './fileClassification.ts';
 import { subtitleLanguageFromFileName } from './subtitleLanguage.ts';
-import { fileStamp, planFileTransfer, resumeFileTransfer, type FileTransfer } from './fileRename/recoverableFileMove.ts';
+import { digest, digestAsync, fileStamp, planFileTransfer, resumeFileTransfer, resumeFileTransferAsync, type FileTransfer } from './fileRename/recoverableFileMove.ts';
 import { assertLibraryPath, inventoryIdentity, type ImportRecord } from './fileRename/importInventory.ts';
-import { PARTIAL_EXTENSIONS, hasPartialSibling } from './fileRename/fileSettling.ts';
+import { PARTIAL_EXTENSIONS } from './fileRename/fileSettling.ts';
 
-/** Recognized clutter and covered subtitles are held for 30 days, with a durable journal. */
+/** Legacy age threshold, retained for older recovery clients. Archives no longer expire. */
 
 export const CLEANUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-const JUNK_EXTENSIONS = new Set(['.url', '.webloc', '.website', '.torrent', '.sfv', '.md5', '.nzb']);
+const JUNK_EXTENSIONS = new Set(['.url', '.webloc', '.website', '.torrent', '.nzb']);
 const JUNK_NAMES = new Set(['thumbs.db', 'desktop.ini']);
 const ARTWORK_WORDS = ['poster', 'folder', 'cover', 'thumbnail', 'thumb', 'default', 'movie', 'backdrop', 'fanart', 'background', 'landscape', 'banner', 'logo', 'clearlogo', 'clearart', 'disc', 'season', 'specials'];
 
@@ -23,7 +23,7 @@ export const CLEANUP_REASON_LABELS: Record<CleanupReason, string> = {
   'download-note': 'Text or link file left by a download',
   'not-artwork': 'Image that is not artwork',
   'only-junk': 'Folder holding only such files',
-  'embedded-copy': 'Exact copy of a subtitle built into the video',
+  'embedded-copy': 'Similar text to a subtitle built into the video',
   'episode-copy': 'The same subtitle file copied onto other episodes',
 };
 
@@ -60,18 +60,71 @@ function junkReason(name: string, directory: string, videoStems: readonly string
 }
 
 /** Individual files only. A stale directory candidate must never sweep new content. */
+/** Walk once using asynchronous directory reads. Reuse the classifiers on a single
+ * directory at a time so a pause never leaves a partially applied job. */
+export async function discoverCleanup(
+  roots: readonly string[],
+  tools: SubtitleTools | null,
+  cache: SubtitleCache,
+  checkpoint: () => Promise<void>,
+  systemOnly = false,
+): Promise<CleanupCandidate[]> {
+  const found: CleanupCandidate[] = [];
+  const queue = roots.map((root) => path.resolve(root));
+  const visited = new Set<string>();
+  while (queue.length) {
+    await checkpoint();
+    // Overlap a bounded number of directory reads. Probing stays serial.
+    const directories: string[] = [];
+    while (queue.length && directories.length < 4) {
+      const directory = queue.pop();
+      if (!directory || visited.has(directory)) continue;
+      visited.add(directory);
+      directories.push(directory);
+    }
+    const listings = await Promise.all(
+      directories.map(async (directory) => ({
+        directory,
+        entries: await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => null),
+      })),
+    );
+    for (const { directory, entries } of listings) {
+      await checkpoint();
+      if (!entries) continue;
+      const files: Entry[] = [];
+      for (const entry of entries) {
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) queue.push(path.join(directory, entry.name));
+        else if (entry.isFile()) files.push({ name: entry.name, isDirectory: false });
+      }
+      if (systemOnly && !files.some((entry) => JUNK_NAMES.has(entry.name.toLowerCase()))) continue;
+      const local = { list: () => files };
+      found.push(...findLeftovers([directory], local));
+      if (tools && files.some((file) => isSubtitleFileName(file.name))) {
+        found.push(...(await findRedundantSubtitles([directory], tools, cache, local)));
+      }
+    }
+  }
+  return found;
+}
+
 export function findLeftovers(roots: readonly string[], fileSystem: CleanupFileSystem = defaultFileSystem): CleanupCandidate[] {
   const candidates: CleanupCandidate[] = [];
   const visit = (directory: string) => {
     const entries = fileSystem.list(directory);
     if (!entries) return;
     const files = entries.filter((entry) => !entry.isDirectory).map((entry) => entry.name);
+    const pending = new Set<string>();
+    for (const name of files) {
+      const ext = path.extname(name).toLowerCase();
+      if (PARTIAL_EXTENSIONS.has(ext) || ext === '.aria2') pending.add(name.slice(0, -ext.length));
+    }
     const videoStems = entries.filter((entry) => !entry.isDirectory && isVideoFileName(entry.name)).map((entry) => normalizedArtworkBaseName(entry.name));
     for (const entry of entries) {
       if (entry.name.startsWith('.') || entry.isSymbolicLink) continue;
       const target = path.join(directory, entry.name);
       if (entry.isDirectory) { visit(target); continue; }
-      if (hasPartialSibling(entry.name, files)) continue;
+      if (pending.has(entry.name)) continue;
       const reason = junkReason(entry.name, directory, videoStems);
       if (reason) {
         try { candidates.push({ path: target, reason, stamp: fileStamp(target) }); } catch { /* Inaccessible files stay. */ }
@@ -160,6 +213,26 @@ export type SubtitleCache = {
   set: (sidecar: string, signature: string, verdict: CleanupReason | 'keep') => void;
 };
 
+function indexVideosForSubtitles(files: readonly string[]) {
+  const videos = new Map<string, string | null>();
+  for (const file of files) {
+    if (!isVideoFileName(file)) continue;
+    const stem = path.basename(file, path.extname(file)).toLowerCase();
+    videos.set(stem, videos.has(stem) ? null : file);
+  }
+  return (subtitle: string) => {
+    let match: string | undefined;
+    for (const key of subtitleAssociationKeys(subtitle)) {
+      const video = videos.get(key);
+      if (video === undefined) continue;
+      // Keep the sidecar if two videos share a stem or match different prefixes.
+      if (video === null || match !== undefined) return undefined;
+      match = video;
+    }
+    return match;
+  };
+}
+
 /** Prefer a full embedded track of the same language and purpose; unknown coverage stays. */
 export async function findRedundantSubtitles(
   roots: readonly string[], tools: SubtitleTools, cache?: SubtitleCache,
@@ -172,13 +245,15 @@ export async function findRedundantSubtitles(
   const walk = (directory: string) => {
     const entries = (fileSystem.list(directory) || []).filter((entry) => !entry.isSymbolicLink);
     const files = entries.filter((entry) => !entry.isDirectory && !entry.name.startsWith('.')).map((entry) => entry.name);
+    let videoFor: ReturnType<typeof indexVideosForSubtitles> | undefined;
     for (const name of files.filter(isSubtitleFileName)) {
       if (/\.loomtv-clean-/i.test(name)) continue;
       const language = subtitleLanguageFromFileName(name, '');
       if (!language) continue;
-      const videos = files.filter((candidate) => isVideoFileName(candidate) && subtitleMatchesVideo(name, candidate));
-      if (videos.length !== 1) continue;
-      pairs.push({ video: path.join(directory, videos[0]), sidecar: path.join(directory, name), language, purpose: !sameLanguage(language, 'hi') && /\.hi\./i.test(name) ? 'accessibility' : purposeOf(name.replace(/[._-]/g, ' ')) });
+      videoFor ??= indexVideosForSubtitles(files);
+      const video = videoFor(name);
+      if (!video) continue;
+      pairs.push({ video: path.join(directory, video), sidecar: path.join(directory, name), language, purpose: !sameLanguage(language, 'hi') && /\.hi\./i.test(name) ? 'accessibility' : purposeOf(name.replace(/[._-]/g, ' ')) });
     }
     for (const entry of entries) if (entry.isDirectory && !entry.name.startsWith('.')) walk(path.join(directory, entry.name));
   };
@@ -236,117 +311,360 @@ type CleanupHooks = {
   validatePath?: (file: string) => void;
 };
 
-export function createCleanupStore(getDatabase: () => BetterSqlite3.Database, holdingRoot: string, hooks: CleanupHooks = {}) {
-  function readBatch(row: { id: string; created_at: number; restored_at: number; items_json: string }): CleanupBatch {
-    return { id: row.id, createdAt: row.created_at, restoredAt: row.restored_at, items: JSON.parse(row.items_json) as CleanupItem[] };
+export function createCleanupStore(
+  getDatabase: () => BetterSqlite3.Database,
+  holdingRoot: string,
+  hooks: CleanupHooks = {},
+) {
+  type BatchRow = { id: string; created_at: number; restored_at: number; items_json: string };
+  let connection: BetterSqlite3.Database | undefined;
+  const positions = new WeakMap<CleanupItem, number>();
+  function database() {
+    const db = getDatabase();
+    if (connection !== db) {
+      db.transaction(() => {
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE name='desktop_cleanup_files'").get();
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS desktop_cleanup_files(
+            batch TEXT NOT NULL REFERENCES library_cleanup_batches(id) ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL, state TEXT NOT NULL, location TEXT NOT NULL, item TEXT NOT NULL,
+            PRIMARY KEY(batch,ordinal)
+          ) WITHOUT ROWID;
+          CREATE TABLE IF NOT EXISTS desktop_cleanup_dirty(
+            batch TEXT PRIMARY KEY REFERENCES library_cleanup_batches(id) ON DELETE CASCADE
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS desktop_cleanup_state ON desktop_cleanup_files(state,location);
+          CREATE INDEX IF NOT EXISTS desktop_cleanup_date ON library_cleanup_batches(created_at DESC,id DESC);
+        `);
+        if (!exists)
+          db.exec(`INSERT INTO desktop_cleanup_files
+          SELECT b.id, e.key, CASE WHEN b.restored_at != 0 THEN 'restored' ELSE COALESCE(json_extract(e.value,'$.state'),'legacy') END,
+          COALESCE(json_extract(e.value,'$.restoredTo'),json_extract(e.value,'$.from')),e.value
+          FROM library_cleanup_batches b,json_each(b.items_json) e`);
+      })();
+      connection = db;
+    }
+    return db;
   }
-  function save(batch: CleanupBatch): void {
-    getDatabase().prepare('INSERT INTO library_cleanup_batches (id, created_at, restored_at, items_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET restored_at = excluded.restored_at, items_json = excluded.items_json')
-      .run(batch.id, batch.createdAt, batch.restoredAt, JSON.stringify(batch.items));
+  function readBatch(row: BatchRow): CleanupBatch {
+    const rows = database()
+      .prepare('SELECT ordinal,item FROM desktop_cleanup_files WHERE batch=? ORDER BY ordinal')
+      .all(row.id) as Array<{ ordinal: number; item: string }>;
+    const items: CleanupItem[] = rows.length
+      ? rows.map((entry) => JSON.parse(entry.item) as CleanupItem)
+      : JSON.parse(row.items_json);
+    items.forEach((item, i) => positions.set(item, i));
+    return { id: row.id, createdAt: row.created_at, restoredAt: row.restored_at, items };
   }
-  function complete(batch: CleanupBatch, item: CleanupItem): void {
+  function batchById(id: string) {
+    const row = database().prepare('SELECT * FROM library_cleanup_batches WHERE id=?').get(id) as
+      | BatchRow
+      | undefined;
+    return row && readBatch(row);
+  }
+  // Persist only the changed file at each durable step. Keep one batch
+  // summary at operation boundaries for legacy import readers.
+  function save(batch: CleanupBatch, changed?: CleanupItem) {
+    const db = database();
+    db.transaction(() => {
+      const store = db.prepare(
+        'INSERT INTO desktop_cleanup_files(batch,ordinal,state,location,item) VALUES(?,?,?,?,?) ON CONFLICT(batch,ordinal) DO UPDATE SET state=excluded.state,location=excluded.location,item=excluded.item',
+      );
+      if (changed) {
+        if (!positions.has(changed)) {
+          db.prepare(
+            "INSERT OR IGNORE INTO library_cleanup_batches(id,created_at,restored_at,items_json) VALUES(?,?,0,'[]')",
+          ).run(batch.id, batch.createdAt);
+          positions.set(changed, batch.items.indexOf(changed));
+        }
+        db.prepare('INSERT OR IGNORE INTO desktop_cleanup_dirty(batch) VALUES(?)').run(batch.id);
+        store.run(
+          batch.id,
+          positions.get(changed),
+          changed.state ?? 'legacy',
+          changed.restoredTo || changed.from,
+          JSON.stringify(changed),
+        );
+      } else {
+        db.prepare('DELETE FROM desktop_cleanup_dirty WHERE batch=?').run(batch.id);
+        db.prepare('UPDATE library_cleanup_batches SET restored_at=?,items_json=? WHERE id=?').run(
+          batch.restoredAt,
+          JSON.stringify(batch.items),
+          batch.id,
+        );
+        if (batch.items.some((entry, i) => positions.get(entry) !== i)) {
+          db.prepare('DELETE FROM desktop_cleanup_files WHERE batch=?').run(batch.id);
+          batch.items.forEach((entry, i) => {
+            positions.set(entry, i);
+            store.run(batch.id, i, entry.state ?? 'legacy', entry.restoredTo || entry.from, JSON.stringify(entry));
+          });
+        }
+      }
+    })();
+  }
+  // The same journal state machine is used at startup and during interactive
+  // jobs. Long-running transfers yield only between fully committed files.
+  type Step =
+    | { kind: 'move'; batch: CleanupBatch; item: CleanupItem }
+    | { kind: 'verify'; file: string; hash: string }
+    | { kind: 'checkpoint' };
+  type Flow<T> = Generator<Step, T, boolean>;
+  function persistTransfer(batch: CleanupBatch, item: CleanupItem) {
     const transfer = item.transfer;
     if (!transfer) throw new Error('The file has no transfer journal.');
-    resumeFileTransfer(transfer, () => save(batch));
+    return { transfer, persist: () => save(batch, item) };
+  }
+  function sync<T>(flow: Flow<T>): T {
+    let next = flow.next();
+    while (!next.done) {
+      const job = next.value;
+      try {
+        if (job.kind === 'move') {
+          const { transfer, persist } = persistTransfer(job.batch, job.item);
+          resumeFileTransfer(transfer, persist);
+          finish(job.batch, job.item, transfer);
+        } else if (job.kind === 'verify' && digest(job.file) !== job.hash)
+          throw new Error('Archive checksum mismatch. The archive was kept.');
+      } catch (error) {
+        next = flow.throw(error);
+        continue;
+      }
+      next = flow.next(true);
+    }
+    return next.value;
+  }
+  async function background<T>(flow: Flow<T>, checkpoint: () => Promise<boolean>): Promise<T> {
+    let next = flow.next();
+    while (!next.done) {
+      const job = next.value;
+      if (job.kind === 'checkpoint') {
+        next = flow.next(await checkpoint());
+        continue;
+      }
+      try {
+        if (job.kind === 'move') {
+          const { transfer, persist } = persistTransfer(job.batch, job.item);
+          await resumeFileTransferAsync(transfer, persist);
+          finish(job.batch, job.item, transfer);
+        } else if ((await digestAsync(job.file)) !== job.hash)
+          throw new Error('Archive checksum mismatch. The archive was kept.');
+      } catch (error) {
+        next = flow.throw(error);
+        continue;
+      }
+      next = flow.next(true);
+    }
+    return next.value;
+  }
+  function finish(batch: CleanupBatch, item: CleanupItem, transfer: FileTransfer) {
     const previousState = item.state;
     try {
       getDatabase().transaction(() => {
         hooks.moved?.(transfer.from, transfer.to, previousState === 'holding');
         item.state = previousState === 'holding' ? 'held' : 'restored';
         item.error = undefined;
-        save(batch);
+        save(batch, item);
       })();
     } catch (error) {
       item.state = previousState;
       throw error;
     }
   }
-  function history(limit = 20): CleanupBatch[] {
-    return (getDatabase().prepare('SELECT * FROM library_cleanup_batches ORDER BY created_at DESC LIMIT ?').all(limit) as Array<{ id: string; created_at: number; restored_at: number; items_json: string }>).map(readBatch);
+  function history(limit = Number.MAX_SAFE_INTEGER, offset = 0, search = ''): CleanupBatch[] {
+    const filter = search
+      ? ' WHERE EXISTS (SELECT 1 FROM desktop_cleanup_files f WHERE f.batch=b.id AND instr(lower(f.location),lower(?))>0)'
+      : '';
+    const rows = database()
+      .prepare(
+        'SELECT * FROM library_cleanup_batches b' + filter + ' ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?',
+      )
+      .all(...(search ? [search, limit, offset] : [limit, offset])) as BatchRow[];
+    return rows.map(readBatch);
   }
   function recoverInterrupted(): void {
-    for (const batch of history(Number.MAX_SAFE_INTEGER)) {
+    const pending = database()
+      .prepare(
+        "SELECT batch FROM desktop_cleanup_files WHERE state IN ('legacy','holding','restoring') UNION SELECT batch FROM desktop_cleanup_dirty",
+      )
+      .all() as { batch: string }[];
+    for (const row of pending) {
+      const batch = batchById(row.batch);
+      if (!batch) continue;
       if (!batch.restoredAt) {
         expandLegacyDirectories(batch);
         for (const item of batch.items) {
           if (item.state || !fs.existsSync(item.held) || !fs.lstatSync(item.held).isFile()) continue;
           item.state = 'held';
-          if (isVideoFileName(path.basename(item.from))) item.error = 'A video was found in older cleanup storage. It is kept for recovery and will not expire.';
-          item.transfer = { from: item.from, to: item.held, sourceIdentity: '', sourceStamp: '', staging: `${item.held}.legacy-staging`, publishedIdentity: inventoryIdentity(item.held) || '', phase: 'moved' };
-          save(batch);
+          if (isVideoFileName(path.basename(item.from)))
+            item.error =
+              'A video was found in older cleanup storage. It is kept for recovery and will not expire.';
+          item.transfer = {
+            from: item.from,
+            to: item.held,
+            sourceIdentity: '',
+            sourceStamp: '',
+            staging: `${item.held}.legacy-staging`,
+            publishedIdentity: inventoryIdentity(item.held) || '',
+            phase: 'moved',
+          };
+          save(batch, item);
         }
       }
       for (const item of batch.items) {
         if (!item.transfer || (item.state !== 'holding' && item.state !== 'restoring')) continue;
         try {
           hooks.validatePath?.(item.state === 'holding' ? item.from : item.transfer.to);
-          complete(batch, item);
+          const { transfer, persist } = persistTransfer(batch, item);
+          resumeFileTransfer(transfer, persist);
+          finish(batch, item, transfer);
         } catch (error) {
           item.error = error instanceof Error ? error.message : String(error);
-          save(batch);
+          save(batch, item);
         }
       }
-      if (batch.items.every((item) => item.state === 'restored')) { batch.restoredAt ||= Date.now(); save(batch); }
+      if (batch.items.every((item) => item.state === 'restored')) {
+        batch.restoredAt ||= Date.now();
+      }
+      save(batch);
     }
   }
-  function hold(candidates: readonly CleanupCandidate[], now = Date.now()): CleanupBatch | null {
+  function hold(candidates: readonly CleanupCandidate[], now = Date.now()) {
+    return sync(holdSteps(candidates, now));
+  }
+  function holdAsync(candidates: readonly CleanupCandidate[], checkpoint: () => Promise<boolean>) {
+    return background(holdSteps(candidates, Date.now()), checkpoint);
+  }
+  function* holdSteps(candidates: readonly CleanupCandidate[], now: number): Flow<CleanupBatch | null> {
     if (!candidates.length) return null;
-    hooks.beforeHold?.(candidates.map((candidate) => candidate.path));
     const batch: CleanupBatch = { id: randomUUID(), createdAt: now, restoredAt: 0, items: [] };
-    for (const candidate of candidates) {
+    for (let offset = 0; offset < candidates.length; offset++) {
+      if (!(yield { kind: 'checkpoint' })) break;
+      if (offset % 32 === 0) {
+        try {
+          hooks.beforeHold?.(candidates.slice(offset, offset + 32).map((candidate) => candidate.path));
+        } catch (error) {
+          if (!batch.items.length) throw error;
+          console.warn('[cleanup] Could not record more original paths. Stopping this batch.', error);
+          break;
+        }
+      }
+      const candidate = candidates[offset];
       try {
         hooks.validatePath?.(candidate.path);
         if (isVideoFileName(path.basename(candidate.path))) continue;
         if (!candidate.stamp || fileStamp(candidate.path) !== candidate.stamp) continue;
         if (candidate.video && fileStamp(candidate.video) !== candidate.videoStamp) continue;
         const held = path.join(holdingRoot, batch.id, `${batch.items.length}-${path.basename(candidate.path)}`);
-        const item: CleanupItem = { from: candidate.path, held, reason: candidate.reason, state: 'holding', transfer: planFileTransfer(candidate.path, held) };
+        const item: CleanupItem = {
+          from: candidate.path,
+          held,
+          reason: candidate.reason,
+          state: 'holding',
+          transfer: planFileTransfer(candidate.path, held),
+        };
         batch.items.push(item);
-        save(batch); // Persist before the first filesystem mutation.
-        try { complete(batch, item); } catch (error) { item.error = error instanceof Error ? error.message : String(error); save(batch); }
-      } catch (error) { console.warn('[cleanup] Kept a changed or unavailable file:', error instanceof Error ? error.message : error); }
+        try {
+          save(batch, item); // Persist before the first filesystem mutation.
+        } catch (error) {
+          batch.items.pop();
+          throw error;
+        }
+        try {
+          yield { kind: 'move', batch, item };
+        } catch (error) {
+          item.error = error instanceof Error ? error.message : String(error);
+          save(batch, item);
+        }
+      } catch (error) {
+        console.warn(
+          '[cleanup] Kept a changed or unavailable file:',
+          error instanceof Error ? error.message : error,
+        );
+      }
     }
+    if (batch.items.length) save(batch);
     return batch.items.length ? batch : null;
   }
-  function restoreItem(batch: CleanupBatch, item: CleanupItem, target: string): boolean {
+  function* restoreItem(batch: CleanupBatch, item: CleanupItem, target: string): Flow<boolean> {
     try {
       hooks.validatePath?.(target);
       if (item.state === 'expired') return false;
       if (item.state === 'restored') return true;
-      if (item.state === 'holding') complete(batch, item);
+      if (item.state === 'holding') yield { kind: 'move', batch, item };
       if (item.state !== 'restoring') {
         if (fs.existsSync(target)) throw new Error('The original destination is occupied.');
-        item.transfer = planFileTransfer(item.held, target);
+        const archived = item.transfer;
+        if (archived?.publishedIdentity && inventoryIdentity(item.held) !== archived.publishedIdentity) {
+          throw new Error('The archived file was replaced. Restore stopped and the archive was kept.');
+        }
+        const restore = planFileTransfer(item.held, target);
+        if (archived?.digest) yield { kind: 'verify', file: item.held, hash: archived.digest };
+        restore.digest = archived?.digest;
+        item.transfer = restore;
         item.restoredTo = target;
         item.state = 'restoring';
-        save(batch);
+        save(batch, item);
       }
-      complete(batch, item);
+      yield { kind: 'move', batch, item };
       return true;
-    } catch (error) { item.error = error instanceof Error ? error.message : String(error); save(batch); return false; }
+    } catch (error) {
+      item.error = error instanceof Error ? error.message : String(error);
+      save(batch, item);
+      return false;
+    }
   }
   function expandLegacyDirectories(batch: CleanupBatch): void {
     const expanded: CleanupItem[] = [];
     let changed = false;
     const visit = (item: CleanupItem) => {
-      if (item.state || !fs.existsSync(item.held) || !fs.lstatSync(item.held).isDirectory()) { expanded.push(item); return; }
+      if (item.state || !fs.existsSync(item.held) || !fs.lstatSync(item.held).isDirectory()) {
+        expanded.push(item);
+        return;
+      }
       changed = true;
       for (const name of fs.readdirSync(item.held)) {
         visit({ from: path.join(item.from, name), held: path.join(item.held, name), reason: item.reason });
       }
     };
     for (const item of batch.items) visit(item);
-    if (changed && expanded.length) { batch.items = expanded; save(batch); }
+    if (changed && expanded.length) {
+      batch.items = expanded;
+      save(batch);
+    }
   }
-  function restore(batchId: string, now = Date.now()): { restored: number; skipped: string[] } {
-    const batch = history(Number.MAX_SAFE_INTEGER).find((value) => value.id === batchId);
+  function restore(batchId: string, now = Date.now(), index?: number) {
+    return sync(restoreSteps(batchId, now, index));
+  }
+  function restoreAsync(batchId: string, index: number | undefined, checkpoint: () => Promise<boolean>) {
+    return background(restoreSteps(batchId, Date.now(), index), checkpoint);
+  }
+  function* restoreSteps(
+    batchId: string,
+    now: number,
+    index?: number,
+  ): Flow<{ restored: number; skipped: string[] }> {
+    const batch = batchById(batchId);
     if (!batch) throw new Error('That cleanup could not be found.');
     expandLegacyDirectories(batch);
     let restored = 0;
     const skipped: string[] = [];
-    for (const item of batch.items) {
-      if (item.state === 'restored' || batch.restoredAt) continue;
-      if (restoreItem(batch, item, item.from)) restored += 1;
+    if (index !== undefined && !batch.items[index]) throw new Error('Refresh history before restoring this file.');
+    for (const [position, item] of batch.items.entries()) {
+      if (index !== undefined && position !== index) continue;
+      if (item.state === 'restored' || batch.restoredAt || item.state === 'expired') continue;
+      if (!(yield { kind: 'checkpoint' })) {
+        skipped.push(
+          ...batch.items
+            .slice(position)
+            .filter(
+              (entry) =>
+                entry.state !== 'restored' && entry.state !== 'expired' && (index === undefined || entry === item),
+            )
+            .map((entry) => entry.from),
+        );
+        break;
+      }
+      if (yield* restoreItem(batch, item, item.from)) restored += 1;
       else skipped.push(item.from);
     }
     if (!skipped.length && batch.items.every((item) => item.state === 'restored')) batch.restoredAt = now;
@@ -355,41 +673,65 @@ export function createCleanupStore(getDatabase: () => BetterSqlite3.Database, ho
     return { restored, skipped };
   }
   function restoreImport(record: ImportRecord): void {
-    for (const batch of history(Number.MAX_SAFE_INTEGER)) {
+    sync(restoreImportSteps(record));
+  }
+  function restoreImportAsync(record: ImportRecord, checkpoint: () => Promise<boolean>) {
+    return background(restoreImportSteps(record), checkpoint);
+  }
+  function* restoreImportSteps(record: ImportRecord): Flow<boolean> {
+    const groups = new Map<string, typeof record.entries>();
+    for (const entry of record.entries) {
+      if (!entry.held) continue;
+      const id = path.relative(holdingRoot, entry.current).split(path.sep)[0];
+      const group = groups.get(id) ?? [];
+      group.push(entry);
+      groups.set(id, group);
+    }
+    for (const [id, entries] of groups) {
+      const batch = batchById(id);
+      if (!batch) continue;
       expandLegacyDirectories(batch);
-      for (const entry of record.entries.filter((value) => value.held)) {
-        const item = batch.items.find((value) => value.held === entry.current && value.state !== 'restored');
-        if (!item) continue;
+      const byPath = new Map(batch.items.map((item) => [item.held, item]));
+      for (const entry of entries) {
+        const item = byPath.get(entry.current);
+        if (!item || item.state === 'restored') continue;
+        if (!(yield { kind: 'checkpoint' })) {
+          save(batch);
+          return false;
+        }
         assertLibraryPath(entry.original, record.root);
         if (inventoryIdentity(entry.current) !== entry.identity) continue;
-        restoreItem(batch, item, entry.original);
+        yield* restoreItem(batch, item, entry.original);
       }
-      if (batch.items.every((item) => item.state === 'restored')) { batch.restoredAt ||= Date.now(); save(batch); }
+      if (batch.items.every((item) => item.state === 'restored')) batch.restoredAt ||= Date.now();
+      save(batch);
     }
+    return true;
   }
-  function purgeExpired(now = Date.now()): number {
-    let purged = 0;
-    for (const batch of history(Number.MAX_SAFE_INTEGER)) {
-      if (batch.restoredAt || batch.createdAt >= now - CLEANUP_RETENTION_MS) continue;
-      for (const item of batch.items) {
-        // Pending or failed restores stay recoverable until resolved.
-        if (item.state !== 'held' || item.error || !item.transfer || isVideoFileName(path.basename(item.from))) continue;
-        if (inventoryIdentity(item.held) !== item.transfer.publishedIdentity) continue;
-        fs.unlinkSync(item.held);
-        item.state = 'expired';
-        save(batch);
-        purged += 1;
-      }
+  // Compatibility for old callers. Time alone never authorizes destruction.
+  function purgeExpired(_now = Date.now()): number {
+    return 0;
+  }
+  function restoredPaths(candidates?: readonly string[]): Set<string> {
+    const db = database();
+    if (candidates) {
+      const has = db.prepare("SELECT 1 FROM desktop_cleanup_files WHERE state='restored' AND location=? LIMIT 1");
+      return new Set(candidates.map((file) => path.resolve(file)).filter((file) => has.get(file)));
     }
-    return purged;
-  }
-  function restoredPaths(): Set<string> {
-    return new Set(history(Number.MAX_SAFE_INTEGER).flatMap((batch) => batch.items.filter((item) => item.state === 'restored' || batch.restoredAt).map((item) => path.resolve(item.restoredTo || item.from))));
+    return new Set(
+      (
+        db.prepare("SELECT location FROM desktop_cleanup_files WHERE state='restored'").all() as {
+          location: string;
+        }[]
+      ).map((row) => path.resolve(row.location)),
+    );
   }
 
   const subtitleCache: SubtitleCache = {
     get: (sidecar, signature) => {
-      const row = getDatabase().prepare('SELECT signature, verdict_json FROM subtitle_check_cache WHERE sidecar_path = ?').get(sidecar) as { signature: string; verdict_json: string } | undefined;
+      const row = getDatabase()
+        .prepare('SELECT signature, verdict_json FROM subtitle_check_cache WHERE sidecar_path = ?')
+        .get(sidecar) as { signature: string; verdict_json: string } | undefined;
       if (!row || row.signature !== signature) return undefined;
       try {
         return JSON.parse(row.verdict_json) as CleanupReason | 'keep';
@@ -399,16 +741,37 @@ export function createCleanupStore(getDatabase: () => BetterSqlite3.Database, ho
     },
     set: (sidecar, signature, verdict) => {
       getDatabase()
-        .prepare('INSERT OR REPLACE INTO subtitle_check_cache (sidecar_path, signature, verdict_json, checked_at) VALUES (?, ?, ?, ?)')
+        .prepare(
+          'INSERT OR REPLACE INTO subtitle_check_cache (sidecar_path, signature, verdict_json, checked_at) VALUES (?, ?, ?, ?)',
+        )
         .run(sidecar, signature, JSON.stringify(verdict), Date.now());
     },
   };
 
-  const hasPending = () => history(Number.MAX_SAFE_INTEGER).some((batch) => batch.items.some((item) => item.state === 'holding' || item.state === 'restoring'));
-  return { hold, history, restore, restoreImport, recoverInterrupted, hasPending, purgeExpired, restoredPaths, subtitleCache };
+  const hasPending = () =>
+    Boolean(
+      database()
+        .prepare("SELECT 1 FROM desktop_cleanup_files WHERE state IN ('holding','restoring') LIMIT 1")
+        .get(),
+    );
+  return {
+    hold,
+    holdAsync,
+    history,
+    restore,
+    restoreAsync,
+    restoreImport,
+    restoreImportAsync,
+    recoverInterrupted,
+    hasPending,
+    purgeExpired,
+    restoredPaths,
+    subtitleCache,
+  };
 }
 
 /** The subtitle file a stored subtitle URL points at, if any. */
+
 function subtitlePath(url: string): string | null {
   try {
     return new URL(url, 'http://localhost').searchParams.get('path');

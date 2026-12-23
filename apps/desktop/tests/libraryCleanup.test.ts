@@ -102,6 +102,27 @@ test('full embedded dialogue covers ordinary sidecars even with a different tran
   ]);
 });
 
+test('subtitle cleanup probes only a unique matching video in the same directory', async (t) => {
+  const { root, file } = library(t);
+  file('Film.mkv'); file('FILM.mp4'); file('Film.en.srt');
+  file('Series.mkv'); file('Series.Part2.mp4'); file('Series.Part2.en.srt');
+  file('E1.mkv'); file('E11.en.srt');
+  const unique = file('Season/E11.mkv');
+  file('Season/e11.en.srt');
+  const probes: string[] = [];
+  const tools: SubtitleTools = {
+    probe: async (video) => {
+      probes.push(video);
+      return [{ index: 2, codec: 'subrip', language: 'eng', title: 'English [Full]', forced: false }];
+    },
+    extract: async () => '',
+    convert: async () => '',
+  };
+  const found = await findRedundantSubtitles([root], tools);
+  assert.deepEqual(probes, [unique]);
+  assert.deepEqual(found.map((item) => item.path), [path.join(root, 'Season/e11.en.srt')]);
+});
+
 test('without a built-in track in that language, copies are kept', async (t) => {
   const { root, file } = library(t);
   const lines = srt([['00:00:01,000', 'Line.']]);
@@ -111,7 +132,7 @@ test('without a built-in track in that language, copies are kept', async (t) => 
   assert.deepEqual(await findRedundantSubtitles([path.join(root, 'TV')], tools), []);
 });
 
-test('held files can be put back, are remembered, and expire after 30 days', (t) => {
+test('held files can be put back and remain recoverable past the former retention deadline', (t) => {
   const { root, file } = library(t);
   const { database } = organizationFixture(t);
   const holding = path.join(root, '.holding');
@@ -138,8 +159,10 @@ test('held files can be put back, are remembered, and expire after 30 days', (t)
   const later = store.hold([{ path: extra, reason: 'download-note', stamp: fileStamp(extra) }], 3_000);
   assert.ok(later);
   assert.equal(store.purgeExpired(3_000 + CLEANUP_RETENTION_MS - 1), 0);
-  assert.equal(store.purgeExpired(3_000 + CLEANUP_RETENTION_MS + 1), 1);
-  assert.equal(fs.existsSync(later.items[0].held), false);
+  assert.equal(store.purgeExpired(3_000 + CLEANUP_RETENTION_MS + 1), 0);
+  assert.ok(fs.existsSync(later.items[0].held));
+  assert.equal(store.restore(later.id).restored, 1);
+  assert.ok(fs.existsSync(extra));
 });
 
 test('removed subtitles leave the catalog', () => {

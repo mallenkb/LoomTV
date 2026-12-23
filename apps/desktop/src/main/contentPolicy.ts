@@ -17,11 +17,6 @@ function localPath(candidate: string): string | null {
   return !candidate || /^[a-z]+:\/\//i.test(candidate) ? null : canonical(candidate);
 }
 
-function sameLocalPath(left: string, right: string): boolean {
-  const resolved = localPath(left);
-  return resolved !== null && resolved === localPath(right);
-}
-
 function subtitlePath(source: string): string | null {
   if (!source) return null;
   try {
@@ -31,11 +26,6 @@ function subtitlePath(source: string): string | null {
     // A plain filesystem path is handled below.
   }
   return /^[a-z]+:\/\//i.test(source) ? null : source;
-}
-
-function subtitleMatchesPath(source: string, candidate: string): boolean {
-  const resolved = subtitlePath(source);
-  return Boolean(resolved && sameLocalPath(resolved, candidate));
 }
 
 function profileAccess(profileId: string, onlyMediaId?: string) {
@@ -111,7 +101,7 @@ export function findProfileLibraryItem(data: LibraryData, profileId: string, id:
   const alias = aliasTarget && aliasTarget !== id ? index.get(aliasTarget) : undefined;
   if (exact === undefined && alias === undefined) return null;
   const match = exact === undefined ? alias : alias === undefined ? exact : null;
-  if (match) return permittedMedia(match, profileAccess(profileId, match.id));
+  if (match) return filterLibraryItemForProfile(match, profileId);
   const access = profileAccess(profileId);
   // For duplicate IDs or overlapping aliases, keep the first permitted match
   // in the original movie/show/anime order.
@@ -123,6 +113,10 @@ export function findProfileLibraryItem(data: LibraryData, profileId: string, id:
     }
   }
   return null;
+}
+
+export function filterLibraryItemForProfile(item: MediaItem, profileId: string): MediaItem | null {
+  return permittedMedia(item, profileAccess(profileId, item.id));
 }
 
 export function filterLibraryForProfile(library: LibraryData, profileId: string): LibraryData {
@@ -188,23 +182,59 @@ function mediaItemForPath(library: LibraryData, filePath: string): MediaItem | n
   return index.get(candidate) || null;
 }
 
-function mediaScopePath(item: MediaItem, candidatePath: string): string | null {
-  if (sameLocalPath(item.filePath, candidatePath)) return canonical(item.filePath);
-
+function* mediaScopes(item: MediaItem): Generator<[source: string | null, scope: string]> {
+  yield [item.filePath, item.filePath];
   // TV and anime records keep an aggregate subtitle list on the series as
   // well as the episode-specific list. Resolve episodes first so an episode
   // sidecar is scoped to its video, not to the series folder.
   for (const episode of item.episodeFiles || []) {
-    if (
-      sameLocalPath(episode.filePath, candidatePath)
-      || episode.subtitles?.some((subtitle) => subtitleMatchesPath(subtitle.url, candidatePath))
-    ) return canonical(episode.filePath);
+    yield [episode.filePath, episode.filePath];
+    for (const subtitle of episode.subtitles || []) yield [subtitlePath(subtitle.url), episode.filePath];
   }
+  for (const subtitle of item.subtitles || []) yield [subtitlePath(subtitle.url), item.filePath];
+}
 
-  if (item.subtitles?.some((subtitle) => subtitleMatchesPath(subtitle.url, candidatePath))) {
-    return canonical(item.filePath);
+function mediaScopePath(item: MediaItem, candidatePath: string): string | null {
+  const candidate = localPath(candidatePath);
+  if (!candidate) return null;
+  for (const [source, scope] of mediaScopes(item)) {
+    if (source && localPath(source) === candidate) return canonical(scope);
   }
   return null;
+}
+
+/** Only for one synchronous progress response. Never reuse grants across requests. */
+export function createProgressPathCheck(library: LibraryData, profileId: string) {
+  const checks = new Map<MediaItem, (filePath: string) => boolean>();
+  return (filePath: string): boolean => {
+    const item = mediaItemForPath(library, filePath);
+    if (!item) return false;
+    const existing = checks.get(item);
+    if (existing) return existing(filePath);
+
+    const access = profileAccess(profileId, item.id);
+    const permitted = permittedMedia(item, access);
+    if (!permitted) {
+      checks.set(item, () => false);
+      return false;
+    }
+    if (!permitted.episodeFiles?.length) {
+      const scope = mediaScopePath(permitted, filePath);
+      return Boolean(scope && access.canonicalAllows(item.id, scope));
+    }
+
+    const scopes = new Map<string, string>();
+    for (const [source, scope] of mediaScopes(permitted)) {
+      const key = source && localPath(source);
+      if (key && !scopes.has(key)) scopes.set(key, canonical(scope));
+    }
+    const check = (candidate: string) => {
+      const scope = scopes.get(canonical(candidate));
+      return Boolean(scope && access.canonicalAllows(item.id, scope));
+    };
+    checks.set(item, check);
+    return check(filePath);
+  };
 }
 
 export function assertSubtitleCanAccessMediaPath(

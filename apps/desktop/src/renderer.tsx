@@ -7,6 +7,9 @@ import './index.css';
 // its desktop geometry at every size, so mark which client is rendering and let
 // the stylesheet scope the responsive shell to the web app alone.
 document.documentElement.dataset.loomClient = window.desktopApi ? 'desktop' : 'browser';
+// The main process adds this class too, but only once the page has loaded. The
+// sidebar is laid out around the window buttons, so it has to be there first.
+if (window.desktopApi && /Mac/i.test(navigator.platform)) document.body.classList.add('platform-darwin');
 
 // Heroes take their height from the display, not the window, so a title page
 // looks the same windowed and in full screen. The desktop app sets this from

@@ -57,7 +57,7 @@ async function waitForScanCompletion(
 }
 
 export default function FirstRunLibrarySetup({ onComplete, onSkip }: { onComplete: () => void; onSkip: () => void }) {
-  const { addLibraryFolderPath, removeLibraryFolder } = useLibrary();
+  const { state, addLibraryFolderPath, removeLibraryFolder } = useLibrary();
   const [step, setStep] = useState<SetupStep>('types');
   const [selected, setSelected] = useState<SetupKind[]>(['movies', 'tvShows']);
   const [folders, setFolders] = useState<Partial<Record<SetupKind, string[]>>>({});
@@ -314,6 +314,7 @@ export default function FirstRunLibrarySetup({ onComplete, onSkip }: { onComplet
                 </section>
               ))}
             </div>
+            {state.isScanning && <p role="status" className="mt-4 text-sm text-[var(--loom-muted)]">Scanning library folders… {state.scanProgress > 0 && state.scanProgress < 100 ? `${state.scanProgress}%` : ''}</p>}
             {message && <p role="status" className="mt-4 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-2)] px-4 py-3 text-sm text-[var(--loom-muted)]">{message}</p>}
           </main>
         )}

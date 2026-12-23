@@ -1,8 +1,27 @@
 --- a/modules/codec/videotoolbox.m
 +++ b/modules/codec/videotoolbox.m
-@@ -35,0 +36 @@
+@@ -33,6 +33,7 @@
+ #import <vlc_bits.h>
+ #import <vlc_boxes.h>
+ #import "vt_utils.h"
 +#import "videotoolbox-4k-gate.h"
-@@ -760,0 +762,14 @@
+ #import "../packetizer/h264_nal.h"
+ #import "../packetizer/h264_slice.h"
+ #import "../packetizer/hxxx_nal.h"
+@@ -169,6 +170,7 @@
+     bool                        b_vt_flush;
+     bool                        b_vt_need_keyframe;
+     VTDecompressionSessionRef   session;
++    unsigned loomDecoderFlag;
+     CMVideoFormatDescriptionRef videoFormatDescription;
+
+     vlc_mutex_t                 lock;
+@@ -756,6 +758,20 @@
+     }
+
+     return false;
++}
++
 +/* Leave VLC's original path intact unless a 4K hvcC has no arrays. */
 +static bool NeedsInbandParameterSets4K(decoder_t *p_dec)
 +{
@@ -15,13 +34,68 @@
 +        p_dec->fmt_in.p_extra,
 +        p_dec->fmt_in.i_extra,
 +        p_sys->hh.b_is_xvcC);
-+}
-+
-@@ -766 +781,2 @@
+ }
+
+ static CFMutableDictionaryRef GetDecoderExtradataHEVC(decoder_t *p_dec)
+@@ -763,7 +779,8 @@
+     decoder_sys_t *p_sys = p_dec->p_sys;
+
+     CFMutableDictionaryRef extradata = nil;
 -    if (p_dec->fmt_in.i_extra && p_sys->hh.b_is_xvcC)
 +    if (p_dec->fmt_in.i_extra && p_sys->hh.b_is_xvcC &&
 +        !NeedsInbandParameterSets4K(p_dec))
-@@ -793 +809,2 @@
+     {
+         /* copy DecoderConfiguration */
+         extradata = ExtradataInfoCreate(CFSTR("hvcC"),
+@@ -790,7 +807,8 @@
+ static bool LateStartHEVC(decoder_t *p_dec)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
 -    return (p_dec->fmt_in.i_extra == 0 &&
 +    return ((p_dec->fmt_in.i_extra == 0 ||
 +             NeedsInbandParameterSets4K(p_dec)) &&
+             (!p_sys->hh.hevc.i_pps_count ||
+              !p_sys->hh.hevc.i_sps_count ||
+              !p_sys->hh.hevc.i_vps_count) );
+@@ -1206,6 +1224,15 @@
+     else date_Init( &p_sys->pts, 2 * 30000, 1001 );
+ }
+
++/* A previous output may still be closing when a new player starts.
++ * Report only a single active session. No session pointer crosses threads. */
++static unsigned loomDecoderSessions;
++__attribute__((visibility("default"))) unsigned loom_vlc_vt_decoder(void)
++{
++    unsigned active = __atomic_load_n(&loomDecoderSessions, __ATOMIC_RELAXED);
++    return active == 1 ? 1 : active == 256 ? 2 : active == 65536 ? 3 : 0;
++}
++
+ static int StartVideoToolbox(decoder_t *p_dec)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+@@ -1296,6 +1323,16 @@
+     if (HandleVTStatus(p_dec, status, NULL) != VLC_SUCCESS)
+         return VLC_EGENERIC;
+
++    CFTypeRef accelerated = NULL;
++    p_sys->loomDecoderFlag = 65536; /* VideoToolbox, acceleration unknown */
++    if (VTSessionCopyProperty(p_sys->session,
++            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
++            kCFAllocatorDefault, &accelerated) == noErr && accelerated != NULL &&
++            CFGetTypeID(accelerated) == CFBooleanGetTypeID())
++        p_sys->loomDecoderFlag = CFBooleanGetValue((CFBooleanRef)accelerated) ? 1 : 256;
++    if (accelerated) CFRelease(accelerated);
++    __atomic_fetch_add(&loomDecoderSessions, p_sys->loomDecoderFlag, __ATOMIC_RELAXED);
++
+     return VLC_SUCCESS;
+ }
+
+@@ -1307,6 +1344,8 @@
+     {
+         Drain(p_dec, true);
+
++        __atomic_fetch_sub(&loomDecoderSessions, p_sys->loomDecoderFlag, __ATOMIC_RELAXED);
++        p_sys->loomDecoderFlag = 0;
+         VTDecompressionSessionInvalidate(p_sys->session);
+         CFRelease(p_sys->session);
+         p_sys->session = nil;

@@ -17,6 +17,9 @@ import {
 } from '@loom-media-server/video-contracts';
 import { canonicalPublicError, errorDetails } from './public-error.js';
 import { createCastSessionRegistry } from './cast-session-registry.js';
+import { skipMarkers } from './skip-markers.js';
+import { catalogMetadata } from './catalog-metadata.js';
+import { isCatalogPosterUpload } from './catalog-poster.js';
 import { publicCatalog } from './public-catalog.js';
 import { requestAbortSignal } from './media-service.js';
 
@@ -268,7 +271,9 @@ export function publicHealthSummary(health) {
 
 /** @param {unknown} value @returns {import('./public-catalog.js').PublicCatalogItem} */
 function publicLibraryItem(value) {
-  const item = recordOf(value);
+  const raw = recordOf(value);
+  const metadata = catalogMetadata(raw.metadataOverride);
+  const item = metadata ? { ...raw, ...metadata } : raw;
   /** @type {import('./public-catalog.js').PublicCatalogItem} */
   const safeItem = {};
   for (const field of /** @type {const} */ (['id', 'title', 'kind', 'seriesId'])) {
@@ -280,6 +285,9 @@ function publicLibraryItem(value) {
   const series = recordOf(item.series);
   if (safeItem.seasonNumber === undefined && Number.isFinite(series.season)) safeItem.seasonNumber = Number(series.season);
   if (safeItem.episodeNumber === undefined && Number.isFinite(series.episode)) safeItem.episodeNumber = Number(series.episode);
+  const artwork = recordOf(item.artwork);
+  const mediaMetadata = recordOf(item.metadata);
+  safeItem.hasArtwork = item.hasArtwork === true || [item.poster, item.backdrop, artwork.poster, artwork.cover, artwork.backdrop, mediaMetadata.poster, mediaMetadata.backdrop].some(value => typeof value === 'string' && value.length > 0);
   safeItem.available = item.available === true;
   if (Array.isArray(item.sourceIds)) safeItem.sourceIds = item.sourceIds
     .filter((sourceId) => typeof sourceId === 'string' && sourceId.length <= 256 && !sourceId.includes('\u0000'))
@@ -293,11 +301,33 @@ function publicLibraryItem(value) {
   if (typeof item.summary === 'string') safeItem.summary = item.summary.slice(0, 20_000);
   if (Array.isArray(item.genres)) safeItem.genres = item.genres
     .filter((genre) => typeof genre === 'string' && genre.length <= 128 && !genre.includes('\u0000')).slice(0, 128);
+  if (isObject(item.localMetadata)) {
+    const probe = item.localMetadata;
+    /** @type {import('./public-catalog.js').PublicLocalMetadata} */
+    const localMetadata = {};
+    for (const field of /** @type {const} */ (['width', 'height'])) {
+      const value = probe[field];
+      if (typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 65_535) localMetadata[field] = value;
+    }
+    if (typeof probe.durationSeconds === 'number' && Number.isFinite(probe.durationSeconds) && probe.durationSeconds > 0) {
+      localMetadata.durationSeconds = probe.durationSeconds;
+    }
+    for (const field of /** @type {const} */ (['videoCodec', 'audioCodec'])) {
+      const value = probe[field];
+      if (typeof value === 'string' && value.length <= 64 && !value.includes('\u0000')) localMetadata[field] = value;
+    }
+    if (Array.isArray(probe.tracks)) localMetadata.audioTracks = probe.tracks.filter((track) => track?.kind === 'audio').length;
+    if (Object.keys(localMetadata).length) safeItem.localMetadata = localMetadata;
+  }
   if (item.providerIds && typeof item.providerIds === 'object' && !Array.isArray(item.providerIds)) {
     safeItem.providerIds = Object.fromEntries(Object.entries(item.providerIds).slice(0, 64).flatMap(([key, value]) => (
       typeof value === 'string' && key.length <= 64 && value.length <= 256 && !key.includes('\u0000') && !value.includes('\u0000')
         ? [[key, value]] : []
     )));
+  }
+  if (metadata?.match) {
+    safeItem.providerIds = { ...safeItem.providerIds, imdbId: metadata.match.imdbId };
+    if (metadata.match.rating !== null) safeItem.rating = metadata.match.rating;
   }
   return safeItem;
 }
@@ -374,8 +404,8 @@ function publicMediaProbe(value) {
   return result;
 }
 
-/** @param {string} version @param {import('./api-types.js').RuntimeHealth} health */
-function discoveryDocument(version, health) {
+/** @param {string} version @param {import('./api-types.js').RuntimeHealth} health @param {boolean} fileOrganizationPreview @param {boolean} artworkEditing */
+function discoveryDocument(version, health, fileOrganizationPreview, artworkEditing) {
   return {
     apiVersion: PUBLIC_API_VERSION,
     serverVersion: version,
@@ -388,7 +418,10 @@ function discoveryDocument(version, health) {
       watchProgress: true,
       library: true,
       conditionalCatalog: true,
-      artworkEditing: false,
+      metadataEditing: true,
+      skipMarkers: true,
+      fileOrganizationPreview,
+      artworkEditing,
       directStreaming: true,
       hlsTranscoding: Boolean(health.capabilities?.transcoding),
       playbackPlan: true,
@@ -460,6 +493,10 @@ const OPENAPI_DOCUMENT = Object.freeze(completeOpenApi({
     '/api/v1/auth/owner': { post: { summary: 'Create the first owner account' } },
     '/api/v1/auth/session': { post: { summary: 'Create an authenticated session' }, delete: { summary: 'Revoke the current session' } },
     '/api/v1/auth/me': { get: { summary: 'Return the authenticated account' } },
+    '/api/v1/auth/desktop-handoff': {
+      get: { summary: 'Open the viewer with a session from the local desktop host handoff token' },
+      post: { summary: 'Exchange the local desktop host handoff token for a session' },
+    },
     '/api/v1/setup/state': { get: { summary: 'Read first-run setup status shared by /app and /admin' } },
     '/api/v1/setup/owner': { post: { summary: 'Create the first owner during setup' } },
     '/api/v1/setup/libraries': { get: { summary: 'List library folders added during setup' }, post: { summary: 'Add a library folder during setup' } },
@@ -478,6 +515,20 @@ const OPENAPI_DOCUMENT = Object.freeze(completeOpenApi({
     '/api/v1/library/roots': { get: { summary: 'List the authenticated library roots' }, post: { summary: 'Add a library root' } },
     '/api/v1/library/roots/{rootId}': { delete: { summary: 'Remove a library root' } },
     '/api/v1/library/{mediaId}': { get: { summary: 'Read one catalog item' } },
+    '/api/v1/library/{mediaId}/skip-markers': { get: { summary: 'Read playback skip intervals' }, put: { summary: 'Save reviewed playback skip intervals' } },
+    '/api/v1/library/{mediaId}/metadata': { patch: { summary: 'Edit title, summary, year, and genres as an account that can manage the library' } },
+    '/api/v1/library/{mediaId}/poster': {
+      get: { summary: 'Read JPEG or PNG poster art visible to the active profile' },
+      put: { summary: 'Replace a poster with a JPEG as a library manager using an unlocked adult profile' },
+    },
+    '/api/v1/library/{mediaId}/backdrop': {
+      get: { summary: 'Read JPEG or PNG backdrop art visible to the active profile' },
+      put: { summary: 'Replace a backdrop with a JPEG as a library manager using an unlocked adult profile' },
+    },
+    '/api/v1/library/organization/preview': { get: { summary: 'Preview proposed file changes for the unlocked local owner' } },
+    '/api/v1/library/organization/originals/{importId}': { get: { summary: 'Preview the original paths of a recorded import' } },
+    '/api/v1/library/organization/batches/{batchId}': { get: { summary: 'Review a rename batch before undoing it' } },
+    '/api/v1/library/organization/command': { post: { summary: 'Run confirmed file changes as the unlocked local owner' } },
     '/api/v1/library/scan': { get: { summary: 'Read scan status' }, post: { summary: 'Start a library scan' } },
     '/api/v1/profiles': { get: { summary: 'List profiles' }, post: { summary: 'Create a profile' } },
     '/api/v1/profiles/{profileId}': { patch: { summary: 'Update a profile' }, delete: { summary: 'Remove a profile' } },
@@ -539,7 +590,7 @@ const OPENAPI_DOCUMENT = Object.freeze(completeOpenApi({
  * remain intact; this handler is a stable adapter around those services.
  * @param {import('./api-types.js').PublicApiOptions} options
  */
-export function createPublicApiHandler({ service, clientState, mediaService, pairingService, remotePolicy, setupService, setupHooks = {}, getRuntimeHealth, version, requireSecureTransport = false, requireBootstrapSecret = true, proxyPolicy = createTrustedProxyPolicy(), castSessions = createCastSessionRegistry(), desktopSetupChannel, pickFolder, deploymentMode = 'standalone' }) {
+export function createPublicApiHandler({ service, clientState, mediaService, pairingService, remotePolicy, setupService, setupHooks = {}, getRuntimeHealth, version, requireSecureTransport = false, requireBootstrapSecret = true, proxyPolicy = createTrustedProxyPolicy(), castSessions = createCastSessionRegistry(), desktopSetupChannel, desktopHandoffChannel = null, desktopActiveProfileId, pickFolder, fileOrganization, runFileOrganization, desktopMediaSources, desktopSkipMarkers, deploymentMode = 'standalone' }) {
   if (!service || !clientState || !mediaService || !pairingService || !remotePolicy) throw new Error('createPublicApiHandler requires server services.');
   const desktopChannel = desktopSetupChannel || createDesktopSetupChannel({ clientAddress: (req) => proxyPolicy.clientAddress(req) });
 
@@ -768,6 +819,28 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
     return active;
   }
 
+  /** @param {Principal} principal @param {Awaited<ReturnType<typeof playbackProfileContext>>} context */
+  function canEditCatalogMetadata(principal, context) {
+    return principal.authentication === 'account-session' && principal.rootIds === null
+      && hasPermission(principal, 'library.read') && hasPermission(principal, 'library.manage')
+      && 'profile' in context && context.profile.kind === 'adult' && context.assignmentAccess === 'manage';
+  }
+
+  /** @param {ApiRequest} req @param {Principal} principal */
+  function localOrganizationOwner(req, principal) {
+    const loopbacks = ['127.0.0.1','::1','::ffff:127.0.0.1'];
+    return principal.authentication === 'account-session' && !!principal.sessionId && principal.type === 'owner'
+      && loopbacks.includes(req.socket.remoteAddress || '') && loopbacks.includes(proxyPolicy.clientAddress(req));
+  }
+
+  /** @param {Principal} principal @param {Awaited<ReturnType<typeof playbackProfileContext>>} active */
+  function organizationProfile(principal, active) {
+    return 'profile' in active && active.profile.kind === 'adult' && active.assignmentAccess === 'manage'
+      && principal.rootIds === null && (!active.restrictions || (active.restrictions.allowedRootIds === null
+        && active.restrictions.maximumAge === null && active.restrictions.allowUnrated))
+      && !!fileOrganization?.canPreview(active.profileId);
+  }
+
   const catalogCache = new Map();
   /** @param {Principal} principal @param {ApiRequest} req */
   async function profileCatalog(principal, req) {
@@ -778,7 +851,11 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
     const key = revision == null ? null : createHash('sha256')
       .update(JSON.stringify([revision, principal, context])).digest('hex');
     if (key && catalogCache.has(key)) return catalogCache.get(key);
-    const catalog = publicCatalog(await profileVisibleItems(principal, req), publicLibraryItem);
+    const canEditMetadata = canEditCatalogMetadata(principal, context);
+    const catalog = publicCatalog(await profileVisibleItems(principal, req), (item) => ({
+      ...publicLibraryItem(item),
+      ...(canEditMetadata ? { canEditMetadata: true } : {}),
+    }));
     const byId = new Map(catalog.items.map((item) => [item.id, item]));
     const episodes = new Map();
     for (const item of catalog.items) {
@@ -787,7 +864,11 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
       children.push(item);
       episodes.set(item.seriesId, children);
     }
-    const result = { ...catalog, byId, episodes };
+    const canEditArtwork = canEditMetadata && service.canSaveCatalogPoster?.() === true;
+    const etag = canEditMetadata
+      ? `"${createHash('sha256').update(`${catalog.etag}:metadata-edit:${canEditArtwork}`).digest('hex')}"`
+      : catalog.etag;
+    const result = { ...catalog, etag, canEditMetadata, canEditArtwork, byId, episodes, profileContext: context };
     const currentContext = await playbackProfileContext(principal, req);
     if (key && catalog.items.length <= 25_000 && revision === service.catalogRevision?.()
       && JSON.stringify(context) === JSON.stringify(currentContext)) {
@@ -886,7 +967,7 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
     const url = new URL(req.url || '/', `http://${req.headers.host || 'loomtv.local'}`);
     const pathname = url.pathname;
     if (pathname === PUBLIC_API_PREFIX && req.method === 'GET') {
-      writeJson(res, 200, discoveryDocument(version, await getRuntimeHealth()));
+      writeJson(res, 200, discoveryDocument(version, await getRuntimeHealth(), !!fileOrganization, service.canSaveCatalogPoster?.() === true));
       return true;
     }
     if (pathname === `${PUBLIC_API_PREFIX}/openapi.json` && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -933,7 +1014,7 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
 
     try {
       if (resource === 'discovery' && req.method === 'GET') {
-        writeJson(res, 200, discoveryDocument(version, await getRuntimeHealth()));
+        writeJson(res, 200, discoveryDocument(version, await getRuntimeHealth(), !!fileOrganization, service.canSaveCatalogPoster?.() === true));
         return true;
       }
       if (resource === 'health' && req.method === 'GET') {
@@ -1414,6 +1495,49 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
         } else writeData(res, 200, { ...result, sessionMode });
         return true;
       }
+      if (resource === 'auth' && segments[1] === 'desktop-handoff' && segments.length === 2
+        && (req.method === 'POST' || req.method === 'GET')) {
+        // Present only on a desktop-hosted server. The token is minted per run by
+        // the in-process host and published to the same OS user's apps; it must
+        // arrive from loopback in a request header, which a web page cannot add
+        // to a navigation, and only exchanges for an expiring cookie session.
+        if (!desktopHandoffChannel?.enabled) throw requestError(404, 'not_found', 'The requested API resource was not found.');
+        if (!desktopHandoffChannel.isTrustedRequest(req)) {
+          remotePolicy.audit('auth.session.desktop_handoff', 'denied', req.__loomRemoteContext, null);
+          throw requestError(403, 'desktop_handoff_denied', 'This desktop session handoff is not valid.');
+        }
+        // POST is a same-origin fetch. GET is the local client's own first
+        // navigation (no Origin header), so it must not come from another site.
+        const fetchSite = String(req.headers['sec-fetch-site'] || '');
+        const navigation = req.method === 'GET' && (fetchSite === '' || fetchSite === 'none' || fetchSite === 'same-origin');
+        if (!isSecureRequest(req) || !(navigation || sameOriginRequest(req))) {
+          throw requestError(426, 'secure_transport_required', 'Desktop session handoff requires same-origin HTTPS.');
+        }
+        const result = await service.createNativeOwnerSession();
+        remotePolicy.audit('auth.session.desktop_handoff', 'created', req.__loomRemoteContext, auditPrincipal(result.user));
+        // Open on the profile the desktop app is using, as long as it needs no
+        // PIN. A PIN profile is left for the chooser, so no attempt is spent.
+        const preferredProfile = typeof desktopActiveProfileId === 'function' ? desktopActiveProfileId() : null;
+        if (preferredProfile && result.user?.id) {
+          try {
+            const owned = await clientState.listProfiles(result.user.id, true);
+            const profile = owned.find((entry) => entry.id === preferredProfile);
+            if (profile && !profile.hasPin) {
+              await clientState.selectProfile(profile.id, result.user.id, true, `account:${result.user.id}`, undefined, proxyPolicy.clientAddress(req));
+            }
+          } catch { /* The viewer shows the profile chooser instead. */ }
+        }
+        const csrfToken = randomBytes(32).toString('base64url');
+        const { adminToken, ...safeResult } = result;
+        const cookies = cookieSessionHeaders(adminToken, csrfToken, result.expiresAt);
+        if (req.method === 'GET') {
+          res.writeHead(303, { ...cookies, Location: '/app/', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+          res.end();
+          return true;
+        }
+        writeData(res, 200, { ...safeResult, sessionMode: 'cookie', csrfToken }, cookies);
+        return true;
+      }
       if (resource === 'auth' && segments[1] === 'session' && req.method === 'DELETE') {
         const principal = await requirePrincipal(req);
         if (principal.authentication === 'device-credential') {
@@ -1471,22 +1595,100 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
         // profile switches or device revocation.
         const catalog = await profileCatalog(principal, req);
         const mediaId = url.searchParams.get('mediaId');
-        const headers = { ETag: catalog.etag, 'Cache-Control': 'private, no-cache', Vary: 'Authorization, Cookie' };
+        const fileOrganizationPreview = !!fileOrganization && localOrganizationOwner(req, principal) && organizationProfile(principal, catalog.profileContext);
+        const etag = fileOrganizationPreview ? catalog.etag.replace(/"$/, '-organization"') : catalog.etag;
+        const headers = { ETag: etag, 'Cache-Control': 'private, no-cache', Vary: 'Authorization, Cookie' };
         if (mediaId) {
           const item = catalog.byId.get(mediaId);
           if (!item) throw requestError(404, 'media_not_found', 'Media item was not found.');
-          writeData(res, 200, { revision: catalog.revision, items: [item, ...(catalog.episodes.get(mediaId) || [])] }, headers);
-        } else if (req.headers['if-none-match']?.split(',').some((tag) => tag.trim().replace(/^W\//, '') === catalog.etag)) {
+          writeData(res, 200, { revision: catalog.revision, canEditMetadata: catalog.canEditMetadata, canEditArtwork: catalog.canEditArtwork, fileOrganizationPreview,
+            items: [item, ...(catalog.episodes.get(mediaId) || [])] }, headers);
+        } else if (req.headers['if-none-match']?.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
           res.writeHead(304, { ...headers, [PUBLIC_API_HEADER]: PUBLIC_API_VERSION });
           res.end();
         } else {
-          writeData(res, 200, { revision: catalog.revision, items: catalog.items }, headers);
+          writeData(res, 200, { revision: catalog.revision, canEditMetadata: catalog.canEditMetadata, canEditArtwork: catalog.canEditArtwork, fileOrganizationPreview, items: catalog.items }, headers);
         }
         return true;
+      }
+      if (resource === 'desktop' && segments[1] === 'media-sources' && req.method === 'GET' && desktopMediaSources) {
+        const principal = await requirePrincipal(req, 'library.read');
+        if (!localOrganizationOwner(req, principal) || !req.__loomCookieSessionToken || principal.rootIds !== null) {
+          throw requestError(403, 'permission_denied', 'Saved desktop sources require a local owner session.');
+        }
+        const active = await playbackProfileContext(principal, req);
+        if (!('profile' in active) || active.profile.kind !== 'adult' || active.assignmentAccess !== 'manage') {
+          throw requestError(403, 'permission_denied', 'Select and unlock an adult profile to view saved desktop sources.');
+        }
+        const headers = { 'Cache-Control': 'no-store' };
+        if (segments.length === 2) {
+          writeData(res, 200, desktopMediaSources.summary(active.profileId), headers);
+          return true;
+        }
+        if (segments.length === 4 && segments[2] === 'iptv') {
+          const source = segments[3];
+          const offset = Number(url.searchParams.get('offset') || '0');
+          if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(source)
+            || !Number.isSafeInteger(offset) || offset < 0 || offset > 100_000) {
+            throw requestError(400, 'invalid_request', 'Choose an available live TV source and page.');
+          }
+          writeData(res, 200, desktopMediaSources.channels(active.profileId, source, offset), headers);
+          return true;
+        }
       }
       if (resource === 'library' && segments.length === 1 && req.method === 'GET') {
         const principal = await requirePrincipal(req, 'library.read');
         writeData(res, 200, { items: (await profileVisibleItems(principal, req)).map(publicLibraryItem) });
+        return true;
+      }
+      if (resource === 'library' && segments[1] === 'organization'
+        && (req.method === 'GET' && (['preview','history'].includes(segments[2]) && segments.length === 3
+          || ['originals','batches'].includes(segments[2]) && segments.length === 4)
+          || req.method === 'POST' && segments[2] === 'command' && segments.length === 3)) {
+        const body = req.method === 'POST' ? await readJsonBody(req) : null;
+        const principal = await requirePrincipal(req, 'library.manage');
+        if (!fileOrganization) {
+          throw requestError(409, 'conflict', 'This server does not support file organization.');
+        }
+        if (!localOrganizationOwner(req, principal)) {
+          throw requestError(403, 'permission_denied', 'File organization preview requires a local owner session.');
+        }
+        const active = await playbackProfileContext(principal, req);
+        if (!organizationProfile(principal, active)) {
+          throw requestError(403, 'permission_denied', 'Select and unlock the Owner profile to organize files.');
+        }
+        const reviewScope = JSON.stringify([principal.sessionId, active.profileId, active.deviceId, active.selectionRevision]);
+        const validId = (/** @type {unknown} */ id) => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+        if (body) {
+          if (!runFileOrganization || !req.__loomCookieSessionToken || !sameOriginRequest(req)) {
+            throw requestError(403, 'permission_denied', 'File changes require a same-origin local owner session.');
+          }
+          if (body.confirmed !== true) throw requestError(400, 'invalid_request', 'Review and confirm the file changes first.');
+          /** @type {import('./server.d.ts').FileOrganizationCommand} */
+          let command;
+          if (body.operation === 'apply' && isStringArray(body.ids) && body.ids.length > 0 && body.ids.length <= 120
+            && new Set(body.ids).size === body.ids.length && body.ids.every((id) => /^[0-9a-f]{20}$/.test(id))) {
+            command = { operation: 'apply', ids: body.ids };
+          } else if ((body.operation === 'undo' || body.operation === 'restore') && typeof body.id === 'string' && validId(body.id)
+            && typeof body.revision === 'string' && /^[0-9a-f]{64}$/.test(body.revision)) {
+            command = { operation: body.operation, id: body.id, revision: body.revision };
+          } else throw requestError(400, 'invalid_request', 'Choose valid reviewed file changes.');
+          writeData(res, 200, await runFileOrganization(req, () => fileOrganization.execute(active.profileId, command, reviewScope)));
+        } else if (segments[2] === 'history') {
+          const kind = url.searchParams.get('kind');
+          const offset = Number(url.searchParams.get('offset') || 0);
+          if (!fileOrganization.history || (kind !== 'imports' && kind !== 'batches') || !Number.isSafeInteger(offset) || offset < 0) {
+            throw requestError(400, 'invalid_request', 'Choose a valid page of file records.');
+          }
+          writeData(res, 200, fileOrganization.history(kind, offset));
+        } else if (segments[2] === 'preview') writeData(res, 200, fileOrganization.preview(reviewScope));
+        else {
+          const id = decodeSegment(segments[3], 'recordId');
+          if (!validId(id)) throw requestError(400, 'invalid_request', 'Choose a recorded import or rename batch.');
+          const preview = segments[2] === 'batches' ? fileOrganization.batch(id, reviewScope) : fileOrganization.original(id, reviewScope);
+          if (!preview) throw requestError(404, 'not_found', 'That file organization record could not be found.');
+          writeData(res, 200, preview);
+        }
         return true;
       }
       if (resource === 'library' && segments[1] === 'series' && segments.length === 2 && req.method === 'GET') {
@@ -1536,7 +1738,18 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
       }
       if (resource === 'library' && segments[1] === 'roots' && segments.length === 2 && (req.method === 'GET' || req.method === 'POST')) {
         const principal = await requirePrincipal(req, req.method === 'GET' ? 'library.read' : 'library.manage');
-        if (req.method === 'GET') writeData(res, 200, { roots: (await service.listLibraryRoots(principal)).map(publicLibraryRoot) });
+        if (req.method === 'GET') {
+          const managing = url.searchParams.get('manage') === '1';
+          if (managing) await requirePrincipal(req, 'library.manage');
+          const roots = await service.listLibraryRoots(principal);
+          writeData(res, 200, { roots: roots.map(root => {
+            const item = publicLibraryRoot(root);
+            if (managing && typeof root.path === 'string') {
+              item.name = root.path.split(/[\\/]/).filter(Boolean).pop() || String(root.kind);
+            }
+            return item;
+          }) });
+        }
         else {
           const body = await readJsonBody(req);
           const kind = optionalString(body.kind, 'kind', 16) || 'others';
@@ -1564,6 +1777,116 @@ export function createPublicApiHandler({ service, clientState, mediaService, pai
           const rootId = optionalString(body.rootId, 'rootId', 128);
           writeData(res, 202, await service.startLibraryScan({ mode, rootId }, principal));
         }
+        return true;
+      }
+      if (resource === 'library' && segments[2] === 'skip-markers' && segments.length === 3 && ['GET','PUT'].includes(req.method || '')) {
+        const writing = req.method === 'PUT';
+        const principal = await requirePrincipal(req, writing ? 'library.manage' : 'library.read');
+        const mediaId = decodeSegment(segments[1], 'mediaId');
+        const item = await service.getLibraryItem(mediaId, principal);
+        if (!item) throw requestError(404, 'media_not_found', 'Media item was not found.');
+        const playback = await playbackProfileContext(principal, req, item);
+        if (!writing) {
+          const record = service.readSkipMarkers(item.id, principal);
+          if (!desktopSkipMarkers || !['movie', 'episode'].includes(item.kind)) {
+            writeData(res, 200, record);
+            return true;
+          }
+          const allowedSources = playback.mediaSources?.sourceIds;
+          const requestedSource = optionalString(url.searchParams.get('sourceId') ?? undefined, 'sourceId', 256);
+          if (requestedSource && !(allowedSources ?? item.sourceIds ?? []).includes(requestedSource)) {
+            throw requestError(404, 'media_not_found', 'Media source was not found.');
+          }
+          const desktopMarkers = await (async () => {
+            try {
+              const source = await service.resolveMediaPath(item.id, principal, requestedSource || allowedSources?.[0]);
+              return await desktopSkipMarkers({ ...item, path: source.sourceLocator });
+            } catch {
+              return [];
+            }
+          })();
+          writeData(res, 200, { ...record, desktopMarkers });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const profileId = requiredString(body.profileId, 'profileId', 128);
+        const active = await requireSelectedProfile(principal, req, profileId, item);
+        if (!canEditCatalogMetadata(principal, active)) {
+          throw requestError(403, 'permission_denied', 'An unrestricted library manager and an active adult profile are required.');
+        }
+        const markers = skipMarkers(body.markers);
+        if (!markers || typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 0 || body.revision >= Number.MAX_SAFE_INTEGER) {
+          throw requestError(400, 'invalid_request', 'Supply a revision and up to 128 non-overlapping skip intervals.');
+        }
+        const record = { revision: body.revision + 1, markers };
+        if (!service.saveSkipMarkers(item.id, record, principal)) {
+          throw requestError(409, 'conflict', 'These markers changed. Reload the saved markers before editing again.');
+        }
+        writeData(res, 200, record);
+        return true;
+      }
+      if (resource === 'library' && segments[2] === 'metadata' && segments.length === 3 && req.method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const principal = await requirePrincipal(req, 'library.manage');
+        const profileId = requiredString(body.profileId, 'profileId', 128);
+        const active = await requireSelectedProfile(principal, req, profileId);
+        if (!canEditCatalogMetadata(principal, active)) {
+          throw requestError(403, 'permission_denied', 'An unrestricted library manager and an active adult profile are required.');
+        }
+        const metadata = catalogMetadata(body);
+        if (!metadata || Object.keys(body).some((key) => !['profileId','title','summary','year','genres','match'].includes(key))) {
+          throw requestError(400, 'invalid_request', 'Provide a valid title, summary, year, and genres.');
+        }
+        const mediaId = decodeSegment(segments[1], 'mediaId');
+        const item = await service.getLibraryItem(mediaId, principal);
+        if (!item) throw requestError(404, 'media_not_found', 'Media item was not found.');
+        try {
+          const authorized = await requireSelectedProfile(principal, req, profileId, item);
+          if (!canEditCatalogMetadata(principal, authorized)) throw requestError(403, 'permission_denied', 'Profile access changed.');
+        } catch (error) {
+          if (errorDetails(error).code === 'permission_denied') throw requestError(404, 'media_not_found', 'Media item was not found.');
+          throw error;
+        }
+        if (!service.saveCatalogMetadata(mediaId, metadata, principal)) throw requestError(404, 'media_not_found', 'Media item was not found.');
+        writeData(res, 200, { item: publicLibraryItem({ ...item, metadataOverride: metadata }) });
+        return true;
+      }
+      if (resource === 'library' && segments.length === 3
+        && (segments[2] === 'poster' || segments[2] === 'backdrop')
+        && (req.method === 'GET' || req.method === 'PUT')) {
+        const target = segments[2];
+        const backdrop = target === 'backdrop';
+        const saving = req.method === 'PUT';
+        const principal = await requirePrincipal(req, saving ? 'library.manage' : 'library.read');
+        const mediaId = decodeSegment(segments[1], 'mediaId');
+        const body = saving ? await readJsonBody(req) : null;
+        const profileId = body ? requiredString(body.profileId, 'profileId', 128) : null;
+        if (profileId && !canEditCatalogMetadata(principal, await requireSelectedProfile(principal, req, profileId))) {
+          throw requestError(403, 'permission_denied', 'An unrestricted library manager and an active adult profile are required.');
+        }
+        const item = await service.getLibraryItem(mediaId, principal);
+        if (!item) throw requestError(404, 'media_not_found', 'Media item was not found.');
+        try {
+          if (profileId) {
+            const authorized = await requireSelectedProfile(principal, req, profileId, item);
+            if (!canEditCatalogMetadata(principal, authorized)) throw requestError(403, 'permission_denied', 'Profile access changed.');
+          } else await playbackProfileContext(principal, req, item);
+        } catch (error) {
+          if (errorDetails(error).code === 'permission_denied') throw requestError(404, 'media_not_found', 'Media item was not found.');
+          throw error;
+        }
+        if (body) {
+          const image = body[target];
+          if (Object.keys(body).some((key) => key !== 'profileId' && key !== target) || !isCatalogPosterUpload(image, backdrop)) {
+            throw requestError(400, 'invalid_request', `Provide a JPEG ${target} up to ${backdrop ? 1440 : 540} by 810 pixels and 125 KiB as a data URL.`);
+          }
+          if (!service.saveCatalogPoster(mediaId, image, principal, backdrop)) throw requestError(404, 'media_not_found', 'Media item was not found.');
+          writeData(res, 200, { saved: true });
+          return true;
+        }
+        const image = service.catalogPoster(mediaId, principal, backdrop);
+        const sources = image ? [] : (service.catalogArtworkSources?.(mediaId, principal, backdrop) ?? []);
+        writeData(res, 200, { [target]: image, ...(sources.length ? { sources } : {}) });
         return true;
       }
       if (resource === 'library' && segments.length === 2 && req.method === 'GET') {

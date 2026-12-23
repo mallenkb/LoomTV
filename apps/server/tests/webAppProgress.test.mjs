@@ -12,7 +12,8 @@ function section(start, end) {
 }
 
 function progressContext(api) {
-  const context = vm.createContext({ api, selectedProfile: 'profile-1' });
+  const context = vm.createContext({ api, selectedProfile: 'profile-1', credentialScheme: 'Bearer', account: null });
+  vm.runInContext(section('function isInvitationSession(', 'function hasAccountPermission('), context);
   vm.runInContext(section('function normalizeProgress(', 'async function loadInvitations('), context);
   return context;
 }

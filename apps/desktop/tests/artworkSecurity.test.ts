@@ -270,3 +270,13 @@ test('wide artwork is resized in the worker to the requested width, keeping its 
   assert.equal(output.contentHash, createHash('sha256').update(output.bytes).digest('hex'));
   assert.ok(output.byteLength < input.byteLength);
 });
+
+test('a wide transparent logo stays transparent when it is resized', async () => {
+  const input = await sharp({ create: { width: 4307, height: 580, channels: 4, background: '#ffffff80' } }).png().toBuffer();
+  const output = await resizeArtworkBytes(input, 'image/png', 780);
+  assert.ok(output);
+  assert.equal(output.mimeType, 'image/png');
+  const { data, info } = await sharp(output.bytes).raw().toBuffer({ resolveWithObject: true });
+  assert.deepEqual([info.width, info.height, info.channels], [780, 105, 4]);
+  assert.equal(data[3], 128);
+});

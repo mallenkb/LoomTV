@@ -1,5 +1,5 @@
 export type PerformanceAction = 'sample' | 'storage' | 'trim';
-export type StorageGroup = 'artwork' | 'previews' | 'browser' | 'backups' | 'database';
+export type StorageGroup = 'artwork' | 'previews' | 'browser' | 'backups' | 'snapshots' | 'archives' | 'database';
 export type StorageUsage = Record<StorageGroup, number | null>;
 export type DesktopPerformance = {
   processes: { type: string; workingSetBytes: number; cpuPercent: number }[];

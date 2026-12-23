@@ -50,6 +50,8 @@ type CompactLibraryBridgeApi = {
   getLibraryIndexIfChanged: (knownFingerprint?: string) => Promise<LibraryIndexUpdate>;
   getLibraryItem: (mediaId: string) => Promise<LibraryItemDetailsPayload | null>;
   recordFirstLibraryRender: (timestamp: number) => Promise<boolean>;
+  beginStartupReveal: () => Promise<boolean>;
+  completeStartupReveal: () => Promise<void>;
 };
 
 export interface DesktopTransport {
@@ -112,6 +114,9 @@ const desktopApi = {
   getLibraryIndexIfChanged: (knownFingerprint?: string) => ipcRenderer.invoke('library:get-index-if-changed', knownFingerprint),
   getLibraryItem: (mediaId: string) => ipcRenderer.invoke('library:get-item', mediaId),
   recordFirstLibraryRender: (timestamp: number) => ipcRenderer.invoke('startup:library-render', timestamp),
+  beginStartupReveal: () => ipcRenderer.invoke('startup:begin-reveal'),
+  completeStartupReveal: () => ipcRenderer.invoke('startup:complete-reveal'),
+  requestLibrarySync: () => ipcRenderer.invoke('library:request-sync'),
   scanLibrary: (options?: { force?: boolean; mode?: LibraryScanMode }) => ipcRenderer.invoke('library:scan', options),
   onLibraryScanProgress: (callback: (progress: LibraryScanProgress) => void) => {
     const handler = (
@@ -122,6 +127,7 @@ const desktopApi = {
     return () => ipcRenderer.removeListener('library:scan-progress', handler);
   },
   addLibraryFolder: (kind?: 'movies' | 'tvShows' | 'anime' | 'others') => ipcRenderer.invoke('library:add-folder', kind),
+  registerLibraryFolder: (kind: 'movies' | 'tvShows' | 'anime' | 'others', folderPath: string) => ipcRenderer.invoke('library:add-folder-path', kind, folderPath, 'register-only'),
   addLibraryFolderPath: (kind: 'movies' | 'tvShows' | 'anime' | 'others', folderPath: string) => ipcRenderer.invoke('library:add-folder-path', kind, folderPath),
   pickLibraryFolder: (currentPath?: string) => ipcRenderer.invoke('library:pick-folder', currentPath),
   removeLibraryFolder: (folderPath: string) => ipcRenderer.invoke('library:remove-folder', folderPath),
@@ -182,12 +188,18 @@ const desktopApi = {
   listMediaRenames: (offset = 0) => ipcRenderer.invoke('library:rename-history', offset),
   getMediaRenameRecord: (batchId: string) => ipcRenderer.invoke('library:rename-record', batchId),
   getOriginalFileName: (filePath: string) => ipcRenderer.invoke('library:original-file-name', filePath),
-  libraryCleanupHistory: () => ipcRenderer.invoke('library:cleanup-history'),
-  restoreLibraryCleanup: (batchId: string) => ipcRenderer.invoke('library:cleanup-restore', batchId),
+  maintainLibrary: (request: import('./maintenance').MaintenanceRequest) => ipcRenderer.invoke('library:maintenance', request),
+  libraryCleanupHistory: (offset=0, search='') => ipcRenderer.invoke('library:cleanup-history',offset,search),
+  restoreLibraryCleanup: (batchId: string, index?: number) => ipcRenderer.invoke('library:cleanup-restore', batchId, index),
   undoMediaRename: (batchId: string) => ipcRenderer.invoke('library:rename-undo', batchId),
   mediaRenameStatus: () => ipcRenderer.invoke('library:rename-status'),
   libraryEpisodeUpdates: () => ipcRenderer.invoke('library:episode-updates'),
   libraryHealth: () => ipcRenderer.invoke('library:health'),
+  onCatalogChanged: (callback:()=>void)=>{
+    const handler=()=>callback();
+    ipcRenderer.on('library:catalog-changed',handler);
+    return ()=>ipcRenderer.removeListener('library:catalog-changed',handler);
+  },
   onLibraryFilesOrganized: (callback: (result: { renamed: number }) => void) => {
     const handler = (_: unknown, result: { renamed: number }) => callback(result);
     ipcRenderer.on('library:files-organized', handler);
@@ -384,6 +396,7 @@ const desktopApi = {
   },
 
   libvlc: {
+    diagnostics: (sessionId: string) => ipcRenderer.invoke('libvlc:diagnostics', sessionId),
     availability: () => ipcRenderer.invoke('libvlc:availability'),
     refreshAvailability: () => ipcRenderer.invoke('libvlc:refresh-availability'),
     start: (filePath: string, options?: PlaybackStartOptions) =>

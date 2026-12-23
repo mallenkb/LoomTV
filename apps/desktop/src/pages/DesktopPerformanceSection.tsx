@@ -1,3 +1,5 @@
+import { timingSummary } from '@/components/VideoPlayer/usePlaybackTiming';
+import { desktopApi } from '@/lib/desktopApi';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { SettingsDisclosure, SettingsGroup, SettingsRow } from '@/components/settings/SettingsLayout';
@@ -9,6 +11,8 @@ const storageLabels: Record<StorageGroup, string> = {
   previews: 'Thumbnails and previews',
   browser: 'Browser and code caches',
   backups: 'Backups and migration copies',
+  snapshots: 'Database snapshots',
+  archives: 'Cleanup archive',
 };
 
 function count(value: number, label: string) {
@@ -26,6 +30,14 @@ export function DesktopPerformanceSection({ read }: { read: (action: Performance
   const [sample, setSample] = useState<DesktopPerformance>();
   const [busy, setBusy] = useState<PerformanceAction>();
   const [message, setMessage] = useState('');
+  const [engines, showEngines] = useState('');
+  async function checkEngines() {
+    showEngines('Checking playback engines…');
+    try {
+      const [vlc, mpv] = await Promise.all([desktopApi.libvlc.availability(), desktopApi.mpv.availability()]);
+      showEngines(['LibVLC ' + (vlc.available ? 'available' : vlc.reason || 'unavailable'), 'mpv ' + (mpv.available ? 'available' : mpv.reason || 'unavailable')].join(' · '));
+    } catch {showEngines('Could not read playback engine status.');}
+  }
   async function request(action: PerformanceAction) {
     if (busy) return;
     setBusy(action);
@@ -62,6 +74,10 @@ export function DesktopPerformanceSection({ read }: { read: (action: Performance
       </>}
       <SettingsRow title="Unused memory" description="Release inactive caches. Items load again when you need them.">
         <Button type="button" variant="outline" size="sm" disabled={!!busy} onClick={() => void request('trim')}>Release memory</Button>
+      </SettingsRow>
+      <SettingsRow title="Local playback this session" description={timingSummary()} />
+      <SettingsRow title="Playback engines" description={engines || 'Check native player availability on this computer.'}>
+        <Button variant="outline" size="sm" onClick={() => void checkEngines()}>Check engines</Button>
       </SettingsRow>
       <SettingsRow title="Local storage" description="Measure app files and backups. Your media folders are excluded.">
         <Button type="button" variant="outline" size="sm" disabled={!!busy} onClick={() => void request('storage')}>

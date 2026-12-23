@@ -1,3 +1,4 @@
+import { useDesktopLayout } from '@/lib/desktopLayout';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { observeElementOffset, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import { DeferPosterArtworkContext } from '@/contexts/DeferPosterArtworkContext';
@@ -30,6 +31,17 @@ export default function VirtualPosterGrid<T extends { id: string }>({
   items, renderItem, minColumnWidth = 176, maxColumnWidth = 200, rowHeight = 384, gap = 24,
   keyboardNavigation = false, onExitTop,
 }: VirtualPosterGridProps<T>) {
+  // TanStack Virtual exposes mutable measurements. Read them on every render.
+  'use no memo';
+  const { layout: appearance } = useDesktopLayout();
+  const scale = appearance.scale;
+  if (scale !== 1 || appearance.spacing !== 1) {
+    const oldGap = gap;
+    gap = Math.round(gap * appearance.spacing);
+    rowHeight = Math.round(rowHeight + 1.5 * maxColumnWidth * (scale - 1)) + gap - oldGap;
+    minColumnWidth = Math.round(minColumnWidth * scale);
+    maxColumnWidth = Math.round(maxColumnWidth * scale);
+  }
   const rootRef = useRef<HTMLDivElement>(null);
   const itemsLayerRef = useRef<HTMLDivElement>(null);
   const warnedAboutCardHeightRef = useRef(false);
@@ -71,7 +83,9 @@ export default function VirtualPosterGrid<T extends { id: string }>({
     let wasFast = false;
     return observeElementOffset(instance, (offset, isScrolling) => {
       const now = performance.now();
-      const speed = Math.abs(offset - previousOffset) / Math.max(16, now - previousTime);
+      // A 120 Hz display reports offsets about 8 ms apart. A 16 ms floor
+      // would let twice as many rows start artwork work during a fast fling.
+      const speed = Math.abs(offset - previousOffset) / Math.max(8, now - previousTime);
       const fast = isScrolling && speed >= (wasFast ? FAST_SCROLL_EXIT_SPEED : FAST_SCROLL_ENTER_SPEED);
       if (fast !== wasFast) setFastScrolling(fast);
       wasFast = fast;

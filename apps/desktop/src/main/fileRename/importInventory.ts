@@ -83,6 +83,12 @@ export function inventoryTree(target: string): InventoryEntry[] {
 
 export function createImportInventory(getDatabase: () => BetterSqlite3.Database) {
   const all = (): ImportRecord[] => (getDatabase().prepare('SELECT record_json FROM library_imports ORDER BY created_at, id').all() as Array<{ record_json: string }>).map((row) => JSON.parse(row.record_json) as ImportRecord);
+  function page(offset: number): ImportRecord[] {
+    const rows = getDatabase().prepare(
+      'SELECT record_json FROM library_imports ORDER BY created_at DESC, id DESC LIMIT 20 OFFSET ?',
+    ).all(offset) as Array<{ record_json: string }>;
+    return rows.map(row => JSON.parse(row.record_json) as ImportRecord);
+  }
   const save = (record: ImportRecord) => getDatabase().prepare('INSERT INTO library_imports (id, created_at, removed_at, record_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET removed_at = excluded.removed_at, record_json = excluded.record_json')
     .run(record.id, record.createdAt, record.removedAt, JSON.stringify(record));
   const get = (id: string): ImportRecord | null => {
@@ -90,13 +96,66 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
     return row ? JSON.parse(row.record_json) as ImportRecord : null;
   };
 
-  function capture(target: string, root: string, title: string, category: ImportRecord['category'], records: ImportRecord[], now: number): ImportRecord | null {
+  // The journal and this projection share a transaction, including during crash recovery.
+  let indexed: BetterSqlite3.Database | undefined;
+  function owners(file: string): ImportRecord[] {
+    const db = getDatabase();
+    if (indexed !== db || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='desktop_import_files'").get()) {
+      db.transaction(() => {
+        const installed = db.prepare("SELECT 1 FROM sqlite_master WHERE name='desktop_import_files'").get();
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS desktop_import_files (
+            location TEXT NOT NULL, import_id TEXT NOT NULL, PRIMARY KEY(location, import_id)
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS desktop_import_by_id ON desktop_import_files(import_id);
+          CREATE TRIGGER IF NOT EXISTS desktop_import_created AFTER INSERT ON library_imports BEGIN
+            INSERT OR IGNORE INTO desktop_import_files SELECT json_extract(value,'$.current'),NEW.id
+              FROM json_each(NEW.record_json,'$.entries') WHERE NEW.removed_at=0;
+          END;
+          CREATE TRIGGER IF NOT EXISTS desktop_import_updated AFTER UPDATE ON library_imports BEGIN
+            DELETE FROM desktop_import_files WHERE import_id=OLD.id;
+            INSERT OR IGNORE INTO desktop_import_files SELECT json_extract(value,'$.current'),NEW.id
+              FROM json_each(NEW.record_json,'$.entries') WHERE NEW.removed_at=0;
+          END;
+          CREATE TRIGGER IF NOT EXISTS desktop_import_deleted AFTER DELETE ON library_imports BEGIN
+            DELETE FROM desktop_import_files WHERE import_id=OLD.id;
+          END;
+        `);
+        if (!installed) db.exec(`INSERT OR IGNORE INTO desktop_import_files
+          SELECT json_extract(e.value,'$.current'), i.id FROM library_imports i, json_each(i.record_json,'$.entries') e
+          WHERE i.removed_at=0`);
+      })();
+      indexed = db;
+    }
+    return (db.prepare('SELECT import_id FROM desktop_import_files WHERE location=?').all(file) as {import_id:string}[])
+      .flatMap(row => get(row.import_id) ?? []);
+  }
+
+  // Share immutable history for one inventory transaction. Avoid loading it
+  // at all when every file was already tracked.
+  function captureHistory() {
+    type Rename = { created_at: number; operations_json: string; operations?: LoggedOperation[] };
+    type Cleanup = { created_at: number; items_json: string; items?: Array<{ from: string; held: string; state?: string }> };
+    let renames: Rename[] | undefined;
+    let cleanup: Cleanup[] | undefined;
+    return {
+      renames: () => renames ??= getDatabase().prepare(
+        'SELECT created_at, operations_json FROM media_rename_batches WHERE undone_at = 0 ORDER BY created_at DESC',
+      ).all() as Rename[],
+      cleanup: () => cleanup ??= getDatabase().prepare(
+        'SELECT created_at, items_json FROM library_cleanup_batches WHERE restored_at = 0 ORDER BY created_at DESC',
+      ).all() as Cleanup[],
+    };
+  }
+
+  function capture(target: string, root: string, title: string, category: ImportRecord['category'], records: ImportRecord[], now: number, history: ReturnType<typeof captureHistory>,
+    index?: { files: Map<string, string>; directories: Set<string> }): ImportRecord | null {
     assertLibraryPath(target, root);
-    const tracked = new Map(records.filter((record) => !record.removedAt).flatMap((record) => record.entries.map((entry) => [entry.current, entry.identity] as const)));
+    const tracked = index?.files ?? new Map(records.filter((record) => !record.removedAt).flatMap((record) => record.entries.map((entry) => [entry.current, entry.identity] as const)));
     const entries = inventoryTree(target).filter((entry) => tracked.get(entry.current) !== entry.identity);
     if (!entries.length) return null;
     // A directory shared with an earlier import is not owned by this import.
-    const owned = entries.filter((entry) => entry.kind !== 'directory' || ![...tracked.keys()].some((current) => within(current, entry.current)));
+    const owned = entries.filter((entry) => entry.kind !== 'directory' || !(index ? index.directories.has(path.resolve(entry.current)) : [...tracked.keys()].some((current) => within(current, entry.current))));
     if (!owned.length) return null;
     let historical = false;
     for (const entry of owned) {
@@ -111,13 +170,14 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
     }
     // Recover paths affected only by a historical parent rename. Never infer
     // names for files created after that rename, and report the partial provenance.
-    const history = getDatabase().prepare('SELECT created_at, undone_at, operations_json FROM media_rename_batches ORDER BY created_at DESC').all() as Array<{ created_at: number; undone_at: number; operations_json: string }>;
     for (const entry of owned) {
       if (entry.original !== entry.current) continue;
       const born = fs.lstatSync(entry.current).birthtimeMs;
-      for (const batch of history) {
-        if (batch.undone_at || !born || born > batch.created_at) continue;
-        for (const operation of (JSON.parse(batch.operations_json) as LoggedOperation[]).reverse()) {
+      if (!born) continue;
+      for (const batch of history.renames()) {
+        if (born > batch.created_at) break;
+        batch.operations ??= (JSON.parse(batch.operations_json) as LoggedOperation[]).reverse();
+        for (const operation of batch.operations) {
           if (!operation.from || !operation.to || !within(operation.from, root)) continue;
           if (entry.original === operation.to || (operation.role === 'folder' && within(entry.original, operation.to))) {
             entry.original = operation.from + entry.original.slice(operation.to.length);
@@ -131,11 +191,10 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
     if (fs.lstatSync(target).isDirectory()) {
       const born = fs.lstatSync(target).birthtimeMs;
       const folders = owned.filter((entry) => entry.kind === 'directory').flatMap((entry) => [entry.original, entry.current]);
-      const cleanup = getDatabase().prepare('SELECT created_at, items_json FROM library_cleanup_batches WHERE restored_at = 0').all() as Array<{ created_at: number; items_json: string }>;
-      for (const batch of cleanup) {
-        if (!born || born > batch.created_at) continue;
-        const items = JSON.parse(batch.items_json) as Array<{ from: string; held: string; state?: string }>;
-        for (const item of items) {
+      for (const batch of history.cleanup()) {
+        if (!born || born > batch.created_at) break;
+        batch.items ??= JSON.parse(batch.items_json) as NonNullable<typeof batch.items>;
+        for (const item of batch.items) {
           if (item.state === 'restored' || !folders.some((folder) => within(item.from, folder))) continue;
           if (records.some((value) => value.entries.some((entry) => within(entry.current, item.held)))) continue;
           historical = true;
@@ -160,49 +219,96 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
     return record;
   }
 
+  /** Build once per pass. Rechecking all prior imports per video made a
+   * mostly unchanged library quadratic in the number of movies. */
+  function trackedIndex(records: readonly ImportRecord[]) {
+    const files = new Map<string, string>();
+    const directories = new Set<string>();
+    const track = (record: ImportRecord) => {
+      for (const entry of record.entries) {
+        files.set(entry.current, entry.identity);
+        let dir = path.resolve(entry.kind === 'directory' ? entry.current : path.dirname(entry.current));
+        while (!directories.has(dir)) {
+          directories.add(dir);
+          dir = path.dirname(dir);
+        }
+      }
+    };
+    for (const record of records) if (!record.removedAt) track(record);
+    return { files, directories, track };
+  }
+
   /** Capture first-seen content before any operation, including hidden entries. */
   function captureLibrary(items: readonly MediaItem[], roots: readonly string[], now = Date.now()): void {
     getDatabase().transaction(() => {
+      const history = captureHistory();
       const records = all();
+      const { files, directories, track } = trackedIndex(records);
+      const sortedRoots = roots.map(value => path.resolve(value)).sort((a, b) => b.length - a.length);
+      let lastParent = '';
+      let sidecars: string[] = [];
       for (const item of items) {
         const videos = item.type === 'movie' ? [item.filePath] : (item.episodeFiles?.map((episode) => episode.filePath) || []);
         if (!videos.length && isVideoFileName(path.basename(item.filePath))) videos.push(item.filePath);
         for (const video of videos) {
-          const root = [...roots].map((value) => path.resolve(value)).sort((a, b) => b.length - a.length).find((value) => within(video, value));
+          const root = sortedRoots.find((value) => within(video, value));
           if (!root) continue;
           assertLibraryPath(video, root);
           const identity = inventoryIdentity(video);
           if (!identity) continue;
-          const active = records.filter((record) => !record.removedAt);
-          if (active.some((record) => record.entries.some((entry) => entry.current === video && entry.identity === identity))) continue;
+          if (files.get(video) === identity) continue;
           let target = video;
           for (let parent = path.dirname(video); parent !== root && within(parent, root); parent = path.dirname(parent)) {
-            if (active.some((record) => record.entries.some((entry) => within(entry.current, parent)))) break;
+            if (directories.has(path.resolve(parent))) break;
             target = parent;
           }
-          const record = capture(target, root, item.title, item.type, records, now);
+          const record = capture(target, root, item.title, item.type, records, now, history, { files, directories });
           if (target === video && record) {
             // Sidecars imported alongside a loose episode belong to that episode.
-            for (const name of fs.readdirSync(path.dirname(video))) {
+            const parent = path.dirname(video);
+            if (parent !== lastParent) {
+              sidecars = fs.readdirSync(parent).filter(name => !isVideoFileName(name));
+              lastParent = parent;
+            }
+            for (const name of sidecars) {
               const candidate = path.join(path.dirname(video), name);
               if (candidate === video || !subtitleMatchesVideo(name, path.basename(video)) || isVideoFileName(name)) continue;
-              if (fs.lstatSync(candidate).isDirectory() || active.some((value) => value.entries.some((entry) => entry.current === candidate))) continue;
+              if (fs.lstatSync(candidate).isDirectory() || files.has(candidate)) continue;
               record.entries.push(...inventoryTree(candidate));
             }
             save(record);
           }
+          if (record) track(record);
         }
       }
     })();
   }
 
-  function capturePaths(paths: readonly string[], roots: readonly string[]): void {
+  /** Cleanup may only take regular files. A rename also moves whole folders. */
+  function capturePaths(paths: readonly string[], roots: readonly string[], { folders = false } = {}): void {
     getDatabase().transaction(() => {
-      const records = all();
-      for (const target of paths) {
-        const root = [...roots].sort((a, b) => b.length - a.length).find((value) => within(target, value));
+      const history = captureHistory();
+      let records: ImportRecord[] | undefined;
+      let index: ReturnType<typeof trackedIndex> | undefined;
+      const sorted = [...roots].sort((a,b)=>b.length-a.length);
+      for (const target of new Set(paths)) {
+        const root = sorted.find(value=>within(target,value));
         if (!root) throw new Error('A cleanup candidate is outside the configured libraries.');
-        capture(target, root, path.basename(target), 'movie', records, Date.now());
+        assertLibraryPath(target,root);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isFile() && !folders) throw new Error('Only regular files can be archived.');
+        const title = path.basename(target);
+        if (stat.isFile()) {
+          const record = capture(target, root, title, 'movie', owners(target), Date.now(), history);
+          if (record) index?.track(record);
+          continue;
+        }
+        // Other imports can own files inside the folder, so check all of them.
+        records ??= all();
+        index ??= trackedIndex(records);
+        const record = capture(target, root, title, 'movie', records, Date.now(), history, index);
+        if (record) index.track(record);
       }
     })();
   }
@@ -211,7 +317,8 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
   function moved(operations: readonly LoggedOperation[], held = false, recordCreations = true): void {
     const moves = operations.filter((operation) => operation.from && operation.to);
     const mapper = createPathMapper(moves);
-    for (const record of all()) {
+    const records = moves.length === 1 && moves[0].role === 'sidecar' ? owners(moves[0].from) : all();
+    for (const record of records) {
       if (record.removedAt) continue;
       let changed = false;
       for (const entry of record.entries) {
@@ -261,7 +368,12 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
   /** Build once per planning pass, rather than rereading history for every file. */
   function protection(exceptImportId?: string): (target: string) => boolean {
     const paths = new Set<string>();
-    for (const record of all().filter((value) => value.id !== exceptImportId && !value.removedAt && value.restoreRequestedAt > 0)) {
+    const protectedRecords = getDatabase().prepare(
+      "SELECT record_json FROM library_imports WHERE removed_at = 0 AND json_extract(record_json, '$.restoreRequestedAt') > 0",
+    ).all() as Array<{ record_json: string }>;
+    for (const row of protectedRecords) {
+      const record = JSON.parse(row.record_json) as ImportRecord;
+      if (record.id === exceptImportId) continue;
       for (const entry of record.entries) {
         if (entry.held) continue;
         for (let target = entry.current; within(target, record.root); target = path.dirname(target)) {
@@ -360,5 +472,5 @@ export function createImportInventory(getDatabase: () => BetterSqlite3.Database)
     return entry && entry.original !== file ? entry.original : null;
   }
 
-  return { all, get, save, captureLibrary, capturePaths, moved, reconcile, protection, preview, requestRestore, finishRestore, originalPath, operationValidator };
+  return { all, page, get, save, captureLibrary, capturePaths, moved, reconcile, protection, preview, requestRestore, finishRestore, originalPath, operationValidator };
 }
