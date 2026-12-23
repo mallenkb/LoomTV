@@ -350,6 +350,8 @@ export function createHeadlessLibraryScanner({ loadState, saveState, saveScanPro
   }
 
   return {
+    isScanning() { return activeScan !== null; },
+
     async listItems() {
       const state = await loadState();
       return Array.isArray(state.catalog) ? state.catalog : [];

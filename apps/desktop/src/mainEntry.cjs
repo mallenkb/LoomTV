@@ -10,6 +10,15 @@ const userData = configuredUserDataDir
   ? path.resolve(configuredUserDataDir)
   : path.join(app.getPath('appData'), 'LoomTV');
 app.setPath('userData', userData);
+if (process.argv.includes('--library-service')) {
+  if (process.platform === 'darwin') app.setActivationPolicy('prohibited');
+  // A service launch may only serve a library already initialized by Electron.
+  if (!require('node:fs').existsSync(path.join(userData, 'loomtv-canonical.sqlite'))) {
+    console.error('Open LoomTV to set up a library before starting its background service.');
+    app.exit(1);
+    return;
+  }
+}
 
 // A disabled or unwritable cache must never stop the application launching.
 try { enableCompileCache(path.join(userData, 'v8-compile-cache')); } catch {}

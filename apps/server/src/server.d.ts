@@ -19,6 +19,58 @@ export type CanonicalCompatibilityHandler = (
   context: CanonicalCompatibilityContext,
 ) => boolean | Promise<boolean>;
 
+export interface FileOrganizationPreview {
+  mayRemoveEmptyFolders?: boolean;
+  entries: { id: string; title: string; label: string; kind?: 'file' | 'folder'; from: string; to: string; sidecarCount: number; sidecars: { from: string; to: string }[]; verification?: string; verificationNote?: string }[];
+  skipped: { title: string; file: string; reason: string }[];
+  imports: { id: string; title: string; removed: boolean }[];
+  batches: { id: string; title: string; undone: boolean; operations: number }[];
+  moreBatches?: boolean;
+  moreImports?: boolean;
+  totalEntries: number;
+  totalSkipped: number;
+}
+
+export interface OriginalImportPreview {
+  id: string;
+  revision: string;
+  canApply: boolean;
+  title: string;
+  entries: { from: string; to: string; role: string }[];
+  recordedFiles?: { current: string; original: string; role: string }[];
+  issues: { file: string; reason: string }[];
+  alreadyOriginal: number;
+  heldEntries: number;
+  totalEntries: number;
+}
+
+export interface FileOrganizationHooks {
+  canPreview(profileId: string): boolean;
+  preview(reviewScope: string): FileOrganizationPreview;
+  history?(kind: 'imports' | 'batches', offset: number): Partial<Pick<FileOrganizationPreview, 'imports' | 'moreImports' | 'batches' | 'moreBatches'>>;
+  original(id: string, reviewScope: string): OriginalImportPreview | null;
+  batch(id: string, reviewScope: string): OriginalImportPreview | null;
+  execute(profileId: string, command: FileOrganizationCommand, reviewScope: string): Promise<{ message: string }>;
+}
+
+export type FileOrganizationCommand = { operation: 'apply'; ids: string[] }
+  | { operation: 'restore' | 'undo'; id: string; revision: string };
+
+export interface DesktopMediaSourcesHooks {
+  summary(profileId: string): {
+    appearance: { mode?: string; color?: string; homeStyle?: string; sidebarOrder?: string[]; hiddenSidebarItems?: string[] };
+    addons: Array<{ id: string; label: string; version: string; capabilities: string[]; catalogs: Array<{ id: string; kind: string; label: string }> }>;
+    liveSources: Array<{ id: string; name: string; channelCount: number }>;
+  };
+  channels(profileId: string, sourceId: string, offset: number): {
+    sourceId: string;
+    total: number;
+    offset: number;
+    channels: Array<{ id: string; name: string; group: string; favorite: boolean }>;
+    programmes: Record<string, Array<{ title: string; start: number; end: number }>>;
+  };
+}
+
 export interface CanonicalRuntimeOptions {
   host: string;
   port: number;
@@ -41,8 +93,19 @@ export interface CanonicalRuntimeOptions {
   setupHtmlPath?: string;
   /** Per-run secret that authorizes first-owner creation from the desktop's own window. */
   desktopSetupToken?: string;
+  /**
+   * Per-run secret a desktop-hosted server accepts from loopback in exchange
+   * for an expiring owner session, so another local app of the same OS user
+   * can open the library without the account password.
+   */
+  desktopHandoffToken?: string;
+  /** The profile the desktop app has open. A handoff session starts on it when it has no PIN. */
+  desktopActiveProfileId?: () => string | null;
   /** Native folder picker, offered only to a trusted desktop setup request. */
   pickFolder?: () => Promise<string | null> | string | null;
+  fileOrganization?: FileOrganizationHooks;
+  desktopMediaSources?: DesktopMediaSourcesHooks;
+  desktopSkipMarkers?: (item: { id: string; kind: string; path: string; seriesId?: string; seasonNumber?: number; episodeNumber?: number }) => Promise<import('./server-admin-types.js').SkipMarker[]>;
   /** Optional bridge used by the desktop host to keep its existing renderer data in sync. */
   setupHooks?: {
     ownerCreated?: (input: { name: string; adminToken: string; expiresAt: number }) => Promise<void> | void;

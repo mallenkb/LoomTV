@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 
 // All input must already be filtered for the active profile. Only the public
 // serializer may copy fields from stored media into this response.
-/** @typedef {{ id?: string, kind?: string, title?: string, available?: boolean, animeLikely?: boolean, seriesId?: string, year?: number, seasonNumber?: number, episodeNumber?: number, rating?: number, createdAt?: number, updatedAt?: number, sourceIds?: string[], legacyIds?: string[], summary?: string, genres?: string[], providerIds?: Record<string, string> }} PublicCatalogItem */
+/** @typedef {{ width?: number, height?: number, durationSeconds?: number, videoCodec?: string, audioCodec?: string, audioTracks?: number }} PublicLocalMetadata */
+/** @typedef {{ id?: string, kind?: string, title?: string, available?: boolean, hasArtwork?: boolean, animeLikely?: boolean, seriesId?: string, year?: number, seasonNumber?: number, episodeNumber?: number, rating?: number, createdAt?: number, updatedAt?: number, sourceIds?: string[], legacyIds?: string[], summary?: string, genres?: string[], providerIds?: Record<string, string>, canEditMetadata?: boolean, localMetadata?: PublicLocalMetadata }} PublicCatalogItem */
 /**
  * @template {{ kind?: string, seriesId?: string, series?: { title: string }, animeLikely?: boolean }} StoredItem
  * @param {StoredItem[]} source

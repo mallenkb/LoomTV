@@ -2,6 +2,7 @@ import {
   createCanonicalVideoServer,
   type CanonicalVideoServer,
   type CanonicalCompatibilityHandler,
+  type CanonicalRuntimeOptions,
 } from 'loom-media-server-headless/runtime';
 
 type RuntimePaths = {
@@ -34,8 +35,15 @@ export type CanonicalServerHostOptions = {
   setupHtmlPath?: string;
   /** Per-run token that lets this app's own window claim the server without a copied secret. */
   desktopSetupToken?: string;
+  /** Per-run token other local apps exchange on loopback for an expiring owner session. */
+  desktopHandoffToken?: string;
+  /** The profile this desktop app has open, for handoff sessions. */
+  desktopActiveProfileId?: () => string | null;
   /** Native folder picker offered to the trusted desktop window during setup. */
   pickFolder?: () => Promise<string | null>;
+  fileOrganization?: CanonicalRuntimeOptions['fileOrganization'];
+  desktopMediaSources?: CanonicalRuntimeOptions['desktopMediaSources'];
+  desktopSkipMarkers?: CanonicalRuntimeOptions['desktopSkipMarkers'];
   /** Mirrors setup choices into the existing desktop renderer during the transition. */
   setupHooks?: {
     ownerCreated?: (input: { name: string; adminToken: string; expiresAt: number }) => Promise<void> | void;
@@ -98,7 +106,12 @@ export function createCanonicalServerHost(options: CanonicalServerHostOptions) {
           webAppHtmlPath: options.webAppHtmlPath,
           setupHtmlPath: options.setupHtmlPath,
           desktopSetupToken: options.desktopSetupToken,
+          desktopHandoffToken: options.desktopHandoffToken,
+          desktopActiveProfileId: options.desktopActiveProfileId,
           pickFolder: options.pickFolder,
+          fileOrganization: options.fileOrganization,
+          desktopMediaSources: options.desktopMediaSources,
+          desktopSkipMarkers: options.desktopSkipMarkers,
           setupHooks: options.setupHooks,
           deploymentMode: 'desktop-hosted',
           compatibilityHandler: options.compatibilityHandler,

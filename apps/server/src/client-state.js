@@ -403,8 +403,8 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
     return null;
   };
 
-  /** @param {import('./server-state-types.js').ClientState} state @param {string} accountId @param {import('./server-state-types.js').Profile} profile @param {Pick<import('@loom-media-server/video-contracts').ProfileAssignment, 'access'>} assignment @param {import('./server-state-types.js').ProfileMedia | undefined} media @param {{ deviceId: string; selectionRevision: number }} context @param {import('./server-state-types.js').ProfileMediaAccess | null} [mediaAccess] @returns {import('./server-state-types.js').PlaybackProfileContext} */
-  const restrictedProfileContext = (state, accountId, profile, assignment, media, context, mediaAccess = profileMediaAccess(profile.id, media?.sourceLocator === undefined && Array.isArray(media?.sourceIds))) => {
+  /** @param {import('./server-state-types.js').ClientState} state @param {import('./server-state-types.js').Profile} profile @param {Pick<import('@loom-media-server/video-contracts').ProfileAssignment, 'access'>} assignment @param {import('./server-state-types.js').ProfileMedia | undefined} media @param {{ deviceId: string; selectionRevision: number }} context @param {import('./server-state-types.js').ProfileMediaAccess | null} [mediaAccess] @returns {import('./server-state-types.js').PlaybackProfileContext} */
+  const restrictedProfileContext = (state, profile, assignment, media, context, mediaAccess = profileMediaAccess(profile.id, media?.sourceLocator === undefined && Array.isArray(media?.sourceIds))) => {
     const restrictions = state.profileRestrictions.find((item) => item.profileId === profile.id) || null;
     if (profile.kind === 'child' && (!restrictions || !RESTRICTION_COUNTRIES.has(restrictions.country)
       || restrictions.maximumAge === null || !Number.isSafeInteger(restrictions.maximumAge)
@@ -459,7 +459,7 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
         throw Object.assign(new Error('The active profile is locked.'), { status: 403, code: 'profile_locked' });
       }
     }
-    return restrictedProfileContext(state, accountId, profile, assignment, media, {
+    return restrictedProfileContext(state, profile, assignment, media, {
       deviceId: normalizedDeviceId, selectionRevision: selection.revision,
     }, mediaAccess);
   };
@@ -468,7 +468,7 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
   const scopedContext = (state, accountId, profileId, media, deviceId, mediaAccess) => {
     const { profile, assignment } = requireProfile(state, profileId, accountId, false);
     const restrictions = state.profileRestrictions.find((item) => item.profileId === profile.id) || null;
-    return restrictedProfileContext(state, accountId, profile, assignment, media, {
+    return restrictedProfileContext(state, profile, assignment, media, {
       deviceId: String(deviceId || `invitation:${profileId}`).slice(0, 128),
       selectionRevision: Number(restrictions?.revision || 0),
     }, mediaAccess);

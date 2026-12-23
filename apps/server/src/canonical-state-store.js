@@ -5,7 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { registerNativeVideoFunctions, profileAllowsCanonicalMedia, createCanonicalMediaAccess } from './native-video-functions.js';
 import { exportNativeVideoBackup, validateNativeVideoBackup, clearNativeVideoBackupTables, restoreNativeVideoBackup } from './native-video-backup.js';
-import { ADMIN_WRITE_REVISION } from './canonical-write-revision.js';
+import { ADMIN_WRITE_REVISION, LOGIN_WRITE_REVISION } from './canonical-write-revision.js';
+import { catalogArtworkSources } from './catalog-poster.js';
 import { ACCOUNT_PERMISSIONS } from '@loom-media-server/video-contracts';
 import {
   CANONICAL_BACKUP_DURABLE_TABLES,
@@ -429,6 +430,24 @@ function upsertAccount(database, account, accountType) {
     .run(account.id, account.salt, account.hash, Number(account.updatedAt) || Date.now());
 }
 
+/** @param {DatabaseSync} database @param {Partial<import('./server-state-types.js').AdminState>} state @param {Set<string>} desiredAccounts */
+function replaceLoginRows(database, state, desiredAccounts) {
+  database.exec('DELETE FROM account_sessions; DELETE FROM login_attempts;');
+  const insertSession = database.prepare(`INSERT INTO account_sessions(
+    id,token_hash,account_id,device_id,created_at,last_seen_at,idle_expires_at,absolute_expires_at,revoked_at,revoked_reason
+  ) VALUES(?,?,?,?,?,?,?,?,?,?)`);
+  for (const session of state.sessions || []) {
+    if (!session.userId || !desiredAccounts.has(session.userId)) continue;
+    const absolute = Number(session.absoluteExpiresAt ?? session.expiresAt);
+    const idle = Math.min(Number(session.idleExpiresAt ?? absolute), absolute);
+    const sessionId = session.id || `legacy-${createHash('sha256').update(`session:${session.tokenHash}`).digest('hex')}`;
+    insertSession.run(sessionId, session.tokenHash, session.userId, session.deviceId || null, session.createdAt, session.lastSeenAt ?? session.createdAt,
+      idle, absolute, session.revokedAt ?? null, session.revokedReason ?? null);
+  }
+  const insertAttempt = database.prepare('INSERT INTO login_attempts(key,failures,first_attempt_at,last_attempt_at,locked_until) VALUES(?,?,?,?,?)');
+  for (const attempt of state.loginAttempts || []) insertAttempt.run(attempt.key, attempt.failures, attempt.firstAttemptAt, attempt.lastAttemptAt, attempt.lockedUntil);
+}
+
 /** @param {DatabaseSync} database @param {Partial<import('./server-state-types.js').AdminState>} state */
 function replaceAdminState(database, state) {
   const previousSources = state.scan?.state === 'completed'
@@ -469,20 +488,7 @@ function replaceAdminState(database, state) {
     }
   }
 
-  database.exec('DELETE FROM account_sessions; DELETE FROM login_attempts;');
-  const insertSession = database.prepare(`INSERT INTO account_sessions(
-    id,token_hash,account_id,device_id,created_at,last_seen_at,idle_expires_at,absolute_expires_at,revoked_at,revoked_reason
-  ) VALUES(?,?,?,?,?,?,?,?,?,?)`);
-  for (const session of state.sessions || []) {
-    if (!session.userId || !desiredAccounts.has(session.userId)) continue;
-    const absolute = Number(session.absoluteExpiresAt ?? session.expiresAt);
-    const idle = Math.min(Number(session.idleExpiresAt ?? absolute), absolute);
-    const sessionId = session.id || `legacy-${createHash('sha256').update(`session:${session.tokenHash}`).digest('hex')}`;
-    insertSession.run(sessionId, session.tokenHash, session.userId, session.deviceId || null, session.createdAt, session.lastSeenAt ?? session.createdAt,
-      idle, absolute, session.revokedAt ?? null, session.revokedReason ?? null);
-  }
-  const insertAttempt = database.prepare('INSERT INTO login_attempts(key,failures,first_attempt_at,last_attempt_at,locked_until) VALUES(?,?,?,?,?)');
-  for (const attempt of state.loginAttempts || []) insertAttempt.run(attempt.key, attempt.failures, attempt.firstAttemptAt, attempt.lastAttemptAt, attempt.lockedUntil);
+  replaceLoginRows(database, state, desiredAccounts);
 
   const desiredRoots = new Set();
   const upsertRoot = database.prepare(`INSERT INTO library_roots(id,locator,kind,state,created_at,last_scan_at)
@@ -501,6 +507,8 @@ function replaceAdminState(database, state) {
   const itemFields = new Set([
     'id','rootId','path','relativePath','type','kind','title','year','animeLikely','series','seasonNumber','episodeNumber',
     'extension','sizeBytes','modifiedAtMs','available','indexedAt','sourceId','sourceIds','legacyIds','localMetadata','createdAt','updatedAt',
+    // A scan may write a snapshot taken before the user edited metadata.
+    'metadataOverride', 'skipMarkerRecord', 'hasArtwork',
   ]);
   const upsertItem = database.prepare(`INSERT INTO catalog_items(
     id,media_type,media_kind,title,year,anime_likely,series_title,series_season,series_episode,extension_json,created_at,updated_at
@@ -569,33 +577,10 @@ function accountView(row) {
   };
 }
 
-/** @param {DatabaseSync} database @returns {import('./server-state-types.js').ReadAdminState} */
-function readAdminState(database) {
+/** @param {DatabaseSync} database @returns {Pick<import('./server-state-types.js').ReadAdminState, 'owner' | 'users' | 'sessions' | 'loginAttempts'>} */
+function readLoginState(database) {
   const credentialsJoin = 'JOIN account_credentials c ON c.account_id=a.id';
   const owner = /** @type {(import('./server-state-types.js').SqlRows['accounts'] & import('./server-state-types.js').SqlRows['account_credentials']) | undefined} */ (database.prepare(`SELECT a.*,c.password_salt,c.password_hash FROM owner_account o JOIN accounts a ON a.id=o.account_id ${credentialsJoin} WHERE o.singleton=1`).get());
-  /** @type {Map<string, string[]>} */
-  const legacyIdsByMedia = new Map();
-  for (const alias of /** @type {Array<import('./server-state-types.js').SqlRows['media_identity_aliases']>} */ (database.prepare('SELECT media_id,alias FROM media_identity_aliases ORDER BY created_at').all())) {
-    const legacyIds = legacyIdsByMedia.get(alias.media_id) || [];
-    legacyIds.push(alias.alias);
-    legacyIdsByMedia.set(alias.media_id, legacyIds);
-  }
-  const catalog = /** @type {Array<import('./server-state-types.js').SqlRows['catalog_items'] & import('./server-state-types.js').SqlRows['media_sources'] & {source_id: string; source_state: 'online' | 'offline' | 'unreadable' | 'missing'}>} */ (database.prepare(`SELECT c.*,s.id source_id,s.root_id,s.relative_path,s.locator,s.state source_state,
-    s.file_extension,s.size_bytes,s.modified_at_ms,s.indexed_at,s.probe_json FROM catalog_items c
-    LEFT JOIN media_sources s ON s.id=(SELECT s2.id FROM media_sources s2 WHERE s2.media_id=c.id ORDER BY s2.state='online' DESC,s2.indexed_at DESC LIMIT 1)
-    WHERE COALESCE(json_extract(c.extension_json,'$.nativeRemoved'),0)=0 ORDER BY c.title`).all()).map((row) => ({
-      ...parseRequiredJson(row.extension_json, 'catalog extension'), id: row.id, rootId: row.root_id, path: row.locator,
-      relativePath: row.relative_path, type: row.media_type, kind: row.media_kind, title: row.title,
-      ...(row.year === null ? {} : { year: Number(row.year) }), ...(row.anime_likely === 1 ? { animeLikely: true } : {}),
-      ...(row.series_title ? { series: { title: row.series_title, season: row.series_season, episode: row.series_episode } } : {}),
-      extension: row.file_extension, ...(row.size_bytes === null ? {} : { sizeBytes: Number(row.size_bytes) }),
-      ...(row.modified_at_ms === null ? {} : { modifiedAtMs: Number(row.modified_at_ms) }),
-      ...(row.probe_json ? { localMetadata: /** @type {import('@loom-media-server/video-contracts').MediaProbe} */ (parseRequiredJson(row.probe_json, 'media probe')) } : {}),
-      available: row.source_state === 'online', indexedAt: Number(row.indexed_at), sourceId: row.source_id,
-      legacyIds: legacyIdsByMedia.get(row.id) || [], createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
-      ...(row.series_season === null ? {} : { seasonNumber: Number(row.series_season) }),
-      ...(row.series_episode === null ? {} : { episodeNumber: Number(row.series_episode) }),
-    }));
   return {
     owner: owner ? accountView(owner) : null,
     users: /** @type {Array<import('./server-state-types.js').SqlRows['accounts'] & import('./server-state-types.js').SqlRows['account_credentials']>} */ (database.prepare(`SELECT a.*,c.password_salt,c.password_hash FROM accounts a ${credentialsJoin} WHERE a.account_type='user' ORDER BY a.created_at`).all()).map(accountView),
@@ -609,6 +594,56 @@ function readAdminState(database) {
       key: row.key, failures: Number(row.failures), firstAttemptAt: Number(row.first_attempt_at),
       lastAttemptAt: Number(row.last_attempt_at), lockedUntil: Number(row.locked_until),
     })),
+  };
+}
+
+/** @param {ReturnType<typeof readLoginState>} state */
+function loginRevision(state) {
+  return createHash('sha256').update(JSON.stringify([state.owner, state.users, state.sessions, state.loginAttempts])).digest('hex');
+}
+
+/** @param {DatabaseSync} database @returns {import('./server-state-types.js').ReadAdminState} */
+function readAdminState(database) {
+  /** @type {Map<string, string[]>} */
+  const legacyIdsByMedia = new Map();
+  for (const alias of /** @type {Array<import('./server-state-types.js').SqlRows['media_identity_aliases']>} */ (database.prepare('SELECT media_id,alias FROM media_identity_aliases ORDER BY created_at').all())) {
+    const legacyIds = legacyIdsByMedia.get(alias.media_id) || [];
+    legacyIds.push(alias.alias);
+    legacyIdsByMedia.set(alias.media_id, legacyIds);
+  }
+  const nativeArt = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_artwork'").get();
+  const customArt = nativeArt ? "EXISTS(SELECT 1 FROM custom_artwork a WHERE a.media_id=c.id AND a.target IN ('cover','thumbnail','poster'))" : '0';
+  const catalog = /** @type {Array<import('./server-state-types.js').SqlRows['catalog_items'] & import('./server-state-types.js').SqlRows['media_sources'] & {has_artwork: number; source_id: string; source_state: 'online' | 'offline' | 'unreadable' | 'missing'}>} */ (database.prepare(`SELECT c.id,c.media_type,c.media_kind,c.title,c.year,c.anime_likely,c.series_title,c.series_season,c.series_episode,
+    (${customArt} OR COALESCE(length(json_extract(c.extension_json,'$.posterOverride')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.backdropOverride')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.poster')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.backdrop')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.metadata.poster')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.metadata.backdrop')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.metadata.still')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.artwork.poster')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.artwork.backdrop')),0)>0
+      OR COALESCE(length(json_extract(c.extension_json,'$.artwork.cover')),0)>0
+      OR COALESCE(json_array_length(c.extension_json,'$.metadata.posterCandidates'),0)>0
+      OR COALESCE(json_array_length(c.extension_json,'$.metadata.backdropCandidates'),0)>0) has_artwork,
+    json_remove(c.extension_json,'$.posterOverride','$.backdropOverride') extension_json,c.created_at,c.updated_at,s.id source_id,s.root_id,s.relative_path,s.locator,s.state source_state,
+    s.file_extension,s.size_bytes,s.modified_at_ms,s.indexed_at,s.probe_json FROM catalog_items c
+    LEFT JOIN media_sources s ON s.id=(SELECT s2.id FROM media_sources s2 WHERE s2.media_id=c.id ORDER BY s2.state='online' DESC,s2.indexed_at DESC LIMIT 1)
+    WHERE COALESCE(json_extract(c.extension_json,'$.nativeRemoved'),0)=0 ORDER BY c.title`).all()).map((row) => ({
+      ...parseRequiredJson(row.extension_json, 'catalog extension'), hasArtwork: row.has_artwork === 1, id: row.id, rootId: row.root_id, path: row.locator,
+      relativePath: row.relative_path, type: row.media_type, kind: row.media_kind, title: row.title,
+      ...(row.year === null ? {} : { year: Number(row.year) }), ...(row.anime_likely === 1 ? { animeLikely: true } : {}),
+      ...(row.series_title ? { series: { title: row.series_title, season: row.series_season, episode: row.series_episode } } : {}),
+      extension: row.file_extension, ...(row.size_bytes === null ? {} : { sizeBytes: Number(row.size_bytes) }),
+      ...(row.modified_at_ms === null ? {} : { modifiedAtMs: Number(row.modified_at_ms) }),
+      ...(row.probe_json ? { localMetadata: /** @type {import('@loom-media-server/video-contracts').MediaProbe} */ (parseRequiredJson(row.probe_json, 'media probe')) } : {}),
+      available: row.source_state === 'online', indexedAt: Number(row.indexed_at), sourceId: row.source_id,
+      legacyIds: legacyIdsByMedia.get(row.id) || [], createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+      ...(row.series_season === null ? {} : { seasonNumber: Number(row.series_season) }),
+      ...(row.series_episode === null ? {} : { episodeNumber: Number(row.series_episode) }),
+    }));
+  return {
+    ...readLoginState(database),
     roots: /** @type {Array<import('./server-state-types.js').SqlRows['library_roots']>} */ (database.prepare("SELECT * FROM library_roots WHERE state!='removed' ORDER BY created_at").all()).map((row) => ({
       id: row.id, path: row.locator, kind: row.kind, createdAt: Number(row.created_at),
       ...(row.last_scan_at === null ? {} : { lastScanAt: Number(row.last_scan_at) }),
@@ -1294,6 +1329,86 @@ export function createCanonicalStateStore({ dataDir }) {
       const external = /** @type {{data_version: number}} */ (active.prepare('PRAGMA data_version').get()).data_version;
       return `${generation}:${own}:${external}`;
     },
+    /** @param {string} mediaId @param {import('./server-admin-types.js').CatalogMetadata} metadata */
+    saveCatalogMetadata(mediaId, metadata) {
+      const result = requireDatabase().prepare(`UPDATE catalog_items
+        SET extension_json=json_set(extension_json,'$.metadataOverride',json(
+          CASE WHEN json_type(?, '$.match') IS NULL AND json_type(extension_json,'$.metadataOverride.match')='object'
+            THEN json_set(?, '$.match',json_extract(extension_json,'$.metadataOverride.match'))
+            ELSE ? END))
+        WHERE id=? AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0`)
+        .run(json(metadata), json(metadata), json(metadata), mediaId);
+      return Number(result.changes) > 0;
+    },
+    /** @param {string} mediaId @returns {import('./server-admin-types.js').MarkerRecord} */
+    readSkipMarkers(mediaId) {
+      const row = requireDatabase().prepare("SELECT json_extract(extension_json,'$.skipMarkerRecord') AS markers FROM catalog_items WHERE id=?").get(mediaId);
+      return row && typeof row.markers === 'string' ? JSON.parse(row.markers) : { revision: 0, markers: [] };
+    },
+    /** @param {string} mediaId @param {import('./server-admin-types.js').MarkerRecord} record */
+    saveSkipMarkers(mediaId, record) {
+      const result = requireDatabase().prepare(`UPDATE catalog_items SET extension_json=json_set(extension_json,'$.skipMarkerRecord',json(?))
+        WHERE id=? AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0
+        AND COALESCE(json_extract(extension_json,'$.skipMarkerRecord.revision'),0)=?`)
+        .run(json(record), mediaId, record.revision - 1);
+      return Number(result.changes) === 1;
+    },
+    /** @param {string} mediaId @param {boolean} [backdrop] */
+    catalogPoster(mediaId, backdrop = false) {
+      const active = requireDatabase();
+      const maxLength = 700_000;
+      const native = active.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_artwork'").get();
+      const custom = native ? active.prepare(`SELECT data_url FROM custom_artwork
+        WHERE media_id=? AND target IN (?,?) AND length(data_url)<=?
+        ORDER BY target='thumbnail' DESC`).all(mediaId, backdrop ? 'cover' : 'thumbnail', backdrop ? 'cover' : 'poster', maxLength)
+        .map((row) => row.data_url) : [];
+      const item = active.prepare(`SELECT json_extract(extension_json,?) AS override,
+        json_extract(extension_json,'$.artwork.cover') AS cover,
+        json_extract(extension_json,?) AS primary_value,
+        json_extract(extension_json,?) AS artwork,
+        json_extract(extension_json,?) AS metadata FROM catalog_items WHERE id=?`).get(
+        backdrop ? '$.backdropOverride' : '$.posterOverride',
+        backdrop ? '$.backdrop' : '$.poster',
+        backdrop ? '$.artwork.backdrop' : '$.artwork.poster',
+        backdrop ? '$.metadata.backdrop' : '$.metadata.poster', mediaId);
+      const poster = [...custom, item?.override, ...(backdrop ? [item?.cover] : []), item?.primary_value, item?.metadata, item?.artwork].find((value) => typeof value === 'string' && value.length <= maxLength
+        && /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(value));
+      return typeof poster === 'string' ? poster : null;
+    },
+    /** @param {string} mediaId @param {boolean} [backdrop] */
+    catalogArtworkSources(mediaId, backdrop = false) {
+      const row = requireDatabase().prepare(`SELECT json_extract(extension_json,'$.poster') AS poster,
+        json_extract(extension_json,'$.backdrop') AS backdrop,
+        CASE WHEN json_type(extension_json,'$.metadata')='object' THEN json_extract(extension_json,'$.metadata') END AS metadata,
+        CASE WHEN json_type(extension_json,'$.artwork')='object' THEN json_extract(extension_json,'$.artwork') END AS artwork
+        FROM catalog_items WHERE id=? AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0`).get(mediaId);
+      if (!row) return [];
+      return catalogArtworkSources({
+        poster: row.poster, backdrop: row.backdrop,
+        metadata: row.metadata ? parseRequiredJson(row.metadata, 'catalog metadata') : null,
+        artwork: row.artwork ? parseRequiredJson(row.artwork, 'catalog artwork') : null,
+      }, backdrop);
+    },
+    /** @param {string} mediaId @param {string} poster @param {boolean} [backdrop] */
+    saveCatalogPoster(mediaId, poster, backdrop = false) {
+      const active = requireDatabase();
+      const native = active.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_artwork'").get();
+      if (native) {
+        // Electron treats the portrait poster and thumbnail as one choice.
+        const result = active.prepare(`INSERT INTO custom_artwork(media_id,target,data_url,updated_at)
+          SELECT id,targets.target,?,? FROM catalog_items CROSS JOIN
+            (SELECT 'poster' AS target UNION ALL SELECT 'thumbnail' UNION ALL SELECT 'cover') targets
+          WHERE id=? AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0
+            AND (targets.target='cover')=?
+          ON CONFLICT (media_id,target) DO UPDATE SET data_url=excluded.data_url,updated_at=excluded.updated_at`)
+          .run(poster, Date.now(), mediaId, Number(backdrop));
+        return Number(result.changes) > 0;
+      }
+      const result = active.prepare(`UPDATE catalog_items SET extension_json=json_set(extension_json,?,?)
+        WHERE id=? AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0`)
+        .run(backdrop ? '$.backdropOverride' : '$.posterOverride', poster, mediaId);
+      return Number(result.changes) > 0;
+    },
     async start() {
       if (database) return redactedMarker(marker, availability);
       await fs.mkdir(path.dirname(databasePath), { recursive: true });
@@ -1328,7 +1443,7 @@ export function createCanonicalStateStore({ dataDir }) {
         generation += 1;
         heartbeatChanges = 0;
         return redactedMarker(marker, availability);
-      } catch (error) { next.close(); throw error; }
+      } catch (error) { database = null; next.close(); throw error; }
     },
     marker: () => redactedMarker(marker, availability),
     exportCanonicalSnapshot() {
@@ -1347,8 +1462,23 @@ export function createCanonicalStateStore({ dataDir }) {
     readAdminState: () => inReadTransaction(requireDatabase(), () => {
       const active = requireDatabase();
       const version = active.prepare('PRAGMA data_version').get()?.data_version;
-      return Object.defineProperty(readAdminState(active),ADMIN_WRITE_REVISION,{value:version,enumerable:true});
+      const state = readAdminState(active);
+      Object.defineProperty(state, LOGIN_WRITE_REVISION, { value: loginRevision(state), enumerable: true });
+      return Object.defineProperty(state, ADMIN_WRITE_REVISION, { value: version, enumerable: true });
     }),
+    /** @param {import('./server-state-types.js').AdminState} state */
+    replaceLoginState(state) {
+      const active = requireDatabase();
+      return inTransaction(active, () => {
+        const current = readLoginState(active);
+        if (!(LOGIN_WRITE_REVISION in state) || state[LOGIN_WRITE_REVISION] !== loginRevision(current)) {
+          throw Object.assign(codedError('login_state_changed', 'Account activity changed during sign-in. Try again.'), { status: 409 });
+        }
+        const accountIds = new Set(current.users.map((user) => user.id));
+        if (current.owner) accountIds.add(current.owner.id);
+        replaceLoginRows(active, state, accountIds);
+      });
+    },
     nativeOwnerPasswordPending() {
       return requireDatabase().prepare("SELECT value FROM meta WHERE key='native_owner_password_pending'").get()?.value === '1';
     },

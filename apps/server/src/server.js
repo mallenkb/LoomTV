@@ -14,7 +14,7 @@ import { createPublicApiHandler, publicHealthSummary } from './public-api.js';
 import { remoteRouteClass } from './remote-policy.js';
 import { createLegacyV2CompatibilityHandler } from './legacy-v2-adapter.js';
 import { createBootstrapSecurity } from './secure-bootstrap.js';
-import { createDesktopSetupChannel } from './desktop-setup-channel.js';
+import { createDesktopSetupChannel, DESKTOP_HANDOFF_HEADER } from './desktop-setup-channel.js';
 import { createSetupPage } from './setup-page.js';
 import { createSetupService } from './setup-service.js';
 import { createHeadlessTranscoder } from './transcoder.js';
@@ -146,6 +146,9 @@ export function createCanonicalVideoServer(options) {
   /** @type {Promise<void> | undefined} */
   let stopPromise;
   let draining = false;
+  let organizingFiles = false;
+  /** @type {Map<http.IncomingMessage, http.ServerResponse>} */
+  const activeRequests = new Map();
   const transcoder = options.transcoder
     || createHeadlessTranscoder({ ffmpegPath: options.ffmpegPath, ffprobePath: options.ffprobePath, cacheDir: path.join(options.paths.dataDir, 'transcode-capabilities') });
   /** @type {ReturnType<typeof createHeadlessMediaService>} */
@@ -238,6 +241,7 @@ export function createCanonicalVideoServer(options) {
     bootstrapSecurity,
     requireBootstrapSecret,
   });
+  const fileOrganization = deploymentMode === 'desktop-hosted' ? options.fileOrganization : undefined;
   const adminService = persistence.accounts;
   const clientState = persistence.profiles;
   const pairingService = persistence.pairing;
@@ -267,6 +271,15 @@ export function createCanonicalVideoServer(options) {
     token: options.desktopSetupToken,
     clientAddress: /** @param {http.IncomingMessage} req */ (req) => proxyPolicy.clientAddress(req),
   });
+  // Only the in-process desktop host may hand its owner session to another
+  // local app. A standalone server never exposes the handoff route.
+  const desktopHandoffChannel = deploymentMode === 'desktop-hosted' && options.desktopHandoffToken
+    ? createDesktopSetupChannel({
+      token: options.desktopHandoffToken,
+      header: DESKTOP_HANDOFF_HEADER,
+      clientAddress: /** @param {http.IncomingMessage} req */ (req) => proxyPolicy.clientAddress(req),
+    })
+    : null;
   // Every surface reads the same status, so `/app`, `/admin`, and `/setup`
   // agree on whether this installation still needs setup.
   const setupStatus = async () => setupService.status();
@@ -300,7 +313,20 @@ export function createCanonicalVideoServer(options) {
     requireBootstrapSecret,
     proxyPolicy,
     desktopSetupChannel,
+    desktopHandoffChannel,
+    desktopActiveProfileId: deploymentMode === 'desktop-hosted' ? options.desktopActiveProfileId : undefined,
     pickFolder: options.pickFolder,
+    fileOrganization,
+    desktopMediaSources: deploymentMode === 'desktop-hosted' ? options.desktopMediaSources : undefined,
+    desktopSkipMarkers: deploymentMode === 'desktop-hosted' ? options.desktopSkipMarkers : undefined,
+    async runFileOrganization(req, execute) {
+      if (draining || req.aborted || organizingFiles || activeRequests.size !== 1 || activeRequests.get(req)?.destroyed !== false
+        || adminService.isLibraryScanRunning() || mediaService.hasPlaybackSessions()) {
+        throw Object.assign(new Error('Wait for playback and library activity to finish, then try again.'), { status: 409, code: 'conflict' });
+      }
+      organizingFiles = true;
+      try { return await execute(); } finally { organizingFiles = false; }
+    },
     deploymentMode,
   });
   const legacyV2 = createLegacyV2CompatibilityHandler({
@@ -347,6 +373,7 @@ export function createCanonicalVideoServer(options) {
 
   /** @param {import('./public-api.js').ApiRequest} req @param {http.ServerResponse} res */
   const handleRequest = async (req, res) => {
+    let requestHandled;
     try {
       applySecurityHeaders(res);
       if (draining) {
@@ -354,6 +381,22 @@ export function createCanonicalVideoServer(options) {
         return;
       }
       const requestUrl = new URL(req.url || '/', `${transport}://${req.headers.host || 'localhost'}`);
+      const publicHealthRequest = (req.method === 'GET' || req.method === 'HEAD')
+        && ['/healthz', '/api/health', '/api/ping'].includes(requestUrl.pathname);
+      if (organizingFiles && !publicHealthRequest) {
+        req.resume();
+        jsonResponse(res, 503, { ok: false, error: { code: 'request_failed', message: 'File organization is in progress. Try again shortly.' } }, req.method);
+        return;
+      }
+      if (fileOrganization && !publicHealthRequest) {
+        activeRequests.set(req, res);
+        let handlerFinished = false;
+        let responseFinished = false;
+        const release = () => { if (handlerFinished && responseFinished) activeRequests.delete(req); };
+        const responseDone = () => { responseFinished = true; release(); };
+        res.once('finish', responseDone).once('close', responseDone);
+        requestHandled = () => { handlerFinished = true; release(); };
+      }
       req.__loomRemoteContext = remotePolicy.preflight(req, remoteRouteClass(req.method, requestUrl.pathname));
       const usesDeviceCredential = /^LoomDevice\s+/i.test(String(req.headers.authorization || ''));
       const usesLegacyV2Credential = requestUrl.pathname.startsWith('/api/v2/');
@@ -416,10 +459,7 @@ export function createCanonicalVideoServer(options) {
           persistence,
           deploymentMode,
         })) return;
-      const isHealth = requestUrl.pathname === '/healthz'
-        || requestUrl.pathname === '/api/health'
-        || requestUrl.pathname === '/api/ping';
-      if (isHealth && (req.method === 'GET' || req.method === 'HEAD')) {
+      if (publicHealthRequest) {
         const health = await healthPayload();
         jsonResponse(res, 200, {
           ok: true,
@@ -478,6 +518,8 @@ export function createCanonicalVideoServer(options) {
             ? 'The server request could not be completed.' : errorDetails(error).message || 'The request was rejected.' }, req.method);
       }
       else res.destroy();
+    } finally {
+      requestHandled?.();
     }
   };
   server = directTls && options.tls

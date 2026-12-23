@@ -333,6 +333,9 @@
         node.textContent = text || '';
         node.dataset.tone = tone || 'info';
         if (text) announce(text, tone === 'error');
+        if (tone === 'error' && ['authStatus','profileStatus','pinStatus'].includes(id)) {
+          nativeDesktop?.accountError(text);
+        }
       }
 
       function setBusy(id, message) {
@@ -425,6 +428,10 @@
         if (described.recover) described.recover();
       }
 
+      function isInvitationSession() {
+        return credentialScheme === 'LoomInvitation' || Boolean(account?.invitation);
+      }
+
       function hasAccountPermission(permission) {
         const permissions = Array.isArray(account?.user?.permissions) ? account.user.permissions : [];
         return permissions.includes('*') || permissions.includes(permission);
@@ -433,6 +440,7 @@
       // ── View switching ───────────────────────────────────────────────────
 
       function showOnly(viewId) {
+        nativeDesktop?.clear();
         for (const id of ['bootView', 'authView', 'profileView', 'appView']) {
           $(id).classList.toggle('hidden', id !== viewId);
         }
@@ -450,12 +458,14 @@
         $('usernameField').classList.toggle('hidden', onboarding);
         $('authSubmit').textContent = onboarding ? 'Create owner' : 'Sign in';
         $('authForm').dataset.onboarding = onboarding ? '1' : '';
+        if (!onboarding) nativeDesktop?.signIn();
         window.setTimeout(() => $(onboarding ? 'name' : 'username').focus(), 0);
       }
 
       function showProfileChooser() {
         showOnly('profileView');
         renderProfileChoices();
+        nativeDesktop?.chooseProfile();
         window.setTimeout(() => {
           const first = $('profileChoices').querySelector('button');
           if (first) first.focus();
@@ -466,6 +476,7 @@
       function showApp() {
         showOnly('appView');
         $('activeProfile').textContent = activeProfileName();
+        if (nativeDesktop) void nativeDesktop.library();
       }
 
       function activeProfileName() {
@@ -519,8 +530,11 @@
         const canManage = hasAccountPermission('library.manage');
         $('scan').classList.toggle('hidden', !canManage);
         $('sharingPanel').classList.toggle('hidden', !hasAccountPermission('sharing.manage'));
-        const invitation = account?.user?.authentication === 'invitation-session' || Boolean(account?.invitation);
+        const invitation = isInvitationSession();
         $('invitationPanel').classList.toggle('hidden', !invitation);
+        $('switchProfile').classList.toggle('hidden', invitation);
+        $('markWatched').classList.toggle('hidden', invitation);
+        document.querySelector('[data-view="lists"]').classList.toggle('hidden', invitation);
         if (invitation) {
           invitationSession = account.invitation || { scope: 'shared library' };
           $('invitationDetail').textContent = 'You are viewing a library shared with you. Its owner can revoke this at any time.';
@@ -566,6 +580,17 @@
       // ── Profiles ─────────────────────────────────────────────────────────
 
       async function refreshProfiles() {
+        if (isInvitationSession()) {
+          const profileId = account?.invitation?.profileId;
+          if (typeof profileId !== 'string' || !profileId) {
+            throw Object.assign(new Error('The server did not return the invitation profile.'), { code: 'permission_denied' });
+          }
+          profiles = [{ id: profileId, name: 'Shared library', kind: 'guest', hasPin: false }];
+          selectedProfile = profileId;
+          selectionRevision = 0;
+          $('activeProfile').textContent = activeProfileName();
+          return;
+        }
         const [list, selection] = await Promise.all([
           api('/api/v1/profiles'),
           api('/api/v1/profiles/selection').catch(() => ({ selection: null })),
@@ -680,6 +705,7 @@
       }
 
       async function loadLists() {
+        if (isInvitationSession()) return { watchlist: [], favorite: [], watched: [] };
         if (!selectedProfile) return listCache;
         const data = await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/lists`);
         const entries = Array.isArray(data.entries) ? data.entries : [];
@@ -713,7 +739,7 @@
       // Returns null when progress could not be loaded, so the view can say so
       // instead of showing an empty Continue watching row.
       async function loadProgress() {
-        if (!selectedProfile) return [];
+        if (!selectedProfile || isInvitationSession()) return [];
         try {
           const data = await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/progress`);
           return normalizeProgress(data.progress);
@@ -788,7 +814,7 @@
             <div class="media-actions">
               <button data-play="${escapeHtml(item.id)}" ${unavailable ? 'disabled' : ''} aria-label="Play ${escapeHtml(label)}">Play</button>
               <button data-detail="${escapeHtml(item.id)}" aria-label="Details for ${escapeHtml(label)}">Details</button>
-              <button data-list="${escapeHtml(item.id)}" aria-pressed="${inWatchlist}" aria-label="${inWatchlist ? 'Remove' : 'Add'} ${escapeHtml(label)} ${inWatchlist ? 'from' : 'to'} watchlist">${inWatchlist ? 'In list' : 'Add to list'}</button>
+              ${isInvitationSession() ? '' : `<button data-list="${escapeHtml(item.id)}" aria-pressed="${inWatchlist}" aria-label="${inWatchlist ? 'Remove' : 'Add'} ${escapeHtml(label)} ${inWatchlist ? 'from' : 'to'} watchlist">${inWatchlist ? 'In list' : 'Add to list'}</button>`}
               ${hasAccountPermission('downloads') ? `<button data-download="${escapeHtml(item.id)}" data-download-title="${escapeHtml(item.title)}" ${unavailable ? 'disabled' : ''} aria-label="Download ${escapeHtml(label)}">Download</button>` : ''}
             </div>
           </div>
@@ -1263,8 +1289,9 @@
           }
           if (!url) throw Object.assign(new Error('The server could not plan browser playback.'), { code: 'playback_not_supported' });
 
-          const saved = await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/progress/${encodeURIComponent(mediaId)}`)
-            .catch(() => null);
+          const saved = isInvitationSession() ? null
+            : await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/progress/${encodeURIComponent(mediaId)}`)
+              .catch(() => null);
 
           $('nowPlaying').textContent = planned.item?.title || links.item?.title || 'Now playing';
           $('playbackMode').textContent = currentPlan
@@ -1287,7 +1314,7 @@
       }
 
       async function saveCurrentProgress() {
-        if (!selectedProfile || !currentMedia) return;
+        if (!selectedProfile || !currentMedia || isInvitationSession()) return;
         const video = $('video');
         if (!Number.isFinite(video.currentTime)) return;
         await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/progress/${encodeURIComponent(currentMedia)}`, {
@@ -1513,6 +1540,7 @@
           await refreshProfiles();
           renderProfileChoices();
           setStatus('profileStatus', 'Profile created.');
+          nativeDesktop?.chooseProfile();
         } catch (error) {
           handleFailure('profileStatus', error);
         }
@@ -1540,6 +1568,7 @@
       $('restrictionsCancel').onclick = () => { closeRestrictions(); setStatus('profileStatus', ''); };
 
       $('switchProfile').onclick = async () => {
+        if (isInvitationSession()) return;
         if (currentMedia) await stopPlayback();
         await api('/api/v1/profiles/selection', { method: 'DELETE' }).catch(() => {});
         selectedProfile = '';
@@ -1551,11 +1580,7 @@
 
       $('profileSignOut').onclick = () => $('logout').click();
 
-      $('endInvitation').onclick = async () => {
-        await api('/api/v1/invitations/session', { method: 'DELETE' }).catch(() => {});
-        invitationSession = null;
-        $('logout').click();
-      };
+      $('endInvitation').onclick = () => $('logout').click();
 
       $('createInvitation').onclick = () => createInvitation().catch((error) => handleFailure('sharingStatus', error));
       $('copyInvitation').onclick = async () => {
@@ -1582,7 +1607,9 @@
 
       $('logout').onclick = async () => {
         if (currentMedia) await stopPlayback();
-        await api('/api/v1/auth/session', { method: 'DELETE' }).catch(() => {});
+        const sessionPath = isInvitationSession() ? '/api/v1/invitations/session' : '/api/v1/auth/session';
+        await api(sessionPath, { method: 'DELETE' }).catch(() => {});
+        invitationSession = null;
         clearRenewal();
         bearer = '';
         credentialScheme = 'Bearer';
@@ -1600,7 +1627,7 @@
       $('castPlayback').onclick = () => (castSession ? stopCasting() : startCasting())
         .catch((error) => handleFailure('playerStatus', error));
       $('markWatched').onclick = async () => {
-        if (!selectedProfile || !currentMedia) return;
+        if (!selectedProfile || !currentMedia || isInvitationSession()) return;
         try {
           await api(`/api/v1/profiles/${encodeURIComponent(selectedProfile)}/lists/watched/${encodeURIComponent(currentMedia)}`, { method: 'PUT', body: '{}' });
           setStatus('playerStatus', 'Marked as watched.');
@@ -1649,6 +1676,7 @@
       window.addEventListener('offline', () => setStatus('libraryStatus', 'This device is offline. Playback and library updates will resume when the connection returns.', 'error'));
       window.addEventListener('pagehide', () => { void saveCurrentProgress(); });
 
+      const nativeDesktop = null; /* GPUI client integration */
       boot();
     })();
   </script>
