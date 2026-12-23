@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { githubRuns, measurements, report } = require('./ci-performance.cjs');
+const { ApiError, githubRuns, measurements, readWithRetry, report } = require('./ci-performance.cjs');
 
 const time = seconds => new Date(Date.UTC(2026, 11, 7) + seconds * 1000).toISOString();
 
@@ -71,11 +71,12 @@ test('GitHub collection keeps real attempts and distinguishes long waits from co
     ['check-runs/11/annotations?per_page=100', [{ message: 'The workflow was cancelled' }]],
   ]);
   const requests = [];
-  const collected = githubRuns((endpoint, pagination) => {
+  const { runs: collected, skipped } = githubRuns((endpoint, pagination) => {
     assert.ok(endpoints.has(endpoint), endpoint);
     requests.push([endpoint, pagination]);
     return endpoints.get(endpoint);
   });
+  assert.deepEqual(skipped, []);
   assert.equal(requests.length, endpoints.size);
   assert.deepEqual(requests.filter(([endpoint]) => endpoint.includes('annotations')).map(([, pagination]) => pagination), [true, true]);
   assert.deepEqual(collected[0].attempts.map(attempt => attempt.jobs.map(entry => entry.id)), [[10, 11, 12], [13, 14]]);
@@ -89,4 +90,41 @@ test('GitHub collection keeps real attempts and distinguishes long waits from co
   assert.match(result.markdown, /PR \/ first-attempt result \| 1 \| 1050 \| 1050/);
   assert.match(result.runnerWarnings[0], /1 runner acquisition failure/);
   assert.match(result.runnerWarnings[1], /2 jobs waited at least 10 minutes/);
+});
+
+test('server errors are retried and other errors are not', () => {
+  const failure = message => Object.assign(Error('Command failed'), { stderr: message });
+  const waits = [];
+  let calls = 0;
+  const flaky = () => {
+    calls += 1;
+    if (calls < 3) throw failure('gh: Server Error (HTTP 502)');
+    return 'ok';
+  };
+  assert.equal(readWithRetry([], flaky, ms => waits.push(ms)), 'ok');
+  assert.deepEqual(waits, [2000, 5000]);
+  calls = 0;
+  const failing = message => () => { calls += 1; throw failure(message); };
+  assert.throws(() => readWithRetry([], failing('gh: Server Error (HTTP 502)'), () => {}), ApiError);
+  assert.equal(calls, 3);
+  calls = 0;
+  assert.throws(() => readWithRetry([], failing('gh: Not Found (HTTP 404)'), () => {}), ApiError);
+  assert.equal(calls, 1);
+});
+
+test('an unreadable run is skipped while a script error or a total outage still fails', () => {
+  const listed = [{ ...run('success', 1, 0, 60), id: 1 }, { ...run('success', 1, 0, 60), id: 2 }];
+  const api = broken => endpoint => {
+    if (endpoint.startsWith('actions/workflows/')) return { workflow_runs: listed };
+    if (broken.some(id => endpoint.startsWith(`actions/runs/${id}/`))) throw new ApiError('gh: Server Error (HTTP 502)');
+    return [];
+  };
+  const { runs, skipped } = githubRuns(api([1]));
+  assert.deepEqual(runs.map(entry => entry.id), [2]);
+  assert.deepEqual(skipped, [{ id: 1, message: 'gh: Server Error (HTTP 502)' }]);
+  assert.throws(() => githubRuns(api([1, 2])), /no readable Validate runs/);
+  assert.throws(() => githubRuns(endpoint => {
+    if (endpoint.startsWith('actions/workflows/')) return { workflow_runs: listed };
+    throw TypeError('bug');
+  }), TypeError);
 });

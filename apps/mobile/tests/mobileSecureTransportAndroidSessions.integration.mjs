@@ -31,7 +31,7 @@ async function cachedJars(group, artifact) {
 
 async function compiler() {
   if (spawnSync(java, ['-version']).status !== 0) return null;
-  // Gradle assembleDebug resolves the same pinned Kotlin compiler used by the
+  // The Gradle app build resolves the same pinned Kotlin compiler used by the
   // Android build. Reuse its cache rather than download a second toolchain.
   const artifacts = await Promise.all([
     cachedJars('org.jetbrains.kotlin', 'kotlin-compiler-embeddable'),
