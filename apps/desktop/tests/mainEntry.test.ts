@@ -8,9 +8,9 @@ const entry = fs.readFileSync(new URL('../src/mainEntry.cjs', import.meta.url), 
 
 function runEntry(override?: string, cacheFails = false, files: Record<string, number> = {}) {
   const calls: unknown[] = [];
-  vm.runInNewContext(entry, {
+  vm.runInNewContext(`(function () {\n${entry}\n})();`, {
     Buffer,
-    process: { env: { LOOMTV_DATA_DIR: override } },
+    process: { argv: [], env: { LOOMTV_DATA_DIR: override } },
     require(id: string) {
       if (id === 'node:path') return path;
       if (id === 'node:fs') return {

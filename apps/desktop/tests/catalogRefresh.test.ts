@@ -37,6 +37,7 @@ test('local catalog polling preserves the idle clock and rebuilds for its projec
   const groups = { movies: [folder], tvShows: [], anime: [], others: [] };
   const recorded: LibraryFolderStatus[] = [];
   const host = vm.createContext({
+    updateMonitoredRoots: () => undefined,
     cachedLibrary: null, trimmedFolderStatuses: undefined, libraryLastReadAt: 0, libraryMutationVersion: 1,
     Date: { now: () => now }, activeScans: new Set(), IDLE_TRIM_AFTER_SECONDS: 1,
     isPlaybackActivityActive: () => false, hasNativePlaybackSession: () => false, isMediaSessionPlaying: () => false,

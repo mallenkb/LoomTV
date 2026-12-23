@@ -554,8 +554,12 @@ function replaceAdminState(database, state, catalogUnchanged = false) {
   pruneOperationalLogs(database);
 }
 
-/** Insert, update and delete triggers on five catalog tables, created by the desktop app. */
-const CATALOG_TRIGGERS = 15;
+// Check each required trigger by name. Desktop extensions such as custom
+// artwork install additional triggers that also advance the same revision.
+const CATALOG_TRIGGERS = ['catalog_items', 'media_sources', 'library_roots', 'video_seasons', 'video_series_locations']
+  .flatMap(table => ['insert', 'update', 'delete'].map(event => 'video_catalog_' + table + '_' + event));
+const CATALOG_TRIGGER_COUNT = "SELECT COUNT(*) total FROM sqlite_master WHERE type='trigger' AND name IN ("
+  + CATALOG_TRIGGERS.map(() => '?').join(',') + ')';
 
 /**
  * Describe the state that cached admin and catalog projections depend on.
@@ -565,9 +569,9 @@ const CATALOG_TRIGGERS = 15;
  * @param {DatabaseSync} database @returns {string | null}
  */
 function externalFingerprint(database) {
-  const triggers = database.prepare("SELECT COUNT(*) total FROM sqlite_master WHERE type='trigger' AND name LIKE 'video_catalog_%'").get()?.total;
+  const triggers = database.prepare(CATALOG_TRIGGER_COUNT).get(...CATALOG_TRIGGERS)?.total;
   const catalog = database.prepare("SELECT value FROM meta WHERE key='native_catalog_revision'").get()?.value;
-  if (triggers !== CATALOG_TRIGGERS || !catalog) return null;
+  if (triggers !== CATALOG_TRIGGERS.length || !catalog) return null;
   const hash = createHash('sha256').update(String(catalog));
   for (const table of ['accounts', 'account_credentials', 'owner_account', 'account_sessions', 'login_attempts',
     'profile_restrictions', 'profile_path_grants', 'scan_state', 'backup_state']) {

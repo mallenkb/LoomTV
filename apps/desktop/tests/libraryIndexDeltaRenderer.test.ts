@@ -75,6 +75,7 @@ function mountContext(api: {
     react,
     'react/jsx-runtime': { jsx: (_type: unknown, props: unknown) => props },
     '@/lib/queryClient': { queryClient: { removeQueries: noop } },
+    '../components/ToastProvider': { useToast: () => ({ showToast: noop }) },
     '@/lib/catalogIndex': { catalogIndex },
     '@/lib/desktopApi': { desktopApi: {
       isRemoteLibraryMode: () => false,
