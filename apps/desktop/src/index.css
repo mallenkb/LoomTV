@@ -706,16 +706,13 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
   }
 }
 
-/* Keep every top-player surface frosted even when the utility class is not
-   emitted by the desktop stylesheet. */
-.loom-player-top-controls .loom-player-top-control {
-  backdrop-filter: blur(24px) saturate(130%);
+.loom-player-top-controls {
+  text-shadow: 0 1px 3px rgb(0 0 0 / 90%);
 }
 
 /* Native video is outside Chromium's backdrop. AppKit supplies the measured
    control backdrops there; avoid redundant Chromium filter render targets. */
 .loom-player-native.loom-player-pill .loom-player-controls button,
-.loom-player-native .loom-player-top-controls .loom-player-top-control,
 .loom-player-native .loom-player-controls [class*='backdrop-blur-'],
 .loom-player-native.loom-player-pill .loom-player-skip-controls,
 .loom-player-native.loom-player-pill .loom-player-options,
@@ -730,7 +727,6 @@ html.loom-native-active .loom-player-root:fullscreen::backdrop {
 /* Keep native-player UI damage on bounded layers instead of repainting the
    transparent Retina window. Video pixels stay in the native render view. */
 body.platform-darwin .loom-player-native .loom-player-controls,
-body.platform-darwin .loom-player-native .loom-player-top-controls,
 body.platform-darwin .loom-player-native .player-side-panel {
   will-change: transform;
 }

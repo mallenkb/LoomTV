@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import BetterSqlite3 from 'better-sqlite3';
 import type { LibraryData } from '../src/main/appContracts.ts';
-import { loadLibrary, saveLibrary } from '../src/main/databaseLibraryRepository.ts';
+import { loadLibrary, readLibraryItems, saveLibrary } from '../src/main/databaseLibraryRepository.ts';
 import { migrateDatabase } from '../src/main/databaseMigrations.ts';
 import {
   getAllProgress,
@@ -101,6 +101,12 @@ test('library repository round-trips the existing schema, ordering, and durable 
 
     assert.ok(result);
     assert.deepEqual(result.libraryFolderGroups, { movies: [], tvShows: ['/library'], anime: [], others: [] });
+    const direct = readLibraryItems(database, new Map(), result.tvShows[0].id);
+    const plain = loadLibrary(database, new Map());
+    assert.ok(plain);
+    assert.deepEqual(direct.tvShows, [plain.tvShows[0]]);
+    assert.deepEqual(direct.movies, []);
+    assert.deepEqual(readLibraryItems(database, new Map(), 'nonexistent'), { movies: [], tvShows: [], animeShows: [] });
     assert.deepEqual(result.tvShows[0].seasons?.map((season) => season.number), [1, 2]);
     assert.deepEqual(result.tvShows[0].episodes?.map((episode) => `${episode.season}-${episode.number}`), ['1-1', '1-2', '2-1']);
     assert.deepEqual(result.tvShows[0].episodeFiles?.map((episode) => `${episode.season}-${episode.episode}`), ['1-1', '1-2', '2-1']);

@@ -9,6 +9,7 @@ import type {
   LibraryPlaybackReference,
 } from '../shared/desktopProtocol.ts';
 
+type ImageExists = (path: string) => boolean;
 type SubtitleRecord = NonNullable<MediaItem['subtitles']>[number];
 
 export type RemoteProfileIdentity = {
@@ -18,8 +19,8 @@ export type RemoteProfileIdentity = {
 };
 
 export type LibraryProjectionDependencies = {
-  artworkDeliveryUrl: (source?: string | null) => string;
-  artworkDeliveryUrls: (sources?: string[]) => string[];
+  artworkDeliveryUrl: (source?: string | null, ownerId?: string, imageExists?: ImageExists) => string;
+  artworkDeliveryUrls: (sources?: string[], imageExists?: ImageExists) => string[];
   remoteArtworkDeliveryUrl: (source: string, base: string, identity?: RemoteProfileIdentity) => string;
   subtitleRecordsForRenderer: (subtitles?: SubtitleRecord[]) => SubtitleRecord[] | undefined;
   subtitleRecordsForLocalNetwork: (
@@ -212,12 +213,12 @@ export function createLibraryDeliveryProjections(deps: LibraryProjectionDependen
     }];
   };
 
-  const cardForRenderer = (item: MediaItem): LibraryCard => {
-    const posterCandidates = artworkDeliveryUrls(item.posterCandidates);
-    const backdropCandidates = artworkDeliveryUrls(item.backdropCandidates);
-    const logoCandidates = artworkDeliveryUrls(item.logoCandidates);
-    const poster = artworkDeliveryUrl(item.poster) || posterCandidates[0] || '';
-    const backdrop = artworkDeliveryUrl(item.backdrop) || backdropCandidates[0] || poster;
+  const cardForRenderer = (item: MediaItem, imageExists?: ImageExists): LibraryCard => {
+    const posterCandidates = artworkDeliveryUrls(item.posterCandidates, imageExists);
+    const backdropCandidates = artworkDeliveryUrls(item.backdropCandidates, imageExists);
+    const logoCandidates = artworkDeliveryUrls(item.logoCandidates, imageExists);
+    const poster = artworkDeliveryUrl(item.poster, undefined, imageExists) || posterCandidates[0] || '';
+    const backdrop = artworkDeliveryUrl(item.backdrop, undefined, imageExists) || backdropCandidates[0] || poster;
     return {
       id: item.id,
       type: item.type,
@@ -227,7 +228,7 @@ export function createLibraryDeliveryProjections(deps: LibraryProjectionDependen
       year: item.year,
       poster,
       backdrop,
-      logo: artworkDeliveryUrl(item.logo) || logoCandidates[0] || '',
+      logo: artworkDeliveryUrl(item.logo, undefined, imageExists) || logoCandidates[0] || '',
       posterCandidates,
       backdropCandidates,
       logoCandidates,
@@ -317,18 +318,19 @@ export function createLibraryDeliveryProjections(deps: LibraryProjectionDependen
     };
   };
 
-  const libraryIndexForRenderer = (data: LibraryData, revision: number): LibraryIndexPayload => {
+  const libraryIndexForRenderer = (data: LibraryData, revision: number, imageExists?: ImageExists) => {
+    const project = (item: MediaItem) => cardForRenderer(item, imageExists);
     const libraryFolderGroups = normalizeLibraryFolderGroups(data);
     return {
-      catalogVersion: 1,
+      catalogVersion: 1 as const,
       revision,
       libraryFolders: flattenLibraryFolders(libraryFolderGroups),
       libraryFolderGroups,
       libraryFolderStatuses: mergeLibraryFolderStatuses(libraryFolderStatusesFor(libraryFolderGroups), data.libraryFolderStatuses),
-      movies: itemsOutsideOtherFolders(data.movies || [], libraryFolderGroups).map(cardForRenderer),
-      tvShows: itemsOutsideOtherFolders(data.tvShows || [], libraryFolderGroups).map(cardForRenderer),
-      animeShows: itemsOutsideOtherFolders(data.animeShows || [], libraryFolderGroups).map(cardForRenderer),
-      others: itemsInOtherFolders(data, libraryFolderGroups).map(cardForRenderer),
+      movies: itemsOutsideOtherFolders(data.movies || [], libraryFolderGroups).map(project),
+      tvShows: itemsOutsideOtherFolders(data.tvShows || [], libraryFolderGroups).map(project),
+      animeShows: itemsOutsideOtherFolders(data.animeShows || [], libraryFolderGroups).map(project),
+      others: itemsInOtherFolders(data, libraryFolderGroups).map(project),
     };
   };
 

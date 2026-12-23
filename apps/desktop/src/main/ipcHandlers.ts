@@ -557,13 +557,13 @@ function scanProgressPayload<TLibraryData>(snapshot: LibraryScanProgress<TLibrar
 
 const LIBRARY_SCAN_PROGRESS_INTERVAL_MS = 200;
 
-function createScanProgressPublisher<TLibraryData>(
-  sendSnapshot: (snapshot: LibraryScanProgress<TLibraryData>) => void,
+function createScanProgressPublisher(
+  sendSnapshot: (snapshot: LibraryScanProgress<unknown>) => void,
 ) {
-  let pendingSnapshot: LibraryScanProgress<TLibraryData> | null = null;
+  let pendingSnapshot: LibraryScanProgress<unknown> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastSentAt = 0;
-  let lastSnapshot: LibraryScanProgress<TLibraryData> | null = null;
+  let lastSnapshot: LibraryScanProgress<unknown> | null = null;
 
   const clearTimer = () => {
     if (timer) clearTimeout(timer);
@@ -584,9 +584,10 @@ function createScanProgressPublisher<TLibraryData>(
     }
   };
 
-  const publish = (snapshot: LibraryScanProgress<TLibraryData>) => {
-    lastSnapshot = snapshot;
-    pendingSnapshot = snapshot;
+  const publish = (snapshot: LibraryScanProgress<unknown>) => {
+    // Checkpoint snapshots also own the catalog arrays. Retain only their counters.
+    lastSnapshot = scanProgressPayload(snapshot);
+    pendingSnapshot = lastSnapshot;
     if (snapshot.isComplete) {
       flush();
       return;
@@ -748,9 +749,9 @@ export function registerIpcHandlers<
         : options?.mode === 'metadata' || options?.mode === 'full'
           ? options.mode
           : 'quick';
-      const progressPublisher = createScanProgressPublisher<TLibraryData>((snapshot) => {
+      const progressPublisher = createScanProgressPublisher((snapshot) => {
         if (!event.sender.isDestroyed()) {
-          event.sender.send('library:scan-progress', scanProgressPayload(snapshot));
+          event.sender.send('library:scan-progress', snapshot);
         }
       });
       try {
@@ -791,10 +792,10 @@ export function registerIpcHandlers<
       return enqueueLibraryScan(async () => {
         const scanData = deps.loadLibrary();
         const scanVersion = deps.getLibraryMutationVersion();
-        const progressPublisher = createScanProgressPublisher<TLibraryData>((snapshot) => {
+        const progressPublisher = createScanProgressPublisher((snapshot) => {
           BrowserWindow.getAllWindows().forEach((window) => {
             if (!window.webContents.isDestroyed()) {
-              window.webContents.send('library:scan-progress', scanProgressPayload(snapshot));
+              window.webContents.send('library:scan-progress', snapshot);
             }
           });
         });
@@ -820,17 +821,18 @@ export function registerIpcHandlers<
     return null;
   }, z.tuple([libraryFolderKindSchema.optional()]));
 
-  handle('library:add-folder-path', async (_event, kind: string, folderPath: string) => {
+  handle('library:add-folder-path', async (_event, kind: string, folderPath: string, mode?: 'register-only') => {
     deps.authorizeSettingsWrite();
     const normalizedFolderPath = folderPath.trim();
     if (!path.isAbsolute(normalizedFolderPath)) throw new Error('Folder path must be an absolute path.');
     await folderMutations.add(normalizedFolderPath, safeLibraryFolderKind(kind));
+    if (mode === 'register-only') return deps.libraryIndexForRenderer();
     return enqueueLibraryScan(async () => {
       const scanData = deps.loadLibrary();
       const scanVersion = deps.getLibraryMutationVersion();
-      const progressPublisher = createScanProgressPublisher<TLibraryData>((snapshot) => {
+      const progressPublisher = createScanProgressPublisher((snapshot) => {
         BrowserWindow.getAllWindows().forEach((window) => {
-          if (!window.webContents.isDestroyed()) window.webContents.send('library:scan-progress', scanProgressPayload(snapshot));
+          if (!window.webContents.isDestroyed()) window.webContents.send('library:scan-progress', snapshot);
         });
       });
       try {
@@ -846,7 +848,7 @@ export function registerIpcHandlers<
         progressPublisher.cancel();
       }
     });
-  }, z.tuple([libraryFolderKindSchema, nonEmptyString]));
+  }, z.tuple([libraryFolderKindSchema, nonEmptyString, z.literal('register-only').optional()]));
 
   handle('library:remove-folder', async (_event, folderPath: string) => {
     deps.authorizeSettingsWrite();
@@ -880,10 +882,10 @@ export function registerIpcHandlers<
     return enqueueLibraryScan(async () => {
       const scanData = deps.loadLibrary();
       const scanVersion = deps.getLibraryMutationVersion();
-      const progressPublisher = createScanProgressPublisher<TLibraryData>((snapshot) => {
+      const progressPublisher = createScanProgressPublisher((snapshot) => {
         BrowserWindow.getAllWindows().forEach((window) => {
           if (!window.webContents.isDestroyed()) {
-            window.webContents.send('library:scan-progress', scanProgressPayload(snapshot));
+            window.webContents.send('library:scan-progress', snapshot);
           }
         });
       });

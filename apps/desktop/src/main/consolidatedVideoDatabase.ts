@@ -11,7 +11,7 @@ import {
   registerNativeVideoFunctions,
 } from 'loom-media-server-headless/native-persistence';
 import { migrateDatabase } from './databaseMigrations.ts';
-import { createNativeVideoSchema, nativeVideoSql, nativeVideoTables, repairNativeMovieProjection } from './nativeVideoSchema.ts';
+import { createNativeVideoSchema, nativeVideoSql, nativeVideoTables, installVideoRevisionTriggers, repairNativeMovieProjection } from './nativeVideoSchema.ts';
 import { importLegacyVideoJson } from './legacyVideoJson.ts';
 
 const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -786,6 +786,8 @@ export function openConsolidatedVideoDatabase(dataDir: string): BetterSqlite3.Da
 
 /** Keep repository contracts while every core query addresses canonical views. */
 function nativeDatabaseFacade(database: BetterSqlite3.Database): BetterSqlite3.Database {
+  // This desktop extension exists after consolidation, including on older installations.
+  installVideoRevisionTriggers(database, ['custom_artwork']);
   const facade = new Proxy(database, {
     get(target, property) {
       if (property === 'prepare')
@@ -806,6 +808,17 @@ function nativeDatabaseFacade(database: BetterSqlite3.Database): BetterSqlite3.D
   });
   rawConnections.set(facade, database);
   return facade;
+}
+
+// filterLibraryForProfile reads the profile kind, age policy and folder grants.
+// Canonical imports can preserve the revision while replacing those values.
+export function catalogProfilePolicy(database: BetterSqlite3.Database, profileId: string) {
+  return canonicalVideoConnection(database).prepare(`SELECT p.kind,
+    p.id=(SELECT value FROM meta WHERE key='native_owner_profile') AS is_owner,
+    r.revision, r.payload_json, r.allowed_root_ids_json,
+    (SELECT json_group_array(folder_path) FROM
+      (SELECT folder_path FROM profile_path_grants WHERE profile_id=p.id ORDER BY folder_path)) AS path_grants
+    FROM profiles p LEFT JOIN profile_restrictions r ON r.profile_id=p.id WHERE p.id=?`).get(profileId);
 }
 
 export function videoDatabaseRevision(database: BetterSqlite3.Database): string {

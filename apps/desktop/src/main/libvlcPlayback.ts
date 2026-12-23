@@ -1091,7 +1091,10 @@ function createWindowsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWi
   }
 }
 
-export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWindow): NativeViewHost {
+export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWindow & {
+  createLoomPlaybackView?: () => NativeViewHost;
+}): NativeViewHost {
+  if (ownerWindow.createLoomPlaybackView) return ownerWindow.createLoomPlaybackView();
   const platformBinding = libVlcPlatformBinding(process.platform);
   if (platformBinding?.host === 'macos-child') return createMacOsNativeViewHost(koffi, ownerWindow);
   if (platformBinding?.host === 'windows-child') return createWindowsNativeViewHost(koffi, ownerWindow);
