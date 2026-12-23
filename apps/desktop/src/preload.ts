@@ -6,6 +6,15 @@ import type { IdleTrimReason } from './main/idleMemoryTrim';
 // renderer receives.
 contextBridge.exposeInMainWorld('desktopApi', createDesktopBridge(ipcRenderer));
 
+// Electron's `ready-to-show` waits for a large first paint, which the splash is
+// not. Report the real first paint so a slow launch can show the splash.
+const firstPaint = new PerformanceObserver((list) => {
+  if (!list.getEntriesByName('first-contentful-paint').length) return;
+  firstPaint.disconnect();
+  void ipcRenderer.invoke('startup:painted').catch(() => undefined);
+});
+firstPaint.observe({ type: 'paint', buffered: true });
+
 // Main sends this once after entering playback, or while the app is inactive.
 // Wait for renderer idle time and only trim a meaningful amount of unused
 // image data. Visible artwork, the current video and the disk cache stay warm.

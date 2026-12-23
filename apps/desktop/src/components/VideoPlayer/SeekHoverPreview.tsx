@@ -10,21 +10,44 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
 }) {
   const [hover, setHover] = useState<{ seconds: number; left: number; width: number; showThumbnail: boolean } | null>(null);
   const cache = useRef<SeekPreviewCache | null>(null);
-  const [, refresh] = useState(0);
+  const [image, setImage] = useState<ReturnType<SeekPreviewCache['nearest']>>(null);
+  const target = useRef<number | null>(null);
+  const animation = useRef<number | null>(null);
 
   useEffect(() => {
-    const previews = new SeekPreviewCache(filePath, duration, () => refresh((value) => value + 1));
+    const previews = new SeekPreviewCache(filePath, duration, () => {
+      if (target.current !== null) setImage(previews.nearest(target.current));
+    });
     cache.current = previews;
-    return () => { previews.dispose(); cache.current = null; };
+    const trim = () => {
+      if (animation.current !== null) cancelAnimationFrame(animation.current);
+      animation.current = null;
+      previews.trim();
+      target.current = null;
+      setHover(null);
+      setImage(null);
+    };
+    const onVisibility = () => { if (document.hidden) trim(); };
+    const unsubscribe = window.desktopApi?.onMemoryTrim?.(trim);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      unsubscribe?.();
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (animation.current !== null) cancelAnimationFrame(animation.current);
+      animation.current = null;
+      previews.dispose();
+      cache.current = null;
+    };
   }, [filePath, duration]);
 
   useEffect(() => {
-    let animation: number | null = null;
     let thumbnailSuspended = false;
     const hide = () => {
-      if (animation !== null) cancelAnimationFrame(animation);
-      animation = null;
+      if (animation.current !== null) cancelAnimationFrame(animation.current);
+      animation.current = null;
       cache.current?.suspend();
+      target.current = null;
+      setImage(null);
       thumbnailSuspended = false;
       setHover(null);
     };
@@ -33,18 +56,22 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
       hide();
       return;
     }
+    let latestX = 0;
     const move = (event: PointerEvent) => {
       // The slider captures drag events; this preview never issues seek commands.
-      if (event.buttons > 1) { hide(); return; }
-      if (animation !== null) cancelAnimationFrame(animation);
-      animation = requestAnimationFrame(() => {
-        animation = null;
+      if (document.hidden || event.buttons > 1) { hide(); return; }
+      latestX = event.clientX;
+      if (animation.current !== null) return;
+      animation.current = requestAnimationFrame(() => {
+        animation.current = null;
         const bounds = slider.getBoundingClientRect();
         if (bounds.width <= 0) return;
-        const x = Math.max(0, Math.min(bounds.width, event.clientX - bounds.left));
+        const x = Math.max(0, Math.min(bounds.width, latestX - bounds.left));
         const width = Math.min(168, bounds.width);
         const seconds = x / bounds.width * duration;
         const showThumbnail = slider.dataset.scrubPreview !== 'native';
+        target.current = showThumbnail ? seconds : null;
+        setImage(showThumbnail ? cache.current?.nearest(seconds) ?? null : null);
         if (showThumbnail) cache.current?.request(seconds);
         else if (!thumbnailSuspended) cache.current?.suspend();
         thumbnailSuspended = !showThumbnail;
@@ -63,7 +90,8 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
     slider.addEventListener('pointercancel', hide);
     window.addEventListener('blur', hide);
     return () => {
-      if (animation !== null) cancelAnimationFrame(animation);
+      if (animation.current !== null) cancelAnimationFrame(animation.current);
+      animation.current = null;
       slider.removeEventListener('pointermove', move);
       slider.removeEventListener('pointerleave', hide);
       slider.removeEventListener('pointerdown', move);
@@ -74,7 +102,6 @@ export default function SeekHoverPreview({ filePath, duration, sliderRef, visibl
   }, [duration, sliderRef, visible]);
 
   if (!hover || !visible) return null;
-  const image = hover.showThumbnail ? cache.current?.nearest(hover.seconds) : null;
   return (
     <div
       aria-hidden="true"

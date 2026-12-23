@@ -1,7 +1,11 @@
+import { catalogIndex } from '@/lib/catalogIndex';
+import { usePlaybackTiming, type PlaybackTimingAttempt } from './VideoPlayer/usePlaybackTiming';
+import { usePlayerSound, useSubtitleAlignment } from './VideoPlayer/usePlayerTools';
 import AddonSourcePicker from './AddonSourcePicker';
 import PlaybackLoadingProgress from './VideoPlayer/PlaybackLoadingProgress';
 import LoomLoader from './LoomLoader';
-import { addonProgressKey, rememberAddonVideo } from '@/lib/addonWatchHistory';
+import { usePlaybackPersistence } from './VideoPlayer/usePlaybackPersistence';
+import { addonProgressKey } from '@/lib/addonWatchHistory';
 import { DEFAULT_RESUME_REWIND_SECONDS, normalizeResumeRewind, resumeRewindTarget } from '@/shared/resumeRewind';
 /**
  * VideoPlayer — native-first player with browser and transcode fallback.
@@ -33,12 +37,12 @@ import { isMediaProtocolUrl } from '../shared/mediaProtocol.ts';
 import { isIptvPlaybackReference } from '../shared/iptvPlayback.ts';
 import { isTrustedVideoPageUrl, parseExternalPlaybackReference, videoPageEmbedUrl } from '../shared/externalPlayback.ts';
 import { parseAddonPlaybackReference } from '../shared/addonPlaybackReference.ts';
-import { cleanEpisodeTitleForDisplay, looksLikeGenericEpisodeTitle } from '@/lib/episodeTitles';
+import { cleanEpisodeTitleForDisplay } from '@/lib/episodeTitles';
+import { usePlayerEpisodes } from './VideoPlayer/usePlayerEpisodes';
 import { registerPlaybackShutdown } from '@/lib/playbackLifecycle';
 import {
   getPlayableStartPosition,
   hydrateProgressFromDatabase,
-  saveProgress as saveResumeProgress,
 } from '@/lib/progress';
 import {
   DEFAULT_EPISODE_PANEL_WIDTH,
@@ -115,15 +119,15 @@ import { findAddonSubtitles, type AddonSubtitleOption } from '../lib/addonPlayba
 import { findOnlineSubtitles, downloadOnlineSubtitle, subtitleLanguageLabel, type SubtitleVideo } from '../lib/openSubtitlesV3';
 import { hasSubtitleImdbId, resolveOnlineSubtitleVideo } from '../lib/subtitleVideoResolver';
 import { cachedDesktopRead } from '@/lib/queryClient';
-import SubtitleOverlay from './VideoPlayer/SubtitleOverlay';
+import SubtitleOverlay, { type SubtitleClockSample } from './VideoPlayer/SubtitleOverlay';
 import { applySubtitleStylePreset, MAX_SOFT_BOX_OPACITY, MIN_SOFT_BOX_OPACITY, selectedSubtitleStylePreset, type SubtitleStylePreset } from './VideoPlayer/subtitleStylePresets';
 import { isAssDialogueTrack, isAssSignsTrack, parseAssDialogueCues } from './VideoPlayer/subtitleCues';
 import TopPlayerControls from './VideoPlayer/TopPlayerControls';
 import { loadSubtitleStyle, saveSubtitleStyle } from './VideoPlayer/subtitleStyleStorage';
 import { subtitleBackgroundColor } from '../shared/subtitleBackground.ts';
-import type { PlaybackControlBackdrop, SubtitleBlurRegion } from '../shared/playbackProtocol';
+import { useNativeViewport } from './VideoPlayer/useNativeViewport';
 import { absoluteMediaSeconds, playerSecondsForAbsolute } from './VideoPlayer/playbackClock';
-import { activeSkipSegmentAt, buildSkipAction, pinVisibleTarget, shouldShowSkipPrompt, skipPromptLabel, timelineSegmentBands } from './VideoPlayer/skipPrompt';
+import { activeSkipSegmentAt, buildSkipAction, extendSkipThroughOverlaps, pinVisibleTarget, shouldShowSkipPrompt, skipPromptLabel, timelineSegmentBands } from './VideoPlayer/skipPrompt';
 import { isProfileSelectionRequiredError } from './VideoPlayer/playbackProfileGuard';
 import {
   groupEpisodesBySeason,
@@ -132,11 +136,16 @@ import {
   sortedSeasonNumbers,
 } from './VideoPlayer/episodeIndex';
 import {
+  awaitsSubtitleFormat,
+  canStayOnLibVlcSubtitle,
+  hasShownFirstPicture,
   hasReachedInitialResumePosition,
   initialHlsStartPosition,
   initialStreamOffset,
   isTimeBuffered,
+  isFullscreenDoubleClick,
   isPlayerControlTarget,
+  type SurfaceClick,
   keepsPlayerFocus,
   playbackProgressForExit,
   resolveEngineTrackId,
@@ -155,19 +164,16 @@ import { useMediaControlSession } from './VideoPlayer/useMediaControlSession';
 import { usePlayerKeyboardShortcuts } from './VideoPlayer/usePlayerKeyboardShortcuts';
 import { usePlayerMediaCommands } from './VideoPlayer/usePlayerMediaCommands';
 import { usePlayerScrubbing } from './VideoPlayer/usePlayerScrubbing';
-import LibVlcPlaybackEngine from './VideoPlayer/engines/LibVlcPlaybackEngine';
-import MpvPlaybackEngine from './VideoPlayer/engines/MpvPlaybackEngine';
+import {
+  NativePlaybackController, nativeOrder, nativeSubtitleFiles, nativeSubtitleStyle, warmNativeRuntimes,
+} from './VideoPlayer/NativePlaybackController';
 import type { PlaybackEngine, PlaybackEngineKind, PlaybackEngineState } from './VideoPlayer/engines/PlaybackEngine';
 
-// LazyVideoPlayer imports this module while the library screen is idle. Warm
-// the native runtime then, not after the user clicks Play.
-void LibVlcPlaybackEngine.available().catch(() => false);
-void MpvPlaybackEngine.available().catch(() => false);
+warmNativeRuntimes();
 
 const EMPTY_EPISODES: EpisodeMeta[] = [];
 const EMPTY_EPISODE_FILES: EpisodeFile[] = [];
 const EMPTY_SUBTITLES: NonNullable<VideoPlayerProps['subtitles']> = [];
-const PROGRESS_SAVE_INTERVAL_MS = 2000;
 
 function engineTrackId(
   engine: PlaybackEngine | null,
@@ -182,22 +188,6 @@ function engineTrackId(
     streamIndex,
   });
 }
-// Allow the native seek deadline to settle before accepting an untagged clock.
-const NATIVE_SEEK_GUARD_TIMEOUT_MS = 5500;
-// Suppress duplicate fullscreen signals from click-count and dblclick events.
-const SURFACE_DOUBLE_CLICK_WINDOW_MS = 500;
-
-type PlaybackTimingAttempt = {
-  requestId: string;
-  requestedAtMs: number;
-  loadStartedAtMs: number;
-  source: 'local' | 'remote';
-  mode: 'native-direct' | 'direct' | 'transcode';
-  engine: PlaybackEngineKind | null;
-  sourceOpenedReported: boolean;
-  firstFrameReported: boolean;
-  metadataReported: boolean;
-};
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -245,6 +235,10 @@ export default function VideoPlayer({
   const isLiveStreamRef = useRef(isLiveStream);
   isLiveStreamRef.current = isLiveStream;
   const playbackPositionRef = useRef(0);
+  // The caption clock is display-only. Progress saves and seeks always use the decoder clock.
+  const vlcCaptionSampleRef = useRef<SubtitleClockSample | null>(null);
+  const previousVlcStateRef = useRef<PlaybackEngineState | null>(null);
+  const vlcPlayingRef = useRef(false);
   const playbackDurationRef = useRef(0);
   const { clockEvents, position, duration, showRemainingTime, toggleTimeDisplay, updatePlaybackSnapshot, previewPlaybackPosition, setPlaybackProgressAnimation, seekSliderRef, progressFillRef, progressThumbRef, currentTimeTextRef, durationTimeTextRef } = usePlaybackProgressDisplay(isLiveStreamRef, playbackPositionRef, playbackDurationRef);
   const pendingAddonRelease = useRef<{ path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
@@ -264,34 +258,11 @@ export default function VideoPlayer({
       pendingAddonRelease.current = { path: filePath, timer };
     };
   }, [filePath]);
-  const lastProgressWriteRef = useRef<{ profileId: string | undefined; path: string; position: number; duration: number; request: Promise<void> } | null>(null);
-  const confirmedAddonPlaybackRef = useRef<string | null>(null);
-  const rememberedAddonPlaybackRef = useRef<string | null>(null);
   const [showAddonSources, setShowAddonSources] = useState(false);
   const addonSourcePickerTarget = useMemo(() => addonTarget && addonTarget.inlineStreams === undefined
     ? { ...addonTarget, sourceAddonId: undefined, sourceRestriction: undefined } : addonTarget, [addonTarget]);
-  // Every progress write in this component goes through here so a live channel
-  // cannot leave a resume point behind, whichever engine reported the position.
-  const savePlaybackProgress = useCallback(
-    (path: string, position: number, duration: number): Promise<void> => {
-      if (isLiveStreamRef.current) return Promise.resolve();
-      const previous = lastProgressWriteRef.current;
-      if (previous?.profileId === activeProfile?.id && previous?.path === path && previous.position === position && previous.duration === duration) return previous.request;
-      const progressPath = addonTarget ? addonProgressKey(addonTarget) : path;
-      if (addonTarget && activeProfile?.id && position > 10 && duration > 0
-        && confirmedAddonPlaybackRef.current === path && rememberedAddonPlaybackRef.current !== path) {
-        rememberAddonVideo(activeProfile.id, addonTarget, artwork);
-        rememberedAddonPlaybackRef.current = path;
-      }
-      const request = saveResumeProgress(progressPath, position, duration).catch(error => {
-        if (lastProgressWriteRef.current?.request === request) lastProgressWriteRef.current = null;
-        throw error;
-      });
-      lastProgressWriteRef.current = { profileId: activeProfile?.id, path, position, duration, request };
-      return request;
-    },
-    [activeProfile?.id, addonTarget, artwork],
-  );
+  const { lastProgressSaveRef, confirmedAddonPlaybackRef, savePlaybackProgress, checkpoint } =
+    usePlaybackPersistence(filePath, activeProfile?.id, isLiveStreamRef, addonTarget, artwork);
   const playableStartPosition = useCallback(
     (path: string, probedDuration: number): number =>
       isLiveStreamRef.current ? 0 : getPlayableStartPosition(addonTarget ? addonProgressKey(addonTarget) : path, probedDuration),
@@ -299,9 +270,6 @@ export default function VideoPlayer({
   );
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const nativeSubtitleBlurRef = useRef<SubtitleBlurRegion | null>(null);
-  const nativeControlBackdropsRef = useRef<PlaybackControlBackdrop[]>([]);
-  const nativeSubtitleBlurKeyRef = useRef('');
   const { state: libraryState } = useLibrary();
   const [playbackActivityKey] = useState(() => `desktop-player:${crypto.randomUUID()}`);
   const playbackActivityKeyRef = useRef(playbackActivityKey);
@@ -315,8 +283,12 @@ export default function VideoPlayer({
   const mediaPanelDialogRef = useRef<HTMLDivElement>(null);
   const episodePanelDialogRef = useRef<HTMLDivElement>(null);
   const markerDialogRef = useRef<HTMLElement>(null);
-  const surfaceDoubleClickGuardUntilMsRef = useRef(0);
-  const surfaceClickRef = useRef<{ paused: boolean; position: number } | null>(null);
+  const surfaceClickRef = useRef<(SurfaceClick & {
+    paused: boolean;
+    position: number;
+    loadToken: number;
+  }) | null>(null);
+  const playCommandRef = useRef(0);
   const dismissedPanelRef = useRef(false);
   const hlsRef = useRef<Hls | null>(null);
   const transcodeSessionIdRef = useRef<string | null>(null);
@@ -335,22 +307,6 @@ export default function VideoPlayer({
   const trackChangeGenerationRef = useRef(0);
   const loadTokenRef = useRef(0);
   const addonRevokedRef = useRef(false);
-  // Native engines tried for the current load token. Each playback request
-  // tries each engine at most once, so two engines that both fail after
-  // startup end in the browser fallback instead of swapping forever.
-  const nativeEnginesAttemptedRef = useRef<{ loadToken: number; kinds: Set<PlaybackEngine['kind']> }>({ loadToken: -1, kinds: new Set() });
-  const markNativeEngineAttempted = useCallback((kind: PlaybackEngine['kind']) => {
-    const attempted = nativeEnginesAttemptedRef.current;
-    if (attempted.loadToken !== loadTokenRef.current) {
-      nativeEnginesAttemptedRef.current = { loadToken: loadTokenRef.current, kinds: new Set([kind]) };
-    } else {
-      attempted.kinds.add(kind);
-    }
-  }, []);
-  const nativeEngineAttempted = useCallback((kind: PlaybackEngine['kind']) => {
-    const attempted = nativeEnginesAttemptedRef.current;
-    return attempted.loadToken === loadTokenRef.current && attempted.kinds.has(kind);
-  }, []);
   const sourceLoadTokenRef = useRef(0);
   const playerActiveRef = useRef(true);
   const nativeAutoplayIssuedRef = useRef(false);
@@ -390,12 +346,9 @@ export default function VideoPlayer({
   const subtitleStyleRef = useRef<SubtitleStyleSettings>(initialSubtitleStyle);
   const audioDelayRef = useRef(0);
   const applyNativeTextTrackVisibilityRef = useRef<() => void>(() => undefined);
-  const lastProgressSaveRef = useRef(0);
   const initialResumePositionRef = useRef(0);
   const loadedFilePathRef = useRef('');
   const isScrubbingRef = useRef(false);
-  const nextSeekIdRef = useRef(0);
-  const nativeSeekGuardRef = useRef<{ id: number; expiresAt: number } | null>(null);
   const nativeSeekLoadingRef = useRef<{ landedPosition?: number } | null>(null);
   const [seekLoading, setSeekLoading] = useState(false);
   useEffect(() => { nativeSeekLoadingRef.current = null; setSeekLoading(false); }, [filePath]);
@@ -425,12 +378,12 @@ export default function VideoPlayer({
   // treated as an interrupted transcode that should restart this file.
   const pendingCreditsCompletionRef = useRef(false);
   const playbackEngineRef = useRef<PlaybackEngine | null>(null);
+  const [native] = useState(() => new NativePlaybackController(playbackEngineRef, loadTokenRef));
   const nativeInitialTracksAppliedRef = useRef(false);
   const applyResolvedNativePreferencesRef = useRef<(preferences: PlaybackTrackPreferences) => void>(() => undefined);
 
-  const resetSurfaceDoubleClickGuard = useCallback((preserveDoubleClickGuard = false) => {
+  const resetSurfaceDoubleClickGuard = useCallback(() => {
     surfaceClickRef.current = null;
-    if (!preserveDoubleClickGuard) surfaceDoubleClickGuardUntilMsRef.current = 0;
   }, []);
 
   const [bufferingPercent, setBufferingPercent] = useState<number | null>(null);
@@ -439,6 +392,8 @@ export default function VideoPlayer({
   const nativeBufferingRef = useRef(false);
   useEffect(() => {
     bufferSessionRef.current = null;
+    vlcCaptionSampleRef.current = null;
+    previousVlcStateRef.current = null;
     nativeBufferingRef.current = false;
     setBufferedRanges([]);
     setBufferingPercent(null);
@@ -459,7 +414,15 @@ export default function VideoPlayer({
   const [streamUrl, setStreamUrl] = useState<string>('');
   const [streamIsTranscoded, setStreamIsTranscoded] = useState(false);
   const [playerState, setPlayerState] = useState<PlayerState>('loading');
-  const [statusMessage, setStatusMessage] = useState('Preparing player...');
+  const [statusMessage, setStatusMessage] = useState('Opening video...');
+  // Keep the loader until the first picture instead of showing bare black.
+  const [pictureShown, setPictureShown] = useState(false);
+  const pictureShownRef = useRef(false);
+  const markPictureShown = useCallback((shown: boolean) => {
+    if (pictureShownRef.current === shown) return;
+    pictureShownRef.current = shown;
+    setPictureShown(shown);
+  }, []);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const expiredAddonSource = Boolean(addonTarget && /addon source expired|access changed|source.*expired/i.test(errorMessage || ''));
   const [externalIframeUrl, setExternalIframeUrl] = useState<string | null>(null);
@@ -493,18 +456,21 @@ export default function VideoPlayer({
     || playbackEngineRef.current?.surface === 'composited-window'
   );
 
-  // The renderer is transparent only while a live native surface is expected
-  // beneath it. Derive that global class from React state so an unmount, retry,
-  // or terminal native-player event cannot leave the library shell transparent.
-  useEffect(() => {
-    document.documentElement.classList.toggle('loom-native-active', nativePlaybackActive);
+  // The renderer is transparent only while a live native surface is beneath it.
+  // A started engine may not have put its surface on screen yet, and turning
+  // transparent before then shows the desktop through the window. Derive that
+  // global class from React state so an unmount, retry, or terminal
+  // native-player event cannot leave the library shell transparent.
+  const [nativeSurfaceReady, setNativeSurfaceReady] = useState(false);
+  const nativeSurfaceVisible = nativePlaybackActive && nativeSurfaceReady;
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle('loom-native-active', nativeSurfaceVisible);
     return () => document.documentElement.classList.remove('loom-native-active');
-  }, [nativePlaybackActive]);
+  }, [nativeSurfaceVisible]);
 
   const cachedMediaFacts = useMemo<LocalMediaDetails>(() => {
-    const items = [...libraryState.movies, ...libraryState.tvShows, ...libraryState.animeShows];
-    const media = (mediaId ? items.find((item) => item.id === mediaId) : undefined)
-      || items.find((item) => item.filePath === filePath || item.episodeFiles?.some((episode) => episode.filePath === filePath));
+    const lookup=catalogIndex({movies:libraryState.movies,tvShows:libraryState.tvShows,animeShows:libraryState.animeShows});
+    const media=(mediaId && lookup.byId.get(mediaId)) || lookup.byPath(filePath);
     if (!media) return {};
     if (media.filePath === filePath || media.type === 'movie') return media.localMetadata || {};
     const episode = media.episodeFiles?.find((candidate) =>
@@ -513,41 +479,8 @@ export default function VideoPlayer({
     );
     return episode?.localMetadata || {};
   }, [currentEpisode, currentSeason, filePath, libraryState.animeShows, libraryState.movies, libraryState.tvShows, mediaId]);
-  const cachedMediaFactsRef = useRef(cachedMediaFacts);
-  cachedMediaFactsRef.current = cachedMediaFacts;
   const libraryDurationHint = cachedMediaFacts.durationSeconds || 0;
-
-  const logPlaybackTiming = useCallback((event: string, details: Record<string, unknown> = {}) => {
-    const attempt = playbackTimingAttemptRef.current;
-    if (!attempt) return;
-    const now = performance.now();
-    const facts = cachedMediaFactsRef.current;
-    console.info('[playback-timing]', JSON.stringify({
-      event,
-      requestId: attempt.requestId,
-      elapsedMs: Math.max(0, Math.round(now - attempt.requestedAtMs)),
-      playerLoadMs: Math.max(0, Math.round(now - attempt.loadStartedAtMs)),
-      platform: navigator.platform || 'unknown',
-      source: attempt.source,
-      mode: attempt.mode,
-      engine: attempt.engine || 'pending',
-      metadataCache: Object.keys(facts).length > 0 ? 'hit' : 'miss',
-      container: facts.container || 'unknown',
-      videoCodec: facts.videoCodec || 'unknown',
-      audioCodec: facts.audioCodec || 'unknown',
-      ...details,
-    }));
-  }, []);
-
-  const reportFirstFrame = useCallback((engine: PlaybackEngineKind) => {
-    const attempt = playbackTimingAttemptRef.current;
-    if (!attempt || attempt.firstFrameReported) return;
-    attempt.engine = engine;
-    attempt.firstFrameReported = true;
-    logPlaybackTiming('first_frame');
-    logPlaybackTiming('playing');
-  }, [logPlaybackTiming]);
-
+  const { logPlaybackTiming, reportFirstFrame } = usePlaybackTiming(playbackTimingAttemptRef, cachedMediaFacts);
   const [paused, setPaused] = useState(true);
   const addonPlaybackSampleRef = useRef<{ path: string; position: number; at: number } | null>(null);
   useEffect(() => {
@@ -562,7 +495,7 @@ export default function VideoPlayer({
       confirmedAddonPlaybackRef.current = filePath;
     }
     addonPlaybackSampleRef.current = !paused && playerState === 'ready' ? { path: filePath, position, at } : null;
-  }, [addonTarget, filePath, paused, playerState, position]);
+  }, [addonTarget, confirmedAddonPlaybackRef, filePath, paused, playerState, position]);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [volumeIndicatorVisible, setVolumeIndicatorVisible] = useState(false);
@@ -652,7 +585,12 @@ export default function VideoPlayer({
   const [aspectMode, setAspectMode] = useState<AspectMode>('default');
   const [cropMode, setCropMode] = useState<CropMode>('none');
   const [rotation, setRotation] = useState<RotationMode>(0);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const { sound, error: soundError, change: changeSound } =
+    usePlayerSound(activeProfile?.id, mediaId, playbackEngineRef, nativeSessionId, nativePlaybackActive);
+  const soundRef = useRef(sound);
+  useEffect(() => {soundRef.current = sound;}, [sound]);
+  const playbackRate = sound.speed;
+  const chooseSpeed = useCallback((speed: number) => changeSound({speed}), [changeSound]);
   const [fitWindowToVideo, setFitWindowToVideo] = useState(false);
   const [displaySleepTimeoutMinutes, setDisplaySleepTimeoutMinutes] = useState(0);
   useEffect(() => window.desktopApi?.onPlaybackSleepTimerReset?.(() => {
@@ -676,34 +614,8 @@ export default function VideoPlayer({
   const [markerSaving, setMarkerSaving] = useState(false);
   const [markerError, setMarkerError] = useState<string | null>(null);
   const [rejectedSegments, setRejectedSegments] = useState<ManagedMediaSegment[]>([]);
-  const syncNativeViewport = useCallback(async () => {
-    if (!libVlcSurfaceActive) return true;
-    const element = videoViewportRef.current;
-    if (!element) return false;
-    const rect = element.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    return desktopApi.libvlc.setViewport({
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-      subtitleBlur: nativeSubtitleBlurRef.current,
-      controlBackdrops: nativeControlBackdropsRef.current,
-    });
-  }, [libVlcSurfaceActive]);
-  const syncNativeSubtitleBlur = useCallback((region: SubtitleBlurRegion | null) => {
-    const rect = videoViewportRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const next = region ? {
-      ...region,
-      lines: region.lines.map(line => ({ ...line, x: line.x - rect.left, y: line.y - rect.top })),
-    } : null;
-    const key = JSON.stringify(next);
-    if (key === nativeSubtitleBlurKeyRef.current) return;
-    nativeSubtitleBlurKeyRef.current = key;
-    nativeSubtitleBlurRef.current = next;
-    void syncNativeViewport().catch(() => undefined);
-  }, [syncNativeViewport]);
+  const { schedule: scheduleNativeViewport, syncNativeViewport, syncNativeSubtitleBlur, syncNativeControlBackdrops } =
+    useNativeViewport(videoViewportRef, libVlcSurfaceActive, nativeSessionId);
   const playerStateRef = useRef<PlayerState>(playerState);
   const {
     fullscreen,
@@ -712,10 +624,6 @@ export default function VideoPlayer({
     showTopControls,
     toggleFullscreen: requestFullscreenToggle,
   } = usePlayerChrome(paused, containerRef, libVlcSurfaceActive, syncNativeViewport);
-  const syncNativeControlBackdrops = useCallback((regions: PlaybackControlBackdrop[]) => {
-    nativeControlBackdropsRef.current = regions;
-    void syncNativeViewport().catch(() => undefined);
-  }, [syncNativeViewport]);
   useNativeControlBackdrops({
     containerRef,
     enabled: libVlcSurfaceActive,
@@ -729,11 +637,7 @@ export default function VideoPlayer({
   }, [resetSurfaceDoubleClickGuard, requestFullscreenToggle]);
   const startSidePanelResize = useSidePanelResize();
 
-  // Preserve the guard across fullscreen layout changes so a delayed dblclick
-  // cannot toggle fullscreen a second time for the same gesture.
-  useEffect(() => {
-    resetSurfaceDoubleClickGuard(surfaceDoubleClickGuardUntilMsRef.current > Date.now());
-  }, [resetSurfaceDoubleClickGuard, fullscreen]);
+  useEffect(resetSurfaceDoubleClickGuard, [resetSurfaceDoubleClickGuard, fullscreen]);
 
   // titleBarStyle is 'hiddenInset', so the macOS traffic lights float over
   // whatever sits beneath them — in the player, the video. Fade them with the
@@ -917,9 +821,9 @@ export default function VideoPlayer({
     subtitleSelectionExplicitRef.current = false;
     pendingEpisodeTransitionRef.current = null;
     pendingCreditsCompletionRef.current = false;
-    nativeSeekGuardRef.current = null;
+    native.resetSeek();
     browserResumeRewindPendingRef.current = false;
-  }, [filePath]);
+  }, [filePath, native]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1051,28 +955,9 @@ export default function VideoPlayer({
   const selectedSubtitleCueCodec = selectedSubtitleCueDetails.codec;
   const selectedSubtitleCueExternalUrl = selectedSubtitleCueDetails.externalUrl;
 
-  const [hydratedEpisodes, setHydratedEpisodes] = useState<typeof episodes>([]);
-  useEffect(() => {
-    if (!mediaId || episodes.length === 0) return;
-    let cancelled = false;
-    void desktopApi.getLibraryItem(mediaId)
-      .then((result) => {
-        if (!cancelled && result?.item.id === mediaId) setHydratedEpisodes(result.item.episodes || []);
-      })
-      .catch((error) => console.warn('Could not load episode names:', error));
-    return () => { cancelled = true; };
-  }, [episodes.length, mediaId]);
-
-  const displayEpisodes = useMemo(() => {
-    if (hydratedEpisodes.length === 0) return episodes;
-    const names = new Map(hydratedEpisodes.map((episode) => [`${episode.season}-${episode.number}`, episode.title]));
-    return episodes.map((episode) => {
-      const savedTitle = names.get(`${episode.season}-${episode.number}`);
-      return savedTitle && !looksLikeGenericEpisodeTitle(savedTitle, title, episode.number)
-        ? { ...episode, title: savedTitle }
-        : episode;
-    });
-  }, [episodes, hydratedEpisodes, title]);
+  const displayEpisodes = usePlayerEpisodes(
+    episodes, title, mediaId, activeProfile?.id, libraryState.catalogRevision,
+  );
 
   const groupedEpisodes = useMemo(() => groupEpisodesBySeason(displayEpisodes), [displayEpisodes]);
 
@@ -1143,6 +1028,7 @@ export default function VideoPlayer({
       // The local subtitle endpoint only accepts authorized library files.
       if (isIptvPlaybackReference(filePath)) return '';
       if (nativeEngineKind === 'libvlc' && shouldRenderSubtitleNativelyInLibVlc(embeddedCodec) && !assDialogue) return '';
+      if (awaitsSubtitleFormat(nativeEngineKind, index, embeddedCodec)) return '';
       if (index <= -1000) {
         return externalUrl ? subtitleSource(externalUrl, serverBase) : '';
       }
@@ -1406,6 +1292,7 @@ export default function VideoPlayer({
     onEpisodeChange,
     playableEpisodes: playableEpisodeFiles,
     position,
+    playbackPositionRef,
     playbackDurationRef,
     playbackEngineRef,
     probedDurationRef,
@@ -1676,10 +1563,13 @@ export default function VideoPlayer({
 
   const handleNativePlaybackState = useCallback((state: PlaybackEngineState) => {
     if (addonRevokedRef.current) return;
-    if (!playerActiveRef.current) return;
+    if (!playerActiveRef.current || pendingEpisodeTransitionRef.current) return;
     const engine = playbackEngineRef.current;
     const isLibVlc = engine?.kind === 'libvlc';
-    if (state.videoWidth && state.videoHeight) {
+    const previous = previousVlcStateRef.current;
+    const sameSession = isLibVlc && previous?.sessionId === state.sessionId && bufferSessionRef.current === state.sessionId;
+    if (state.videoWidth && state.videoHeight && (!sameSession
+      || previous?.videoWidth !== state.videoWidth || previous.videoHeight !== state.videoHeight)) {
       const width = state.videoWidth;
       const height = state.videoHeight;
       setPlayingVideoSize((previous) => previous?.width === width && previous.height === height ? previous : { width, height });
@@ -1706,40 +1596,49 @@ export default function VideoPlayer({
         ? previous : { sessionId: state.sessionId, hardware, name });
     }
 
-    const now = performance.now();
-    const seekGuard = nativeSeekGuardRef.current;
+    const seekGuard = native.seek;
     const reportedPosition = typeof state.position === 'number' ? state.position : null;
-    let suppressSeekSnapshot = isScrubbingRef.current;
-    if (!suppressSeekSnapshot && seekGuard) {
-      // A previous jump can land within a frame of the new target. Only the
-      // decoder acknowledgement for the latest command can release the clock.
-      const acknowledged = state.seekId === seekGuard.id;
-      if ((state.status === 'ready' && reportedPosition !== null && (acknowledged || now >= seekGuard.expiresAt))
-        || (state.status === 'ended' && acknowledged)) {
-        nativeSeekGuardRef.current = null;
-      } else {
-        suppressSeekSnapshot = true;
-      }
-    }
+    const suppressSeekSnapshot = isScrubbingRef.current || native.suppressSnapshot(
+      state, playbackTimingAttemptRef.current?.source === 'local',
+    );
 
+    if (state.status === 'ready') setNativeSurfaceReady(true);
+    if (hasShownFirstPicture(state)) markPictureShown(true);
+
+    previousVlcStateRef.current = isLibVlc && !suppressSeekSnapshot ? state : null;
+    const advancing = state.status === 'ready' && reportedPosition !== null
+      && !seekGuard && !suppressSeekSnapshot && !nativeBufferingRef.current && !userPausedRef.current && state.paused !== true;
+    if (!isLibVlc || !advancing) {
+      vlcCaptionSampleRef.current = null;
+    } else if (reportedPosition !== playbackPositionRef.current) {
+      vlcCaptionSampleRef.current = {
+        position: reportedPosition,
+        at: performance.now(),
+        rate: state.speed ?? soundRef.current.speed,
+      };
+    }
     if (typeof state.duration === 'number' || typeof state.position === 'number') {
       const nextDuration = state.duration ?? playbackDurationRef.current ?? probedDurationRef.current;
       const nextPosition = state.position ?? playbackPositionRef.current;
       if (!suppressSeekSnapshot) {
         updatePlaybackSnapshot(nextPosition, nextDuration, {
           forceReact: state.status === 'ended',
-          animateProgress: state.status === 'ready' && reportedPosition !== null
-            && !seekGuard && !nativeBufferingRef.current && state.paused !== true,
+          animateProgress: advancing,
         });
       } else if (typeof state.duration === 'number' && state.duration !== playbackDurationRef.current) {
         updatePlaybackSnapshot(playbackPositionRef.current, nextDuration);
       }
-      const wallClockNow = Date.now();
-      if (!suppressSeekSnapshot && nextPosition > 10 && nextDuration > 0 && wallClockNow - lastProgressSaveRef.current >= PROGRESS_SAVE_INTERVAL_MS) {
-        lastProgressSaveRef.current = wallClockNow;
-        void savePlaybackProgress(filePath, nextPosition, nextDuration);
-      }
+      if (!suppressSeekSnapshot) checkpoint(nextPosition, nextDuration);
     }
+
+    // A steady clock tick has already updated the timeline, captions and persistence.
+    // Leave every command acknowledgement, pending load and track update on the full path.
+    if (sameSession && previous && advancing && previous.status === 'ready' && vlcPlayingRef.current
+      && nativeAutoplayIssuedRef.current && !nativeSeekLoadingRef.current && !muteCommandRef.current
+      && !state.tracks && state.probeData === undefined && !state.diagnostics && !previous.diagnostics
+      && state.paused === false && previous.paused === false && state.muted === previous.muted
+      && state.volume === previous.volume && state.speed === previous.speed && state.duration === previous.duration
+      && state.seekId === previous.seekId) return;
 
     if (typeof state.paused === 'boolean' && !suppressSeekSnapshot) {
       // Native state can briefly report the old playing flag after a user
@@ -1765,7 +1664,6 @@ export default function VideoPlayer({
         setMuted(state.muted);
       }
     }
-    if (typeof state.speed === 'number') setPlaybackRate(state.speed);
 
     if (state.probeData !== undefined) {
       setProbedVideoSpecs(probeVideoSpecs(state.probeData));
@@ -1980,7 +1878,7 @@ export default function VideoPlayer({
       }
     }
     if ((!suppressSeekSnapshot && state.status === 'ended') || state.status === 'error' || state.status === 'closed') {
-      nativeSeekGuardRef.current = null;
+      native.resetSeek();
       nativeSeekLoadingRef.current = null;
       setSeekLoading(false);
     }
@@ -1990,10 +1888,10 @@ export default function VideoPlayer({
     // loading snapshots must not put the controls into the streaming wait state.
     const localSeekInFlight = !showStreamingLoadingProgress && Boolean(seekGuard);
     if ((awaitingSeekData && state.status === 'ready') || (!localSeekInFlight
-      && (!suppressSeekSnapshot || Boolean(nativeSeekGuardRef.current))
+      && (!suppressSeekSnapshot || Boolean(native.seek))
       && (state.status === 'starting' || state.status === 'loading'))) {
       setPlayerState('loading');
-      setStatusMessage(awaitingSeekData ? 'Seeking...' : nativeSeekGuardRef.current ? 'Buffering...' : 'Opening with native player...');
+      setStatusMessage(awaitingSeekData ? 'Seeking...' : native.seek ? 'Buffering...' : 'Opening video...');
       if (!suppressSeekSnapshot && !awaitingSeekData) setPaused(true);
     } else if (!suppressSeekSnapshot && state.status === 'ready') {
       const attempt = playbackTimingAttemptRef.current;
@@ -2053,6 +1951,7 @@ export default function VideoPlayer({
     } else if (state.status === 'error') {
       const fallbackPosition = playbackPositionRef.current;
       const failedEngineKind = playbackEngineRef.current?.kind;
+      native.resetSeek();
       playbackEngineRef.current = null;
       void engine?.destroy();
       setNativePlaybackActive(false);
@@ -2071,66 +1970,49 @@ export default function VideoPlayer({
         // Whichever native engine fails, try the other one before the HLS
         // transcode path, which costs an FFmpeg process and loses instant
         // track switching. An engine this request already tried is skipped.
-        const fallbackKind = failedEngineKind === 'libvlc' ? 'mpv' : failedEngineKind === 'mpv' ? 'libvlc' : null;
-        const FallbackNativeEngine = fallbackKind === null || nativeEngineAttempted(fallbackKind)
-          ? null
-          : fallbackKind === 'mpv' ? MpvPlaybackEngine : LibVlcPlaybackEngine;
-        if (FallbackNativeEngine && await FallbackNativeEngine.available().catch(() => false)) {
+        const fallbackKind = await native.fallback(failedEngineKind);
+        if (!isCurrentRequest() || playbackEngineRef.current) return;
+        if (fallbackKind) {
           nativeAutoplayIssuedRef.current = false;
-          const fallbackEngine = new FallbackNativeEngine(handleNativePlaybackState);
-          if (!playbackEngineRef.current && isCurrentRequest()) {
-            playbackEngineRef.current = fallbackEngine;
-            markNativeEngineAttempted(fallbackEngine.kind);
-            try {
-              const style = subtitleStyleRef.current;
-              const loaded = await fallbackEngine.load(filePath, {
-                startSeconds: fallbackPosition,
-                audioDelay: audioDelayRef.current,
-                subtitleDelay: 0,
-                volume: audioIntentRef.current.volume,
-                muted: audioIntentRef.current.muted,
-                subtitleStyle: {
-                  fontSize: Math.round(style.fontSize * style.scale),
-                  color: style.fontColor,
-                  borderColor: style.borderColor,
-                  borderWidth: style.borderEnabled && !style.backgroundEnabled ? style.borderWidth : 0,
-                  backgroundColor: subtitleBackgroundColor(style),
-                  position: style.position,
-                },
-                subtitleFiles: visibleSubtitlesRef.current.flatMap((subtitle) => {
-                  try {
-                    const parsed = new URL(subtitle.url, 'http://127.0.0.1');
-                    const subtitlePath = parsed.searchParams.get('path');
-                    return subtitlePath ? [{ path: subtitlePath, source: subtitle.source || 'sidecar' as const }] : [];
-                  } catch {
-                    return [];
-                  }
-                }),
-              });
-              if (loaded && isCurrentRequest() && playbackEngineRef.current === fallbackEngine) {
-                setNativePlaybackActive(true);
-                setNativeEngineKind(fallbackEngine.kind);
-                document.documentElement.classList.add('loom-native-active');
-                if (fallbackEngine.kind === 'mpv') setStatusMessage('Opening with libmpv…');
-                setErrorMessage(null);
-                return;
-              }
-            } catch (error) {
-              console.warn(`[player] ${fallbackEngine.kind} fallback after ${failedEngineKind} failure could not start.`, error);
+          markPictureShown(false);
+          setNativeSurfaceReady(false);
+          const fallbackEngine = native.create(fallbackKind, handleNativePlaybackState);
+          playbackEngineRef.current = fallbackEngine;
+          try {
+            const style = subtitleStyleRef.current;
+            const loaded = await fallbackEngine.load(filePath, {
+              startSeconds: fallbackPosition,
+              audioDelay: audioDelayRef.current,
+              speed: soundRef.current.speed,
+              normalizeAudio: soundRef.current.normalize,
+              subtitleDelay: 0,
+              volume: audioIntentRef.current.volume,
+              muted: audioIntentRef.current.muted,
+              subtitleStyle: nativeSubtitleStyle(style),
+              subtitleFiles: nativeSubtitleFiles(visibleSubtitlesRef.current),
+            });
+            if (loaded && isCurrentRequest() && playbackEngineRef.current === fallbackEngine) {
+              setNativePlaybackActive(true);
+              setNativeEngineKind(fallbackEngine.kind);
+              if (fallbackEngine.kind === 'mpv') setStatusMessage('Opening video...');
+              setErrorMessage(null);
+              return;
             }
-            if (playbackEngineRef.current === fallbackEngine) playbackEngineRef.current = null;
-            await fallbackEngine.destroy();
-          } else {
-            await fallbackEngine.destroy();
+          } catch (error) {
+            console.warn(`[player] ${fallbackEngine.kind} fallback after ${failedEngineKind} failure could not start.`, error);
           }
+          // An error event during load already started its own fallback.
+          if (playbackEngineRef.current !== fallbackEngine) return;
+          playbackEngineRef.current = null;
+          await fallbackEngine.destroy();
         }
-        if (!isCurrentRequest()) return;
+        if (!isCurrentRequest() || playbackEngineRef.current) return;
         setStatusMessage('Falling back to the compatible player...');
         setErrorMessage(state.error || null);
         void startBrowserStreamAt(fallbackPosition, { showSeekingStatus: true });
       })();
     }
-  }, [filePath, isScrubbingRef, latestEpisodePlaybackRef, logPlaybackTiming, markNativeEngineAttempted, nativeEngineAttempted, reportFirstFrame, savePlaybackProgress, showStreamingLoadingProgress, startBrowserStreamAt, updatePlaybackSnapshot]);
+  }, [filePath, isScrubbingRef, latestEpisodePlaybackRef, logPlaybackTiming, markPictureShown, native, reportFirstFrame, checkpoint, savePlaybackProgress, showStreamingLoadingProgress, startBrowserStreamAt, updatePlaybackSnapshot]);
 
   const handleRetry = useCallback(() => {
     didTryTranscodeRef.current = false;
@@ -2175,6 +2057,7 @@ export default function VideoPlayer({
     if (!filePath) return;
     resetSurfaceDoubleClickGuard();
     const loadToken = ++loadTokenRef.current;
+    native.begin(loadToken);
     const loadStartedAtMs = performance.now();
     const source = /^(?:https?|plexserver):/i.test(filePath) || isIptvPlaybackReference(filePath)
       ? 'remote'
@@ -2241,7 +2124,9 @@ export default function VideoPlayer({
       { forceReact: true },
     );
     setPlayerState('loading');
-    setStatusMessage('Preparing stream...');
+    markPictureShown(false);
+    setNativeSurfaceReady(false);
+    setStatusMessage('Opening video...');
     setErrorMessage(null);
     setStreamUrl('');
 
@@ -2318,53 +2203,27 @@ export default function VideoPlayer({
           applyResolvedNativePreferencesRef.current(preferences);
           return preferences;
         });
-        const allSubtitleFiles = visibleSubtitles.flatMap((subtitle) => {
-          try {
-            const parsed = new URL(subtitle.url, 'http://127.0.0.1');
-            const subtitlePath = parsed.searchParams.get('path');
-            return subtitlePath ? [{ path: subtitlePath, source: subtitle.source || 'sidecar' as const }] : [];
-          } catch {
-            return [];
-          }
-        });
-        // Native players already inspect their own duration and tracks. Try
-        // them directly. Availability checks and ffprobe only duplicated work
-        // and delayed the first frame.
-        const nativeEngineFactories: Array<new (listener: (state: PlaybackEngineState) => void) => PlaybackEngine> = isLocalFile
-          // LibVLC first, libmpv as the native fallback, then HLS.
-          ? [LibVlcPlaybackEngine, MpvPlaybackEngine]
-          : isIptvStream
-            ? [LibVlcPlaybackEngine]
-            // An add-on's direct media (MKV, HEVC, …) needs the native engines;
-            // the main process revalidates the URL before either opens it.
-            : addonReference
-              ? [LibVlcPlaybackEngine, MpvPlaybackEngine]
-              : [];
-        for (const NativePlaybackEngine of nativeEngineFactories) {
-          const engine = new NativePlaybackEngine(handleNativePlaybackState);
+        const allSubtitleFiles = nativeSubtitleFiles(visibleSubtitles);
+        for (const kind of nativeOrder(isLocalFile, isIptvStream, Boolean(addonReference))) {
+          if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return;
+          const engine = native.create(kind, handleNativePlaybackState);
           playbackEngineRef.current = engine;
-          markNativeEngineAttempted(engine.kind);
           const timingAttempt = playbackTimingAttemptRef.current;
           if (timingAttempt) timingAttempt.engine = engine.kind;
           logPlaybackTiming('engine_start_requested');
-          if (engine.kind === 'libvlc') setStatusMessage('Opening with LibVLC...');
+          setStatusMessage('Opening video...');
           const initialSubtitleStyle = subtitleStyleRef.current;
           let loaded = false;
           try {
             loaded = await engine.load(filePath, {
               startSeconds: requestedStartPosition,
               audioDelay: audioDelayRef.current,
+              speed: soundRef.current.speed,
+              normalizeAudio: soundRef.current.normalize,
               subtitleDelay: 0,
               volume: audioIntentRef.current.volume,
               muted: audioIntentRef.current.muted,
-              subtitleStyle: {
-                fontSize: Math.round(initialSubtitleStyle.fontSize * initialSubtitleStyle.scale),
-                color: initialSubtitleStyle.fontColor,
-                borderColor: initialSubtitleStyle.borderColor,
-                borderWidth: initialSubtitleStyle.borderEnabled && !initialSubtitleStyle.backgroundEnabled ? initialSubtitleStyle.borderWidth : 0,
-                backgroundColor: subtitleBackgroundColor(initialSubtitleStyle),
-                position: initialSubtitleStyle.position,
-              },
+              subtitleStyle: nativeSubtitleStyle(initialSubtitleStyle),
               subtitleFiles: allSubtitleFiles,
               // Start with SPU support available. Once LibVLC reports native
               // track IDs, Loom keeps ASS, SSA, and bitmap tracks native while
@@ -2387,6 +2246,7 @@ export default function VideoPlayer({
             await engine.destroy();
             return;
           }
+          if (playbackEngineRef.current !== engine) return;
           if (loaded) {
             // Native playback should not wait for ffprobe, but the track list
             // still powers Loom's audio and subtitle controls. Resolve it in
@@ -2396,7 +2256,7 @@ export default function VideoPlayer({
                 const preferences = await preferencesPromise;
                 if (!playerActiveRef.current || loadToken !== loadTokenRef.current) return;
                 const probeResult = await desktopApi.media.probe(filePath);
-                if (!playerActiveRef.current || loadToken !== loadTokenRef.current || !probeResult.ok) return;
+                if (!playerActiveRef.current || loadToken !== loadTokenRef.current || playbackEngineRef.current !== engine || !probeResult.ok) return;
                 applyProbeData(probeResult.data, preferences);
                 applyResolvedNativePreferencesRef.current(preferences);
               })().catch((error) => {
@@ -2411,8 +2271,6 @@ export default function VideoPlayer({
             setNativePlaybackActive(true);
             setNativeEngineKind(engine.kind);
             setStreamUrl('');
-            document.documentElement.classList.add('loom-native-active');
-            if (engine.kind !== 'libvlc') setStatusMessage(`Opening with ${engine.kind}...`);
             return;
           }
           playbackEngineRef.current = null;
@@ -2459,11 +2317,13 @@ export default function VideoPlayer({
     };
   }, [
     applyProbeData,
+    lastProgressSaveRef,
     resetSurfaceDoubleClickGuard,
     filePath,
     handleNativePlaybackState,
     logPlaybackTiming,
-    markNativeEngineAttempted,
+    markPictureShown,
+    native,
     playableStartPosition,
     playbackRequestId,
     playRequestedAtMs,
@@ -2718,8 +2578,18 @@ export default function VideoPlayer({
     };
 
     const onPause = () => {
+      if (sourceToken !== sourceLoadTokenRef.current || !playerActiveRef.current || pendingEpisodeTransitionRef.current) return;
       if (performance.now() > suppressPauseIntentUntilMsRef.current) {
         userPausedRef.current = true;
+        if (!video.ended && !video.seeking && !isScrubbingRef.current && !transcodeSeekActiveRef.current) {
+          const snapshot = playbackProgressForExit({
+            videoPosition: video.currentTime, snapshotPosition: playbackPositionRef.current,
+            transcodeStartSeconds: transcodeStartSecondsRef.current, streamIsTranscoded,
+            probedDuration: probedDurationRef.current, snapshotDuration: playbackDurationRef.current,
+            videoDuration: video.duration,
+          });
+          void savePlaybackProgress(filePath, snapshot.position, snapshot.duration);
+        }
       }
       setPaused(true);
     };
@@ -2731,7 +2601,7 @@ export default function VideoPlayer({
     };
 
     const onTime = () => {
-      if (sourceToken !== sourceLoadTokenRef.current) return;
+      if (sourceToken !== sourceLoadTokenRef.current || pendingEpisodeTransitionRef.current) return;
       if (!initialResumeApplied) {
         applyInitialResume();
         if (!initialResumeApplied) return;
@@ -2743,7 +2613,6 @@ export default function VideoPlayer({
         offsetSeconds: transcodeStartSecondsRef.current,
       });
       const nextPosition = clampSeconds(absolutePosition, totalDuration || undefined);
-      const now = Date.now();
       // While scrubbing, or while a transcoded seek is restarting, the on-screen
       // position is driven by the user's target — don't let the old/outgoing
       // stream's timeupdates pull it back.
@@ -2751,16 +2620,13 @@ export default function VideoPlayer({
         updatePlaybackSnapshot(nextPosition, totalDuration, {
           forceReact: totalDuration > 0 && totalDuration - nextPosition <= END_COMPLETION_TOLERANCE_SECONDS,
         });
+        checkpoint(nextPosition, totalDuration);
       }
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && playerStateRef.current === 'error') {
         hasPlayableDataRef.current = true;
         playerStateRef.current = 'ready';
         setPlayerState('ready');
         setErrorMessage(null);
-      }
-      if (nextPosition > 10 && totalDuration > 0 && now - lastProgressSaveRef.current >= PROGRESS_SAVE_INTERVAL_MS) {
-        lastProgressSaveRef.current = now;
-        void savePlaybackProgress(filePath, nextPosition, totalDuration);
       }
     };
 
@@ -2835,6 +2701,7 @@ export default function VideoPlayer({
       userPausedRef.current = false;
       setPaused(false);
       completePendingSwap();
+      markPictureShown(true);
       reportFirstFrame('browser');
     };
 
@@ -2981,8 +2848,10 @@ export default function VideoPlayer({
     isScrubbingRef,
     latestEpisodePlaybackRef,
     logPlaybackTiming,
+    markPictureShown,
     playableStartPosition,
     reportFirstFrame,
+    checkpoint,
     savePlaybackProgress,
     startTranscodedFallback,
     updatePlaybackSnapshot,
@@ -2998,7 +2867,7 @@ export default function VideoPlayer({
       cancelAnimationFrame(nativeSubtitleStyleRefreshRafRef.current);
       nativeSubtitleStyleRefreshRafRef.current = null;
     }
-    nativeSeekGuardRef.current = null;
+    native.resetSeek();
     if (transcodeSeekTimerRef.current) {
       clearTimeout(transcodeSeekTimerRef.current);
       transcodeSeekTimerRef.current = null;
@@ -3007,7 +2876,7 @@ export default function VideoPlayer({
       clearTimeout(transcodeSeekSafetyRef.current);
       transcodeSeekSafetyRef.current = null;
     }
-  }, [resetSurfaceDoubleClickGuard]);
+  }, [native, resetSurfaceDoubleClickGuard]);
 
   // Stop transcode session when component closes.
   useEffect(() => () => {
@@ -3020,24 +2889,16 @@ export default function VideoPlayer({
 
   // ─── Controls ──────────────────────────────────────────────────────────────
 
-  const togglePlayback = useCallback((resumeRewindSeconds: number) => {
-    if (playerState === 'loading') return;
-    if (nativePlaybackEndedRef.current && playbackEngineRef.current?.kind !== 'libvlc') {
-      nativePlaybackEndedRef.current = false;
-      setPlayerState('loading');
-      setStatusMessage('Preparing stream...');
-      setReloadToken((value) => value + 1);
-      return;
-    }
+  const setPlaybackPaused = useCallback((nextPaused: boolean, rewindSeconds: number) => {
+    const command = ++playCommandRef.current;
     if (playbackEngineRef.current) {
       const engine = playbackEngineRef.current;
       nativePlaybackEndedRef.current = false;
       const wasPaused = userPausedRef.current;
-      const nextPaused = !wasPaused;
       userPausedRef.current = nextPaused;
       setPaused(nextPaused);
-      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : resumeRewindSeconds)).catch((error) => {
-        if (playbackEngineRef.current !== engine || userPausedRef.current !== nextPaused) return;
+      void (nextPaused ? engine.pause() : engine.play(isLiveStream ? 0 : rewindSeconds)).catch((error) => {
+        if (playCommandRef.current !== command || playbackEngineRef.current !== engine || userPausedRef.current !== nextPaused) return;
         userPausedRef.current = wasPaused;
         setPaused(wasPaused);
         console.warn('[player] play/pause command failed:', error);
@@ -3046,14 +2907,14 @@ export default function VideoPlayer({
     }
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) {
-      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && resumeRewindSeconds > 0) {
+    if (!nextPaused) {
+      if (browserResumeRewindPendingRef.current && !isLiveStream && !video.ended && rewindSeconds > 0) {
         // Seek within this source's timeline, including an offset transcode.
         // A discarded earlier segment must not restart the entire stream.
         const position = video.currentTime;
         for (let index = 0; index < video.seekable.length; index += 1) {
           if (position < video.seekable.start(index) || position > video.seekable.end(index)) continue;
-          try { video.currentTime = resumeRewindTarget(position, resumeRewindSeconds, video.seekable.start(index)); }
+          try { video.currentTime = resumeRewindTarget(position, rewindSeconds, video.seekable.start(index)); }
           catch (error) { console.warn('[player] Resume rewind unavailable:', error); }
           break;
         }
@@ -3061,16 +2922,35 @@ export default function VideoPlayer({
       browserResumeRewindPendingRef.current = false;
       userPausedRef.current = false;
       video.autoplay = true;
-      void video.play().catch(() => { userPausedRef.current = true; setPaused(true); });
+      void video.play().catch(() => {
+        if (playCommandRef.current !== command || videoRef.current !== video) return;
+        userPausedRef.current = true;
+        setPaused(true);
+      });
       return;
     }
     browserResumeRewindPendingRef.current = true;
     userPausedRef.current = true;
     video.autoplay = false;
     video.pause();
-  }, [isLiveStream, playerState]);
+  }, [isLiveStream]);
 
-  const togglePlay = useCallback(() => togglePlayback(rewindOnResumeSeconds), [rewindOnResumeSeconds, togglePlayback]);
+  const playbackIsPaused = useCallback(() => playbackEngineRef.current
+    ? userPausedRef.current
+    : videoRef.current?.paused ?? userPausedRef.current, []);
+
+  const togglePlay = useCallback(() => {
+    resetSurfaceDoubleClickGuard();
+    if (playerState === 'loading') return;
+    if (nativePlaybackEndedRef.current && playbackEngineRef.current?.kind !== 'libvlc') {
+      nativePlaybackEndedRef.current = false;
+      setPlayerState('loading');
+      setStatusMessage('Preparing stream...');
+      setReloadToken((value) => value + 1);
+      return;
+    }
+    setPlaybackPaused(!playbackIsPaused(), rewindOnResumeSeconds);
+  }, [playbackIsPaused, playerState, resetSurfaceDoubleClickGuard, rewindOnResumeSeconds, setPlaybackPaused]);
 
   const persistFinalPlaybackProgress = useCallback(async () => {
     if (playbackEngineRef.current) {
@@ -3273,14 +3153,16 @@ export default function VideoPlayer({
 
   useEffect(() => {
     if (playbackEngineRef.current) {
-      void playbackEngineRef.current.setSpeed(playbackRate);
+      void playbackEngineRef.current.setSpeed(playbackRate).catch(() => {
+        setStatusMessage('Playback speed is unavailable in this player.');
+      });
       return;
     }
     const video = videoRef.current;
     if (video) {
       video.playbackRate = playbackRate;
     }
-  }, [nativePlaybackActive, playbackRate, streamUrl]);
+  }, [nativePlaybackActive, nativeSessionId, playbackRate, streamUrl]);
 
   useEffect(() => {
     if (!nativePlaybackActive || !playbackEngineRef.current) return;
@@ -3316,14 +3198,7 @@ export default function VideoPlayer({
     void playbackEngineRef.current.setSubtitleDelay(0);
     void playbackEngineRef.current.setAudioDelay(audioDelay);
     if (playbackEngineRef.current.kind !== 'libvlc') {
-      void playbackEngineRef.current.setSubtitleStyle({
-        fontSize: Math.round(style.fontSize * style.scale),
-        color: style.fontColor,
-        borderColor: style.borderColor,
-        borderWidth: style.borderEnabled && !style.backgroundEnabled ? style.borderWidth : 0,
-        backgroundColor: subtitleBackgroundColor(style),
-        position: style.position,
-      });
+      void playbackEngineRef.current.setSubtitleStyle(nativeSubtitleStyle(style));
     }
   }, [audioDelay, nativePlaybackActive]);
 
@@ -3341,11 +3216,7 @@ export default function VideoPlayer({
 
     if (playbackEngineRef.current) {
       nativePlaybackEndedRef.current = false;
-      const seekGuard = {
-        id: ++nextSeekIdRef.current,
-        expiresAt: performance.now() + NATIVE_SEEK_GUARD_TIMEOUT_MS,
-      };
-      nativeSeekGuardRef.current = seekGuard;
+      const seekGuard = native.beginSeek();
       nativeSeekLoadingRef.current = {};
       setBufferingPercent(null);
       setSeekLoading(true);
@@ -3355,9 +3226,9 @@ export default function VideoPlayer({
       }
       const engine = playbackEngineRef.current;
       void engine.seek(nextPosition, { seekId: seekGuard.id }).catch(() => {
-        if (playbackEngineRef.current === engine && nativeSeekGuardRef.current === seekGuard) {
+        if (playbackEngineRef.current === engine && native.seek === seekGuard) {
           updatePlaybackSnapshot(previousPosition, playbackDurationRef.current, { forceReact: true });
-          nativeSeekGuardRef.current = null;
+          native.resetSeek();
           nativeSeekLoadingRef.current = null;
           setSeekLoading(false);
           setPlayerState('ready');
@@ -3367,7 +3238,7 @@ export default function VideoPlayer({
       return;
     }
 
-    nativeSeekGuardRef.current = null;
+    native.resetSeek();
 
     const video = videoRef.current;
     if (!video) return;
@@ -3516,7 +3387,7 @@ export default function VideoPlayer({
     if (shouldResumeAfterSeek) {
       void video.play().catch(() => setPaused(true));
     }
-  }, [duration, isLiveStream, showStreamingLoadingProgress, startBrowserStreamAt, startTranscodedFallback, streamIsTranscoded, updatePlaybackSnapshot]);
+  }, [duration, isLiveStream, native, showStreamingLoadingProgress, startBrowserStreamAt, startTranscodedFallback, streamIsTranscoded, updatePlaybackSnapshot]);
 
   const seekWithFeedback = useCallback((targetSeconds: number) => {
     if (isLiveStream || !Number.isFinite(targetSeconds)
@@ -3550,11 +3421,10 @@ export default function VideoPlayer({
   });
 
   useLayoutEffect(() => {
-    setPlaybackProgressAnimation(
-      nativePlaybackActive && !paused && !seekLoading && !isScrubbing && playerState === 'ready' && showControls,
-      playbackRate,
-    );
-  }, [isScrubbing, nativePlaybackActive, paused, playbackRate, playerState, seekLoading, setPlaybackProgressAnimation, showControls]);
+    const playing = nativePlaybackActive && !paused && !seekLoading && !isScrubbing && playerState === 'ready';
+    vlcPlayingRef.current = playing && nativeEngineKind === 'libvlc';
+    setPlaybackProgressAnimation(playing, playbackRate, showControls);
+  }, [isScrubbing, nativeEngineKind, nativePlaybackActive, paused, playbackRate, playerState, seekLoading, setPlaybackProgressAnimation, showControls]);
 
   const handleVolume = useCallback((v: number) => {
     volumeCommandRef.current = v;
@@ -3627,14 +3497,7 @@ export default function VideoPlayer({
       const style = subtitleStyleRef.current;
       void playbackEngineRef.current.setSubtitleDelay(0);
       if (playbackEngineRef.current.kind !== 'libvlc') {
-        void playbackEngineRef.current.setSubtitleStyle({
-          fontSize: Math.round(style.fontSize * style.scale),
-          color: style.fontColor,
-          borderColor: style.borderColor,
-          borderWidth: style.borderEnabled && !style.backgroundEnabled ? style.borderWidth : 0,
-          backgroundColor: subtitleBackgroundColor(style),
-          position: style.position,
-        });
+        void playbackEngineRef.current.setSubtitleStyle(nativeSubtitleStyle(style));
       }
       return;
     }
@@ -3886,12 +3749,12 @@ export default function VideoPlayer({
   }, [volume, showVolumeIndicator]);
 
   const changePlaybackRate = useCallback((delta: number) => {
-    setPlaybackRate((value) => Math.min(3, Math.max(0.25, value + delta)));
-  }, []);
+    chooseSpeed(Math.min(3, Math.max(0.25, playbackRate + delta)));
+  }, [chooseSpeed, playbackRate]);
 
   const resetPlaybackRate = useCallback(() => {
-    setPlaybackRate(1);
-  }, []);
+    chooseSpeed(1);
+  }, [chooseSpeed]);
 
   const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     if (isPlayerControlTarget(event.target) || playerState === 'error') {
@@ -3900,22 +3763,19 @@ export default function VideoPlayer({
     }
     event.preventDefault();
     event.stopPropagation();
-    // Electron can deliver both click(detail=2) and dblclick, or just one.
-    if (event.type === 'dblclick' && surfaceDoubleClickGuardUntilMsRef.current > Date.now()) {
-      surfaceDoubleClickGuardUntilMsRef.current = 0;
+    // Electron can send both click(detail=2) and dblclick. Consume the
+    // first click once, even when the pair becomes two playback commands.
+    const first = surfaceClickRef.current;
+    resetSurfaceDoubleClickGuard();
+    if (!first || first.loadToken !== loadTokenRef.current) return;
+    if (!isFullscreenDoubleClick(first, event)) {
+      if (playerState === 'ready') togglePlay();
       return;
     }
-    const first = surfaceClickRef.current;
-    if (first && first.paused !== userPausedRef.current) {
-      // Undo the first click without applying the normal resume rewind.
-      togglePlayback(0);
-      if (first.paused && !isLiveStream) seekTo(first.position);
-    }
+    setPlaybackPaused(first.paused, 0);
+    if (first.paused && !isLiveStream) seekTo(first.position);
     toggleFullscreen();
-    if (event.type === 'click') {
-      surfaceDoubleClickGuardUntilMsRef.current = Date.now() + SURFACE_DOUBLE_CLICK_WINDOW_MS;
-    }
-  }, [isLiveStream, playerState, resetSurfaceDoubleClickGuard, seekTo, toggleFullscreen, togglePlayback]);
+  }, [isLiveStream, playerState, resetSurfaceDoubleClickGuard, seekTo, setPlaybackPaused, toggleFullscreen, togglePlay]);
 
   const handleSurfaceClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     if (isPlayerControlTarget(event.target) || playerState === 'error' || dismissedPanelRef.current) {
@@ -3934,9 +3794,15 @@ export default function VideoPlayer({
     }
     resetSurfaceDoubleClickGuard();
     if (playerState !== 'ready') return;
-    surfaceClickRef.current = { paused: userPausedRef.current, position: playbackPositionRef.current };
+    const first = event.detail === 1 && !nativePlaybackEndedRef.current
+      ? {
+          timeStamp: event.timeStamp, clientX: event.clientX, clientY: event.clientY,
+          paused: playbackIsPaused(), position: playbackPositionRef.current, loadToken: loadTokenRef.current,
+        }
+      : null;
     togglePlay();
-  }, [handleSurfaceDoubleClick, playerState, resetSurfaceDoubleClickGuard, showMediaPanel, showSidebar, togglePlay]);
+    surfaceClickRef.current = first;
+  }, [handleSurfaceDoubleClick, playbackIsPaused, playerState, resetSurfaceDoubleClickGuard, showMediaPanel, showSidebar, togglePlay]);
 
   const handleRootFocusCapture = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     // Buttons and other plain controls give focus back so every keypress stays
@@ -3988,7 +3854,7 @@ export default function VideoPlayer({
     togglePlay,
     seekTo,
     seekWithFeedback,
-    setPlaybackRate,
+    setPlaybackRate: chooseSpeed,
     setMediaSessionStopped,
     handleNextEpisode,
     handlePrevEpisode,
@@ -4073,7 +3939,27 @@ export default function VideoPlayer({
     selectSubtitleTrack(trackIndex, false, reportFailure);
   }, [activeOnlineCaption, onlinePlaybackKey, selectSubtitleTrack, showSubtitleHint, showSubtitlesPanel]);
 
+  const stepFrame = useCallback((direction: -1 | 1) => {
+    if (isLiveStreamRef.current || seekLoading || !playerActiveRef.current) return;
+    const position = playbackPositionRef.current;
+    userPausedRef.current = true;
+    setPaused(true);
+    videoRef.current?.pause();
+    void native.step(direction, () => {
+      if (playerActiveRef.current) seekTo(Math.max(0, position + direction / (probedVideoSpecs.frameRate || 24)));
+    });
+  }, [native, seekLoading, probedVideoSpecs.frameRate, seekTo]);
+
+  const sidecarKey = onlinePlaybackKey + ':' + selectedSubtitleTrackIndex;
+  const [sidecar, setSidecar] = useState({key: '', delay:0});
+  const sidecarDelay = sidecar.key === sidecarKey ? sidecar.delay : 0;
+  const setSidecarDelay = (delay:number) => setSidecar({key:sidecarKey,delay});
+  const alignSubtitle = useSubtitleAlignment(filePath, onlinePlaybackKey, activeOnlineCaption?.cues ?? subtitleCues,
+    subtitleTracks, Boolean(activeOnlineCaption) || selectedSubtitleTrackIndex <= -1000,
+    activeOnlineCaption ? setOnlineSubtitleDelay : setSidecarDelay);
+
   usePlayerKeyboardShortcuts({
+    stepFrame,
     containerRef,
     playerStateRef,
     playbackPositionRef,
@@ -4113,6 +3999,13 @@ export default function VideoPlayer({
   // ─── Derived ───────────────────────────────────────────────────────────────
 
   const activePlaybackEngine = nativePlaybackActive ? nativeEngineKind : 'browser';
+  const awaitingFirstPicture = nativePlaybackActive && playerState === 'ready' && !pictureShown && !isLiveStream;
+  useEffect(() => {
+    if (!awaitingFirstPicture) return;
+    // Never cover a source whose clock does not advance.
+    const timer = window.setTimeout(() => markPictureShown(true), 1_000);
+    return () => window.clearTimeout(timer);
+  }, [awaitingFirstPicture, markPictureShown]);
   const playbackInformation = {
     originalFile: originalFileName || undefined,
     engine: activePlaybackEngine === 'libvlc'
@@ -4178,7 +4071,11 @@ export default function VideoPlayer({
     );
     if (!nativeInitialTracksAppliedRef.current) return;
     const nativeFallbackAllowed = selectedSubtitleTrackIndex <= -1000
-      || Boolean(selectedTrack && (!selectedTrack.codec || shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec)));
+      || Boolean(selectedTrack && canStayOnLibVlcSubtitle({
+        codec: selectedTrack.codec,
+        formatted: shouldRenderSubtitleNativelyInLibVlc(selectedTrack.codec),
+        alreadyDrawn: libVlcSubtitleFallbackRef.current,
+      }));
     const nativeTrackId = assDialogueSelected && showSubtitleOverlay
       ? assSignsTrack ? engineTrackId(engine, mediaTracks, 'subtitle', assSignsTrack.index) : null
       : nativeFallbackAllowed
@@ -4245,28 +4142,8 @@ export default function VideoPlayer({
   };
 
   useEffect(() => {
-    if (!libVlcSurfaceActive) return;
-    let raf: number | null = null;
-    let disposed = false;
-    const syncViewport = () => {
-      if (raf !== null) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        raf = null;
-        if (disposed) return;
-        void syncNativeViewport();
-      });
-    };
-    syncViewport();
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewport) : null;
-    if (observer && videoViewportRef.current) observer.observe(videoViewportRef.current);
-    window.addEventListener('resize', syncViewport);
-    return () => {
-      disposed = true;
-      if (raf !== null) cancelAnimationFrame(raf);
-      observer?.disconnect();
-      window.removeEventListener('resize', syncViewport);
-    };
-  }, [aspectMode, cropMode, fullscreen, libVlcSurfaceActive, rotation, syncNativeViewport, videoFrameRatio]);
+    scheduleNativeViewport();
+  }, [aspectMode, cropMode, fullscreen, rotation, scheduleNativeViewport, videoFrameRatio]);
 
   const currentEpLabel = useMemo(() => {
     if (!hasEpisodes) return null;
@@ -4305,18 +4182,36 @@ export default function VideoPlayer({
     && duration - position <= NEXT_EPISODE_PROMPT_REMAINING_SECONDS
     && !isScrubbing,
   );
-  const upcomingPath = showNextEpisodePrompt && !paused && !seekLoading && !askingStillWatching
-    && !isLiveStream && onEpisodeChange && !parseExternalPlaybackReference(filePath) && !parseAddonPlaybackReference(filePath)
-    ? nextEpisodeFile?.filePath : undefined;
+  const upcomingPath = nextEpisodeFile && duration > 0 && duration - position <= 75 && !isScrubbing && !paused
+    && playerState === 'ready' && !seekLoading && !askingStillWatching && !isLiveStream && onEpisodeChange
+    && !parseExternalPlaybackReference(filePath) && !parseAddonPlaybackReference(filePath)
+    ? nextEpisodeFile.filePath : undefined;
   const preparedEpisode = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!upcomingPath || upcomingPath === filePath || preparedEpisode.current === upcomingPath
-      || desktopApi.isRemoteLibraryMode() || document.hidden || !window.desktopApi?.media?.prepareNextEpisode) return;
-    preparedEpisode.current = upcomingPath;
-    // A speculative probe can fail if the next file moves or is offline.
-    // Normal playback performs its own checks and presents any errors.
-    void window.desktopApi.media.prepareNextEpisode(upcomingPath).catch(() => undefined);
-  }, [filePath, upcomingPath]);
+    const prepare = window.desktopApi?.media?.prepareNextEpisode;
+    if (!prepare || !upcomingPath || upcomingPath === filePath || desktopApi.isRemoteLibraryMode()) return;
+    // Don't probe during a scrub through the final minute or when hidden.
+    // Returning to the visible player should still get a chance to prepare.
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.hidden || preparedEpisode.current === upcomingPath) return;
+      timer = window.setTimeout(() => {
+        if (document.hidden || pendingEpisodeTransitionRef.current || nativeBufferingRef.current
+          || isScrubbingRef.current || userPausedRef.current || native.seek) return;
+        preparedEpisode.current = upcomingPath;
+        void prepare(upcomingPath).catch(() => {
+          if (preparedEpisode.current === upcomingPath) preparedEpisode.current = undefined;
+        });
+      }, 600);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [filePath, isScrubbingRef, native, upcomingPath]);
 
   const skipPinnedTargetRef = useRef<{ id: string | null; targetMs: number | null }>({ id: null, targetMs: null });
   const activeMediaSegment = useMemo(
@@ -4500,7 +4395,7 @@ export default function VideoPlayer({
   }, [torrentSubtitlesOnly, onlinePlaybackKey, onlineSubtitleVideo, playerState, activeOnlineCaption]);
   return (
     <div
-      className={`loom-player-root fixed inset-0 z-[90] flex ${nativePlaybackActive ? 'loom-player-native bg-transparent' : 'bg-black'} ${fullscreen ? 'loom-player-is-fullscreen' : ''} ${isModern ? 'loom-player-modern' : ''} ${theme.playerControlStyle === 'pill' ? 'loom-player-pill' : ''}`}
+      className={`loom-player-root fixed inset-0 z-[90] flex ${nativePlaybackActive ? 'loom-player-native' : ''} ${nativeSurfaceVisible ? 'bg-transparent' : 'bg-black'} ${fullscreen ? 'loom-player-is-fullscreen' : ''} ${isModern ? 'loom-player-modern' : ''} ${theme.playerControlStyle === 'pill' ? 'loom-player-pill' : ''}`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="loom-player-title"
@@ -4536,7 +4431,7 @@ export default function VideoPlayer({
         }`}
       </style>
       <div
-        className={`relative z-0 flex min-w-0 flex-1 items-center justify-center overflow-hidden ${nativePlaybackActive ? 'bg-transparent' : 'bg-black'} ${!showControls && !showTopControls ? 'cursor-none' : ''}`}
+        className={`relative z-0 flex min-w-0 flex-1 items-center justify-center overflow-hidden ${nativeSurfaceVisible ? 'bg-transparent' : 'bg-black'} ${!showControls && !showTopControls ? 'cursor-none' : ''}`}
         onPointerMove={handlePointerMove}
       >
         <div className="loom-player-drag-region" aria-hidden="true" />
@@ -4685,9 +4580,11 @@ export default function VideoPlayer({
             clockEvents={clockEvents}
             controlsVisible={showControls && playerState !== 'error'}
             cues={activeOnlineCaption?.cues ?? subtitleCues}
-            delaySeconds={activeOnlineCaption ? onlineSubtitleDelay : 0}
+            delaySeconds={activeOnlineCaption ? onlineSubtitleDelay : sidecarDelay}
             videoRef={videoRef}
             currentTimeRef={nativePlaybackActive ? playbackPositionRef : undefined}
+            nativeClock={activePlaybackEngine === 'libvlc' && !paused && !seekLoading && !isScrubbing
+              && playerState === 'ready' ? vlcCaptionSampleRef : undefined}
             timelineOffsetRef={streamIsTranscoded ? transcodeStartSecondsRef : undefined}
             seekableTimelineRef={streamIsSeekableRef}
             style={subtitleStyle}
@@ -4698,7 +4595,8 @@ export default function VideoPlayer({
 
         <PauseOverlay
           centered={Boolean(addonTarget)}
-          visible={paused && !seekLoading && playerState === 'ready'}
+          // Changing episodes pauses the old one. That is not the viewer pausing.
+          visible={paused && !seekLoading && playerState === 'ready' && !pendingEpisodeTransitionRef.current}
           title={title}
           logoSources={pauseLogoSources}
           hasEpisodes={hasEpisodes}
@@ -4710,10 +4608,13 @@ export default function VideoPlayer({
         />
 
         {/* Local seeks use the edge feedback without covering the video. */}
-        {(preparingAddonSource || (playerState === 'loading' && Boolean(filePath)))
+        {(preparingAddonSource || ((playerState === 'loading' || awaitingFirstPicture) && Boolean(filePath)))
           && (!seekLoading || showStreamingLoadingProgress) && (
           <div
-            className="absolute inset-0 z-20 bg-black/55 flex flex-col items-center justify-center gap-2 text-center"
+            className={`absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-center ${!pictureShown && !showStreamingLoadingProgress ? 'loom-player-opening' : 'bg-black/55'}`}
+            // The picture can land just before its clock. A loader that is still
+            // waiting to appear must not fade in over it.
+            style={awaitingFirstPicture ? { animationPlayState: 'paused' } : undefined}
           >
             {addonTarget && position === 0 && artwork?.backdrop ? <img src={artwork.backdrop} alt="" className="absolute inset-0 -z-10 h-full w-full object-cover brightness-[.3]" /> : null}
             {showStreamingLoadingProgress ? (
@@ -4733,7 +4634,7 @@ export default function VideoPlayer({
                     color="currentColor"
                   />
                 </span>
-                <p className="text-sm text-white/80">{statusMessage || 'Loading...'}</p>
+                <p className="text-sm text-white/80">{statusMessage || (awaitingFirstPicture ? 'Opening video...' : 'Loading...')}</p>
               </div>
             )}
           </div>
@@ -4829,11 +4730,20 @@ export default function VideoPlayer({
               const mediaDuration = Math.max(markerDuration, duration, playbackDurationRef.current);
               const positionMs = Math.round(playbackPositionRef.current * 1000);
               const mediaDurationMs = Math.round(mediaDuration * 1000);
-              const freshTargetMs = buildSkipAction(
+              const markerTargetMs = buildSkipAction(
                 { startMs: activeMediaSegment.startMs, endMs: activeMediaSegment.endMs, mediaDurationMs },
                 positionMs,
               );
-              if (freshTargetMs === null) return;
+              if (markerTargetMs === null) return;
+              // Land after the whole marked block, not inside an overlapping
+              // intro, ending or preview that would raise a second prompt.
+              const freshTargetMs = activeMediaSegment.endMs === null ? markerTargetMs : Math.min(
+                mediaDurationMs - 500,
+                extendSkipThroughOverlaps(
+                  mediaSegments.filter((segment) => skipPromptTypes[segment.type] !== false),
+                  markerTargetMs,
+                ),
+              );
               const pinnedTargetMs = pinVisibleTarget(
                 skipPinnedTargetRef.current.id,
                 skipPinnedTargetRef.current.targetMs,
@@ -4845,7 +4755,7 @@ export default function VideoPlayer({
               const pinnedTargetSeconds = pinnedTargetMs / 1000;
               const markerEnd = activeMediaSegment.endMs === null
                 ? mediaDuration
-                : activeMediaSegment.endMs / 1000;
+                : Math.max(activeMediaSegment.endMs / 1000, pinnedTargetSeconds);
               const terminalSegment = activeMediaSegment.endMs === null
                 || (mediaDuration > 0 && mediaDuration - markerEnd <= END_COMPLETION_TOLERANCE_SECONDS);
 
@@ -4976,6 +4886,7 @@ export default function VideoPlayer({
           className="contents"
         >
           <PlayerSettingsPanel
+            vlcSessionId={activePlaybackEngine === 'libvlc' ? nativeSessionId ?? undefined : undefined}
             onlineSubtitlesOnly={torrentSubtitlesOnly}
             videoOnly={isLiveStream}
             mediaPanelWidth={mediaPanelWidth}
@@ -4995,7 +4906,8 @@ export default function VideoPlayer({
             setRotation={setRotation}
             rotationAvailable={nativeEngineKind !== 'libvlc'}
             playbackRate={playbackRate}
-            setPlaybackRate={setPlaybackRate}
+            setPlaybackRate={chooseSpeed}
+            sound={nativePlaybackActive ? {voice:sound.voice, normalize:sound.normalize, change:changeSound, error:soundError, vlc:nativeEngineKind === 'libvlc'} : undefined}
             displaySleepSettingsAvailable={displaySleepSettingsAvailable}
             displaySleepTimeoutMinutes={displaySleepTimeoutMinutes}
             displaySleepTimerRemainingSeconds={displaySleepTimerRemainingSeconds}
@@ -5013,7 +4925,10 @@ export default function VideoPlayer({
             subtitleTracks={subtitleTracks}
             selectedSubtitleTrackIndex={selectedSubtitleTrackIndex}
             selectSubtitleTrack={selectSubtitleTrack}
-            onlineSubtitleTiming={activeOnlineCaption ? { delay: onlineSubtitleDelay, setDelay: setOnlineSubtitleDelay } : undefined}
+            onlineSubtitleTiming={activeOnlineCaption
+              ? {delay: onlineSubtitleDelay, setDelay: setOnlineSubtitleDelay, ...alignSubtitle}
+              : subtitleCues.length && selectedSubtitleTrackIndex <= -1000
+                ? {delay: sidecarDelay, setDelay: setSidecarDelay, ...alignSubtitle} : undefined}
             onlineSubtitles={isLiveStream ? undefined : (onlineTabActive) => (
               <div className="space-y-2">
                 {torrentSubtitlesOnly && automaticSubtitleError && !activeOnlineCaption && <p role="status" className="text-xs text-white/70">{automaticSubtitleError}</p>}

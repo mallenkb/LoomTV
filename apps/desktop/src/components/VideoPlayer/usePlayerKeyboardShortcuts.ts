@@ -1,3 +1,4 @@
+import { useDesktopLayout } from '@/lib/desktopLayout';
 import { useEffect, type RefObject } from 'react';
 import { isTopmostModalContent } from '@/components/ui/dialog';
 import type { MediaSessionCommand } from '@/shared/mediaControlProtocol';
@@ -25,6 +26,7 @@ type PlayerKeyboardShortcutOptions = {
   handleNextEpisode: () => void;
   handlePrevEpisode: () => void;
   paused: boolean;
+  stepFrame: (direction: -1 | 1) => void;
   resetPlaybackRate: () => void;
   runMediaSessionCommand: (command: MediaSessionCommand) => void;
   toggleSubtitles: () => void;
@@ -61,6 +63,7 @@ export function usePlayerKeyboardShortcuts({
   handleNextEpisode,
   handlePrevEpisode,
   paused,
+  stepFrame,
   resetPlaybackRate,
   runMediaSessionCommand,
   toggleSubtitles,
@@ -72,6 +75,7 @@ export function usePlayerKeyboardShortcuts({
   toggleFullscreen,
   togglePlay,
 }: PlayerKeyboardShortcutOptions): void {
+  const {layout: {shortcuts}} = useDesktopLayout();
   useEffect(() => {
     const ownsShortcut = (event: KeyboardEvent) => (
       !event.defaultPrevented && !event.isComposing
@@ -155,7 +159,10 @@ export function usePlayerKeyboardShortcuts({
         return;
       }
 
-      const key = e.code === 'Space' ? ' ' : e.key;
+      if (hasCommandModifier) return;
+      const raw = e.key.toLowerCase();
+      const mapped = Object.entries(shortcuts).find(([,binding]) => binding === raw)?.[0];
+      const key = e.code === 'Space' ? ' ' : mapped ?? (Object.hasOwn(shortcuts, raw) ? '' : e.key);
       if (isLiveStreamRef.current && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (key === 'PageUp' || key === 'PageDown') {
           e.preventDefault();
@@ -185,6 +192,12 @@ export function usePlayerKeyboardShortcuts({
           if (fullscreen) toggleFullscreen();
           else handleBack();
           break;
+        case ',':
+        case '.':
+          if (isLiveStreamRef.current || isPlayerControlTarget(e.target)) return;
+          e.preventDefault();
+          if (!e.repeat) stepFrame(key === '.' ? 1 : -1);
+          return;
         case 'k':
         case 'K':
         case 'MediaPlayPause':
@@ -302,6 +315,8 @@ export function usePlayerKeyboardShortcuts({
     handleNextEpisode,
     handlePrevEpisode,
     paused,
+    shortcuts,
+    stepFrame,
     resetPlaybackRate,
     runMediaSessionCommand,
     toggleSubtitles,

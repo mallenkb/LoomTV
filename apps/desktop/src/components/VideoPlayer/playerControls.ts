@@ -128,6 +128,16 @@ export function keepsPlayerFocus(target: EventTarget | null): boolean {
     && target.type === 'color';
 }
 
+export type SurfaceClick = Pick<MouseEvent, 'timeStamp' | 'clientX' | 'clientY'>;
+
+// The OS may count two separate play/pause taps as a double-click. Apply
+// a tighter limit only to fullscreen, without delaying the first tap.
+export function isFullscreenDoubleClick(first: SurfaceClick, second: SurfaceClick): boolean {
+  const elapsed = second.timeStamp - first.timeStamp;
+  return elapsed > 0 && elapsed <= 220
+    && Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY) <= 5;
+}
+
 export function isPlayerControlTarget(target: EventTarget | null): boolean {
   if (typeof Element === 'undefined' || !(target instanceof Element)) return false;
   return Boolean(target.closest(
@@ -225,4 +235,25 @@ export function shouldUseNativeSubtitleTracks({
     && selectedSubtitleTrackIndex <= -1000
     && !overlayVisible
     && !subtitleIsBurnedIn;
+}
+
+// A native engine reports ready before it draws. Its clock starts with the
+// first picture, and a paused engine has already put its frame up.
+export function hasShownFirstPicture(state: { status: string; paused?: boolean; position?: number }): boolean {
+  return state.status === 'ready' && (state.paused === true || (state.position ?? 0) > 0);
+}
+
+// LibVLC selects a subtitle track before the file probe reports its format.
+// Until then LibVLC draws it, so a second copy would appear and then vanish.
+export function awaitsSubtitleFormat(engine: string | null, trackIndex: number, codec: string): boolean {
+  return engine === 'libvlc' && trackIndex >= 0 && !codec;
+}
+
+// A text track LibVLC is already drawing stays there until Loom's cues load.
+export function canStayOnLibVlcSubtitle(options: {
+  codec?: string;
+  formatted: boolean;
+  alreadyDrawn: boolean;
+}): boolean {
+  return !options.codec || options.formatted || options.alreadyDrawn;
 }

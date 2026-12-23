@@ -1,3 +1,5 @@
+import { catalogIndex } from '@/lib/catalogIndex';
+import HomeSections from '@/components/HomeSections';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from '@/lib/navigation';
 import { Bookmark, Clapperboard, CircleHelp, FolderPlus, Star } from 'lucide-react';
@@ -14,6 +16,7 @@ import ContinueWatchingCard from '@/components/ContinueWatchingCard';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { backdropSources, logoSources, posterSources, routeArtworkState, uniqueArtworkSources } from '@/lib/artwork';
+import { artworkVariant } from '@/lib/artworkVariants';
 import { resetProgress, useProgressSnapshot } from '@/lib/progress';
 import { useTheme } from '@/components/ThemeProvider';
 import { mediaLink, mediaMetaLine } from '@/components/MediaPosterCard.helpers';
@@ -45,6 +48,7 @@ import {
 } from '@/components/heroActionStyles';
 
 export default function ModernHome() {
+  const artworkSuspended = useArtworkSuspended();
   const { state, addLibraryFolder } = useLibrary();
   const { lists, setListEntry, watchedKeys, setWatchedEntries } = useProfiles();
   const { theme } = useTheme();
@@ -53,7 +57,7 @@ export default function ModernHome() {
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeFilter, setActiveFilter] = useState<LibraryFilter>('all');
-  const [activeHeroIndex, setActiveHeroIndex] = useState(0);
+  const [selectedHeroIndex, setActiveHeroIndex] = useState(0);
   const [heroHovered, setHeroHovered] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
 
@@ -112,7 +116,7 @@ export default function ModernHome() {
   const savedItems = useMemo(() => {
     const entries = lists.filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite');
     if (entries.length === 0) return [];
-    const byId = new Map(allItems.map((item) => [item.id, item]));
+    const byId = catalogIndex({movies,tvShows,animeShows}).byId;
     const seen = new Set<string>();
     return entries
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -123,7 +127,7 @@ export default function ModernHome() {
       })
       .map((entry) => byId.get(entry.mediaId))
       .filter((item): item is MediaItem => Boolean(item));
-  }, [allItems, lists]);
+  }, [movies, tvShows, animeShows, lists]);
   const visibleSavedItems = useMemo(
     () => matchesFilter ? savedItems.filter(matchesFilter) : savedItems,
     [matchesFilter, savedItems],
@@ -134,6 +138,7 @@ export default function ModernHome() {
   }, [visibleAnimeShows, visibleMovies, visibleTVShows]);
   const usesContinueWatchingHero = theme.modernHeroMode === 'continue-watching' && continueWatching.length > 0;
   const heroItems = usesContinueWatchingHero ? continueWatching.slice(0, 1) : featuredHeroItems;
+  const activeHeroIndex = selectedHeroIndex < heroItems.length ? selectedHeroIndex : 0;
   const hero = heroItems[activeHeroIndex] || heroItems[0];
   const heroWatchedByProgress = useMemo(() => hero ? matchesLibraryFilter(hero, 'watched', progress) : false, [hero, progress]);
   const heroWatched = heroWatchedByProgress || (hero ? isLocalItemWatched(hero, watchedKeys) : false);
@@ -153,15 +158,12 @@ export default function ModernHome() {
     }
   };
 
-  useEffect(() => {
-    if (activeHeroIndex < heroItems.length) return;
-    setActiveHeroIndex(0);
-  }, [activeHeroIndex, heroItems.length]);
 
   // Rotation stops for a reduced-motion preference, and while the pointer or
   // keyboard focus is inside the hero, so the slide never changes out from
   // under someone who is reading or interacting with it.
   const heroAutoRotates = pageVisible
+    && !artworkSuspended
     && heroItems.length > 1
     && !prefersReducedMotion
     && !heroHovered
@@ -170,7 +172,7 @@ export default function ModernHome() {
   useEffect(() => {
     if (!heroAutoRotates) return undefined;
     const rotationTimer = window.setInterval(() => {
-      setActiveHeroIndex((current) => (current + 1) % heroItems.length);
+      setActiveHeroIndex((current) => ((current < heroItems.length ? current : 0) + 1) % heroItems.length);
     }, 8000);
     return () => window.clearInterval(rotationTimer);
   }, [heroAutoRotates, heroItems.length]);
@@ -216,6 +218,7 @@ export default function ModernHome() {
             onHoverChange={setHeroHovered}
           />
           <main className="loom-modern-content-frame page-bottom-safe relative z-10 mt-7 space-y-10 px-[var(--loom-frame-inset)] pb-10">
+            <HomeSections searching={Boolean(query.trim()) || activeFilter !== 'all'}>
             {continueWatching.length > 0 && (
               <ContinueWatchingRail items={continueWatching} from={currentRoute} progress={progress} />
             )}
@@ -225,6 +228,7 @@ export default function ModernHome() {
             {visibleAnimeShows.length > 0 && <PosterRail title="Anime" items={visibleAnimeShows} from={currentRoute} />}
             {visibleTVShows.length > 0 && <PosterRail title="TV Shows" items={visibleTVShows} from={currentRoute} />}
             {visibleMovies.length > 0 && <PosterRail title="Movies" items={visibleMovies} from={currentRoute} />}
+            </HomeSections>
           </main>
         </>
       ) : isLoading ? (
@@ -310,13 +314,13 @@ function Hero({ item, from, inWatchlist, onToggleWatchlist, watched, onToggleWat
   const hasRating = displayedProviderRatings.length > 0 || item.rating > 0;
   const linkState = { from, artwork: routeArtworkState(item, posterSources(item)) };
   const heroSummary = item.summary || 'Dive in to this title and add it to your library for full details and playback.';
-  const [savedHeroLogo, setSavedHeroLogo] = useState('');
+  const [customLogo, setCustomLogo] = useState<{id: string; logo: string}>();
+  const savedHeroLogo = customLogo?.id === item.id ? customLogo.logo : '';
   useEffect(() => {
     let cancelled = false;
-    setSavedHeroLogo('');
     void desktopApi.getCustomArtwork(item.id)
       .then((artwork) => {
-        if (!cancelled) setSavedHeroLogo(artwork.logo || '');
+        if (!cancelled) setCustomLogo({id: item.id, logo: artwork.logo || ''});
       })
       .catch(() => {
         // The compact catalog remains the fallback when custom artwork cannot
@@ -336,33 +340,23 @@ function Hero({ item, from, inWatchlist, onToggleWatchlist, watched, onToggleWat
   // Compact/paired-library cards can carry opaque or signed playback keys.
   // Only pass an actual local filesystem path to the desktop thumbnail IPC.
   const heroFilePath = /^(?:\/|[A-Za-z]:[\\/])/.test(heroFilePathCandidate) ? heroFilePathCandidate : '';
-  const [generatedHeroArtwork, setGeneratedHeroArtwork] = useState('');
+  const [thumbnail, setThumbnail] = useState<{file: string; url: string}>();
+  const generatedHeroArtwork = thumbnail?.file === heroFilePath ? thumbnail.url : '';
   const heroThumbnailRequestRef = useRef('');
-  const generatedHeroArtworkRef = useRef('');
-  const heroThumbnailGenerationRef = useRef(0);
-  const artworkSuspendedRef = useRef(artworkSuspended);
-  artworkSuspendedRef.current = artworkSuspended;
   const requestHeroThumbnail = useCallback(() => {
-    if (artworkSuspendedRef.current || !heroFilePath || generatedHeroArtworkRef.current || heroThumbnailRequestRef.current === heroFilePath) return;
+    if (artworkSuspended || !heroFilePath || generatedHeroArtwork || heroThumbnailRequestRef.current === heroFilePath) return;
     heroThumbnailRequestRef.current = heroFilePath;
-    const generation = heroThumbnailGenerationRef.current;
     void desktopApi.getThumbnail(heroFilePath, '00:03:00')
       .then(({ url }) => {
-        if (generation !== heroThumbnailGenerationRef.current) return;
-        generatedHeroArtworkRef.current = url;
-        setGeneratedHeroArtwork(url);
+        if (heroThumbnailRequestRef.current === heroFilePath) setThumbnail({file: heroFilePath, url});
       })
       .catch(() => {
-        // Metadata artwork remains the normal path; a thumbnail is only a
-        // bounded local-file fallback for records without working artwork.
+        // Keep the existing artwork if the local file is unavailable.
       });
+  }, [artworkSuspended, generatedHeroArtwork, heroFilePath]);
+  useEffect(() => () => {
+    if (heroThumbnailRequestRef.current === heroFilePath) heroThumbnailRequestRef.current = '';
   }, [heroFilePath]);
-  useEffect(() => {
-    heroThumbnailGenerationRef.current += 1;
-    generatedHeroArtworkRef.current = '';
-    setGeneratedHeroArtwork('');
-    heroThumbnailRequestRef.current = '';
-  }, [heroArtworkSources.length, heroFilePath, requestHeroThumbnail]);
   useEffect(() => {
     if (!artworkSuspended && heroArtworkSources.length === 0) requestHeroThumbnail();
   }, [artworkSuspended, heroArtworkSources.length, requestHeroThumbnail]);
@@ -370,8 +364,8 @@ function Hero({ item, from, inWatchlist, onToggleWatchlist, watched, onToggleWat
     () => backdropSources(item, undefined, generatedHeroArtwork ? [generatedHeroArtwork] : []),
     [generatedHeroArtwork, item],
   );
-  const [logoFailed, setLogoFailed] = useState(false);
-  useEffect(() => setLogoFailed(false), [heroLogoSources, item.id]);
+  const [failedSources, setFailedSources] = useState<typeof heroLogoSources>();
+  const logoFailed = failedSources === heroLogoSources;
   const showsHeroLogo = !artworkSuspended && heroLogoSources.length > 0 && !logoFailed;
   const artworkTransition = prefersReducedMotion
     ? { duration: 0 }
@@ -435,12 +429,12 @@ function Hero({ item, from, inWatchlist, onToggleWatchlist, watched, onToggleWat
           >
             {showsHeroLogo ? (
               <img
-                src={heroLogoSources[0]}
+                src={artworkVariant(heroLogoSources[0], 'w780')}
                 alt={item.title}
                 decoding="async"
                 fetchPriority="high"
                 className="loom-modern-hero-logo max-h-[clamp(4.2rem,12vh,7.7rem)] w-[min(21rem,34vw)] object-contain object-left-bottom drop-shadow-[0_3px_18px_rgba(0,0,0,0.75)]"
-                onError={() => setLogoFailed(true)}
+                onError={() => setFailedSources(heroLogoSources)}
               />
             ) : (
               <>

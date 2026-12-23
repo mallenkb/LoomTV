@@ -1,3 +1,4 @@
+import { openTools } from '@/lib/desktopLayout';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { Link } from '@/lib/navigation';
 import CardPlayContent, { CARD_PLAY_ACTION_CLASS, CARD_PLAY_OVERLAY_CLASS } from './CardPlayContent';
@@ -12,12 +13,18 @@ import { posterSources, routeArtworkState, uniqueArtworkSources } from '@/lib/ar
 import { artworkVariant } from '@/lib/artworkVariants';
 import { desktopApi } from '@/lib/desktopApi';
 import { firstPlayableMediaPath, mediaLink } from '@/components/MediaPosterCard.helpers';
-import { resetProgress, useProgressSnapshot } from '@/lib/progress';
-import { matchesLibraryFilter } from '@/lib/libraryFilters';
+import { resetProgress, useWatchedProgress } from '@/lib/progress';
 import { isLocalItemWatched, localProgressPathsForItem, localWatchedKeysForItem } from '@/lib/watched';
 import { useArtworkSuspended } from '@/contexts/ArtworkSuspensionContext';
 import { usePosterEpisodeUpdates } from '@/contexts/EpisodeUpdatesContext';
 import { newBadgeFor } from '@/lib/newBadges';
+import { createPosterThumbnails } from './posterThumbnails';
+
+const memoryGB = (globalThis.navigator as Navigator & { deviceMemory?: number })?.deviceMemory;
+const requestPosterThumbnail = createPosterThumbnails(
+  (file, time) => desktopApi.getThumbnail(file, time),
+  memoryGB !== undefined && memoryGB <= 4 ? 1 : 2,
+);
 
 type MediaPosterCardVariant = 'home' | 'movies' | 'tv' | 'others';
 
@@ -51,20 +58,23 @@ function fileNameForItem(item: MediaItem): string {
   return filePath.split(/[\\/]/).filter(Boolean).pop() || item.title;
 }
 
-function usePosterArtwork(item: MediaItem, fallbackFilePath: string, preferGenerated = false, nearViewport = true) {
+function usePosterArtwork(item: MediaItem, fallbackFilePath: string, preferGenerated: boolean) {
   const artworkSuspended = useArtworkSuspended();
-  const [fallbackThumbnail, setFallbackThumbnail] = useState('');
+  const [nearViewport, setNearViewport] = useState(false);
+  const [thumbnail, setThumbnail] = useState<{file: string; preferGenerated: boolean; url: string}>();
+  const fallbackThumbnail = thumbnail?.file === fallbackFilePath && thumbnail.preferGenerated === preferGenerated
+    ? thumbnail.url : '';
   const baseImageSources = useMemo(() => posterSources(item), [item]);
   const generatedSources = useMemo(
     () => fallbackThumbnail ? [fallbackThumbnail] : [],
     [fallbackThumbnail],
   );
-  const imageSources = useMemo(
-    () => preferGenerated
+  const imageSources = useMemo(() => {
+    if (!generatedSources.length) return baseImageSources;
+    return preferGenerated
       ? uniqueArtworkSources(generatedSources, baseImageSources)
-      : posterSources(item, undefined, generatedSources),
-    [baseImageSources, generatedSources, item, preferGenerated],
-  );
+      : uniqueArtworkSources(baseImageSources, generatedSources);
+  }, [baseImageSources, generatedSources, preferGenerated]);
   // Grid and rail posters paint into roughly a 150px-wide box, which is 300
   // device pixels on a 2x display. w342 is the smallest TMDB rendition that
   // still covers that, and it decodes to well under half the resident memory
@@ -79,28 +89,15 @@ function usePosterArtwork(item: MediaItem, fallbackFilePath: string, preferGener
     [imageSources, item],
   );
 
+  const needsThumbnail = Boolean(fallbackFilePath && !fallbackThumbnail && (preferGenerated || !baseImageSources.length));
   useEffect(() => {
-    setFallbackThumbnail('');
-  }, [baseImageSources.length, fallbackFilePath, preferGenerated]);
+    if (!needsThumbnail || artworkSuspended || !nearViewport) return;
+    return requestPosterThumbnail(fallbackFilePath, preferGenerated ? '00:00:00' : '00:03:00', (url) => {
+      setThumbnail({ file: fallbackFilePath, preferGenerated, url });
+    });
+  }, [artworkSuspended, fallbackFilePath, nearViewport, needsThumbnail, preferGenerated]);
 
-  useEffect(() => {
-    if (artworkSuspended || !nearViewport || !fallbackFilePath || fallbackThumbnail || (!preferGenerated && baseImageSources.length > 0)) return;
-
-    let isMounted = true;
-    void desktopApi.getThumbnail(fallbackFilePath, preferGenerated ? '00:00:00' : '00:03:00')
-      .then(({ url }) => {
-        if (isMounted) setFallbackThumbnail(url);
-      })
-      .catch(() => {
-        if (isMounted) setFallbackThumbnail('');
-      });
-
-    return () => {
-      isMounted = false;
-    };
-  }, [artworkSuspended, baseImageSources.length, fallbackFilePath, fallbackThumbnail, nearViewport, preferGenerated]);
-
-  return { imageSources, cardSources, routeArtwork };
+  return { cardSources, routeArtwork, onNearViewportChange: needsThumbnail ? setNearViewport : undefined };
 }
 
 const MediaPosterCard = memo(function MediaPosterCard({
@@ -110,23 +107,19 @@ const MediaPosterCard = memo(function MediaPosterCard({
   metaLine = '',
   onPlay,
 }: MediaPosterCardProps) {
-  const [nearViewport, setNearViewport] = useState(false);
-  const { cardSources, routeArtwork } = usePosterArtwork(item, firstPlayableMediaPath(item), variant === 'others', nearViewport);
+  const { cardSources, routeArtwork, onNearViewportChange } = usePosterArtwork(item, firstPlayableMediaPath(item), variant === 'others');
   const isImage = variant === 'others' && item.format?.toLowerCase() === 'image';
   const displayTitle = variant === 'others' ? fileNameForItem(item) : item.title;
   const { watchedKeys, setWatchedEntries } = useProfiles();
-  const progress = useProgressSnapshot();
-  const watchedByProgress = matchesLibraryFilter(item, 'watched', progress);
+  const watchedByProgress = useWatchedProgress(item);
   const watched = watchedByProgress || isLocalItemWatched(item, watchedKeys);
   const { newEpisodesByShow, newSeasonByShow, newlyAdded } = usePosterEpisodeUpdates();
   const newBadge = newBadgeFor(item, { watched, watchedKeys, newEpisodesByShow, newSeasonByShow, newlyAdded });
-  const watchedKeysForItem = localWatchedKeysForItem(item);
-  const progressPaths = localProgressPathsForItem(item);
 
   const toggleWatched = () => {
     const present = !watched;
-    if (!present && watchedByProgress) void resetProgress(progressPaths);
-    void setWatchedEntries(watchedKeysForItem, present);
+    if (!present && watchedByProgress) void resetProgress(localProgressPathsForItem(item));
+    void setWatchedEntries(localWatchedKeysForItem(item), present);
   };
 
   const cardContent = (
@@ -136,7 +129,7 @@ const MediaPosterCard = memo(function MediaPosterCard({
         : 'loom-poster-frame relative aspect-[2/3] min-h-0 shrink-0 overflow-hidden rounded-lg transition-all duration-200'}>
         <SafeArtwork
           src={cardSources}
-          onNearViewportChange={setNearViewport}
+          onNearViewportChange={onNearViewportChange}
           alt={displayTitle}
           className={variant === 'others'
             ? 'flex h-full w-full items-center justify-center bg-transparent'
@@ -191,7 +184,24 @@ const MediaPosterCard = memo(function MediaPosterCard({
   );
 
   return (
-    <div className={`${ROOT_CLASS[variant]} relative`}>
+    <div className={ROOT_CLASS[variant] + ' relative'} draggable={variant !== 'others'}
+      onDragStart={event => {
+        if (variant === 'others') return;
+        event.stopPropagation();
+        event.dataTransfer.clearData();
+        event.dataTransfer.setData('application/x-loom-title', item.id);
+        event.dataTransfer.effectAllowed = 'copyMove';
+      }}
+      onContextMenu={event => {
+        if (variant === 'others') return;
+        event.preventDefault();
+        openTools('Preview', item.id);
+      }}
+      onKeyDown={event => {
+        if (event.key !== ' ' || variant === 'others' || (event.target as HTMLElement).closest('button')) return;
+        event.preventDefault();
+        openTools('Preview', item.id);
+      }}>
       {onPlay ? (
         <button type="button" data-search-result onClick={() => onPlay(item)} className="flex h-full w-full flex-col">
           {cardContent}

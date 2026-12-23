@@ -78,6 +78,7 @@ function fixture(options: { bundledRuntime?: boolean; source?: string; startSeco
     require: (id: string) => { assert.ok(id in dependencies, `Unexpected dependency ${id}`); return dependencies[id]; },
     setInterval: (fn: () => void, ms: number) => { intervals.set(fn, ms); return { fn, unref: () => undefined }; },
     clearInterval: (timer: { fn: () => void }) => { intervals.delete(timer.fn); },
+    setTimeout,
   });
   const { LibMpvSession, libMpvRuntimeSummary } = module.exports as {
     LibMpvSession: new (...args: unknown[]) => {
@@ -88,7 +89,7 @@ function fixture(options: { bundledRuntime?: boolean; source?: string; startSeco
     libMpvRuntimeSummary: () => string;
   };
   const session = new LibMpvSession(runtime, owner, {}, options.source ?? 'toy.mkv',
-    { startSeconds: options.startSeconds, ...options.start }, () => undefined);
+    { startSeconds: options.startSeconds, ...options.start }, () => undefined, 1);
   const poll = () => { for (const fn of [...intervals.keys()]) fn(); };
   const batch = (...messages: unknown[]) => { queued.push(...messages); poll(); };
   const event = (message: unknown) => batch(message);

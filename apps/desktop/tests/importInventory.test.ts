@@ -156,6 +156,19 @@ test('a parent-only rename records every contained original path before moving',
   assert.ok(fs.existsSync(hidden));
 });
 
+test('a folder move records only new content, and cleanup still refuses folders', (t) => {
+  const f = organizationFixture(t);
+  const video = f.file('Runner (2026)/Runner (2026).mkv');
+  const folder = path.dirname(video);
+  f.inventory.captureLibrary([f.item(video)], [f.root]);
+  const added = f.file('Runner (2026)/notes.txt', 'later');
+  assert.throws(() => f.inventory.capturePaths([folder], [f.root]), /Only regular files/);
+  assert.equal(f.inventory.all().length, 1);
+  f.inventory.capturePaths([folder, added], [f.root], { folders: true });
+  const captured = f.inventory.all().flatMap((record) => record.entries.map((entry) => entry.current));
+  assert.deepEqual(captured.toSorted(), [folder, video, added].toSorted(), 'each path is recorded once');
+});
+
 for (const category of ['tv', 'anime'] as const) {
   test(`${category}: a duplicate episode dropped in the show root is left for review`, (t) => {
     const f = organizationFixture(t);

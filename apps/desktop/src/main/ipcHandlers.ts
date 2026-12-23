@@ -1,3 +1,4 @@
+import { maintenanceRequest } from '../shared/maintenance.ts';
 import type { PhotoLibraryApi } from '../shared/photoLibrary.ts';
 import { parseAddonPlaybackReference } from '../shared/addonPlaybackReference.ts';
 import type { AddonPlaybackLease } from './stremioPlayback.ts';
@@ -59,11 +60,13 @@ import {
   setLibVlcPlaybackViewport,
   syncLibVlcPlaybackSurface,
 } from './libvlcPlayback.ts';
+import { readLibVlcDiagnostics } from './libvlcDiagnostics.ts';
 import { z } from 'zod';
 import { lanProviderRatingsSchema } from '@loom-media-server/lan-protocol';
 import { playbackStartOptionsSchema, playbackCommandSchema, playbackTimeSchema, externalBrowserUrl, authorizeFolderReveal, boundedIpcRecord } from './ipcPlaybackValidation.ts';
 import { parseIpcArguments, startupLibraryRenderArgsSchema } from './ipcValidation.ts';
 import { recordFirstLibraryRender } from './startupTiming.ts';
+import { beginStartupReveal, completeStartupReveal, markStartupPainted } from './startupReveal.ts';
 import { metadataProviderRequestSchema } from './metadataProviderGateway.ts';
 import { parseIptvPlaybackReference } from '../shared/iptvPlayback.ts';
 import { isTrustedVideoPageUrl, parseExternalPlaybackReference } from '../shared/externalPlayback.ts';
@@ -366,6 +369,7 @@ export interface IpcHandlerDependencies<
   libraryIndexForRenderer: () => IpcResult<'library:get-index'>;
   libraryIndexIfChanged: (knownFingerprint?: string) => IpcResult<'library:get-index-if-changed'> | Promise<IpcResult<'library:get-index-if-changed'>>;
   libraryItemForRenderer: (mediaId: string) => IpcResult<'library:get-item'> | Promise<IpcResult<'library:get-item'>>;
+  requestLibrarySync: () => void;
   scanLibrary: (
     library: TLibraryData,
     options: {
@@ -400,12 +404,13 @@ export interface IpcHandlerDependencies<
   previewLibraryOriginal: (id: string) => IpcResult<'library:original-preview'>;
   restoreLibraryOriginal: (id: string) => Promise<IpcResult<'library:original-restore'>>;
   previewMediaRenames: (importId?: string) => IpcResult<'library:rename-preview'> | Promise<IpcResult<'library:rename-preview'>>;
-  applyMediaRenames: (entryIds: string[], importId?: string) => IpcResult<'library:rename-apply'>;
+  applyMediaRenames: (entryIds: string[], importId?: string) => IpcResult<'library:rename-apply'> | Promise<IpcResult<'library:rename-apply'>>;
   listMediaRenames: (offset?: number) => IpcResult<'library:rename-history'>;
   getMediaRenameRecord: (batchId: string) => IpcResult<'library:rename-record'>;
   originalFileName: (filePath: string) => IpcResult<'library:original-file-name'>;
-  libraryCleanupHistory: () => IpcResult<'library:cleanup-history'>;
-  restoreLibraryCleanup: (batchId: string) => IpcResult<'library:cleanup-restore'>;
+  maintainLibrary: (request: IpcContract['library:maintenance']['args'][0]) => Promise<IpcResult<'library:maintenance'>>;
+  libraryCleanupHistory: (offset?:number,search?:string) => IpcResult<'library:cleanup-history'>;
+  restoreLibraryCleanup: (batchId: string, index?: number) => Promise<IpcResult<'library:cleanup-restore'>>;
   undoMediaRename: (batchId: string) => IpcResult<'library:rename-undo'>;
   mediaRenameStatus: () => IpcResult<'library:rename-status'>;
   libraryEpisodeUpdates: () => Promise<IpcResult<'library:episode-updates'>>;
@@ -735,6 +740,9 @@ export function registerIpcHandlers<
 
   handleNoArgs('library:get', () => deps.libraryForRenderer());
   handle('startup:library-render', (_event, timestamp) => recordFirstLibraryRender(timestamp), startupLibraryRenderArgsSchema);
+  handleNoArgs('startup:painted', () => markStartupPainted());
+  handleNoArgs('startup:begin-reveal', () => beginStartupReveal());
+  handleNoArgs('startup:complete-reveal', () => completeStartupReveal());
   handle('diagnostics:performance', async (_event, action) => {
     deps.authorizeSettingsWrite();
     const sample = await deps.desktopPerformance(action);
@@ -746,6 +754,10 @@ export function registerIpcHandlers<
     z.tuple([z.string().regex(/^[0-9a-f]{32}$/).optional()]));
   handle('library:get-item', (_event, mediaId) => deps.libraryItemForRenderer(mediaId), z.tuple([nonEmptyString]));
 
+  handleNoArgs('library:request-sync', () => {
+    deps.authorizeSettingsWrite();
+    deps.requestLibrarySync();
+  });
   handle('library:scan', async (event, options?: { force?: boolean; mode?: IpcLibraryScanMode }) => {
     deps.authorizeSettingsWrite();
     return enqueueLibraryScan(async () => {
@@ -976,14 +988,18 @@ export function registerIpcHandlers<
     deps.authorizeMediaPath(filePath);
     return deps.originalFileName(filePath);
   }, z.tuple([nonEmptyString.max(4096)]));
-  handleNoArgs('library:cleanup-history', () => {
+  handle('library:maintenance', (_event, request) => {
     deps.authorizeSettingsWrite();
-    return deps.libraryCleanupHistory();
-  });
-  handle('library:cleanup-restore', (_event, batchId) => {
+    return deps.maintainLibrary(request);
+  }, z.tuple([maintenanceRequest]));
+  handle('library:cleanup-history', (_event,offset,search) => {
     deps.authorizeSettingsWrite();
-    return deps.restoreLibraryCleanup(batchId);
-  }, z.tuple([z.string().uuid()]));
+    return deps.libraryCleanupHistory(offset,search);
+  }, z.tuple([z.number().int().nonnegative().optional(),z.string().max(256).optional()]));
+  handle('library:cleanup-restore', (_event, batchId, index) => {
+    deps.authorizeSettingsWrite();
+    return deps.restoreLibraryCleanup(batchId, index);
+  }, z.tuple([z.string().uuid(), z.number().int().nonnegative().optional()]));
   handleNoArgs('library:episode-updates', () => deps.libraryEpisodeUpdates());
   handleNoArgs('library:health', () => {
     deps.authorizeSettingsWrite();
@@ -1265,7 +1281,7 @@ export function registerIpcHandlers<
 
   handleNoArgs('mpv:refresh-availability', () => libMpvAvailability(true));
 
-  handle('mpv:start', (event, filePath, options) => {
+  handle('mpv:start', async (event, filePath, options) => {
     const requestedPath = String(filePath || '');
     const addon = parseAddonPlaybackReference(requestedPath);
     if (parseExternalPlaybackReference(requestedPath)) throw new Error('Remote media requires an addon playback session.');
@@ -1279,7 +1295,7 @@ export function registerIpcHandlers<
         deps.assertLocalMediaPath(subtitleFile.path);
         deps.assertSubtitleCanAccessMediaPath?.(requestedPath, subtitleFile.path);
       }
-      const result = startLibMpvPlayback(event.sender, mediaPath, options, { onDispose: lease?.release });
+      const result = await startLibMpvPlayback(event.sender, mediaPath, options, { onDispose: lease?.release });
       if (lease) {
         if (result.ok && result.sessionId) lease.onRevoke(() => { stopLibMpvPlayback(result.sessionId); });
         else lease.release();
@@ -1295,6 +1311,9 @@ export function registerIpcHandlers<
   );
 
   handle('mpv:stop', (_event, sessionId) => stopLibMpvPlayback(sessionId), z.tuple([nonEmptyString]));
+
+  handle('libvlc:diagnostics', (event, sessionId) =>
+    readLibVlcDiagnostics(event.sender, sessionId), z.tuple([nonEmptyString]));
 
   handle('libvlc:availability', () => libVlcAvailability(), z.tuple([]));
 
@@ -1646,6 +1665,13 @@ export function registerIpcHandlers<
     preparingEpisode = true;
     try {
       await deps.probeMedia(filePath);
+      if (!deps.canPrepareNextEpisode(filePath)) return;
+      deps.authorizeMediaPath(filePath);
+      const handle = await fs.promises.open(filePath, 'r');
+      try {
+        // Warm only the container header in the OS cache. Never open a second decoder.
+        if ((await handle.stat()).isFile()) await handle.read(Buffer.allocUnsafe(512 * 1024), 0, 512 * 1024, 0);
+      } finally { await handle.close(); }
     } finally {
       preparingEpisode = false;
     }

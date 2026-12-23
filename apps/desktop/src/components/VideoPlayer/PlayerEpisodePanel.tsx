@@ -46,40 +46,33 @@ function seasonCode(season: number): string {
 }
 
 function EpisodeThumbnail({
+  nearViewport,
   code,
   episode,
   file,
   title,
 }: {
+  nearViewport: boolean;
   code: string;
   episode: EpisodeMeta;
   file?: EpisodeFile;
   title: string;
 }) {
-  const [generatedThumbnail, setGeneratedThumbnail] = useState('');
+  const [generated, setGenerated] = useState<{ path: string; url: string } | null>(null);
   const filePath = file?.filePath || '';
   const existingThumbnail = episode.still || file?.still || file?.thumbnail || '';
+  const generatedThumbnail = generated?.path === filePath ? generated.url : '';
 
   useEffect(() => {
+    if (!nearViewport || !filePath || filePath.startsWith('addon-video:') || existingThumbnail || generatedThumbnail) return;
     let cancelled = false;
-    setGeneratedThumbnail('');
-
-    if (!filePath || filePath.startsWith('addon-video:') || existingThumbnail) return () => {
-      cancelled = true;
-    };
-
     void desktopApi.getThumbnail(filePath, '00:03:00')
       .then(({ url }) => {
-        if (!cancelled) setGeneratedThumbnail(url);
+        if (!cancelled && url) setGenerated({ path: filePath, url });
       })
-      .catch(() => {
-        if (!cancelled) setGeneratedThumbnail('');
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [existingThumbnail, filePath]);
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [existingThumbnail, filePath, generatedThumbnail, nearViewport]);
 
   const sources = useMemo(() => [
     episode.still,
@@ -193,6 +186,7 @@ const PlayerEpisodeRow = memo(function PlayerEpisodeRow({
     >
       <span ref={thumbnailRef} className="relative block w-32 shrink-0 overflow-hidden rounded-[8px]">
         <EpisodeThumbnail
+          nearViewport={isNearViewport}
           code={code}
           episode={episode}
           file={file}

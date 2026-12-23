@@ -30,3 +30,16 @@ export function subtitleMediaSeconds(
 export function subtitleCueSeconds(mediaSeconds: number, delaySeconds: number): number {
   return mediaSeconds - (Number.isFinite(delaySeconds) ? delaySeconds : 0);
 }
+
+// HTML media emits timeupdate periodically. Only wake between those events
+// for a nearby cue edge. The timer rechecks media time before changing text.
+export function subtitleBoundaryDelay(
+  cueTime: number,
+  until: number,
+  video: Pick<HTMLVideoElement, 'paused' | 'ended' | 'seeking' | 'readyState' | 'playbackRate'>,
+): number | undefined {
+  if (video.paused || video.ended || video.seeking || video.readyState < 3 || video.playbackRate <= 0) return;
+  const remaining = (until - cueTime) * 1000 / video.playbackRate;
+  // A stalled or quantized clock must not spin on a sub-millisecond gap.
+  if (remaining > 0 && remaining <= 1_000) return Math.max(8, Math.ceil(remaining));
+}

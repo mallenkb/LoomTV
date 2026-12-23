@@ -306,13 +306,13 @@ export default function ContinueWatchingBar({ isHidden = false, onPlay }: Contin
   const [failedSources, setFailedSources] = useState<string[]>([]);
 
   const candidate = useMemo(
-    () => findLatestCandidate(
+    () => isHidden ? null : findLatestCandidate(
       state.movies,
       [...state.tvShows, ...state.animeShows],
       progress,
       watchedKeys,
     ),
-    [progress, state.animeShows, state.movies, state.tvShows, watchedKeys],
+    [isHidden, progress, state.animeShows, state.movies, state.tvShows, watchedKeys],
   );
 
   useEffect(() => {

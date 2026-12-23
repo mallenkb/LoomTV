@@ -37,6 +37,7 @@ const { sha256File } = require('./file-digest.cjs');
 const { fetchReleaseAsset } = require('./github-release-asset.cjs');
 const { spawnSync } = require('node:child_process');
 const { ensureBridge } = require('./libmpv-bridge.cjs');
+const { ensureMacVlcPlugins } = require('./libvlc-plugins.cjs');
 
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
 const RESOURCES_ROOT = path.join(DESKTOP_ROOT, 'resources');
@@ -259,6 +260,22 @@ async function main() {
     const archive = await verifiedArchive(manifest, runtime);
     install(runtime, archive);
     console.log(`[native-runtimes] Installed ${runtime.id} into resources/${runtime.destination}.`);
+  }
+  for (const runtime of runtimes.filter(candidate => candidate.id.startsWith('libvlc-darwin-'))) {
+    try {
+      await ensureMacVlcPlugins(
+        path.join(RESOURCES_ROOT, runtime.destination), runtime.archs[0],
+        path.join(STAMP_ROOT, runtime.id + '-plugins.json'),
+        () => verifiedArchive({ baseUrl: 'https://download.videolan.org/pub/videolan/vlc/3.0.23/' }, {
+          archive: 'vlc-3.0.23.tar.xz',
+          size: 26486988,
+          sha256: 'e891cae6aa3ccda69bf94173d5105cbc55c7a7d9b1d21b9b21666e69eff3e7e0',
+        }),
+      );
+    } catch (error) {
+      if (required) throw error;
+      console.warn('[libvlc] Keeping current plugins for ' + runtime.id + ': ' + error.message);
+    }
   }
   for (const runtime of runtimes.filter((candidate) => candidate.id.startsWith('libmpv-darwin-'))) {
     if (process.platform !== 'darwin') {

@@ -3,6 +3,9 @@ import test from 'node:test';
 
 import { DEFAULT_SUBTITLE_STYLE, SUBTITLE_STYLE_KEY } from '../src/components/VideoPlayer/constants.ts';
 import {
+  awaitsSubtitleFormat,
+  canStayOnLibVlcSubtitle,
+  hasShownFirstPicture,
   hasReachedInitialResumePosition,
   initialHlsStartPosition,
   initialStreamOffset,
@@ -12,6 +15,7 @@ import {
   resolveInitialPlaybackPosition,
   transcodeSeekRestartOptions,
   isEditableShortcutTarget,
+  isFullscreenDoubleClick,
   isPlayerControlTarget,
   keepsPlayerFocus,
   shouldRestartUnseekableDirectStream,
@@ -101,6 +105,15 @@ test('player keeps focus on fields the user types into or adjusts', () => {
   }
   assert.equal(keepsPlayerFocus(new MockElement() as unknown as EventTarget), false);
   assert.equal(keepsPlayerFocus(null), false);
+});
+
+test('fullscreen requires two quick clicks in the same small area', () => {
+  const first = { timeStamp: 1000, clientX: 100, clientY: 200 };
+  assert.equal(isFullscreenDoubleClick(first, { ...first, timeStamp: 1170 }), true);
+  assert.equal(isFullscreenDoubleClick(first, { timeStamp: 1220, clientX: 103, clientY: 204 }), true);
+  assert.equal(isFullscreenDoubleClick(first, { ...first, timeStamp: 1221 }), false);
+  assert.equal(isFullscreenDoubleClick(first, { ...first, timeStamp: 1140, clientX: 106 }), false);
+  assert.equal(isFullscreenDoubleClick(first, first), false);
 });
 
 test('player control targets include buttons sliders links and side panels', () => {
@@ -408,4 +421,26 @@ test('native subtitle tracks remain available as an external subtitle fallback',
     overlayVisible: false,
     subtitleIsBurnedIn: false,
   }), false);
+});
+
+test('the opening loader stays until a native engine draws its first picture', () => {
+  assert.equal(hasShownFirstPicture({ status: 'loading', position: 12 }), false);
+  assert.equal(hasShownFirstPicture({ status: 'ready', paused: false }), false, 'resuming, clock not started');
+  assert.equal(hasShownFirstPicture({ status: 'ready', paused: false, position: 0 }), false);
+  assert.equal(hasShownFirstPicture({ status: 'ready', paused: false, position: 0.02 }), true);
+  assert.equal(hasShownFirstPicture({ status: 'ready', paused: true, position: 0 }), true);
+});
+
+test('captions are not drawn twice while LibVLC waits for the subtitle format', () => {
+  assert.equal(awaitsSubtitleFormat('libvlc', 2, ''), true);
+  assert.equal(awaitsSubtitleFormat('libvlc', 2, 'subrip'), false);
+  assert.equal(awaitsSubtitleFormat('libvlc', -1000, ''), false, 'external files already have a format');
+  assert.equal(awaitsSubtitleFormat('mpv', 2, ''), false);
+});
+
+test('a text track LibVLC is drawing stays visible until Loom takes over', () => {
+  assert.equal(canStayOnLibVlcSubtitle({ formatted: false, alreadyDrawn: false }), true);
+  assert.equal(canStayOnLibVlcSubtitle({ codec: 'ass', formatted: true, alreadyDrawn: false }), true);
+  assert.equal(canStayOnLibVlcSubtitle({ codec: 'subrip', formatted: false, alreadyDrawn: true }), true);
+  assert.equal(canStayOnLibVlcSubtitle({ codec: 'subrip', formatted: false, alreadyDrawn: false }), false);
 });

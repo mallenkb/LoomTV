@@ -1,3 +1,4 @@
+import DesktopCommands from './components/DesktopCommands';
 import PageSearchFallback from './components/PageSearchFallback';
 import AddonSourcePicker from './components/AddonSourcePicker';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
@@ -28,9 +29,8 @@ import VideoPlayer from './components/VideoPlayer/LazyVideoPlayer';
 import ContinueWatchingBar from './components/ContinueWatchingBar';
 import { ConfirmProvider } from '@/components/ConfirmProvider';
 import ErrorBoundary from './components/ErrorBoundary';
-import { ToastProvider } from './components/ToastProvider';
+import { ToastProvider, useToast } from './components/ToastProvider';
 import { ThemeProvider } from './components/ThemeProvider';
-import LoomLogo from './components/LoomLogo';
 import DesktopOnboarding from './components/DesktopOnboarding';
 import FirstRunLibrarySetup from './components/onboarding/FirstRunLibrarySetup';
 import {
@@ -47,6 +47,7 @@ import {
   type DesktopLibraryMode,
 } from './lib/remoteDesktop';
 import { isMediaProtocolUrl } from './shared/mediaProtocol.ts';
+import { StartupSplash, finishStartup } from './lib/startupSplash';
 import { ArtworkSuspensionContext, useWindowHiddenFor } from './contexts/ArtworkSuspensionContext';
 import { isIptvPlaybackReference } from './shared/iptvPlayback.ts';
 import { parseAddonPlaybackReference } from './shared/addonPlaybackReference.ts';
@@ -92,33 +93,6 @@ function isRemotePlaybackSource(filePath: string): boolean {
 const StartupReadyContext = createContext<() => void>(() => undefined);
 const StartupVisibilityContext = createContext(false);
 
-function StartupSplash({ message = 'Preparing your library' }: { message?: string }) {
-  return (
-    <div
-      className="fixed inset-0 z-[10000] grid select-none place-items-center bg-black text-white"
-      role="status"
-      aria-live="polite"
-      aria-label={`Loom startup: ${message}`}
-    >
-      <div className="grid justify-items-center gap-7">
-        <div style={{ '--loom-logo-word': '#f5f5f5' } as React.CSSProperties}>
-          <LoomLogo className="h-auto w-64" accent="#1680ff" />
-        </div>
-        <p className="max-w-md text-center text-sm tracking-wide text-[#999]">{message}</p>
-        <div className="flex h-2 gap-2" aria-hidden="true">
-          {[0, 160, 320].map((delay) => (
-            <span
-              key={delay}
-              className="h-2 w-2 animate-pulse rounded-full bg-[#1680ff] motion-reduce:animate-none"
-              style={{ animationDelay: `${delay}ms` }}
-            />
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function StartupReadySignal({
   ready = true,
   onReady,
@@ -158,7 +132,12 @@ export default function App() {
   const hasDesktopLibVlcBridge = Boolean(window.desktopApi?.libvlc?.refreshAvailability);
   const [contentReady, setContentReady] = useState(false);
   const startupReady = contentReady;
-  const markStartupReady = useCallback(() => setContentReady(true), []);
+  const startupFinishingRef = useRef(false);
+  const markStartupReady = useCallback(() => {
+    if (startupFinishingRef.current) return;
+    startupFinishingRef.current = true;
+    void finishStartup().finally(() => setContentReady(true));
+  }, []);
 
   useEffect(() => {
     if (!hasDesktopLibVlcBridge || !startupReady) return undefined;
@@ -377,9 +356,9 @@ function DesktopBootstrap() {
 function ProfileGateOrShell({ initialSetup }: { initialSetup: DesktopLibraryMode | null }) {
   const { activeProfile, gateOpen, gateOpenedFromApp, generation, isLoading } = useProfiles();
   const [firstRunSetupDismissed, setFirstRunSetupDismissed] = useState(false);
-  useEffect(() => {
-    if (!isLoading && activeProfile && activeProfile.type !== 'owner') setFirstRunSetupDismissed(true);
-  }, [activeProfile, isLoading]);
+  if (!firstRunSetupDismissed && !isLoading && activeProfile && activeProfile.type !== 'owner') {
+    setFirstRunSetupDismissed(true);
+  }
   if (isLoading) return <div className="h-screen bg-[var(--loom-bg)]" />;
   if (!activeProfile) {
     return <><StartupReadySignal /><ProfileGate initialSetup={initialSetup} /></>;
@@ -405,6 +384,17 @@ function AppShell({
   onFirstRunLibrarySetupDismissed?: () => void;
 }) {
   const shouldReduceMotion = useReducedMotion();
+  const { showToast } = useToast();
+  useEffect(() => {
+    let last = 0;
+    const warn = () => {
+      if (Date.now() - last < 60000) return;
+      last = Date.now();
+      showToast({title:'Progress could not be saved',description:'Check the library connection and available disk space.',tone:'warning'});
+    };
+    window.addEventListener('loom:progress-unsaved',warn);
+    return () => window.removeEventListener('loom:progress-unsaved',warn);
+  }, [showToast]);
   const { state: libraryState } = useLibrary();
   const { activeProfile, gateOpen, gateOpenedFromApp, openGate } = useProfiles();
   const markAppReady = useContext(StartupReadyContext);
@@ -419,17 +409,9 @@ function AppShell({
     // Keep recent details for Back and never cancel active or in-flight reads.
     trimQueryCache(reason === 'pressure' ? { maxBytes: 0, maxEntries: 0 } : { maxBytes: 4 * 1024 * 1024, maxEntries: 64 });
   }), []);
-  const [librarySetupOpen, setLibrarySetupOpen] = useState(showFirstRunLibrarySetup);
   const dismissLibrarySetup = useCallback(() => {
-    setLibrarySetupOpen(false);
     onFirstRunLibrarySetupDismissed?.();
   }, [onFirstRunLibrarySetupDismissed]);
-  useEffect(() => {
-    if (showFirstRunLibrarySetup && activeProfile?.type === 'owner') setLibrarySetupOpen(true);
-  }, [activeProfile?.type, showFirstRunLibrarySetup]);
-  useEffect(() => {
-    if (activeProfile?.type !== 'owner') setLibrarySetupOpen(false);
-  }, [activeProfile?.type]);
   // A renderer reload can preserve the document element while the player
   // component is being replaced. Never leave the native-player transparency
   // mode latched over the normal library shell after playback has closed.
@@ -445,7 +427,7 @@ function AppShell({
   const showLibraryFilter = !nowPlaying && !gateOpen && isLibraryFilterPath(location.pathname);
   const hideContinueBar = Boolean(nowPlaying) || gateOpen || !showContinueBarOnRoute;
   const reserveContinueBarSpace = showContinueBarOnRoute && !nowPlaying;
-  const librarySetupVisible = librarySetupOpen && activeProfile?.type === 'owner';
+  const librarySetupVisible = showFirstRunLibrarySetup && activeProfile?.type === 'owner';
   const appUnderlayHidden = Boolean(nowPlaying || gateOpen || librarySetupVisible);
   // A gate opened from inside the app sits beside the side nav, so only the
   // page under it is hidden and the nav stays reachable. The startup and
@@ -458,7 +440,7 @@ function AppShell({
   }, [markAppReady]);
   const libraryRenderRecordedRef = useRef(false);
   useEffect(() => {
-    if (!homeReady || appUnderlayHidden || libraryRenderRecordedRef.current || !window.desktopApi?.recordFirstLibraryRender) return;
+    if (!homeReady || !appStartupReady || appUnderlayHidden || libraryRenderRecordedRef.current || !window.desktopApi?.recordFirstLibraryRender) return;
     let frame = window.requestAnimationFrame(() => {
       frame = window.requestAnimationFrame(() => {
         libraryRenderRecordedRef.current = true;
@@ -466,7 +448,7 @@ function AppShell({
       });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [appUnderlayHidden, homeReady]);
+  }, [appStartupReady, appUnderlayHidden, homeReady]);
 
   const handlePlayMedia = useCallback((
     filePath: string,
@@ -604,6 +586,19 @@ function AppShell({
   }, []);
   const nowPlayingAddonTarget = nowPlaying?.addonTarget;
 
+  // Laying the shell out around an empty library made the navigation jump and
+  // its selection slide across once the real library arrived. Nothing is
+  // visible under the splash, so wait. A later reload keeps the shell mounted.
+  const [shellMounted, setShellMounted] = useState(libraryState.isStartupPrepared);
+  if (libraryState.isStartupPrepared && !shellMounted) setShellMounted(true);
+  if (!shellMounted) {
+    return (
+      <div className="loom-app-shell h-screen">
+        {appStartupReady && <StartupSplash />}
+      </div>
+    );
+  }
+
   return (
     <LibraryFilterVisibilityContext.Provider value={showLibraryFilter}>
     <div className="loom-app-shell flex h-screen text-[var(--loom-text)]">
@@ -612,6 +607,7 @@ function AppShell({
       <ArtworkSuspensionContext.Provider value={artworkSuspended}>
       <div className="loom-app-underlay contents" aria-hidden={sidebarHidden ? 'true' : undefined}>
       <Sidebar />
+      {!nowPlaying && !gateOpen && !pendingAddon && <DesktopCommands key={activeProfile?.id} />}
       <PageSearchFallback />
       <div
         className={`loom-main-drag-region${isSettingsRoute ? ' loom-main-drag-region-settings' : ''}`}
@@ -629,7 +625,7 @@ function AppShell({
         <motion.div
           key={location.pathname}
           className="loom-route-transition-frame"
-          initial={shouldReduceMotion || document.documentElement.dataset.loomRenderer === 'webkit' ? false : { opacity: 0.82 }}
+          initial={!homeReady || shouldReduceMotion || document.documentElement.dataset.loomRenderer === 'webkit' ? false : { opacity: 0.82 }}
           animate={{ opacity: 1 }}
           transition={shouldReduceMotion ? { duration: 0 } : { duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
         >

@@ -20,11 +20,23 @@ function mountPreview() {
   let nextFrame = 0;
   const requests: number[] = [];
   let disposed = false;
+  let trims = 0;
+  const visibility = new Set<() => void>();
+  const document = {
+    hidden: false,
+    addEventListener(name: string, callback: () => void) {
+      if (name === 'visibilitychange') visibility.add(callback);
+    },
+    removeEventListener(name: string, callback: () => void) {
+      if (name === 'visibilitychange') visibility.delete(callback);
+    },
+  };
   let suspensions = 0;
   class Cache {
     request(seconds: number) { requests.push(seconds); }
     nearest() { return null; }
     suspend() { suspensions += 1; }
+    trim() { trims++; }
     dispose() { disposed = true; }
   }
 
@@ -73,6 +85,7 @@ function mountPreview() {
   runInNewContext(compiled, {
     exports,
     require: (id: string) => { assert.ok(id in imports, `Unexpected import ${id}`); return imports[id]; },
+    document,
     window: {
       addEventListener: (name: string, listener: Listener) => { windows.set(name, listener); },
       removeEventListener: (name: string) => { windows.delete(name); },
@@ -95,6 +108,10 @@ function mountPreview() {
     },
     flushFrame() { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach((callback) => callback()); },
     unmount() { slots.forEach((slot) => slot.cleanup?.()); },
+    hideDocument() { document.hidden = true; visibility.forEach(callback => callback()); },
+    get subscribers() { return visibility.size; },
+    get scheduledFrames() { return nextFrame; },
+    get trims() { return trims; },
     get disposed() { return disposed; },
     get suspensions() { return suspensions; },
   };
@@ -138,6 +155,16 @@ test('hover and primary-button drag update the preview position, then pointer ex
   assert.equal(preview.disposed, true);
 });
 
+test('pointer bursts use one animation frame and the latest cursor position', () => {
+  const preview = mountPreview();
+  preview.render();
+  for (const clientX of [10, 30, 60, 110, 160]) preview.listeners.get('pointermove')?.({ clientX, buttons: 0 });
+  assert.equal(preview.scheduledFrames, 1);
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [75]);
+  preview.unmount();
+});
+
 test('native drag renders a timestamp without pulling thumbnails', () => {
   const preview = mountPreview();
   preview.render();
@@ -162,4 +189,20 @@ test('native drag renders a timestamp without pulling thumbnails', () => {
   preview.flushFrame();
   assert.deepEqual(preview.requests, [25, 75]);
   preview.unmount();
+});
+
+test('hiding the player releases preview frames and cancels a queued hover', () => {
+  const preview = mountPreview();
+  preview.render();
+  preview.listeners.get('pointermove')?.({ clientX: 60, buttons: 0 });
+  preview.flushFrame();
+  assert.ok(preview.render());
+  preview.listeners.get('pointermove')?.({ clientX: 160, buttons: 0 });
+  preview.hideDocument();
+  preview.flushFrame();
+  assert.deepEqual(preview.requests, [25]);
+  assert.equal(preview.trims, 1);
+  assert.equal(preview.render(), null);
+  preview.unmount();
+  assert.equal(preview.subscribers, 0);
 });

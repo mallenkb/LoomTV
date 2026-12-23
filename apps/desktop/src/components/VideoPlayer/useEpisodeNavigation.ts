@@ -23,6 +23,7 @@ type EpisodeNavigationOptions = {
   onEpisodeChange?: (filePath: string, season: number, episode: number) => void;
   playableEpisodes: EpisodeFile[];
   position: number;
+  playbackPositionRef: RefObject<number>;
   playbackDurationRef: RefObject<number>;
   playbackEngineRef: RefObject<PlaybackEngine | null>;
   probedDurationRef: RefObject<number>;
@@ -47,6 +48,7 @@ export function useEpisodeNavigation({
   onEpisodeChange,
   playableEpisodes,
   position,
+  playbackPositionRef,
   playbackDurationRef,
   playbackEngineRef,
   probedDurationRef,
@@ -61,11 +63,15 @@ export function useEpisodeNavigation({
   const transitionToEpisode = useCallback((next: EpisodeFile) => {
     if (!onEpisodeChange || !next.filePath || next.filePath === filePath) return;
 
+    if (pendingEpisodeTransitionRef.current) return;
+    // Read the live clock rather than the throttled React position. A natural
+    // completion has already advanced this clock to the full duration.
+    void saveProgress(filePath, playbackPositionRef.current, playbackDurationRef.current || probedDurationRef.current);
     pendingEpisodeTransitionRef.current = next.filePath;
     userPausedRef.current = false;
     suppressPauseIntentUntilMsRef.current = performance.now() + 2000;
     const video = videoRef.current;
-    if (playbackEngineRef.current) void playbackEngineRef.current.pause();
+    if (playbackEngineRef.current) void playbackEngineRef.current.pause().catch(() => undefined);
     if (video) {
       video.autoplay = false;
       video.pause();
@@ -75,6 +81,10 @@ export function useEpisodeNavigation({
   }, [
     filePath,
     onEpisodeChange,
+    playbackPositionRef,
+    playbackDurationRef,
+    probedDurationRef,
+    saveProgress,
     pendingEpisodeTransitionRef,
     playbackEngineRef,
     setPaused,

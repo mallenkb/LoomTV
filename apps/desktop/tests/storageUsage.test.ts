@@ -16,5 +16,11 @@ test('storage accounting excludes unrelated media and never traverses linked dir
   await fs.writeFile(path.join(media, 'video'), '456789');
   await fs.symlink(media, path.join(artwork, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
   await fs.writeFile(path.join(root, 'loomtv-canonical.sqlite-wal'), '12');
-  assert.deepEqual(await measureStorage(root), { artwork: 3, previews: 0, browser: 0, backups: 0, database: 2 });
+  for (const [folder, contents] of [['Library snapshots', '1234'], ['library-cleanup', '12345']]) {
+    await fs.mkdir(path.join(root, folder));
+    await fs.writeFile(path.join(root, folder, 'file'), contents);
+  }
+  assert.deepEqual(await measureStorage(root), {
+    artwork: 3, previews: 0, browser: 0, backups: 0, snapshots: 4, archives: 5, database: 2,
+  });
 });

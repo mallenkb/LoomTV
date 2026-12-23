@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { refreshFolderStatuses } from './libraryFolders.ts';
+import { checkingFolders, refreshFolderStatuses } from './libraryFolders.ts';
 import type { LibraryFolderGroups, LibraryFolderStatus } from './appContracts.ts';
 import type { LibraryCard, LibraryIndexDelta, LibraryIndexPayload, LibraryIndexUpdate } from '../shared/desktopProtocol';
 
@@ -94,6 +94,26 @@ type DesktopIndexSource = {
 };
 
 export function createDesktopIndexReader(source: () => DesktopIndexSource) {
+  // Coalesce retries while the OS is still trying to reach a mount. Retain
+  // one completed response for the first refresh after a timed-out read.
+  let pending: {key:string; task:Promise<LibraryFolderStatus[]>} | undefined;
+  async function boundedHealth(groups: LibraryFolderGroups) {
+    const key = JSON.stringify(groups);
+    if (pending?.key !== key) pending = {key, task:refreshFolderStatuses(groups)};
+    const probe = pending;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        probe.task, new Promise<null>(resolve => {timer = setTimeout(() => resolve(null), 160);}),
+      ]);
+      if (!result) return checkingFolders(groups);
+      if (pending === probe) pending = undefined;
+      return result;
+    } catch (error) {
+      if (pending === probe) pending = undefined;
+      throw error;
+    } finally { if (timer) clearTimeout(timer); }
+  }
   let last: Description & {
     scope: string;
     stamp: string;
@@ -114,7 +134,7 @@ export function createDesktopIndexReader(source: () => DesktopIndexSource) {
       groups = prepared.groups;
     }
     for (;;) {
-      const live = await refreshFolderStatuses(groups);
+      const live = await boundedHealth(groups);
       const reuse = !prepared && previous && folderHealth(live) === previous.health
         && await artworkUnchanged(previous.imageFiles);
       // A grant, profile, port or catalog can change while a share is offline.

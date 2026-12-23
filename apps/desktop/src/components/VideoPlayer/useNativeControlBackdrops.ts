@@ -24,10 +24,10 @@ export function useNativeControlBackdrops({
         ? '.loom-player-controls button'
         : '.loom-player-controls button:not(.loom-player-time)';
       const candidates = Array.from(root.querySelectorAll<HTMLElement>([
-        ...(showControls ? [buttonSelector, '.loom-player-pill .loom-player-volume'] : []),
+        ...(showControls ? [buttonSelector, '.loom-player-pill .loom-player-volume', '.loom-player-pill .loom-player-view-controls'] : []),
         ...(showTopControls ? ['.loom-player-top-controls .loom-player-top-control'] : []),
       ].join(',') || ':not(*)'));
-      // A grouped volume pill needs one backdrop, not overlapping blur layers.
+      // Measure each shared pill once, skipping its individual buttons.
       const regions = candidates.filter(element => !candidates.some(parent => parent !== element && parent.contains(element)))
         .flatMap(element => {
           const style = getComputedStyle(element);
@@ -48,7 +48,7 @@ export function useNativeControlBackdrops({
     const resize = new ResizeObserver(schedule);
     resize.observe(root);
     root.querySelectorAll<HTMLElement>([
-      '.loom-player-controls', '.loom-player-controls button', '.loom-player-volume',
+      '.loom-player-controls', '.loom-player-controls button', '.loom-player-volume', '.loom-player-view-controls',
       '.loom-player-top-controls', '.loom-player-top-control',
     ].join(','))
       .forEach(element => resize.observe(element));

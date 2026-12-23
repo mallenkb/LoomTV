@@ -144,6 +144,7 @@ export interface MediaServerDependencies {
   authorizeLanRequest: (reqUrl: URL, req: http.IncomingMessage) => { ok: boolean; device?: LanPairedDevice };
   authorizeLocalRequest: (reqUrl: URL, req: http.IncomingMessage) => boolean;
   assertProfileCanAccessPath: (profileId: string, filePath: string) => void;
+  createProgressPathCheck: (profileId: string) => (filePath: string) => boolean;
   assertSubtitleCanAccessMediaPath: (profileId: string, mediaFilePath: string, subtitleFilePath: string) => void;
   decodeDataUrl: (dataUrl: string) => { buffer: Buffer; mimeType: string } | null;
   getLanServerBase: () => string | null;
@@ -1485,10 +1486,12 @@ export async function startMediaServer(deps: MediaServerDependencies): Promise<n
         const profileId = profileIdForRequest();
         if (!profileId) return;
         const secret = getLanHmacSecret();
+        let canReadProgress: ((filePath: string) => boolean) | undefined;
         writeJson(res, 200, Object.fromEntries(
           Object.entries(getAllProgress(profileId)).flatMap(([storedPath, progress]) => {
             try {
-              assertProfileCanAccessPath(profileId, storedPath);
+              canReadProgress ??= deps.createProgressPathCheck(profileId);
+              if (!canReadProgress(storedPath)) return [];
               return [[registerResource(secret, 'media', storedPath), progress]];
             } catch {
               return [];

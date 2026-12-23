@@ -1,3 +1,4 @@
+import { desktopWork } from './desktopWorker.ts';
 import { app, dialog, nativeImage } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -1455,6 +1456,39 @@ export function removePluginArtworkForAddon(addonId: string): number {
 export async function cacheLibraryArtwork(data: LibraryData | string[]): Promise<void> {
   await getArtworkRepository().cacheLibraryArtwork(data);
 }
+export function snapshotDirectory(): string {
+  return path.join(app.getPath('userData'), 'Library snapshots');
+}
+
+export async function snapshotBeforeChange(compress = false): Promise<void> {
+  const folder = snapshotDirectory();
+  await fs.promises.mkdir(folder, { recursive: true, mode: 0o700 });
+  const db = getDb();
+  const bytes =
+    Number(db.pragma('page_size', { simple: true })) * Number(db.pragma('page_count', { simple: true }));
+  const disk = await fs.promises.statfs(folder);
+  if (disk.bavail * disk.bsize < bytes * (compress ? 2.1 : 1.1) + 64 * 1024 * 1024)
+    throw new Error('Insufficient free space for a verified snapshot. No library changes were made.');
+  const filename = path.join(folder, 'loom-' + Date.now() + '-' + randomUUID() + '.sqlite');
+  const partial = filename + '.partial';
+  await fs.promises.writeFile(partial, '', { flag: 'wx', mode: 0o600 });
+  try {
+    await db.backup(partial);
+    await desktopWork({ kind: compress ? 'pack' : 'verify', file: partial });
+    if (!compress) {
+      const file = await fs.promises.open(partial, 'r');
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await fs.promises.rename(partial, filename);
+    }
+  } finally {
+    await fs.promises.rm(partial, { force: true });
+  }
+}
+
 export async function backupDatabase(): Promise<{ ok: boolean; path?: string; error?: string }> {
   const result = await dialog.showSaveDialog({
     title: 'Back Up LoomTV Database',
@@ -1534,6 +1568,8 @@ export function clearDatabase(): ProfileRecord {
   const now = Date.now();
   database.transaction(() => {
     database.exec(`
+    DROP TABLE IF EXISTS desktop_metadata_edits;
+    DROP TABLE IF EXISTS desktop_manual_roots;
     DELETE FROM music_roots;
     DELETE FROM audiobooks_roots;
     DELETE FROM books_roots;

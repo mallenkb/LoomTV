@@ -1,5 +1,9 @@
+import type { MediaItem } from '@/contexts/LibraryContext';
+import { useArtworkSuspended } from '@/contexts/ArtworkSuspensionContext';
+import { matchesLibraryFilter } from '@/lib/libraryFilters';
+import { localProgressPathsForItem } from '@/lib/watched';
 import { replaceEqualDeep } from '@tanstack/react-query';
-import { useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { desktopApi, type StoredProgress } from '@/lib/desktopApi';
 import { createProgressRefreshSubscription } from '@/lib/progressSubscription';
 import { parseStoredValue } from '@/lib/desktopDecoders';
@@ -23,6 +27,10 @@ const legacyProgressSchema = z.record(z.string(), z.union([
 ]));
 
 let progressCache: Record<string, StoredProgress> = readLocalProgress();
+// The mutable index is never shared with React. Only consumers that need
+// the entire library materialize an immutable snapshot, once per revision.
+let published: Record<string, StoredProgress> | undefined;
+const titleListeners = new Map<string, Set<() => void>>();
 let hydrated = false;
 let progressRefreshRevision = 0;
 let activeProfileId: string | null = null;
@@ -32,6 +40,47 @@ let refreshGeneration = 0;
 const pendingWrites = new Set<Promise<void>>();
 let dispatchingInternalProgressEvent = false;
 let progressRefreshSubscription: ReturnType<typeof createProgressRefreshSubscription> | null = null;
+
+// Local IPC only. Hold the last unacknowledged write until the host has
+// committed it. Do not send one profile's pending records to a remote host.
+function journalKey(profile: string | undefined) {
+  return profile && typeof window !== 'undefined' && window.desktopApi?.importProgress && !desktopApi.isRemoteLibraryMode()
+    ? 'loom:pending-progress:' + profile : null;
+}
+function queued(key: string): Record<string,StoredProgress> {
+  const result: Record<string, StoredProgress> = Object.create(null);
+  for (const [path,raw] of Object.entries(parseStoredValue(localStorage.getItem(key), legacyProgressSchema, {}))) {
+    const entry = normalizeProgress(raw, path.startsWith('addon-video:'));
+    if (entry && entry.updatedAt > 0) result[path] = entry;
+  }
+  return result;
+}
+function journal(key: string | null, entries: Record<string, StoredProgress>, ack = false) {
+  if (!key) return;
+  try {
+    const records = queued(key);
+    for (const [path, entry] of Object.entries(entries)) {
+      if (ack) {
+        const pending = records[path];
+        if (pending?.updatedAt === entry.updatedAt && pending.position === entry.position
+          && pending.duration === entry.duration) delete records[path];
+      } else records[path] = entry;
+    }
+    if (Object.keys(records).length) localStorage.setItem(key, JSON.stringify(records));
+    else localStorage.removeItem(key);
+  } catch { /* The primary database write must still run when storage is full. */ }
+}
+async function recoverWrites(profile: string | undefined) {
+  const key = journalKey(profile);
+  if (!key || pendingWrites.size) return;
+  const records = queued(key);
+  if (!Object.keys(records).length) return;
+  // The database import uses a strict updated_at comparison. A newer save
+  // on another device, including a rewind, wins over a stale local entry.
+  if (await desktopApi.importProgress(records, profile)) {
+    journal(key, records, true);
+  }
+}
 
 function normalizeProgress(value: LegacyProgress | StoredProgress | null | undefined, preservePosition = false): StoredProgress | null {
   if (value == null) return null;
@@ -54,7 +103,13 @@ function readLocalProgress(): Record<string, StoredProgress> {
     .filter((entry): entry is readonly [string, StoredProgress] => Boolean(entry[1])));
 }
 
-function writeLocalProgress(): void {
+function writeLocalProgress(paths?: readonly string[]): void {
+  published = undefined;
+  const changed = new Set<() => void>();
+  const groups = paths ? paths.map(path => titleListeners.get(path)) : titleListeners.values();
+  for (const listeners of groups) listeners?.forEach(listener => changed.add(listener));
+  changed.forEach(listener => listener());
+
   const subscription = getProgressRefreshSubscription();
   if (subscription) subscription.publish();
   else progressRefreshRevision += 1;
@@ -91,7 +146,7 @@ function subscribeToProgress(listener: () => void): () => void {
 }
 
 function progressDataSnapshot(): Record<string, StoredProgress> {
-  return progressCache;
+  return published ??= { ...progressCache };
 }
 
 function progressRevisionSnapshot(): number {
@@ -115,6 +170,8 @@ export async function hydrateProgressFromDatabase(): Promise<void> {
   hydrated = true;
   const generation = profileGeneration;
   try {
+    await recoverWrites(activeProfileId ?? undefined).catch(() => undefined);
+    if (generation !== profileGeneration) return;
     const localProgress = localStorage.getItem(PROGRESS_MIGRATION_KEY) === PROGRESS_MIGRATION_VERSION
       ? {}
       : readLocalProgress();
@@ -124,12 +181,14 @@ export async function hydrateProgressFromDatabase(): Promise<void> {
       ? remote as Record<string, StoredProgress>
       : {};
     // Database is merged first and therefore wins equal timestamps.
-    progressCache = mergeProgress(databaseProgress, localProgress);
+    progressCache = mergeProgress(databaseProgress, localProgress, progressCache);
     // Only legacy localStorage progress is imported; re-importing the
     // database's own rows would be wasted writes, and after a profile switch
     // it must never happen at all.
     if (Object.keys(localProgress).length > 0) {
-      await desktopApi.importProgress(progressCache, activeProfileId ?? undefined);
+      const unmigrated = Object.fromEntries(Object.entries(localProgress).filter(([path, record]) =>
+        progressCache[path] === record && (!databaseProgress[path] || record.updatedAt > databaseProgress[path].updatedAt)));
+      if (Object.keys(unmigrated).length) await desktopApi.importProgress(unmigrated, activeProfileId ?? undefined);
       if (generation !== profileGeneration) return;
     }
     localStorage.setItem(PROGRESS_MIGRATION_KEY, PROGRESS_MIGRATION_VERSION);
@@ -137,7 +196,8 @@ export async function hydrateProgressFromDatabase(): Promise<void> {
     writeLocalProgress();
   } catch {
     if (generation !== profileGeneration) return;
-    progressCache = readLocalProgress();
+    // Keep any more recent local writes made while the host was unavailable.
+    progressCache = mergeProgress(progressCache, readLocalProgress());
     writeLocalProgress();
   }
 }
@@ -153,6 +213,8 @@ export async function refreshProgressFromDatabase(): Promise<void> {
   const refresh = ++refreshGeneration;
   const hadPendingWrites = pendingWrites.size > 0;
   try {
+    await recoverWrites(activeProfileId).catch(() => undefined);
+    if (generation !== profileGeneration || refresh !== refreshGeneration) return;
     const remote = await desktopApi.getProgress();
     if (generation !== profileGeneration || refresh !== refreshGeneration
       || hadPendingWrites || pendingWrites.size > 0 || revision !== writeRevision) return;
@@ -183,20 +245,43 @@ export async function flushProgressWrites(): Promise<void> {
   await Promise.allSettled([...pendingWrites]);
 }
 
+// The library stays mounted under the player. Stop waking its selectors for
+// each checkpoint. React reads the current snapshot when the page returns.
+const skipSubscription = () => () => undefined;
+
+function useLibraryProgress<T>(read: () => T, subscribe = subscribeToProgress): T {
+  const suspended = useArtworkSuspended();
+  const value = useSyncExternalStore(suspended ? skipSubscription : subscribe, read, read);
+  useEffect(() => { void hydrateProgressFromDatabase(); }, []);
+  return value;
+}
+
+export function useWatchedProgress(item: MediaItem): boolean {
+  const subscribe = useCallback((listener: () => void) => {
+    const paths = localProgressPathsForItem(item);
+    for (const path of paths) {
+      const listeners = titleListeners.get(path) ?? new Set<() => void>();
+      listeners.add(listener);
+      titleListeners.set(path, listeners);
+    }
+    return () => {
+      for (const path of paths) {
+        const listeners = titleListeners.get(path);
+        listeners?.delete(listener);
+        if (listeners?.size === 0) titleListeners.delete(path);
+      }
+    };
+  }, [item]);
+  const read = useCallback(() => matchesLibraryFilter(item, 'watched', progressCache), [item]);
+  return useLibraryProgress(read, subscribe);
+}
+
 export function useProgressSnapshot(): Record<string, StoredProgress> {
-  const progress = useSyncExternalStore(subscribeToProgress, progressDataSnapshot, progressDataSnapshot);
-  useEffect(() => {
-    void hydrateProgressFromDatabase();
-  }, []);
-  return progress;
+  return useLibraryProgress(progressDataSnapshot);
 }
 
 export function useProgressRefreshRevision(): number {
-  const revision = useSyncExternalStore(subscribeToProgress, progressRevisionSnapshot, progressRevisionSnapshot);
-  useEffect(() => {
-    void hydrateProgressFromDatabase();
-  }, []);
-  return revision;
+  return useLibraryProgress(progressRevisionSnapshot);
 }
 
 export function getProgressState(filePath: string | null, durationHint = 0) {
@@ -241,22 +326,30 @@ export function isWatched(filePath: string, duration?: number): boolean {
   return getProgressState(filePath, duration).watched;
 }
 
-export async function saveProgress(filePath: string, position: number, duration: number): Promise<void> {
+export async function saveProgress(
+  filePath: string, position: number, duration: number, expectedProfileId?: string,
+): Promise<void> {
+  if (expectedProfileId !== undefined && expectedProfileId !== activeProfileId) return;
   const local = normalizeProgress({ position, duration, updatedAt: Date.now() }, filePath.startsWith('addon-video:'));
   if (!local || local.position <= (filePath.startsWith('addon-video:') ? 0 : 10) || local.duration <= 0) return;
   writeRevision += 1;
-  progressCache = { ...progressCache, [filePath]: local };
-  writeLocalProgress();
+  progressCache[filePath] = local;
   const generation = profileGeneration;
   const profileId = activeProfileId ?? undefined;
+  const key = journalKey(profileId);
+  journal(key, { [filePath]: local });
+  writeLocalProgress([filePath]);
   const write = desktopApi.saveProgress(filePath, local.position, local.duration, profileId)
     .then((stored) => {
-      if (generation !== profileGeneration || profileId !== activeProfileId) return;
-      progressCache = { ...progressCache, [filePath]: stored };
-      writeLocalProgress();
+      journal(key, { [filePath]: local }, true);
+      if (generation !== profileGeneration || profileId !== activeProfileId || progressCache[filePath] !== local) return;
+      if (stored.position === local.position && stored.duration === local.duration && stored.watched === local.watched) return;
+      progressCache[filePath] = stored;
+      writeLocalProgress([filePath]);
     })
     .catch(() => {
-      // The local mirror is enough until the main process is reachable again.
+      // Hydration and refresh retry the journal without replacing newer host rows.
+      if (generation === profileGeneration) window.dispatchEvent(new Event('loom:progress-unsaved'));
     });
   pendingWrites.add(write);
   await write.finally(() => pendingWrites.delete(write));
@@ -273,34 +366,39 @@ export async function resetProgress(filePaths: readonly string[]): Promise<void>
 
   const generation = profileGeneration;
   const profileId = activeProfileId ?? undefined;
-  const writes: Promise<void>[] = [];
-
-  for (const filePath of paths) {
-    const existing = progressCache[filePath];
-    if (!existing || (existing.position <= 0 && !existing.watched)) continue;
-
-    const reset: StoredProgress = {
-      position: 0,
-      duration: existing.duration,
-      updatedAt: Date.now(),
-      watched: false,
-    };
-    writeRevision += 1;
-    progressCache = { ...progressCache, [filePath]: reset };
-    writeLocalProgress();
-
-    const write = desktopApi.saveProgress(filePath, 0, reset.duration, profileId)
-      .then((stored) => {
-        if (generation !== profileGeneration || profileId !== activeProfileId) return;
-        progressCache = { ...progressCache, [filePath]: stored };
-        writeLocalProgress();
-      })
-      .catch(() => {
-        // Keep the local reset until the desktop is reachable again.
-      });
-    pendingWrites.add(write);
-    writes.push(write.finally(() => pendingWrites.delete(write)));
+  const resets: Record<string, StoredProgress> = Object.create(null);
+  for (const path of paths) {
+    const previous = progressCache[path];
+    if (!previous || (previous.position <= 0 && !previous.watched)) continue;
+    const reset = { position: 0, duration: previous.duration, updatedAt: Date.now(), watched: false };
+    resets[path] = reset;
+    progressCache[path] = reset;
   }
+  const changed = Object.keys(resets);
+  if (!changed.length) return;
+  writeRevision += 1;
+  const key = journalKey(profileId);
+  journal(key, resets);
+  writeLocalProgress(changed);
 
-  await Promise.all(writes);
+  // Direct host writes preserve explicit user intent. Only the desktop bridge
+  // implements transactional import. Remote clients must use the save route.
+  const persist = async () => {
+    if (key && changed.length > 1) {
+      if (await desktopApi.importProgress(resets, profileId)) journal(key, resets, true);
+      return;
+    }
+    const results = await Promise.allSettled(changed.map(async path => {
+      const stored = await desktopApi.saveProgress(path, 0, resets[path].duration, profileId);
+      journal(key, { [path]: resets[path] }, true);
+      if (generation === profileGeneration && progressCache[path] === resets[path]) progressCache[path] = stored;
+    }));
+    if (generation === profileGeneration) writeLocalProgress(changed);
+    if (results.some(result => result.status === 'rejected')) throw new Error('A progress reset was not saved.');
+  };
+  const write = persist().catch(() => {
+    if (generation === profileGeneration) window.dispatchEvent(new Event('loom:progress-unsaved'));
+  });
+  pendingWrites.add(write);
+  await write.finally(() => pendingWrites.delete(write));
 }

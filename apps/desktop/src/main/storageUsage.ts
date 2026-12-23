@@ -36,7 +36,9 @@ export async function measureStorage(root: string): Promise<StorageUsage> {
     artwork: await group('artwork-cache', 'plugin-artwork-cache'),
     previews: await group('thumbnail-cache'),
     browser: await group('Cache', 'Code Cache', 'GPUCache', 'v8-compile-cache'),
-    backups: await group('backups', 'video-consolidation-backups'),
+    backups: await group('backups', 'video-consolidation-backups', 'loomtv-migration/backups','loomtv-pre-profiles-backup.sqlite'),
+    snapshots: await group('Library snapshots'),
+    archives: await group('library-cleanup'),
     database: await group('loomtv-canonical.sqlite', 'loomtv-canonical.sqlite-wal', 'loomtv-canonical.sqlite-shm'),
   };
 }

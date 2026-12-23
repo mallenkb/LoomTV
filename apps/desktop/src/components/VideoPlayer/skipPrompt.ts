@@ -67,6 +67,35 @@ export function buildSkipAction(
   return targetMs;
 }
 
+/**
+ * Moves a skip target past every enabled marker it would land inside.
+ *
+ * Providers disagree about boundaries: a fingerprinted recap can sit inside
+ * an AniSkip opening, and an ending often runs into a TheIntroDB preview.
+ * Skipping only the first marker landed mid-intro under a second Skip
+ * button, so one press did not skip the block. Markers that merely touch
+ * the target are left alone, and credits are never followed because they
+ * end the episode.
+ */
+export function extendSkipThroughOverlaps(
+  segments: readonly SkipPromptSegment[],
+  targetMs: number,
+): number {
+  let target = targetMs;
+  for (let pass = 0; pass < segments.length; pass += 1) {
+    let next = target;
+    for (const segment of segments) {
+      if (!isKnownSkipPromptType(segment.type) || segment.type === 'credits') continue;
+      if (segment.endMs === null || !Number.isFinite(segment.endMs) || !Number.isFinite(segment.startMs)) continue;
+      // Same 250 ms margin activeSkipSegmentAt uses to retire a prompt.
+      if (segment.startMs < target && segment.endMs - 250 > target) next = Math.max(next, segment.endMs);
+    }
+    if (next === target) break;
+    target = next;
+  }
+  return target;
+}
+
 export function pinVisibleTarget(
   previousId: string | null,
   previousTargetMs: number | null,

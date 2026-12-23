@@ -123,6 +123,17 @@ test('sparse native samples animate the timeline without advancing the playback 
   assert.equal(timeline.stateWrites, 0);
 });
 
+test('idle samples publish a pending position once and never republish a constant duration', () => {
+  const timeline = mountTimeline();
+  timeline.sample(10, 0, false);
+  timeline.sample(10, 1000, false);
+  assert.equal(timeline.stateWrites, 2);
+  timeline.sample(10, 2000, false);
+  assert.equal(timeline.stateWrites, 2);
+  timeline.sample(11, 2200, false);
+  assert.equal(timeline.stateWrites, 3);
+});
+
 test('frequent samples, discontinuities, and direct scrubs update geometry immediately', () => {
   const timeline = mountTimeline();
   timeline.sample(10, 0);

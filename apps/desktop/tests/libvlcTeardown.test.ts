@@ -1,3 +1,5 @@
+import * as diagnostics from '../src/main/libvlcDiagnostics.ts';
+import * as vlcPerformance from '../src/main/libvlcPerformance.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -78,7 +80,7 @@ test('every LibVLC async teardown binding has an integer return type for Electro
   assert.equal(declarations.get('libvlc_track_description_list_release'), 'void');
 });
 
-function fixture(sharedInstance: number | null = null) {
+function fixture(sharedInstance: number | null = null, playerEvents?: vlcPerformance.PlayerEvents) {
   const events: string[] = [];
   const mediaOptions: string[] = [];
   const pending: Array<{ name: string; handle: number; callback: (error: Error | null) => void }> = [];
@@ -86,12 +88,18 @@ function fixture(sharedInstance: number | null = null) {
   const views = new Map<number, boolean>();
   const intervals = new Map<() => void, number>();
   const timeouts = new Set<() => void>();
+  // The outgoing surface stays under the renderer for 200 ms after a stop.
+  const surfaceHolds: Array<() => void> = [];
+  const hiddenViews = new Set<number>();
+  const elapseSurfaceHold = () => { for (const fn of surfaceHolds.splice(0)) fn(); };
+  let holdSurfaces = false;
   const sent: PlaybackState[] = [];
   const powerStates: Array<Pick<PlaybackState, 'status' | 'paused'>> = [];
   const descriptions = new Map<number, { i_id: number; psz_name: string; p_next: number | null }>();
   let audioTracks: Array<{ id: number; title: string }> = [];
   let selectedAudioTrack = 1;
   let trackReads = 0;
+  let durationReads = 0;
   let stateReads = 0;
   let now = 10_000;
   let pauseImmediately = true;
@@ -129,7 +137,7 @@ function fixture(sharedInstance: number | null = null) {
     playerPlay: (id: number) => { livePlayer(id).state = 3; events.push(`play:${id}`); return playFails ? -1 : 0; },
     playerGetState: (id: number) => { stateReads++; return livePlayer(id).state; },
     playerGetTime: (id: number) => livePlayer(id).positionMs,
-    playerGetLength: (id: number) => livePlayer(id).durationMs,
+    playerGetLength: (id: number) => { durationReads++; return livePlayer(id).durationMs; },
     playerSetTime: (id: number, value: number) => { livePlayer(id).positionMs = value; events.push(`seek:${id}:${value}`); },
     playerSetPause: (id: number, paused: number) => { if (pauseImmediately) livePlayer(id).state = paused ? 4 : 3; },
     setDrawable: (id: number) => { livePlayer(id); },
@@ -160,7 +168,7 @@ function fixture(sharedInstance: number | null = null) {
     views.set(id, true);
     return {
       drawable: id, syncBounds: () => undefined, syncHierarchy: () => false,
-      setVisible: () => undefined, setAutoresize: () => undefined,
+      setVisible: (visible: boolean) => { if (!visible) hiddenViews.add(id); }, setAutoresize: () => undefined,
       destroy: () => { assert.equal(views.get(id), true); views.set(id, false); events.push(`destroy:${id}`); },
     };
   };
@@ -192,6 +200,15 @@ function fixture(sharedInstance: number | null = null) {
       syncNativePlaybackDisplaySleep: (_id: string, state: Pick<PlaybackState, 'status' | 'paused'>) => { powerStates.push(state); },
     },
     './libvlcPlatform.ts': platform,
+    './libvlcDiagnostics.ts': {
+      ...diagnostics,
+      // Keep the diagnostics' monotonic clock in sync with the simulated
+      // player clock. Advancing a fixture does not advance performance.now().
+      LibVlcDiagnostics: class extends diagnostics.LibVlcDiagnostics {
+        constructor() { super(() => now); }
+      },
+    },
+    './libvlcPerformance.ts': vlcPerformance,
     './libvlcWarmup.ts': warmup,
     './libvlcTeardown.ts': teardown,
     './libvlcRuntimeConfig.ts': { LIBVLC_INSTANCE_ARGUMENTS: [] },
@@ -199,16 +216,16 @@ function fixture(sharedInstance: number | null = null) {
     './screenLock.ts': { isScreenLocked: () => false },
     './libvlcSessionState.ts': sessionState,
   }, {
-    process: { platform: 'darwin', arch: 'arm64', env: {} }, fixtureApi: api, fixtureHost: host,
+    process: { platform: 'darwin', arch: 'arm64', env: {} }, fixtureApi: api, fixtureHost: host, playerEvents,
     fixtureDecode: (pointer: number) => descriptions.get(pointer),
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn: () => void, ms: number) => { intervals.set(fn, ms); return { unref: () => undefined, fn }; },
     clearInterval: (timer: { fn: () => void }) => { intervals.delete(timer.fn); },
-    setTimeout: (fn: () => void) => { timeouts.add(fn); return { unref: () => undefined, fn }; },
+    setTimeout: (fn: () => void, ms?: number) => { if (ms === 200) surfaceHolds.push(fn); else timeouts.add(fn); return { unref: () => undefined, fn }; },
     clearTimeout: (timer: { fn: () => void }) => { timeouts.delete(timer.fn); },
   }, `
     cachedRuntime = () => ({ runtime: {
-      api: fixtureApi, libraryPath: '/mock/libvlc', decode: fixtureDecode, trackDescriptionType: {},
+      events: playerEvents, api: fixtureApi, libraryPath: '/mock/libvlc', decode: fixtureDecode, trackDescriptionType: {},
     } });
     createNativeViewHost = fixtureHost;
     loadKoffi = () => ({});
@@ -235,6 +252,7 @@ function fixture(sharedInstance: number | null = null) {
     if (name === 'player-release' && !error) players.delete(item.handle);
     item.callback(error);
     await flush();
+    if (!holdSurfaces) elapseSurfaceHold();
   };
   const drain = async () => {
     await flush();
@@ -247,12 +265,148 @@ function fixture(sharedInstance: number | null = null) {
     return { sessionId: result.sessionId, player: handle, session: playback.session() };
   };
   return { playback, teardown, warmup, events, mediaOptions, pending, players, views, intervals, timeouts, owner, start, complete, drain, sent, powerStates,
+    hiddenViews, elapseSurfaceHold, holdSurfaces: () => { holdSurfaces = true; },
     failPlay: () => { playFails = true; }, poll: () => { for (const fn of [...intervals.keys()]) fn(); },
     advance: (ms: number) => { now += ms; }, deferPause: () => { pauseImmediately = false; },
-    stateReads: () => stateReads, trackReads: () => trackReads,
+    stateReads: () => stateReads, trackReads: () => trackReads, durationReads: () => durationReads,
     setAudioTracks: (tracks: typeof audioTracks) => { audioTracks = tracks; },
   };
 }
+
+test('bundled VLC consumes native track and length changes without enumerating them on stable ticks', async () => {
+  const handles = new Set<number | bigint>();
+  let flags = 0;
+  const f = fixture(null, {
+    open(player) { handles.add(player); return player; },
+    close(player) { assert.ok(handles.delete(player)); },
+    read(player) {
+      assert.ok(handles.has(player));
+      const result = flags;
+      flags = 0;
+      return result;
+    },
+  });
+  const first = f.start();
+  f.poll();
+  f.advance(5100);
+  f.poll();
+  const previousReads = f.trackReads();
+  for (let i = 0; i < 50; i++) { f.advance(96); f.poll(); }
+  assert.deepEqual([...f.intervals.values()], [96]);
+  assert.equal(f.durationReads(), 1);
+  assert.equal(f.trackReads(), previousReads);
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  player.durationMs = 73000;
+  f.setAudioTracks([{ id: 1, title: 'English' }]);
+  flags = vlcPerformance.TRACKS_CHANGED | vlcPerformance.LENGTH_CHANGED;
+  f.poll();
+  assert.equal(f.durationReads(), 2);
+  assert.equal(f.sent.at(-1)?.duration, 73);
+  assert.equal(f.sent.findLast(value => value.tracks)?.tracks?.[0].title, 'English');
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'set-paused', paused: true });
+  f.poll();
+  assert.deepEqual([...f.intervals.values()], [750]);
+  f.advance(5000);
+  f.poll();
+  assert.deepEqual([...f.intervals.values()], [1500]);
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 14 });
+  assert.deepEqual([...f.intervals.values()], [3]);
+  f.playback.stopLibVlcPlayback();
+  assert.equal(handles.size, 0);
+  await f.drain();
+});
+
+test('VLC adjusts future read-ahead only for the affected source', () => {
+  const source = vlcPerformance.playbackCache('/Volumes/Slow/first.mkv', false, true, 'darwin');
+  assert.equal(source.option, undefined);
+  source.noteStall();
+  assert.equal(source.option, undefined);
+  assert.equal(vlcPerformance.playbackCache('/Volumes/Slow/second.mkv', false, true, 'darwin').option, ':file-caching=1200');
+  assert.equal(vlcPerformance.playbackCache('/Volumes/Fast/other.mkv', false, true, 'darwin').option, undefined);
+  assert.equal(vlcPerformance.pollCadence(false, true, 500, 1), 16);
+  assert.equal(vlcPerformance.pollCadence(false, true, 8000, 2), 48);
+});
+
+test('remote stalls raise read-ahead once per playback, scoped to the same origin and capped', () => {
+  const stream = (host: string) => vlcPerformance.playbackCache('https://' + host + '/movie', true, false, 'darwin');
+  const first = stream('slow.example');
+  first.noteStall();
+  first.noteStall();
+  assert.equal(stream('other.example').option, undefined);
+  const second = stream('slow.example');
+  assert.equal(second.option, ':network-caching=2000');
+  second.noteStall();
+  const third = stream('slow.example');
+  assert.equal(third.option, ':network-caching=3000');
+  third.noteStall();
+  assert.equal(stream('slow.example').option, ':network-caching=3000');
+});
+
+test('slow startup backs off polling and duration reads until the input is ready', async () => {
+  const f = fixture();
+  const first = f.start();
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  player.state = 2;
+  player.durationMs = -1;
+  f.poll();
+  f.advance(750);
+  f.poll();
+  assert.deepEqual([...f.intervals.values()], [96]);
+  assert.equal(f.durationReads(), 1);
+  player.state = 3;
+  player.durationMs = 60_000;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.duration, 60);
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+});
+
+test('a network refill cannot acknowledge the pre-seek clock while VLC still reports playing', async () => {
+  let flags = 0;
+  const f = fixture(null, { open: id => id, read: () => flags, close: () => undefined });
+  const first = f.start();
+  const player = f.players.get(first.player);
+  assert.ok(player);
+  f.poll();
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'seek', position: 40, seekId: 42 });
+  flags = vlcPerformance.BUFFERING;
+  player.positionMs = 12_000;
+  f.advance(800);
+  f.poll();
+  assert.equal(f.sent.at(-1)?.seekId, undefined);
+  assert.deepEqual([...f.intervals.values()], [96]);
+  const held = f.sent.length;
+  f.advance(500);
+  f.poll();
+  assert.equal(f.sent.length, held + 1);
+  assert.equal(f.sent.at(-1)?.diagnostics?.buffering, true);
+  f.poll();
+  assert.equal(f.sent.length, held + 1);
+  flags = 0;
+  player.positionMs = 40_000;
+  f.poll();
+  assert.equal(f.sent.at(-1)?.seekId, 42);
+  assert.equal(f.sent.at(-1)?.position, 40);
+  assert.equal(f.sent.at(-1)?.diagnostics?.buffering, false);
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+});
+
+test('an unacknowledged pause returns to normal polling after the deadline', async () => {
+  const f = fixture();
+  const first = f.start();
+  f.poll();
+  f.deferPause();
+  f.playback.commandLibVlcPlayback(first.sessionId, { type: 'set-paused', paused: true });
+  f.advance(750);
+  f.poll();
+  assert.deepEqual([...f.intervals.values()], [96]);
+  assert.equal(f.sent.at(-1)?.paused, false);
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+});
 
 test('unchanged paused LibVLC polls send no state and skip display-sleep sync and extra state reads', async () => {
   const f = fixture();
@@ -485,6 +639,18 @@ test('replacement starts during old teardown and never releases the borrowed ins
   assert.equal(f.events.some((event) => event.startsWith('instance-release:')), false);
   f.playback.stopLibVlcPlayback();
   await f.drain();
+});
+
+test('a media release failure still frees the instance and the already detached drawable', async () => {
+  const f = fixture();
+  f.start();
+  f.playback.stopLibVlcPlayback();
+  await flush();
+  await f.complete('stop');
+  await f.complete('player-release');
+  await f.complete('media-release', new Error('media release failed'));
+  await f.complete('instance-release');
+  assert.equal(f.views.get(1), false);
 });
 
 test('re-arm waits for native release and applies the latest seek and pause when the new input is ready', async () => {
@@ -945,6 +1111,7 @@ test('resume and rapid seeks never acknowledge an old VLC clock as the new posit
   const f = fixture();
   const first = f.start(31, '/Users/test/episode.mkv');
   assert.ok(f.mediaOptions.includes(':file-caching=150'));
+  assert.equal(f.mediaOptions.includes(':avcodec-threads=4'), process.arch === 'arm64');
   const player = f.players.get(first.player);
   assert.ok(player);
   f.poll();
@@ -981,6 +1148,21 @@ test('resume and rapid seeks never acknowledge an old VLC clock as the new posit
   f.mediaOptions.length = 0;
   f.start(0, '/Volumes/NAS/episode.mkv');
   assert.ok(!f.mediaOptions.some(option => option.startsWith(':file-caching=')));
+  assert.ok(!f.mediaOptions.some(option => option.startsWith(':avcodec-threads=')));
   f.playback.stopLibVlcPlayback();
   await f.drain();
+});
+
+test('a stopped video stays behind the renderer until it has repainted', async () => {
+  const f = fixture();
+  f.holdSurfaces();
+  f.start();
+  f.hiddenViews.clear();
+  f.playback.stopLibVlcPlayback();
+  await f.drain();
+  assert.equal(f.hiddenViews.has(1), false, 'hiding it early shows the desktop through the window');
+  assert.equal(f.views.get(1), true);
+  f.elapseSurfaceHold();
+  assert.equal(f.hiddenViews.has(1), true);
+  assert.equal(f.views.get(1), false);
 });

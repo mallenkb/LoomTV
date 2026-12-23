@@ -807,11 +807,18 @@ export function createHeadlessAdminService(options) {
     }
   }
 
+  // The catalog and roots known to match the store, so a save that only changes
+  // accounts or sessions does not rewrite every item.
+  /** @type {{catalog: Media[] | null; roots: string}} */
+  let persisted = { catalog: null, roots: '' };
   /** @param {AdminState} state */
   async function saveState(state) {
     writeQueue = writeQueue.catch(() => undefined).then(async () => {
       if (stateStore) {
-        stateStore.replaceAdminState(state);
+        const rootKey = JSON.stringify(state.roots);
+        const catalogUnchanged = persisted.catalog === state.catalog && persisted.roots === rootKey;
+        stateStore.replaceAdminState(state, { catalogUnchanged });
+        persisted = { catalog: catalogUnchanged ? state.catalog : null, roots: rootKey };
         return;
       }
       await fs.mkdir(dataDir, { recursive: true });
@@ -954,6 +961,7 @@ export function createHeadlessAdminService(options) {
           const raw = stateStore.readAdminState();
           const state = carryAdminWriteRevision(normalizeState(raw, !hasLoadedCanonicalState), raw);
           hasLoadedCanonicalState = true;
+          persisted = { catalog: state.catalog, roots: JSON.stringify(state.roots) };
           return state;
         })
         : fs.readFile(statePath, 'utf8').then((contents) => normalizeState(JSON.parse(contents))))
@@ -1011,6 +1019,17 @@ export function createHeadlessAdminService(options) {
     }
   }
 
+  // Reuse the projection until the catalog itself changes.
+  /** @typedef {import('./library-scanner.js').ScannerState['catalog']} ScannerCatalog */
+  /** @type {{source: Media[]; length: number; value: ScannerCatalog} | null} */
+  let projection = null;
+  /** @param {Media[]} catalog @param {(item: Media) => ScannerCatalog[number]} project */
+  const projectedCatalog = (catalog, project) => {
+    if (projection?.source !== catalog || projection.length !== catalog.length) {
+      projection = { source: catalog, length: catalog.length, value: catalog.map(project) };
+    }
+    return projection.value;
+  };
   const scanner = createHeadlessLibraryScanner({
     // Checkpoints update the scan counters only. The full catalog is written
     // once, when the scan completes.
@@ -1029,7 +1048,7 @@ export function createHeadlessAdminService(options) {
     loadState: async () => {
       const state = await loadState();
       return {
-        catalog: state.catalog.map((item) => ({
+        catalog: projectedCatalog(state.catalog, (item) => ({
           id: item.id,
           rootId: item.rootId,
           path: item.path,
@@ -2167,6 +2186,7 @@ export function createHeadlessAdminService(options) {
         chapters: Array.isArray(probe.chapters) ? probe.chapters.slice(0, 10_000) : [],
         probedAt: Number(probe.probedAt) || Date.now(),
       };
+      projection = null;
       await saveState(state);
       return item.localMetadata;
     },
@@ -2454,6 +2474,7 @@ export function createHeadlessAdminService(options) {
         if (stateStore?.restoreCanonicalSnapshot) {
           await stateStore.restoreCanonicalSnapshot(envelope.data, restoredAt);
           canonicalRestored = true;
+          persisted = { catalog: null, roots: '' };
           replacement = normalizeState(stateStore.readAdminState());
         } else {
           replacement = normalizeState({ ...envelope.data, sessions: [], loginAttempts: [] });

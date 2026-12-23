@@ -93,6 +93,7 @@ export type PlaybackStartOptions = {
   audioTrackId?: number;
   /** Semantic fallback used when a native engine's runtime IDs differ from probe stream indexes. */
   audioLanguage?: string;
+  normalizeAudio?: boolean;
   audioDelay?: number;
   subtitleDelay?: number;
   subtitleStyle?: {
@@ -113,6 +114,8 @@ export type PlaybackCommand =
   | { type: 'seek'; position: number; preview?: boolean; seekId?: number }
   | { type: 'set-volume'; volume: number }
   | { type: 'set-muted'; muted: boolean }
+  | { type: 'step-frame'; direction: -1 | 1 }
+  | { type: 'voice'; enabled: boolean; normalize: boolean }
   | { type: 'set-speed'; speed: number }
   | { type: 'set-video-track'; trackId: number | null }
   | { type: 'set-audio-track'; trackId: number | null }

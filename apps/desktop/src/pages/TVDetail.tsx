@@ -4,6 +4,7 @@ import { useParams } from '@tanstack/react-router';
 import { queryClient, queryScope } from '@/lib/queryClient';
 import VirtualEpisodeList from '@/components/VirtualEpisodeList';
 import ShowUpdatesPanel from '@/components/ShowUpdatesPanel';
+import { firstByEpisode, indexDetailEpisodes } from '@/lib/detailEpisodes';
 import { useEpisodeUpdates } from '@/lib/useEpisodeUpdates';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from '@/lib/navigation';
@@ -792,6 +793,11 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
     navigate(backTarget, { replace: true });
   }, [backTarget, isRemoteDetailRoute, kind, mediaId, navigate, state.animeShows, state.isLoading, state.tvShows]);
 
+  const detailEpisodes = useMemo(
+    () => indexDetailEpisodes(show?.episodes, show?.episodeFiles, isRemoteStremioShow, showUpdates?.missing),
+    [show?.episodes, show?.episodeFiles, isRemoteStremioShow, showUpdates?.missing],
+  );
+
   if (!show) {
     return (
       <div className="loom-page h-full overflow-y-auto">
@@ -806,67 +812,12 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
     );
   }
 
-  const localEpisodeKeys = !isRemoteStremioShow && show.episodeFiles
-    ? new Set(show.episodeFiles.map((file) => `${file.season}:${file.episode}`))
-    : null;
-  const episodesForSeason = (seasonNum: number): EpisodeMeta[] =>
-    (show.episodes || [])
-      .filter((e) => e.season === seasonNum && (!localEpisodeKeys || localEpisodeKeys.has(`${e.season}:${e.number}`)))
-      .sort((a, b) => a.number - b.number);
-
   const newEpisodeKeys = new Set(
     (showUpdates?.newEpisodes || []).map((episode) => `${episode.season}:${episode.episode}`),
   );
 
-  // Aired episodes the library doesn't have yet, shown dimmed in their place.
-  const notAddedForSeason = (seasonNum: number): EpisodeMeta[] =>
-    (showUpdates?.missing || [])
-      .filter((episode) => episode.season === seasonNum)
-      .map((episode) => ({ season: seasonNum, number: episode.episode, title: episode.title, summary: episode.summary || '', still: episode.still || '', rating: 0, airDate: episode.airDate || '' }));
-
-  const findEpisodeFile = (season: number, episode: number): string | null =>
-    show.episodeFiles?.find((ef) => ef.season === season && ef.episode === episode)?.filePath || null;
-
-  const cleanEpisodeTitle = (filePath: string, _season: number, episode: number): string => {
-    const name = filePath.split(/[\\/]/).pop() || `Episode ${episode}`;
-    return name
-      .replace(/\.[^.]+$/, '')
-      .replace(/[Ss]0*\d{1,2}[._ -]*[Ee]0*\d{1,3}/i, '')
-      .replace(new RegExp(`^(episode|ep|e)?\\s*0*${episode}\\b`, 'i'), '')
-      .replace(/[._-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim() || `Episode ${episode}`;
-  };
-
-  const episodesWithFilesForSeason = (seasonNum: number): EpisodeMeta[] => {
-    const byNumber = new Map<number, EpisodeMeta>();
-
-    episodesForSeason(seasonNum).forEach((ep) => byNumber.set(ep.number, ep));
-
-    (show.episodeFiles || [])
-      .filter((file) => file.season === seasonNum)
-      .forEach((file) => {
-        const existing = byNumber.get(file.episode);
-        if (!existing) {
-          byNumber.set(file.episode, {
-            season: seasonNum,
-            number: file.episode,
-            title: cleanEpisodeTitle(file.filePath, seasonNum, file.episode),
-            summary: '',
-            still: '',
-            rating: 0,
-            airDate: '',
-          });
-        } else if (!existing.title) {
-          byNumber.set(file.episode, {
-            ...existing,
-            title: cleanEpisodeTitle(file.filePath, seasonNum, file.episode),
-          });
-        }
-      });
-
-    return Array.from(byNumber.values()).sort((a, b) => a.number - b.number);
-  };
+  const episodesWithFilesForSeason = (season: number) => detailEpisodes.bySeason.get(season) ?? [];
+  const episodeFile = (season: number, episode: number) => detailEpisodes.firstFile.get(`${season}:${episode}`);
 
   const seasonByNumber = new Map((show.seasons || []).map((season) => [season.number, season]));
   const availableSeasonNumbers = chronologicalSeasonNumbers([
@@ -911,9 +862,11 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
     const key = addonProgressKey({ type: addonItem?.type || 'series', videoId: entry.video.id, title: show.title });
     return { entry, key, progress: getProgressState(key) };
   });
+  const addonProgressByEpisode = firstByEpisode(addonEpisodeProgress, ({ entry }) => `${entry.season}:${entry.number}`);
   const addonResumeEpisode = addonEpisodeProgress.filter(candidate => candidate.progress.inProgress)
     .sort((a, b) => b.progress.updatedAt - a.progress.updatedAt)[0];
   const playableAddonList = playableAddonEpisodes(addonItem || undefined);
+  const playableByEpisode = firstByEpisode(playableAddonList, entry => `${entry.season}:${entry.number}`);
   const latestAddonEpisode = addonEpisodeProgress.filter(candidate => candidate.progress.updatedAt > 0)
     .sort((a, b) => b.progress.updatedAt - a.progress.updatedAt)[0];
   const continueAddonTarget = addonItem && latestAddonEpisode ? addonContinueTarget(addonVideoTarget(
@@ -998,7 +951,7 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
   };
   // Selecting an add-on episode asks for that episode's sources only.
   const openAddonEpisode = (season: number, episode: number, chooseSource = false): boolean => {
-    const entry = playableAddonList.find((candidate) => candidate.season === season && candidate.number === episode);
+    const entry = playableByEpisode.get(`${season}:${episode}`);
     if (!entry || !addonItem) return false;
     // The exact chosen video, with its inline streams (even an empty list) bound to their source.
     const target = { ...addonVideoTarget(addonItem, entry.video.id, `${show.title} · ${epCode(season, episode)}`, entry.video, { season, episode }), sourceAddonId: chooseSource ? undefined : routeState?.streamAddonId, sourceRestriction: chooseSource ? undefined : routeState?.streamAddonId };
@@ -1008,12 +961,9 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
 
   const handlePlayEpisode = (season: number, episode: number) => {
     if (onPlayStream && openAddonEpisode(season, episode)) return;
-    const filePath = findEpisodeFile(season, episode);
-    if (!filePath || !onPlay) return;
-    const episodeSubtitles = show.episodeFiles?.find((file) =>
-      file.filePath === filePath && file.season === season && file.episode === episode,
-    )?.subtitles;
-    onPlay(filePath, show.title, episodeSubtitles || show.subtitles, playerEpisodes, show.episodeFiles, season, episode, show.id, playerArtwork);
+    const file = episodeFile(season, episode);
+    if (!file?.filePath || !onPlay) return;
+    onPlay(file.filePath, show.title, file.subtitles || show.subtitles, playerEpisodes, show.episodeFiles, season, episode, show.id, playerArtwork);
   };
 
   const handlePlayShow = () => {
@@ -1036,9 +986,7 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
     );
   };
 
-  const sortedEpisodeFilesForSeason = (seasonNum: number) => (show.episodeFiles || [])
-    .filter((file) => file.season === seasonNum && Boolean(file.filePath))
-    .sort((a, b) => a.episode - b.episode);
+  const sortedEpisodeFilesForSeason = (season: number) => detailEpisodes.playable.get(season) ?? [];
 
   const getSeasonPlaybackEpisode = (seasonNum: number) => {
     const seasonFiles = sortedEpisodeFilesForSeason(seasonNum);
@@ -1251,8 +1199,7 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
             <SharedListHighlight activeId={expandedSeason === null ? null : String(expandedSeason)} className="loom-shared-highlight-season-cards space-y-2">
               {visibleSeasons.map((season) => {
                 const seasonEps = episodesWithFilesForSeason(season.number);
-                const seasonNotAdded = notAddedForSeason(season.number)
-                  .filter((missing) => !seasonEps.some((episode) => episode.number === missing.number));
+                const seasonNotAdded = detailEpisodes.notAdded.get(season.number) ?? [];
                 const notAddedNumbers = new Set(seasonNotAdded.map((episode) => episode.number));
                 const seasonRows = [...seasonEps, ...seasonNotAdded].sort((left, right) => left.number - right.number);
                 const seasonTitle = seasonDisplayTitle(season.number, season.title);
@@ -1327,39 +1274,29 @@ export default function TVDetail({ kind = 'series', onPlay, onPlayStream }: TVDe
                     {isExpanded && (
                       <SharedListHighlight className="loom-shared-highlight-episodes divide-y divide-[var(--loom-panel-border)]" >
                         <VirtualEpisodeList id={`season-${season.number}-episodes`}>
-                        {seasonEps.length > 0 ? seasonRows.map((episode) => notAddedNumbers.has(episode.number) ? (
-                          <NotAddedEpisodeRow key={episode.number} ep={episode} seriesTitle={show.title} seasonNum={season.number} />
-                        ) : (
-                          <EpisodeRow
-                            key={episode.number}
-                            ep={episode}
-                            seriesTitle={show.title}
-                            filePath={findEpisodeFile(season.number, episode.number)}
-                            progressKey={addonEpisodeProgress.find(candidate => candidate.entry.season === season.number && candidate.entry.number === episode.number)?.key}
-                            seasonNum={season.number}
-                            progressTick={progressTick}
-                            durationHint={show.episodeFiles?.find((file) => file.season === season.number && file.episode === episode.number)?.localMetadata?.durationSeconds}
-                            isNew={newEpisodeKeys.has(`${season.number}:${episode.number}`) && !watchedKeys.has(localEpisodeWatchedKey(show.id, season.number, episode.number))}
-                            onPlay={() => handlePlayEpisode(season.number, episode.number)}
-                            onChooseSource={onPlayStream && playableAddonList.some(entry => entry.season === season.number && entry.number === episode.number)
-                              ? () => { openAddonEpisode(season.number, episode.number, true); } : undefined}
-                          />
-                        )) : show.episodeFiles
-                          ?.filter((file) => file.season === season.number)
-                          .sort((left, right) => left.episode - right.episode)
-                          .map((file) => (
-                            <EpisodeRow
-                              key={file.episode}
-                              ep={{ season: season.number, number: file.episode, title: cleanEpisodeTitle(file.filePath, season.number, file.episode), summary: '', still: '', rating: 0, airDate: '' }}
-                              seriesTitle={show.title}
-                              filePath={file.filePath}
-                              seasonNum={season.number}
-                              progressTick={progressTick}
-                              durationHint={file.localMetadata?.durationSeconds}
-                              isNew={newEpisodeKeys.has(`${season.number}:${file.episode}`) && !watchedKeys.has(localEpisodeWatchedKey(show.id, season.number, file.episode))}
-                              onPlay={() => handlePlayEpisode(season.number, file.episode)}
-                            />
-                          ))}
+                          {seasonRows.map((episode) => {
+                            if (notAddedNumbers.has(episode.number)) {
+                              return <NotAddedEpisodeRow key={episode.number} ep={episode} seriesTitle={show.title} seasonNum={season.number} />;
+                            }
+                            const key = `${season.number}:${episode.number}`;
+                            const file = detailEpisodes.firstFile.get(key);
+                            return (
+                              <EpisodeRow
+                                key={episode.number}
+                                ep={episode}
+                                seriesTitle={show.title}
+                                filePath={file?.filePath || null}
+                                progressKey={addonProgressByEpisode.get(key)?.key}
+                                seasonNum={season.number}
+                                progressTick={progressTick}
+                                durationHint={file?.localMetadata?.durationSeconds}
+                                isNew={newEpisodeKeys.has(key) && !watchedKeys.has(localEpisodeWatchedKey(show.id, season.number, episode.number))}
+                                onPlay={() => handlePlayEpisode(season.number, episode.number)}
+                                onChooseSource={onPlayStream && playableByEpisode.has(key)
+                                  ? () => { openAddonEpisode(season.number, episode.number, true); } : undefined}
+                              />
+                            );
+                          })}
                         </VirtualEpisodeList>
                       </SharedListHighlight>
                     )}
