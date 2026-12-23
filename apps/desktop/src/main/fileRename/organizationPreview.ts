@@ -12,7 +12,7 @@ type Options = {
   inventory: () => Pick<ReturnType<typeof createImportInventory>, 'all' | 'get' | 'preview'>;
   history: (limit: number, offset: number) => RenameBatchRecord[];
   batch: (id: string) => RenameBatchRecord | null;
-  apply: (ids: string[]) => { renamed: number };
+  apply: (ids: string[]) => Promise<{ renamed: number }>;
   undo: (id: string) => { restored: number };
   restore: (id: string, approved: readonly LoggedOperation[]) => Promise<{ restored: number; complete: boolean; issues: { path: string; reason: string }[] }>;
 };
@@ -149,7 +149,7 @@ export function organizationPreview(options: Options): FileOrganizationHooks {
             if (!entry) throw conflict('Refresh and review the proposed changes before applying them.');
             return entry;
           });
-          const result = options.apply(ids);
+          const result = await options.apply(ids);
           return { message: `Renamed ${result.renamed} ${result.renamed === 1 ? 'video' : 'videos'}.` };
         }
         if (command.operation === 'undo') {
