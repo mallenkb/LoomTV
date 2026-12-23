@@ -6,12 +6,26 @@ import test from 'node:test';
 
 const entry = fs.readFileSync(new URL('../src/mainEntry.cjs', import.meta.url), 'utf8');
 
-function runEntry(override?: string, cacheFails = false) {
+function runEntry(override?: string, cacheFails = false, files: Record<string, number> = {}) {
   const calls: unknown[] = [];
   vm.runInNewContext(entry, {
+    Buffer,
     process: { env: { LOOMTV_DATA_DIR: override } },
     require(id: string) {
       if (id === 'node:path') return path;
+      if (id === 'node:fs') return {
+        openSync: (file: string) => {
+          if (!(file in files)) throw new Error('ENOENT');
+          return file;
+        },
+        fstatSync: (file: string) => ({ size: files[file] }),
+        closeSync: (file: string) => calls.push(['close', file]),
+        close: (file: string) => calls.push(['close', file]),
+        read: (file: string, _buffer: Buffer, _start: number, _length: number, offset: number, done: () => void) => {
+          calls.push(['read', file, offset]);
+          done();
+        },
+      };
       if (id === 'electron') return { app: {
         setName: (name: string) => calls.push(['name', name]),
         getPath: (name: string) => { assert.equal(name, 'appData'); return '/data'; },
@@ -42,6 +56,16 @@ test('main bootstrap resolves trimmed absolute and relative data overrides', () 
     ]);
   }
   assert.deepEqual(runEntry('  '), runEntry());
+});
+
+test('main bootstrap reads the whole library file ahead of the bundle and closes it', () => {
+  const library = path.join('/data/LoomTV', 'loomtv-canonical.sqlite');
+  const mib = 1024 * 1024;
+  assert.deepEqual(runEntry(undefined, false, { [library]: 9 * mib, [`${library}-wal`]: 0 }).slice(2), [
+    ['read', library, 0], ['read', library, 4 * mib], ['read', library, 8 * mib], ['close', library],
+    ['close', `${library}-wal`],
+    ['cache', '/data/LoomTV/v8-compile-cache'], ['bundle'],
+  ]);
 });
 
 test('compile cache failure still loads the application bundle', () => {

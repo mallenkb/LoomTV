@@ -20,12 +20,13 @@
       "import": "./src/native-persistence.js"
     }
   },
-  "packageManager": "pnpm@12.6.0",
+  "packageManager": "pnpm@12.10.1",
   "bin": {
     "loomtv-server": "src/cli.js"
   },
   "scripts": {
     "start": "node src/cli.js",
+    "start:bun": "bun src/cli.js",
     "server": "node src/cli.js",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/*.test.mjs",
     "typecheck": "node ../../scripts/compile-typescript.cjs --noEmit"

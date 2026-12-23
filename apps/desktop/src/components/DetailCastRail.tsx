@@ -1,4 +1,5 @@
 import SafeArtwork from './SafeArtwork';
+import { artworkVariant } from '@/lib/artworkVariants';
 
 /** Shared by local and add-on movie and television detail pages. */
 export default function DetailCastRail({ cast }: {
@@ -9,7 +10,7 @@ export default function DetailCastRail({ cast }: {
       {cast.slice(0, 12).map((actor, index) => (
         <div key={`${actor.name}:${index}`} className="w-20 flex-shrink-0 text-center">
           <SafeArtwork
-            src={actor.image || ''}
+            src={artworkVariant(actor.image, 'w185')}
             alt={actor.name}
             className="mx-auto mb-2 h-16 w-16 overflow-hidden rounded-full"
             imgClassName="object-cover"

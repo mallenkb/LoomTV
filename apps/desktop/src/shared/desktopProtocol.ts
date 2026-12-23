@@ -180,6 +180,7 @@ export type MpvStartOptions = {
   speed?: number;
   audioTrackId?: number;
   audioLanguage?: string;
+  normalizeAudio?: boolean;
   audioDelay?: number;
   subtitleDelay?: number;
   subtitleStyle?: {
@@ -198,6 +199,8 @@ export type MpvCommand =
   | { type: 'seek'; position: number; preview?: boolean; seekId?: number }
   | { type: 'set-volume'; volume: number }
   | { type: 'set-muted'; muted: boolean }
+  | { type: 'step-frame'; direction: -1 | 1 }
+  | { type: 'voice'; enabled: boolean; normalize: boolean }
   | { type: 'set-speed'; speed: number }
   | { type: 'set-video-track'; trackId: number | null }
   | { type: 'set-audio-track'; trackId: number | null }
@@ -1075,8 +1078,8 @@ export interface LibraryCleanupBatch {
   createdAt: number;
   /** Non-zero once restored. */
   restoredAt: number;
-  /** When the held files are removed for good, unless restored. */
-  expiresAt: number;
+  /** Existing expired entries remain visible, but no new archive expires. */
+  expiresAt: null;
   items: { name: string; folder: string; reason: string; state?: string; error?: string }[];
 }
 

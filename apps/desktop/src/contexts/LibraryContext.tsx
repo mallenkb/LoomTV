@@ -1,5 +1,6 @@
+import { catalogIndex } from '@/lib/catalogIndex';
 import { queryClient } from '@/lib/queryClient';
-import React, { createContext, useContext, useReducer, useEffect, useRef, ReactNode, useCallback } from 'react';
+import React, { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef, ReactNode, useCallback } from 'react';
 import { desktopApi, type LibraryIndexPayload } from '@/lib/desktopApi';
 import { migrateLegacyArtwork } from '@/lib/customArtwork';
 import { hydrateProgressFromDatabase } from '@/lib/progress';
@@ -533,9 +534,7 @@ function libraryDataFromDelta(state: LibraryState, delta: LibraryIndexDelta): Li
 }
 
 function findItemInState(state: LibraryState, mediaId: string): MediaItem | null {
-  return state.movies.find(item => item.id === mediaId)
-    ?? state.tvShows.find(item => item.id === mediaId)
-    ?? state.animeShows.find(item => item.id === mediaId) ?? null;
+  return catalogIndex(state).byId.get(mediaId) ?? null;
 }
 
 export function LibraryProvider({ children }: { children: ReactNode }) {
@@ -555,9 +554,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const libraryMutationCoordinatorRef = useRef(createLibraryMutationCoordinator());
   const autoSyncHoursRef = useRef(state.autoSyncIntervalHours);
 
-  stateRef.current = state;
-  activeProfileIdRef.current = activeProfileId;
-  autoSyncHoursRef.current = state.autoSyncIntervalHours;
+  useLayoutEffect(() => {
+    stateRef.current = state;
+    activeProfileIdRef.current = activeProfileId;
+    autoSyncHoursRef.current = state.autoSyncIntervalHours;
+  }, [activeProfileId, state]);
 
   const beginLibraryMutation = useCallback((domain: LibraryMutationDomain): LibraryMutationToken => {
     return libraryMutationCoordinatorRef.current.begin(domain);
@@ -761,7 +762,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return request;
   }, [activeProfileId, clearDetailStateIfScopeChanged]);
 
-  const runLibraryScan = useCallback(async (mode: LibraryScanMode) => {
+  const runLibraryScan = useCallback(async function runScan(mode: LibraryScanMode): Promise<void> {
     if (isScanningRef.current) {
       pendingScanModeRef.current = strongerScanMode(pendingScanModeRef.current, mode);
       return;
@@ -784,7 +785,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_LOADING', payload: false });
       const pendingMode = pendingScanModeRef.current;
       pendingScanModeRef.current = null;
-      if (pendingMode) void runLibraryScan(pendingMode);
+      if (pendingMode) void runScan(pendingMode).catch(error => console.error('Queued scan failed:', error));
     }
   }, [applyScanCatalog, beginLibraryMutation, loadPrimaryCatalog]);
 
@@ -902,8 +903,40 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return () => { cancelled = true; if (timer) clearTimeout(timer); unsubscribe(); };
   }, [applyScanProgress, loadPrimaryCatalog]);
 
+  useEffect(() => {
+    if (state.isLoading || state.isScanning || desktopApi.isRemoteLibraryMode()
+      || !state.libraryFolderStatuses.some(folder => folder.state === 'unavailable')) return;
+    let stopped = false;
+    let timer: number | undefined;
+    let delay = 1500;
+    const retry = async () => {
+      if (stopped || document.hidden) return;
+      if (timer) clearTimeout(timer);
+      try { await loadPrimaryCatalog(); }
+      catch { /* Keep the previous cards during an outage. */ }
+      finally {
+        delay = Math.min(60000, delay * 2);
+        if (!stopped) timer = window.setTimeout(() => void retry(), delay);
+      }
+    };
+    const wake = () => { if (!document.hidden) void retry(); };
+    timer = window.setTimeout(wake, delay);
+    window.addEventListener('online', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('online', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+  }, [loadPrimaryCatalog,state.isLoading,state.isScanning,state.libraryFolderStatuses]);
+
   // Automatic organizing after a sync renames files and re-derives their
   // media IDs, so the catalog on screen has to be re-read.
+  useEffect(()=>window.desktopApi?.onCatalogChanged?.(()=>{
+    if(!desktopApi.isRemoteLibraryMode()) void loadPrimaryCatalog().catch(error=>console.warn('Could not refresh the catalog',error));
+  }),[loadPrimaryCatalog]);
+
   useEffect(() => desktopApi.onLibraryFilesOrganized(() => {
     void loadPrimaryCatalog().catch((error) => console.warn('Could not reload the library after organizing files:', error));
   }), [loadPrimaryCatalog]);
@@ -951,9 +984,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           });
         }
 
-        if (cached && activeProfile?.type === 'owner' && hasConfiguredFolders(cached)) {
-          // Share manual scan serialization, catalog refresh and fallback handling.
-          await runLibraryScan('quick');
+        if (cached && activeProfile?.type === 'owner' && hasConfiguredFolders(cached) && settings?.autoSyncIntervalHours !== 0) {
+          // Native sync shares the playback-aware filesystem monitor. Its
+          // catalog-changed notification fetches only changed card blocks.
+          if (window.desktopApi?.requestLibrarySync && !desktopApi.isRemoteLibraryMode()) {
+            await window.desktopApi.requestLibrarySync();
+          } else {
+            await runLibraryScan('quick');
+          }
         }
       } catch (error) {
         const mutationError = toLibraryMutationError('scan', error);
@@ -982,6 +1020,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const intervalMs = state.autoSyncIntervalHours * 60 * 60 * 1000;
     const intervalId = window.setInterval(() => {
       if (activeProfile?.type !== 'owner' || isScanningRef.current || !hasConfiguredFoldersRef.current) return;
+      if (window.desktopApi?.requestLibrarySync && !desktopApi.isRemoteLibraryMode()) {
+        void window.desktopApi.requestLibrarySync().catch(error => console.warn('Automatic sync request failed:', error));
+        return;
+      }
 
       void (async () => {
         isScanningRef.current = true;

@@ -134,7 +134,7 @@ export interface MediaSource extends MediaSourceSummary {
 export interface AdminStore {
   nativeOwnerPasswordPending?(): boolean;
   configureNativeOwner?(name: string,credentials: {salt: string; hash: string}): unknown;
-  readAdminState(): unknown; replaceAdminState(state: AdminState): unknown;
+  readAdminState(): unknown; replaceAdminState(state: AdminState, options?: { catalogUnchanged?: boolean }): unknown;
   updateScanState?(scan: Scan): unknown;
   updateBackupState?(state: BackupStatus): unknown; appendOperationalLog?(entry: OperationalLog): unknown;
   exportCanonicalSnapshot?(): CanonicalStateSnapshot;

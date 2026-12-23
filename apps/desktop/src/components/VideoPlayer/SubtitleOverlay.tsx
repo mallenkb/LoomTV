@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { activeSubtitleText, type SubtitleCue } from './helpers';
+import { subtitleCueWindow, type SubtitleCue } from './subtitleCues';
 import type { SubtitleStyleSettings } from './types';
-import { subtitleCueSeconds, subtitleMediaSeconds } from './playbackClock';
+import { subtitleBoundaryDelay, subtitleCueSeconds, subtitleMediaSeconds } from './playbackClock';
 import StyledSubtitleText from './StyledSubtitleText';
 import { DEFAULT_SUBTITLE_STYLE } from './constants';
 import type { SubtitleBlurRegion } from '../../shared/playbackProtocol';
@@ -9,12 +9,18 @@ import type { SubtitleBlurRegion } from '../../shared/playbackProtocol';
 /** Seek row (24px + 8px gap) plus the 56px button row, with a small margin. */
 const CONTROL_BAR_CLEARANCE_PX = 100;
 
+export type SubtitleClockSample = { position: number; at: number; rate: number };
+
+// Allow one regular VLC poll plus scheduling jitter. Never keep advancing a stalled decoder.
+const MAX_CAPTION_PREDICTION_MS = 125;
+
 interface SubtitleOverlayProps {
   controlsVisible: boolean;
   cues: SubtitleCue[];
   delaySeconds?: number;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   currentTimeRef?: React.RefObject<number>;
+  nativeClock?: React.RefObject<SubtitleClockSample | null>;
   timelineOffsetRef?: React.RefObject<number>;
   seekableTimelineRef?: React.RefObject<boolean>;
   style: SubtitleStyleSettings;
@@ -29,6 +35,7 @@ function SubtitleOverlay({
   delaySeconds = 0,
   videoRef,
   currentTimeRef,
+  nativeClock,
   timelineOffsetRef,
   seekableTimelineRef,
   style,
@@ -36,78 +43,80 @@ function SubtitleOverlay({
   clockEvents,
   onBlurLayout,
 }: SubtitleOverlayProps) {
-  const [text, setText] = useState('');
+  const [caption, setCaption] = useState({ cues, text: '' });
+  const text = visible && caption.cues === cues ? caption.text : '';
   const [bounds, setBounds] = useState({ blockHeight: 0, viewportHeight: 0 });
   const overlayRef = useRef<HTMLDivElement | null>(null);
-  const textRef = useRef('');
   const sortedCues = useMemo(
     () => cues.slice().sort((a, b) => a.start - b.start || a.end - b.end),
     [cues],
   );
   const prefixEndTimes = useMemo(() => {
-    let latestEnd = -Infinity;
-    return sortedCues.map(cue => {
-      latestEnd = Math.max(latestEnd, cue.end);
-      return latestEnd;
-    });
+    const ends: number[] = [];
+    for (const cue of sortedCues) ends.push(Math.max(ends.at(-1) ?? -Infinity, cue.end));
+    return ends;
   }, [sortedCues]);
 
   useEffect(() => {
-    if (!visible || sortedCues.length === 0) {
-      textRef.current = '';
-      setText('');
-      return;
-    }
-
-    let frame: number | null = null;
-    // Native position changes are already delivered by clockEvents. Only the
-    // browser video clock advances independently between events.
+    if (!visible || sortedCues.length === 0) return;
+    let displayed: string | undefined;
+    let boundaryTimer: number | undefined;
+    let lastLookup = Infinity;
+    let until = -Infinity;
     const video = currentTimeRef ? null : videoRef.current;
-    const refresh = () => {
+    const update = () => {
+      if (boundaryTimer !== undefined) {
+        window.clearTimeout(boundaryTimer);
+        boundaryTimer = undefined;
+      }
       if (document.hidden) return;
       const nativeTime = currentTimeRef?.current;
-      if (video || (typeof nativeTime === 'number' && Number.isFinite(nativeTime))) {
-        // Cues use absolute media time, even when a restarted stream starts at zero.
-        const time = subtitleMediaSeconds(
-          video?.currentTime ?? 0,
-          nativeTime,
-          timelineOffsetRef?.current,
-          seekableTimelineRef?.current,
-        );
-        const next = activeSubtitleText(sortedCues, subtitleCueSeconds(time, delaySeconds), prefixEndTimes);
-        if (next !== textRef.current) {
-          textRef.current = next;
-          setText(next);
+      if (!video && !Number.isFinite(nativeTime)) return;
+      const time = subtitleMediaSeconds(
+        video?.currentTime ?? 0,
+        nativeTime,
+        timelineOffsetRef?.current,
+        seekableTimelineRef?.current,
+      );
+      const sample = nativeClock?.current;
+      const elapsed = sample ? Math.max(0, performance.now() - sample.at) : 0;
+      const rate = sample && sample.position === time && sample.rate > 0 ? sample.rate : 0;
+      const ahead = Math.min(elapsed, MAX_CAPTION_PREDICTION_MS) * rate / 1000;
+      const cueTime = subtitleCueSeconds(time + ahead, delaySeconds);
+      if (cueTime < lastLookup || cueTime >= until) {
+        const next = subtitleCueWindow(sortedCues, cueTime, prefixEndTimes);
+        lastLookup = cueTime;
+        until = next.until;
+        if (next.text !== displayed) {
+          displayed = next.text;
+          setCaption(current => current.cues === cues && current.text === next.text
+            ? current : { cues, text: next.text });
+        }
+      }
+      // Schedule only an upcoming cue edge. The next decoder sample replaces
+      // this estimate. No frame loop runs for a native subtitle overlay.
+      if (video) {
+        const delay = subtitleBoundaryDelay(cueTime, until, video);
+        if (delay !== undefined) boundaryTimer = window.setTimeout(update, delay);
+      } else if (rate > 0 && until > cueTime) {
+        const remaining = (until - cueTime) * 1000 / rate;
+        if (elapsed + remaining <= MAX_CAPTION_PREDICTION_MS) {
+          boundaryTimer = window.setTimeout(update, Math.ceil(remaining));
         }
       }
     };
-    const update = () => {
-      refresh();
-      const playing = video && !video.paused && !video.ended;
-      if (!document.hidden && playing) {
-        if (frame === null) {
-          frame = requestAnimationFrame(() => {
-            frame = null;
-            update();
-          });
-        }
-      } else if (frame !== null) {
-        cancelAnimationFrame(frame);
-        frame = null;
-      }
-    };
-    const events = ['play', 'pause', 'seeking', 'seeked', 'timeupdate', 'loadedmetadata', 'emptied'];
+    const events = ['play', 'playing', 'pause', 'waiting', 'ended', 'ratechange', 'seeking', 'seeked', 'timeupdate', 'loadedmetadata', 'emptied'];
     events.forEach(event => video?.addEventListener(event, update));
     clockEvents.addEventListener('change', update);
     document.addEventListener('visibilitychange', update);
     update();
     return () => {
-      if (frame !== null) cancelAnimationFrame(frame);
+      if (boundaryTimer !== undefined) window.clearTimeout(boundaryTimer);
       events.forEach(event => video?.removeEventListener(event, update));
       clockEvents.removeEventListener('change', update);
       document.removeEventListener('visibilitychange', update);
     };
-  }, [sortedCues, prefixEndTimes, videoRef, currentTimeRef, timelineOffsetRef, seekableTimelineRef, visible, clockEvents, delaySeconds]);
+  }, [cues, sortedCues, prefixEndTimes, videoRef, currentTimeRef, nativeClock, timelineOffsetRef, seekableTimelineRef, visible, clockEvents, delaySeconds]);
 
   const fontSize = Math.round(style.fontSize * style.scale);
   const verticalPosition = Math.max(0, Math.min(100, style.position));

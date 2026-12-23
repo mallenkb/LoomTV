@@ -36,6 +36,17 @@ function PauseOverlay({
     ? normalizeIptvLogoUrl(logoSources[logoIndex])
     : logoSources[logoIndex] || '';
 
+  const showEpisode = hasEpisodes || Boolean(episodeTitle);
+  const ratingBadge = rating > 0 && (
+    <span
+      className={`${showEpisode || centered ? '' : 'mt-3'} inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--loom-rating)] px-3 py-1 text-sm font-bold leading-none text-black`}
+      style={{ textShadow: 'none' }}
+    >
+      <Star className="h-4 w-4 fill-current" />
+      {rating.toFixed(1)}
+    </span>
+  );
+
   return (
     <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden" aria-hidden="true">
       <AnimatePresence>
@@ -77,7 +88,7 @@ function PauseOverlay({
                 {title}
               </h2>
             )}
-            {(hasEpisodes || episodeTitle) && (
+            {showEpisode ? (
               <div className="flex max-w-3xl min-w-0 flex-wrap items-center gap-x-3 gap-y-2 text-white">
                 {hasEpisodes && (
                   <span className="shrink-0 text-[24px] font-semibold leading-tight text-white/85">
@@ -89,20 +100,9 @@ function PauseOverlay({
                     {episodeTitle}
                   </span>
                 )}
-                {rating > 0 && (
-                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--loom-rating-surface)] px-3 py-1 text-sm font-bold leading-none text-[var(--loom-rating)] shadow-[0_4px_16px_rgba(0,0,0,0.35)]">
-                    <Star className="h-4 w-4 fill-current" />
-                    {rating.toFixed(1)}
-                  </span>
-                )}
+                {ratingBadge}
               </div>
-            )}
-            {rating > 0 && !hasEpisodes && !episodeTitle && (
-              <span className={`${centered ? '' : 'mt-3'} inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-rating-surface)] px-3 py-1 text-sm font-bold text-[var(--loom-rating)] shadow-[0_4px_16px_rgba(0,0,0,0.35)]`}>
-                <Star className="h-4 w-4 fill-current" />
-                {rating.toFixed(1)}
-              </span>
-            )}
+            ) : ratingBadge}
           </motion.div>
         )}
       </AnimatePresence>

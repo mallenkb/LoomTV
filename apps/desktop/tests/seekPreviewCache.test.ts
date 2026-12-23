@@ -80,15 +80,19 @@ test('preview retention stays within the decoded byte limit and releases evicted
     assert.deepEqual(requests, ['0', '2']);
 
     cache.request(20);
-    for (let count = 0; count < 3; count += 1) {
+    for (let count = 0; count < 2; count += 1) {
       await settle();
       MockImage.instances.at(-1)?.load();
       await settle();
     }
-    assert.deepEqual(requests, ['0', '2', '20', '22', '18']);
+    assert.deepEqual(requests, ['0', '2', '20', '22']);
     assert.equal(MockImage.instances.filter((image) => !image.removed).length, 2);
     assert.equal(MockImage.instances[0].removed, true);
-    assert.equal(cache.nearest(0)?.frame, 18);
+    assert.equal(cache.nearest(0), null, 'evicted frames must not show a distant thumbnail');
+    assert.equal(cache.nearest(20)?.frame, 20, 'a prefetched neighbour must not evict the target');
+    assert.equal(cache.nearest(16)?.frame, 20, 'the nearest retained frame is within four seconds');
+    assert.equal(cache.nearest(15), null);
+    assert.equal(cache.nearest(22)?.frame, 22);
   } finally {
     cache.dispose();
   }
@@ -178,11 +182,38 @@ test('a preview over the decoded byte limit is released, not retained', async ()
     const image = MockImage.instances[0];
     image.naturalWidth = 4096;
     image.naturalHeight = 4096;
+    let decoded = false;
+    image.decode = () => { decoded = true; return Promise.resolve(); };
     image.load();
     await settle();
     await settle();
     assert.equal(image.removed, true);
+    assert.equal(decoded, false);
     assert.equal(cache.nearest(10), null);
+  } finally {
+    cache.dispose();
+  }
+});
+
+test('obsolete thumbnail IPC results skip creating and decoding an image', async () => {
+  let finish!: () => void;
+  scope.api.getThumbnail = async (_file, time) => {
+    if (time === '0') await new Promise<void>(resolve => { finish = resolve; });
+    return { url: time };
+  };
+  MockImage.instances = [];
+  const cache = new SeekPreviewCache('/movie.mp4', 100, () => undefined);
+  try {
+    cache.request(0);
+    cache.request(50);
+    finish();
+    await settle();
+    assert.deepEqual(MockImage.instances.map(image => image.src), ['50']);
+    MockImage.instances[0].naturalWidth = 2048;
+    MockImage.instances[0].load();
+    await settle();
+    assert.equal(cache.nearest(50)?.frame, 50);
+    assert.equal(MockImage.instances.length, 1, 'no speculative work when the target fills the cache');
   } finally {
     cache.dispose();
   }

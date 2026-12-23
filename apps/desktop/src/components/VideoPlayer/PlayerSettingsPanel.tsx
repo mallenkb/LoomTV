@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { X } from 'lucide-react';
+import LibVlcPerformance from './LibVlcPerformance';
 import { compareSubtitleLanguages, subtitleLanguageLabel } from '../../lib/openSubtitlesV3';
 import { ScrollArea } from '../ui/scroll-area';
 import { clampSidePanelWidth, trackLabel } from './helpers';
@@ -98,6 +99,7 @@ function SegmentedSetting<T extends string | number>({
 export type SkipRescanState = { state: 'idle' | 'scanning' | 'done' } | { state: 'error'; message: string };
 
 interface PlayerSettingsPanelProps {
+  vlcSessionId?: string;
   onlineSubtitlesOnly?: boolean;
   videoOnly?: boolean;
   mediaPanelWidth: number;
@@ -144,6 +146,7 @@ interface PlayerSettingsPanelProps {
   selectAudioTrack: (trackIndex: number) => void;
   audioDelay: number;
   updateAudioDelay: (seconds: number) => void;
+  sound?: {voice: boolean; normalize: boolean; change: (patch: {voice?:boolean;normalize?:boolean}) => void; error: string; vlc: boolean};
   audioDelayAvailable: boolean;
   subtitlesDefaultEnabled: boolean;
   subtitleTracks: MediaTrack[];
@@ -169,6 +172,7 @@ interface PlayerSettingsPanelProps {
 }
 
 export default function PlayerSettingsPanel({
+  vlcSessionId,
   onlineSubtitlesOnly = false,
   videoOnly = false,
   mediaPanelWidth,
@@ -201,6 +205,7 @@ export default function PlayerSettingsPanel({
   selectAudioTrack,
   audioDelay,
   updateAudioDelay,
+  sound,
   audioDelayAvailable,
   subtitlesDefaultEnabled,
   subtitleTracks,
@@ -450,7 +455,7 @@ export default function PlayerSettingsPanel({
                           ['Audio', selectedTrackLabel(audioTracks, selectedAudioTrackIndex, 'Not selected')],
                           ['Subtitles', selectedTrackLabel(subtitleTracks, selectedSubtitleTrackIndex, 'Off')],
                         ]),
-                        ['Hardware decode', playbackInformation.hardwareDecode],
+                        ...(vlcSessionId ? [] : [['Hardware decode', playbackInformation.hardwareDecode]]),
                         ['Encode backend', playbackInformation.encodeBackend],
                         ...(playbackInformation.originalFile ? [['Original file', playbackInformation.originalFile]] : []),
                       ].map(([label, value]) => (
@@ -467,6 +472,9 @@ export default function PlayerSettingsPanel({
                         )
                       ))}
                     </dl>
+                    {vlcSessionId && (
+                      <LibVlcPerformance key={vlcSessionId} sessionId={vlcSessionId} decoder={playbackInformation.hardwareDecode} />
+                    )}
                     {playbackInformation.note && (
                       <p className="mt-3 border-t border-white/10 pt-3 text-[10px] leading-relaxed text-white/70">
                         {playbackInformation.note}
@@ -480,6 +488,12 @@ export default function PlayerSettingsPanel({
 
           {activeTab === 'audio' && (
             <div className="space-y-5">
+              {sound && <div className="space-y-3 rounded-lg bg-white/10 p-3 text-xs text-white">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={sound.voice} onChange={event => sound.change({voice:event.target.checked})}/>Dialogue emphasis</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={sound.normalize} onChange={event => sound.change({normalize:event.target.checked})}/>Normalize volume</label>
+                <p className="text-white/70">{sound.vlc ? 'Volume normalization takes effect when you reopen the title.' : 'Saved with your playback speed for this title.'}</p>
+                {sound.error && <p role="status">{sound.error}</p>}
+              </div>}
               <div>
                 <p className="mb-2 text-xs font-semibold text-white">Audio track</p>
                 <div className="overflow-hidden rounded-lg bg-white/10">

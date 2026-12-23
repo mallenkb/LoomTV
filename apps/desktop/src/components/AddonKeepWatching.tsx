@@ -1,6 +1,7 @@
 import CardPlayContent, { CARD_PLAY_ACTION_CLASS, CARD_PLAY_OVERLAY_CLASS } from './CardPlayContent';
 import { Star } from 'lucide-react';
 import { useProfiles } from '@/contexts/ProfileContext';
+import { artworkVariant } from '@/lib/artworkVariants';
 import { getProgressState, useProgressSnapshot } from '@/lib/progress';
 import { addonProgressKey, readAddonWatchHistory, type AddonWatchEntry } from '@/lib/addonWatchHistory';
 import { addonContinueTarget } from '@/lib/addonEpisodeNavigation';
@@ -48,7 +49,7 @@ export default function AddonKeepWatching({ addonId, onPlay }: { addonId: string
         className="group relative aspect-video w-72 shrink-0 overflow-hidden rounded-2xl bg-[var(--loom-surface-2)] text-left sm:w-80">
         <button type="button" onClick={() => openDetails(entry)} className="absolute inset-0 h-full w-full text-left"
           aria-label={`View details for ${entry.target.title}`}>
-        {entry.artwork?.backdrop || entry.artwork?.poster ? <img src={entry.artwork.backdrop || entry.artwork.poster} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 motion-reduce:transition-none" /> : null}
+        {entry.artwork?.backdrop || entry.artwork?.poster ? <img src={artworkVariant(entry.artwork.backdrop || entry.artwork.poster, 'w780')} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 motion-reduce:transition-none" /> : null}
         <span aria-hidden="true" className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-transparent" />
         {typeof entry.artwork?.rating === 'number' && entry.artwork.rating > 0 ? <span aria-label={`Rating ${entry.artwork.rating.toFixed(1)} out of 10`} className="absolute right-2 top-2 flex items-center gap-1.5 rounded-full bg-black px-2.5 py-1.5 text-xs font-semibold text-yellow-400"><Star aria-hidden="true" className="h-3.5 w-3.5 fill-current" />{entry.artwork.rating.toFixed(1)}</span> : null}
         <span className="absolute bottom-4 left-3 right-3 truncate text-base font-semibold text-white">{entry.target.title}</span>

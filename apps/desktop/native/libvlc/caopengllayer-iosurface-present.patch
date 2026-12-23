@@ -1,0 +1,1093 @@
+--- a/modules/video_output/caopengllayer.m
++++ b/modules/video_output/caopengllayer.m
+@@ -42,10 +42,147 @@
+ #import <QuartzCore/QuartzCore.h>
+ #import <Cocoa/Cocoa.h>
+ #import <OpenGL/OpenGL.h>
++#import <OpenGL/CGLIOSurface.h>
++#import <IOSurface/IOSurface.h>
++#import <AVFoundation/AVFoundation.h>
++#import <IOKit/IOKitLib.h>
++#import "../codec/vt_utils.h"
+ #import <dlfcn.h>
+ 
+ #include "opengl/vout_helper.h"
++#include <vlc_arrays.h>
++#include "metal-compositor.h"
+ 
++/* LoomTV opens a single active VLC player per process. Sample only frame
++ * submission on the vout thread. The compositor's scanout time is unknown.
++ * No JS callbacks, locks or I/O on the render thread. */
++/* Called only by the diagnostics panel, never on the video thread.
++ * Only publish a device-wide reading when the driver provides one. */
++__attribute__((visibility("default"))) int loom_vlc_device_gpu_percent(void)
++{
++    io_iterator_t devices;
++    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOAccelerator"),
++                                     &devices) != KERN_SUCCESS)
++        return -1;
++    int busiest = -1;
++    io_service_t device;
++    while ((device = IOIteratorNext(devices)) != IO_OBJECT_NULL) {
++        CFTypeRef stats = IORegistryEntryCreateCFProperty(device, CFSTR("PerformanceStatistics"),
++                                                          kCFAllocatorDefault, 0);
++        IOObjectRelease(device);
++        if (!stats) continue;
++        if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
++            CFTypeRef value = CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
++            int percent;
++            if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
++                CFNumberGetValue(value, kCFNumberIntType, &percent) &&
++                percent >= 0 && percent <= 100 && percent > busiest)
++                busiest = percent;
++        }
++        CFRelease(stats);
++    }
++    IOObjectRelease(devices);
++    return busiest;
++}
++
++static _Atomic(uint64_t) late_frames;
++__attribute__((visibility("default"))) uint64_t loom_vlc_late_frames(void)
++{
++    return atomic_load_explicit(&late_frames, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) surface_bytes;
++__attribute__((visibility("default"))) uint64_t loom_vlc_surface_bytes(void)
++{
++    return atomic_load_explicit(&surface_bytes, memory_order_relaxed) +
++           atomic_load_explicit(&metal_bytes, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) total_prepare_us;
++__attribute__((visibility("default"))) uint64_t loom_vlc_total_prepare_us(void)
++{
++    return atomic_load_explicit(&total_prepare_us, memory_order_relaxed);
++}
++
++// ABI shared with libVlcFallbackReasons in the desktop diagnostics probe.
++typedef enum {
++    FB_FORMAT, FB_COLOR, FB_GEOMETRY, FB_SUBTITLE, FB_QUEUE, FB_DISPLAY,
++    FB_INTERLACED, FB_COUNT
++} fallback_t;
++static _Atomic(uint64_t) fallbacks[FB_COUNT];
++__attribute__((visibility("default"))) uint64_t loom_vlc_fallback_count(unsigned reason)
++{
++    return reason < FB_COUNT ? atomic_load_explicit(&fallbacks[reason], memory_order_relaxed) : 0;
++}
++
++#define MAX_CAPTIONS 4
++typedef struct {
++    CALayer *layer;
++    picture_t *picture;
++    CGRect rect;
++    CGSize canvas;
++} caption_t;
++
++static _Atomic(uint64_t) direct_frames;
++__attribute__((visibility("default"))) uint64_t loom_vlc_direct_frames(void)
++{
++    return atomic_load_explicit(&direct_frames, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) presented_frames;
++__attribute__((visibility("default"))) uint64_t loom_vlc_presented_frames(void)
++{
++    return atomic_load_explicit(&presented_frames, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) missed_surfaces;
++__attribute__((visibility("default"))) uint64_t loom_vlc_missed_surfaces(void)
++{
++    return atomic_load_explicit(&missed_surfaces, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) last_render_us;
++__attribute__((visibility("default"))) uint64_t loom_vlc_last_render_us(void)
++{
++    return atomic_load_explicit(&last_render_us, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) total_render_us;
++__attribute__((visibility("default"))) uint64_t loom_vlc_total_render_us(void)
++{
++    return atomic_load_explicit(&total_render_us, memory_order_relaxed);
++}
++
++static _Atomic(uint64_t) last_present_interval_us;
++__attribute__((visibility("default"))) uint64_t loom_vlc_last_present_interval_us(void)
++{
++    return atomic_load_explicit(&last_present_interval_us, memory_order_relaxed);
++}
++
++/*
++ * LoomTV change: present frames as IOSurface layer contents.
++ *
++ * Upstream draws through a CAOpenGLLayer from the vout thread. Each frame,
++ * -[CAOpenGLLayer _display] registers a new IOSurface with the window server
++ * (a blocking mach_msg round trip) while it holds the layer's lock, and
++ * AppKit's main-thread CAOpenGLLayer timer waits on that same lock. When
++ * the window server is busy, as it is while a player opens or goes
++ * fullscreen, the main thread stalls for 100 ms or more per frame.
++ *
++ * Pass simple VideoToolbox pictures directly to AVFoundation. For frames
++ * requiring composition, render to a reusable IOSurface on the vout thread.
++ * Neither path waits for AppKit while holding the GL context.
++ */
++#define VLC_SURFACE_POOL_SIZE 4
++
++typedef struct {
++    IOSurfaceRef surface;
++    GLuint texture;
++    GLuint framebuffer;
++    unsigned width;
++    unsigned height;
++} vlc_surface_slot_t;
++
+ /*****************************************************************************
+  * Vout interface
+  *****************************************************************************/
+@@ -66,18 +203,29 @@
+ @end
+ 
+ /**
+- * Layer subclass that handles OpenGL video rendering
++ * Backing layer of the video view. Its sublayer shows the IOSurface the vout
++ * thread rendered last; this layer only reports size changes to the core.
+  */
+-@interface VLCCAOpenGLLayer : CAOpenGLLayer
++@interface VLCCAOpenGLLayer : CALayer
+ {
+-    NSLock *_displayLock;
+     vout_display_t *_voutDisplay; // All accesses to this must be @synchronized(self)
+                                   // unless you can be sure it won't be called in teardown
+-    CGLContextObj _glContext;
++    CALayer *_contentLayer;
++    AVSampleBufferDisplayLayer *_video;
++    CMVideoFormatDescriptionRef _format;
++    BOOL _usingVideo;
++    BOOL _queueGraceUsed;
++    CALayer *_viewport;
++    CGRect _visiblePixels;
++    CGSize _sourcePixels;
++    caption_t _captions[MAX_CAPTIONS];
+ }
+ 
+ - (instancetype)initWithVoutDisplay:(vout_display_t *)vd;
+-- (void)displayFromVout;
++- (void)presentSurface:(IOSurfaceRef)surface;
++- (void)prepareFormat:(CVPixelBufferRef)buffer;
++- (BOOL)presentVideo:(CVPixelBufferRef)buffer source:(const video_format_t *)src
++          subpicture:(subpicture_t *)spu reason:(fallback_t *)reason;
+ - (void)reportCurrentLayerSize;
+ - (void)reportCurrentLayerSizeWithScale:(CGFloat)scale;
+ - (void)vlcClose;
+@@ -119,6 +267,15 @@
+     vout_display_cfg_t cfg;
+ 
+     atomic_bool is_ready;
++    bool deferred;
++    loom_metal_t metal;
++    uint64_t last_composed_us;
++    uint64_t next_trim_us;
++
++    // Render targets, only touched on the vout thread with the GL context current.
++    vlc_surface_slot_t slots[VLC_SURFACE_POOL_SIZE];
++    int presented_slot;
++    uint64_t previous_submit_us;
+ };
+ 
+ #pragma mark -
+@@ -183,14 +340,157 @@
+  */
+ static void gl_cb_Swap(vlc_gl_t *vlc_gl)
+ {
+-    struct vlc_gl_sys *sys = vlc_gl->sys;
++    VLC_UNUSED(vlc_gl);
+ 
+-    // Copies a double-buffered contexts back buffer to front buffer, calling
+-    // glFlush before this is not needed and discouraged for performance reasons.
+-    // An implicit glFlush happens before CGLFlushDrawable returns.
+-    CGLFlushDrawable(sys->cgl);
++    // The context has no drawable: frames go to an IOSurface FBO. Submit the
++    // commands so the window server sees a finished surface.
++    glFlush();
+ }
+ 
++static void ReleaseSurfaceSlot(vlc_surface_slot_t *slot)
++{
++    if (slot->framebuffer)
++        glDeleteFramebuffers(1, &slot->framebuffer);
++    if (slot->texture)
++        glDeleteTextures(1, &slot->texture);
++    if (slot->surface)
++        CFRelease(slot->surface);
++    memset(slot, 0, sizeof(*slot));
++}
++
++static bool CreateSurfaceSlot(vout_display_t *vd, vlc_surface_slot_t *slot,
++                              CGLContextObj cgl, unsigned width, unsigned height)
++{
++    ReleaseSurfaceSlot(slot);
++
++    NSDictionary *properties = @{
++        (id)kIOSurfaceWidth: @(width),
++        (id)kIOSurfaceHeight: @(height),
++        (id)kIOSurfaceBytesPerElement: @4,
++        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++    };
++    slot->surface = IOSurfaceCreate((CFDictionaryRef)properties);
++    if (!slot->surface) {
++        msg_Err(vd, "Failure creating a %ux%u IOSurface", width, height);
++        return false;
++    }
++
++    glGenTextures(1, &slot->texture);
++    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, slot->texture);
++    CGLError err = CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA,
++                                          width, height, GL_BGRA,
++                                          GL_UNSIGNED_INT_8_8_8_8_REV,
++                                          slot->surface, 0);
++    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, 0);
++    if (err != kCGLNoError) {
++        msg_Err(vd, "CGLTexImageIOSurface2D failed: %s", CGLErrorString(err));
++        ReleaseSurfaceSlot(slot);
++        return false;
++    }
++
++    glGenFramebuffers(1, &slot->framebuffer);
++    glBindFramebuffer(GL_FRAMEBUFFER, slot->framebuffer);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                           GL_TEXTURE_RECTANGLE_ARB, slot->texture, 0);
++    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        msg_Err(vd, "IOSurface framebuffer is incomplete: 0x%x", status);
++        ReleaseSurfaceSlot(slot);
++        return false;
++    }
++
++    slot->width = width;
++    slot->height = height;
++    return true;
++}
++
++static void UpdateSurfaceBytes(vout_display_sys_t *sys)
++{
++    uint64_t bytes = 0;
++    for (int i = 0; i < VLC_SURFACE_POOL_SIZE; i++)
++        if (sys->slots[i].surface)
++            bytes += IOSurfaceGetAllocSize(sys->slots[i].surface);
++    atomic_store_explicit(&surface_bytes, bytes, memory_order_relaxed);
++}
++
++/* Trim after a quiet period, never on every frame of a resize. The
++ * compositor can keep reading old surfaces after the layer switches. */
++static void TrimSurfacePool(vout_display_sys_t *sys, uint64_t now, bool direct,
++                            unsigned width, unsigned height)
++{
++    if (!sys->next_trim_us || now < sys->next_trim_us ||
++        (direct && now - sys->last_composed_us < 1500000))
++        return;
++    sys->next_trim_us = now + 1000000;
++    if (vlc_gl_MakeCurrent(sys->gl) != VLC_SUCCESS)
++        return;
++    if (direct)
++        sys->presented_slot = -1;
++    bool retry = false;
++    for (int i = 0; i < VLC_SURFACE_POOL_SIZE; i++) {
++        vlc_surface_slot_t *slot = &sys->slots[i];
++        if (!slot->surface || i == sys->presented_slot ||
++            (!direct && slot->width == width && slot->height == height))
++            continue;
++        if (IOSurfaceIsInUse(slot->surface))
++            retry = true;
++        else
++            ReleaseSurfaceSlot(slot);
++    }
++    UpdateSurfaceBytes(sys);
++    if (!retry)
++        sys->next_trim_us = 0;
++    vlc_gl_ReleaseCurrent(sys->gl);
++}
++
++/**
++ * Pick a render target the window server is not reading and that is not the
++ * surface currently shown, resizing it if needed.
++ * Must be called on the vout thread with the GL context current.
++ */
++static vlc_surface_slot_t *AcquireSurfaceSlot(vout_display_t *vd,
++                                              unsigned width, unsigned height,
++                                              int *index)
++{
++    vout_display_sys_t *sys = vd->sys;
++    struct vlc_gl_sys *glsys = sys->gl->sys;
++    int empty = -1, mismatched = -1;
++
++    for (int i = 0; i < VLC_SURFACE_POOL_SIZE; i++) {
++        if (i == sys->presented_slot)
++            continue;
++        vlc_surface_slot_t *slot = &sys->slots[i];
++        if (!slot->surface) {
++            if (empty < 0)
++                empty = i;
++        } else if (IOSurfaceIsInUse(slot->surface)) {
++            continue;
++        } else if (slot->width == width && slot->height == height) {
++            *index = i;
++            return slot;
++        } else if (mismatched < 0) {
++            mismatched = i;
++        }
++    }
++
++    // Drop this presentation if the compositor owns all remaining surfaces.
++    // Never overwrite a buffer while the window server is still reading it.
++    int chosen = mismatched >= 0 ? mismatched : empty;
++    if (chosen < 0)
++        return NULL;
++    vlc_surface_slot_t *slot = &sys->slots[chosen];
++    if (slot->width != width || slot->height != height || !slot->surface) {
++        bool created = CreateSurfaceSlot(vd, slot, glsys->cgl, width, height);
++        UpdateSurfaceBytes(sys);
++        sys->next_trim_us = (uint64_t)(CACurrentMediaTime() * 1000000.0) + 1000000;
++        if (!created)
++            return NULL;
++    }
++    *index = chosen;
++    return slot;
++}
++
+ /**
+  * Make the OpenGL context the current one
+  * Makes the CGL context the current context, if it is not already the current one,
+@@ -271,6 +571,7 @@
+         vd->sys = sys = vlc_obj_calloc(this, 1, sizeof(*sys));
+         if (sys == NULL)
+             return VLC_ENOMEM;
++        sys->presented_slot = -1;
+ 
+         // Only use this video output on macOS 10.14 or higher
+         // currently, as it has some issues on at least macOS 10.7
+@@ -393,6 +694,26 @@
+         vd->display = PictureDisplay;
+         vd->control = Control;
+ 
++        atomic_store_explicit(&late_frames, 0, memory_order_relaxed);
++        atomic_store_explicit(&surface_bytes, 0, memory_order_relaxed);
++        atomic_store_explicit(&total_prepare_us, 0, memory_order_relaxed);
++        for (unsigned i = 0; i < FB_COUNT; i++)
++            atomic_store_explicit(&fallbacks[i], 0, memory_order_relaxed);
++        atomic_store_explicit(&direct_frames, 0, memory_order_relaxed);
++        atomic_store_explicit(&presented_frames, 0, memory_order_relaxed);
++        atomic_store_explicit(&missed_surfaces, 0, memory_order_relaxed);
++        atomic_store_explicit(&last_render_us, 0, memory_order_relaxed);
++        atomic_store_explicit(&total_render_us, 0, memory_order_relaxed);
++        atomic_store_explicit(&last_present_interval_us, 0, memory_order_relaxed);
++        atomic_store_explicit(&metal_frames, 0, memory_order_relaxed);
++        atomic_store_explicit(&metal_late, 0, memory_order_relaxed);
++        atomic_store_explicit(&metal_bytes, 0, memory_order_relaxed);
++        const char *metal = getenv("LOOMTV_VLC_METAL");
++#if defined(__arm64__)
++        sys->metal.enabled = !metal || strcmp(metal, "0");
++#else
++        sys->metal.enabled = metal && !strcmp(metal, "1");
++#endif
+         atomic_init(&sys->is_ready, false);
+         return VLC_SUCCESS;
+ 
+@@ -408,11 +729,15 @@
+     vout_display_sys_t *sys = vd->sys;
+ 
+     atomic_store(&sys->is_ready, false);
++    MetalTrim(&sys->metal, true);
+     [sys->videoLayer vlcClose];
+     [sys->videoView vlcClose];
+ 
+-    if (sys->vgl && !vlc_gl_MakeCurrent(sys->gl)) {
+-        vout_display_opengl_Delete(sys->vgl);
++    if (sys->gl && sys->gl->sys && !vlc_gl_MakeCurrent(sys->gl)) {
++        if (sys->vgl)
++            vout_display_opengl_Delete(sys->vgl);
++        for (int i = 0; i < VLC_SURFACE_POOL_SIZE; i++)
++            ReleaseSurfaceSlot(&sys->slots[i]);
+         vlc_gl_ReleaseCurrent(sys->gl);
+     }
+ 
+@@ -463,25 +788,261 @@
+     return sys->pool;
+ }
+ 
+-static void PictureRender(vout_display_t *vd, picture_t *pic, subpicture_t *subpicture)
++// Bound the total copy cost, including row padding, across all subtitle regions.
++static bool CanOverlay(const subpicture_t *spu)
+ {
+-    vout_display_sys_t *sys = vd->sys;
+-
+-    if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
+-    {
+-        vout_display_opengl_Prepare(sys->vgl, pic, subpicture);
+-        vlc_gl_ReleaseCurrent(sys->gl);
+-
+-        atomic_store(&sys->is_ready, true);
++    unsigned count = 0;
++    size_t budget = 8 * 1024 * 1024;
++    for (const subpicture_region_t *r = spu->p_region; r; r = r->p_next) {
++        const picture_t *p = r->p_picture;
++        const unsigned w = r->fmt.i_visible_width, h = r->fmt.i_visible_height;
++        if (++count > MAX_CAPTIONS || !p || p->i_planes != 1 || !p->p[0].p_pixels ||
++            r->fmt.i_chroma != VLC_CODEC_RGBA || p->format.i_chroma != VLC_CODEC_RGBA ||
++            r->fmt.i_x_offset || r->fmt.i_y_offset || !w || !h ||
++            p->p[0].i_pixel_pitch != 4 || p->p[0].i_pitch <= 0 ||
++            w > (unsigned)p->p[0].i_pitch / 4 || p->p[0].i_lines <= 0 ||
++            h > (unsigned)p->p[0].i_lines || h > budget / p->p[0].i_pitch ||
++            r->i_x < 0 || r->i_y < 0 ||
++            (int64_t)r->i_x + w > spu->i_original_picture_width ||
++            (int64_t)r->i_y + h > spu->i_original_picture_height)
++            return false;
++        budget -= (size_t)h * p->p[0].i_pitch;
+     }
++    return true;
+ }
+ 
++static CVPixelBufferRef DirectBuffer(const video_format_t *src, const vout_display_cfg_t *cfg,
++                                    picture_t *pic, subpicture_t *subpicture, fallback_t *reason)
++{
++    *reason = FB_FORMAT;
++    bool ten = pic->format.i_chroma == VLC_CODEC_CVPX_P010;
++    if ((pic->format.i_chroma != VLC_CODEC_CVPX_NV12 && !ten) || !pic->context)
++        return NULL;
++    CVPixelBufferRef buffer = cvpxpic_get_ref(pic);
++    if (!buffer) return NULL;
++    OSType type = CVPixelBufferGetPixelFormatType(buffer);
++    if (ten ? (type != 'x420' && type != 'xf20') : (type != '420v' && type != '420f'))
++        return NULL;
++
++    *reason = FB_INTERLACED;
++    if (!pic->b_progressive) return NULL;
++    *reason = FB_COLOR;
++    if (src->transfer == TRANSFER_FUNC_SMPTE_ST2084 || src->transfer == TRANSFER_FUNC_HLG) {
++        if (!ten || src->primaries != COLOR_PRIMARIES_BT2020 || src->space != COLOR_SPACE_BT2020)
++            return NULL;
++    } else if (src->transfer != TRANSFER_FUNC_BT709 || src->space == COLOR_SPACE_BT2020 ||
++               src->primaries == COLOR_PRIMARIES_BT2020)
++        return NULL;
++
++    *reason = FB_GEOMETRY;
++    if (src->orientation != ORIENT_NORMAL || src->projection_mode != PROJECTION_MODE_RECTANGULAR ||
++        !src->i_visible_width || !src->i_visible_height || src->i_sar_num != src->i_sar_den ||
++        cfg->display.sar.num != cfg->display.sar.den || !cfg->is_display_filled ||
++        cfg->zoom.num != cfg->zoom.den || cfg->align.horizontal != VOUT_DISPLAY_ALIGN_CENTER ||
++        cfg->align.vertical != VOUT_DISPLAY_ALIGN_CENTER ||
++        (uint64_t)src->i_x_offset + src->i_visible_width > CVPixelBufferGetWidth(buffer) ||
++        (uint64_t)src->i_y_offset + src->i_visible_height > CVPixelBufferGetHeight(buffer))
++        return NULL;
++    // AVFoundation may already honor a clean aperture. Applying a second
++    // crop to that image would select the wrong pixels.
++    if ((src->i_visible_width != CVPixelBufferGetWidth(buffer) ||
++         src->i_visible_height != CVPixelBufferGetHeight(buffer)) &&
++        !CGRectEqualToRect(CVImageBufferGetCleanRect(buffer),
++            CGRectMake(0, 0, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))))
++        return NULL;
++    *reason = FB_SUBTITLE;
++    if (subpicture && subpicture->p_region && !CanOverlay(subpicture))
++        return NULL;
++    *reason = FB_DISPLAY;
++    return buffer;
++}
++
++/* VLC 3 may omit transfer and primaries on a BT.2020 pixel buffer. Never
++ * mutate a decoder-owned buffer. Share its IOSurface and hold the original
++ * until the display layer releases the wrapper. Never guess a transfer. */
++static CVPixelBufferRef CopyHDRBuffer(CVPixelBufferRef buffer, const video_format_t *src)
++{
++    CFStringRef keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
++                           kCVImageBufferTransferFunctionKey };
++    CFStringRef values[] = { kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferYCbCrMatrix_ITU_R_2020,
++        src->transfer == TRANSFER_FUNC_HLG ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
++                                          : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ };
++    bool missing = false;
++    for (unsigned i = 0; i < 3; i++) {
++        CFTypeRef value = CVBufferGetAttachment(buffer, keys[i], NULL);
++        if (value && !CFEqual(value, values[i])) return NULL;
++        if (!value) missing = true;
++    }
++    if (!missing) return CVPixelBufferRetain(buffer);
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
++    CVPixelBufferRef wrapped = NULL;
++    if (!surface || CVBufferGetAttachment(buffer, kCVImageBufferCGColorSpaceKey, NULL) ||
++        CVBufferGetAttachment(buffer, kCVImageBufferICCProfileKey, NULL) ||
++        CVPixelBufferCreateWithIOSurface(NULL, surface, NULL, &wrapped) != kCVReturnSuccess)
++        return NULL;
++    if (CVPixelBufferGetPixelFormatType(wrapped) != CVPixelBufferGetPixelFormatType(buffer) ||
++        CVPixelBufferGetWidth(wrapped) != CVPixelBufferGetWidth(buffer) ||
++        CVPixelBufferGetHeight(wrapped) != CVPixelBufferGetHeight(buffer)) {
++        CVPixelBufferRelease(wrapped);
++        return NULL;
++    }
++    CVBufferPropagateAttachments(buffer, wrapped);
++    CVBufferSetAttachment(wrapped, CFSTR("LoomSourceBuffer"), buffer, kCVAttachmentMode_ShouldNotPropagate);
++    for (unsigned i = 0; i < 3; i++)
++        CVBufferSetAttachment(wrapped, keys[i], values[i], kCVAttachmentMode_ShouldPropagate);
++    return wrapped;
++}
++
++/* The GL converter keeps its last picture until the next upload. Direct
++ * submission can leave that reference alive indefinitely, exhausting VT's
++ * reorder allowance. Retain the pixel buffer in a separate VLC wrapper, so
++ * a transition back to direct playback releases the decoder picture on time. */
++static int PrepareGL(vout_display_sys_t *sys, picture_t *pic, subpicture_t *subpicture)
++{
++    if ((pic->format.i_chroma != VLC_CODEC_CVPX_NV12 &&
++         pic->format.i_chroma != VLC_CODEC_CVPX_P010) || !pic->context)
++        return vout_display_opengl_Prepare(sys->vgl, pic, subpicture);
++    picture_t *wrapper = picture_NewFromFormat(&pic->format);
++    if (!wrapper)
++        return VLC_ENOMEM;
++    int ret = cvpxpic_attach(wrapper, cvpxpic_get_ref(pic));
++    if (ret != VLC_SUCCESS)
++        return ret; // cvpxpic_attach releases wrapper on failure.
++    ret = vout_display_opengl_Prepare(sys->vgl, wrapper, subpicture);
++    picture_Release(wrapper);
++    return ret;
++}
++
++static void PictureRender(vout_display_t *vd, picture_t *pic, subpicture_t *subpicture)
++{
++    vout_display_sys_t *sys = vd->sys;
++    uint64_t start = (uint64_t)(CACurrentMediaTime() * 1000000.0);
++    vout_display_cfg_t cfg;
++    @synchronized(sys->videoLayer) {
++        cfg = sys->cfg;
++    }
++    // Keep VLC scheduling, but skip the GL texture upload for direct video.
++    fallback_t reason;
++    CVPixelBufferRef buffer = DirectBuffer(&vd->source, &cfg, pic, subpicture, &reason);
++    sys->deferred = buffer != NULL;
++    if (buffer && vd->source.transfer == TRANSFER_FUNC_BT709)
++        [sys->videoLayer prepareFormat:buffer];
++    sys->metal.prepared = NULL;
++    if (sys->metal.enabled && !buffer && (reason == FB_GEOMETRY || reason == FB_SUBTITLE)) {
++        @autoreleasepool {
++            sys->deferred = MetalPrepare(&sys->metal, &vd->source, &cfg, pic, subpicture, start);
++        }
++    }
++    if (sys->metal.last_use && start - sys->metal.last_use > 1500000)
++        MetalTrim(&sys->metal, false);
++    bool ready = sys->deferred;
++    if (!ready && vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS) {
++        ready = PrepareGL(sys, pic, subpicture) == VLC_SUCCESS;
++        vlc_gl_ReleaseCurrent(sys->gl);
++    }
++    atomic_store(&sys->is_ready, ready);
++    atomic_fetch_add_explicit(&total_prepare_us,
++        (uint64_t)(CACurrentMediaTime() * 1000000.0) - start, memory_order_relaxed);
++}
++
+ static void PictureDisplay(vout_display_t *vd, picture_t *pic, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
+-    [sys->videoLayer displayFromVout];
++    if (atomic_load(&sys->is_ready)) @autoreleasepool {
++        uint64_t start_us = (uint64_t)(CACurrentMediaTime() * 1000000.0);
++        vout_display_cfg_t cfg;
++        @synchronized(sys->videoLayer) {
++            cfg = sys->cfg;
++        }
++        unsigned width = cfg.display.width;
++        unsigned height = cfg.display.height;
++        IOSurfaceRef presented = NULL;
+ 
++        fallback_t reason;
++        CVPixelBufferRef buffer = DirectBuffer(&vd->source, &cfg, pic, subpicture, &reason);
++        CVPixelBufferRef hdr = NULL;
++        if (buffer && vd->source.transfer != TRANSFER_FUNC_BT709) {
++            hdr = CopyHDRBuffer(buffer, &vd->source);
++            buffer = hdr;
++            if (!hdr) reason = FB_COLOR;
++        }
++        bool direct = width && height && buffer &&
++            [sys->videoLayer presentVideo:buffer source:&vd->source subpicture:subpicture reason:&reason];
++        if (hdr) CVPixelBufferRelease(hdr);
++        bool usedMetal = false;
++        if (direct) {
++            atomic_fetch_add_explicit(&direct_frames, 1, memory_order_relaxed);
++            @synchronized(sys->videoLayer) {
++                vout_display_PlacePicture(&sys->place, &vd->source, &cfg, false);
++            }
++        } else if (!buffer && (reason == FB_GEOMETRY || reason == FB_SUBTITLE) &&
++                   sys->metal.prepared &&
++                   (presented = MetalPresent(&sys->metal, &vd->source, &cfg))) {
++            usedMetal = true;
++            @synchronized(sys->videoLayer) {
++                sys->place = sys->metal.place;
++            }
++        } else if (width && height && vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS) {
++            // Geometry or AVFoundation readiness may change after PictureRender.
++            bool prepared = !sys->deferred || PrepareGL(sys, pic, subpicture) == VLC_SUCCESS;
++            int index = -1;
++            vlc_surface_slot_t *slot = prepared ? AcquireSurfaceSlot(vd, width, height, &index) : NULL;
++            if (slot) {
++                vout_display_place_t place;
++                vout_display_PlacePicture(&place, &vd->source, &cfg, false);
++                if (place.width && place.height) {
++                    glBindFramebuffer(GL_FRAMEBUFFER, slot->framebuffer);
++                    glViewport(0, 0, width, height);
++                    vout_display_opengl_Viewport(sys->vgl, place.x, place.y,
++                                                 place.width, place.height);
++                    vout_display_opengl_SetWindowAspectRatio(sys->vgl,
++                            (float)place.width / place.height);
++                    // Display clears the target, draws, and flushes (gl_cb_Swap).
++                    vout_display_opengl_Display(sys->vgl, &vd->source);
++                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                    sys->presented_slot = index;
++                    presented = slot->surface;
++                    CFRetain(presented);
++                    @synchronized(sys->videoLayer) {
++                        sys->place = place;
++                    }
++                }
++            } else {
++                atomic_fetch_add_explicit(&missed_surfaces, 1, memory_order_relaxed);
++            }
++            vlc_gl_ReleaseCurrent(sys->gl);
++        }
++
++        if (direct || presented) {
++            if (presented) {
++                [sys->videoLayer presentSurface:presented];
++                atomic_fetch_add_explicit(&fallbacks[reason], 1, memory_order_relaxed);
++                CFRelease(presented);
++            }
++            uint64_t now_us = (uint64_t)(CACurrentMediaTime() * 1000000.0);
++            uint64_t render_us = now_us - start_us;
++            if (sys->previous_submit_us) {
++                uint64_t gap = now_us - sys->previous_submit_us;
++                atomic_store_explicit(&last_present_interval_us, gap, memory_order_relaxed);
++                uint64_t limit = vd->source.i_frame_rate && vd->source.i_frame_rate_base
++                    ? UINT64_C(1500000) * vd->source.i_frame_rate_base / vd->source.i_frame_rate
++                    : 65000;
++                if (gap > limit && gap < 250000)
++                    atomic_fetch_add_explicit(&late_frames, 1, memory_order_relaxed);
++            }
++            if (!direct && !usedMetal)
++                sys->last_composed_us = now_us;
++            else if (sys->last_composed_us && !sys->next_trim_us && sys->presented_slot >= 0)
++                sys->next_trim_us = now_us + 1500000;
++            TrimSurfacePool(sys, now_us, direct || usedMetal, width, height);
++            sys->previous_submit_us = now_us;
++            atomic_store_explicit(&last_render_us, render_us, memory_order_relaxed);
++            atomic_fetch_add_explicit(&total_render_us, render_us, memory_order_relaxed);
++            atomic_fetch_add_explicit(&presented_frames, 1, memory_order_relaxed);
++        }
++    }
++
+     picture_Release(pic);
+     if (subpicture)
+         subpicture_Delete(subpicture);
+@@ -584,17 +1145,10 @@
+     @synchronized (self) {
+         _vlc_vd = NULL;
+     }
+-}
+-
+-- (void)viewWillStartLiveResize
+-{
+-    [(VLCCAOpenGLLayer *)self.layer setAsynchronous:YES];
+ }
+ 
+ - (void)viewDidEndLiveResize
+ {
+-    [(VLCCAOpenGLLayer *)self.layer setAsynchronous:NO];
+-
+     // After a live resize we need to tell the core about our new size
+     [(VLCCAOpenGLLayer *)self.layer reportCurrentLayerSize];
+ }
+@@ -772,19 +1326,49 @@
+ {
+     self = [super init];
+     if (self) {
+-        _displayLock = [[NSLock alloc] init];
+         _voutDisplay = vd;
+ 
+-        struct vlc_gl_sys *glsys = vd->sys->gl->sys;
+-        _glContext = CGLRetainContext(glsys->cgl);
++        NSDictionary *noAnimations = @{
++            @"contents": [NSNull null],
++            @"bounds": [NSNull null],
++            @"position": [NSNull null],
++            @"transform": [NSNull null],
++        };
+ 
+-        [CATransaction lock];
+-        self.needsDisplayOnBoundsChange = YES;
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
+         self.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+-        self.asynchronous = NO;
+-        self.opaque = 1.0;
++        self.opaque = YES;
+         self.hidden = NO;
+-        [CATransaction unlock];
++        self.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++        self.actions = noAnimations;
++
++        _contentLayer = [[CALayer alloc] init];
++        _contentLayer.actions = noAnimations;
++        _contentLayer.opaque = YES;
++        _contentLayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++        // The GL surface fills the layer; the picture's aspect ratio and
++        // alignment are already applied inside it by the GL viewport.
++        _contentLayer.contentsGravity = kCAGravityResize;
++        // GL writes the bottom row first, so the IOSurface is upside down
++        // relative to Core Animation's top-down contents. Flip it back.
++        _contentLayer.transform = CATransform3DMakeScale(1.0, -1.0, 1.0);
++        [self addSublayer:_contentLayer];
++        _video = [[AVSampleBufferDisplayLayer alloc] init];
++        _video.actions = noAnimations;
++        _video.hidden = YES;
++        _video.videoGravity = AVLayerVideoGravityResize;
++        _viewport = [[CALayer alloc] init];
++        _viewport.actions = noAnimations;
++        _viewport.masksToBounds = YES;
++        [_viewport addSublayer:_video];
++        [self addSublayer:_viewport];
++        for (unsigned i = 0; i < MAX_CAPTIONS; i++) {
++            CALayer *layer = _captions[i].layer = [[CALayer alloc] init];
++            layer.actions = noAnimations;
++            [self addSublayer:layer];
++        }
++        [CATransaction commit];
+     }
+ 
+     return self;
+@@ -803,23 +1387,129 @@
+ 
+ - (void)dealloc
+ {
+-    CGLReleaseContext(_glContext);
+-    [_displayLock release];
++    if (_format) CFRelease(_format);
++    for (unsigned i = 0; i < MAX_CAPTIONS; i++) {
++        if (_captions[i].picture) picture_Release(_captions[i].picture);
++        [_captions[i].layer release];
++    }
++    [_viewport release];
++    [_video release];
++    [_contentLayer release];
+     [super dealloc];
+ }
+ 
++// Keep the original pixel buffer intact. Clip a scaled video layer to the
++// source rectangle, then fit that rectangle into the window without stretching.
++- (void)layoutVideo
++{
++    CGRect visible;
++    CGSize source;
++    @synchronized(_viewport) {
++        visible = _visiblePixels;
++        source = _sourcePixels;
++    }
++    if (CGRectIsEmpty(visible) || CGRectIsEmpty(self.bounds)) return;
++    CGRect viewport = AVMakeRectWithAspectRatioInsideRect(visible.size, self.bounds);
++    _viewport.frame = viewport;
++    CGFloat sx = viewport.size.width / visible.size.width;
++    CGFloat sy = viewport.size.height / visible.size.height;
++    CGFloat y = _viewport.geometryFlipped ? visible.origin.y : source.height - CGRectGetMaxY(visible);
++    _video.frame = CGRectMake(-visible.origin.x * sx, -y * sy, source.width * sx, source.height * sy);
++}
++
++- (void)layoutCaption:(caption_t *)cue
++{
++    CGSize canvas;
++    CGRect rect;
++    @synchronized(cue->layer) {
++        canvas = cue->canvas;
++        rect = cue->rect;
++    }
++    if (canvas.width && canvas.height) {
++        CGRect video = AVMakeRectWithAspectRatioInsideRect(canvas, self.bounds);
++        CGFloat sx = video.size.width / canvas.width;
++        CGFloat sy = video.size.height / canvas.height;
++        CGFloat y = self.geometryFlipped ? rect.origin.y : canvas.height - CGRectGetMaxY(rect);
++        cue->layer.frame = CGRectMake(video.origin.x + rect.origin.x * sx, video.origin.y + y * sy,
++                                    rect.size.width * sx, rect.size.height * sy);
++    }
++}
++
++- (BOOL)updateRegion:(subpicture_region_t *)r caption:(caption_t *)cue subpicture:(subpicture_t *)spu
++{
++    if (!r && !cue->picture)
++        return YES;
++    CGRect rect = r ? CGRectMake(r->i_x, r->i_y, r->fmt.i_visible_width, r->fmt.i_visible_height) : CGRectZero;
++    CGSize canvas = r ? CGSizeMake(spu->i_original_picture_width, spu->i_original_picture_height) : CGSizeZero;
++    float alpha = r ? (float)spu->i_alpha * r->i_alpha / (255 * 255) : 0;
++    bool replace = r && (r->p_picture != cue->picture || !CGSizeEqualToSize(rect.size, cue->rect.size));
++    if (r && !replace && CGRectEqualToRect(rect, cue->rect) &&
++        CGSizeEqualToSize(canvas, cue->canvas) && cue->layer.opacity == alpha)
++        return YES;
++
++    CGImageRef image = NULL;
++    if (replace) {
++        // Copy only on cue changes. The provider can outlive the VLC decoder.
++        const plane_t *plane = &r->p_picture->p[0];
++        CFDataRef data = CFDataCreate(NULL, plane->p_pixels, (CFIndex)plane->i_pitch * r->fmt.i_visible_height);
++        if (!data) return NO;
++        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
++        CFRelease(data);
++        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++        if (provider && rgb)
++            image = CGImageCreate(r->fmt.i_visible_width, r->fmt.i_visible_height, 8, 32,
++                                  plane->i_pitch, rgb, kCGBitmapByteOrder32Big | kCGImageAlphaLast,
++                                  provider, NULL, true, kCGRenderingIntentDefault);
++        if (provider) CGDataProviderRelease(provider);
++        if (rgb) CGColorSpaceRelease(rgb);
++        if (!image) return NO;
++    }
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    @synchronized(cue->layer) {
++        cue->canvas = canvas;
++        cue->rect = rect;
++    }
++    if (!r || replace) {
++        cue->layer.contents = (id)image;
++        if (image) CGImageRelease(image);
++        if (cue->picture) picture_Release(cue->picture);
++        cue->picture = r ? picture_Hold(r->p_picture) : NULL;
++    }
++    cue->layer.opacity = alpha;
++    [self layoutCaption:cue];
++    [CATransaction commit];
++    return YES;
++}
++
++- (BOOL)updateCaption:(subpicture_t *)spu
++{
++    subpicture_region_t *region = spu ? spu->p_region : NULL;
++    for (unsigned i = 0; i < MAX_CAPTIONS; i++) {
++        if (![self updateRegion:region caption:&_captions[i] subpicture:spu]) {
++            // A failed allocation must not leave a partial overlay on a GL frame.
++            for (unsigned j = 0; j < MAX_CAPTIONS; j++)
++                [self updateRegion:NULL caption:&_captions[j] subpicture:NULL];
++            return NO;
++        }
++        if (region) region = region->p_next;
++    }
++    return YES;
++}
++
+ - (void)layoutSublayers
+ {
+     [super layoutSublayers];
+ 
+-    if (self.asynchronous) {
+-        // During live resize, the size is updated in the
+-        // OpenGL draw callback, to ensure atomic size changes
+-        // that are in sync with the real layer size.
+-        // This bypasses the core but is needed for resizing
+-        // without glitches or lags.
+-        return;
+-    }
++    CGRect bounds = self.bounds;
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    [self layoutVideo];
++    for (unsigned i = 0; i < MAX_CAPTIONS; i++)
++        [self layoutCaption:&_captions[i]];
++    _contentLayer.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
++    _contentLayer.position = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
++    [CATransaction commit];
+ 
+     [self reportCurrentLayerSize];
+ }
+@@ -854,99 +1544,108 @@
+     [self reportCurrentLayerSizeWithScale:scale];
+ }
+ 
+-- (void)display
++- (void)prepareFormat:(CVPixelBufferRef)buffer
+ {
+-    [_displayLock lock];
+-
+-    [super display];
+-    [CATransaction flush];
+-
+-    [_displayLock unlock];
++    // Called on the same vout thread as presentVideo, before VLC's deadline.
++    if (!_format)
++        CMVideoFormatDescriptionCreateForImageBuffer(NULL, buffer, &_format);
+ }
+ 
+-- (void)displayFromVout
++- (BOOL)presentVideo:(CVPixelBufferRef)buffer source:(const video_format_t *)src
++          subpicture:(subpicture_t *)spu reason:(fallback_t *)reason
+ {
+-    if (self.asynchronous) {
+-        // During live resizing we do not take updates
+-        // from the vout, as those would interfere with
+-        // the rendering currently happening on the main
+-        // thread for the resize. Rendering anyway happens
+-        // triggered by the OS every display refresh, so
+-        // forcing an update here would be useless anyway.
+-        return;
++    if (!_video) return NO;
++    if (_video.status == AVQueuedSampleBufferRenderingStatusFailed) {
++        [_video flush];
++        if (_video.status == AVQueuedSampleBufferRenderingStatusFailed) return NO;
+     }
+-
+-    [self display];
+-}
+-
+-- (BOOL)canDrawInCGLContext:(CGLContextObj)glContext
+-                pixelFormat:(CGLPixelFormatObj)pixelFormat
+-               forLayerTime:(CFTimeInterval)timeInterval
+-                displayTime:(const CVTimeStamp *)timeStamp
+-{
+-    @synchronized(self) {
+-        if (!_voutDisplay)
++    // AVFoundation permits a bounded enqueue while not ready. VLC already
++    // paces these samples. Allow only one until the queue drains, never wait
++    // on the display thread and never discard the next picture to catch up.
++    if (_video.readyForMoreMediaData)
++        _queueGraceUsed = NO;
++    else if (_queueGraceUsed) {
++        *reason = FB_QUEUE;
++        return NO;
++    } else
++        _queueGraceUsed = YES;
++    if (!_format || !CMVideoFormatDescriptionMatchesImageBuffer(_format, buffer)) {
++        if (_format) CFRelease(_format);
++        _format = NULL;
++        if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, buffer, &_format))
+             return NO;
+-
+-        return (atomic_load(&_voutDisplay->sys->is_ready));
+     }
+-}
+-
+-- (void)drawInCGLContext:(CGLContextObj)glContext
+-             pixelFormat:(CGLPixelFormatObj)pixelFormat
+-            forLayerTime:(CFTimeInterval)timeInterval
+-             displayTime:(const CVTimeStamp *)timeStamp
+-{
+-    @synchronized(self) {
+-        if (!_voutDisplay)
+-            return;
+-
+-        vout_display_sys_t *sys = _voutDisplay->sys;
+-
+-        if (vlc_gl_MakeCurrent(sys->gl))
+-            return;
+-
+-        GLint dims[4] = { 0, 0, 0, 0 };
+-        glGetIntegerv(GL_VIEWPORT, dims);
+-        NSSize newSize = NSMakeSize(dims[2], dims[3]);
+-
+-        if (NSEqualSizes(newSize, NSZeroSize)) {
+-            newSize = self.bounds.size;
+-            CGFloat scale = self.contentsScale;
+-            newSize.width *= scale;
+-            newSize.height *= scale;
++    // VLC schedules PictureDisplay at the presentation deadline. Avoid
++    // introducing a second clock or buffering across seeks and pauses.
++    CMSampleBufferRef sample = NULL;
++    CMSampleTimingInfo time = { kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid };
++    if (CMSampleBufferCreateReadyWithImageBuffer(NULL, buffer, _format, &time, &sample))
++        return NO;
++    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
++    if (!attachments || !CFArrayGetCount(attachments)) {
++        CFRelease(sample);
++        return NO;
++    }
++    CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
++                         kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
++    if (![self updateCaption:spu]) {
++        *reason = FB_SUBTITLE;
++        CFRelease(sample);
++        return NO;
++    }
++    CGRect visible = CGRectMake(src->i_x_offset, src->i_y_offset, src->i_visible_width, src->i_visible_height);
++    CGSize source = CGSizeMake(CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
++    if (!CGRectEqualToRect(visible, _visiblePixels) || !CGSizeEqualToSize(source, _sourcePixels)) {
++        @synchronized(_viewport) {
++            _visiblePixels = visible;
++            _sourcePixels = source;
+         }
+-
+-        @synchronized(sys->videoView)
+-        {
+-            sys->cfg.display.width = newSize.width;
+-            sys->cfg.display.height = newSize.height;
+-
+-            vout_display_PlacePicture(&sys->place, &_voutDisplay->source, &sys->cfg, false);
+-        }
+-
+-        // Ensure viewport and aspect ratio is correct
+-        vout_display_opengl_Viewport(sys->vgl, sys->place.x, sys->place.y,
+-                                     sys->place.width, sys->place.height);
+-        vout_display_opengl_SetWindowAspectRatio(sys->vgl, (float)sys->place.width / sys->place.height);
+-
+-        vout_display_opengl_Display(sys->vgl, &_voutDisplay->source);
+-        vlc_gl_ReleaseCurrent(sys->gl);
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [self layoutVideo];
++        [CATransaction commit];
+     }
++    [_video enqueueSampleBuffer:sample];
++    CFRelease(sample);
++    if (_video.status == AVQueuedSampleBufferRenderingStatusFailed) {
++        [self updateCaption:NULL];
++        return NO;
++    }
++    if (!_usingVideo) {
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        _video.hidden = NO;
++        _contentLayer.hidden = YES;
++        _contentLayer.contents = nil;
++        [CATransaction commit];
++        _usingVideo = YES;
++    }
++    return YES;
+ }
+ 
+-- (CGLPixelFormatObj)copyCGLPixelFormatForDisplayMask:(uint32_t)mask
++/**
++ * Show a finished frame. Called on the vout thread after the GL commands
++ * that drew the surface were flushed. The explicit transaction is committed
++ * from this thread; it sends the surface to the render server without
++ * waiting for it and does not involve the main thread.
++ */
++- (void)presentSurface:(IOSurfaceRef)surface
+ {
+-    CGLPixelFormatObj fmt = CGLGetPixelFormat(_glContext);
+-    
+-    return (fmt) ? CGLRetainPixelFormat(fmt) : NULL;
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    if (_usingVideo) {
++        [self updateCaption:NULL];
++        // Flush on path changes so the previous video cannot cover a
++        // composed frame (for example, a rotated picture).
++        _video.hidden = YES;
++        _contentLayer.hidden = NO;
++        [_video flushAndRemoveImage];
++        _usingVideo = NO;
++    }
++    _contentLayer.contents = (id)surface;
++    [CATransaction commit];
+ }
+ 
+-- (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)pixelFormat
+-{
+-    return CGLRetainContext(_glContext);
+-}
+-
+ @end
+ 
+ /*

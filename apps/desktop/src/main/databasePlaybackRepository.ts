@@ -186,23 +186,28 @@ export function importProgress(
   profileId: string,
   progress: Record<string, number | { position?: number; duration?: number; updatedAt?: number }>,
 ): void {
-  const upsert = database.prepare(`
-    INSERT INTO playback_progress (profile_id, file_path, position, duration, updated_at, watched)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(profile_id, file_path) DO UPDATE SET
-      position = excluded.position,
-      duration = excluded.duration,
-      updated_at = excluded.updated_at,
-      watched = excluded.watched
-    WHERE excluded.updated_at > playback_progress.updated_at
-  `);
+  // The native facade removes ON CONFLICT clauses from view inserts.
+  // Keep the timestamp guard in the SELECT, before the history trigger fires.
+  // Resolve the same media identity as the trigger so a second locator for
+  // the same title cannot resurrect an older resume point.
+  const native = database.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='native_playback_progress'").get();
+  const newer = native
+    ? "SELECT 1 FROM watch_progress WHERE profile_id=@profile AND media_id=COALESCE((SELECT media_id FROM media_sources WHERE locator=@file),(SELECT media_id FROM media_identity_aliases WHERE alias=@file LIMIT 1),'native-unresolved:'||loom_root_id(@file)) AND updated_at>=@time"
+    : 'SELECT 1 FROM playback_progress WHERE profile_id=@profile AND file_path=@file AND updated_at>=@time';
+  const upsert = database.prepare(
+    'INSERT OR REPLACE INTO playback_progress (profile_id, file_path, position, duration, updated_at, watched) '
+    + 'SELECT @profile, @file, @position, @duration, @time, @watched WHERE NOT EXISTS (' + newer + ')',
+  );
   const tx = database.transaction(() => {
     for (const [filePath, value] of Object.entries(progress || {})) {
       const position = typeof value === 'number' ? value : Number(value.position || 0);
       const duration = typeof value === 'object' ? Number(value.duration || 0) : 0;
       const updatedAt = typeof value === 'object' && value.updatedAt ? Number(value.updatedAt) : Date.now();
       const watched = duration > 0 && position / duration >= 0.9;
-      upsert.run(profileId, filePath, watched ? duration : position, duration, updatedAt, watched ? 1 : 0);
+      upsert.run({
+        profile: profileId, file: filePath, time: updatedAt, duration, watched: watched ? 1 : 0,
+        position: watched && !filePath.startsWith('addon-video:') ? duration : position,
+      });
     }
   });
   tx();

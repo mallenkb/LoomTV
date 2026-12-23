@@ -115,7 +115,12 @@ export function parseVttCues(content: string): SubtitleCue[] {
 }
 
 export function activeSubtitleText(cues: SubtitleCue[], time: number, prefixEndTimes?: readonly number[]): string {
-  if (!Number.isFinite(time) || cues.length === 0) return '';
+  return subtitleCueWindow(cues, time, prefixEndTimes).text;
+}
+
+/** The next change can be an overlapping cue ending or a new cue starting. */
+export function subtitleCueWindow(cues: SubtitleCue[], time: number, prefixEndTimes?: readonly number[]) {
+  if (!Number.isFinite(time) || cues.length === 0) return { text: '', until: Infinity };
   let low = 0;
   let high = cues.length - 1;
   let lastStartedIndex = -1;
@@ -129,7 +134,8 @@ export function activeSubtitleText(cues: SubtitleCue[], time: number, prefixEndT
     }
   }
 
-  if (lastStartedIndex < 0) return '';
+  if (lastStartedIndex < 0) return { text: '', until: cues[0].start };
+  let until = cues[lastStartedIndex + 1]?.start ?? Infinity;
   // Prefix maxima preserve overlapping cues while skipping expired history.
   let firstCandidate = 0;
   if (prefixEndTimes?.length === cues.length) {
@@ -145,7 +151,10 @@ export function activeSubtitleText(cues: SubtitleCue[], time: number, prefixEndT
   const activeLines = new Set<string>();
   for (let index = firstCandidate; index <= lastStartedIndex; index += 1) {
     const cue = cues[index];
-    if (time >= cue.start && time < cue.end && cue.text) activeLines.add(cue.text);
+    if (time >= cue.start && time < cue.end && cue.text) {
+      activeLines.add(cue.text);
+      until = Math.min(until, cue.end);
+    }
   }
-  return Array.from(activeLines).join('\n');
+  return { text: Array.from(activeLines).join('\n'), until };
 }

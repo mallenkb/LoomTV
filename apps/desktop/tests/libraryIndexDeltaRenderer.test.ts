@@ -7,6 +7,7 @@ import * as ts from 'typescript';
 import type { useLibrary } from '../src/contexts/LibraryContext.tsx';
 import type { LibraryCard, LibraryIndexDelta, LibraryIndexPayload, LibraryIndexUpdate } from '../src/shared/desktopProtocol.ts';
 import { createLibraryMutationCoordinator } from '../src/contexts/libraryMutationCoordinator.ts';
+import { catalogIndex } from '../src/lib/catalogIndex.ts';
 
 type ContextControls = ReturnType<typeof useLibrary>;
 type State = ContextControls['state'];
@@ -56,6 +57,7 @@ function mountContext(api: {
     createContext: () => ({ Provider: 'library' }),
     useCallback: (callback: unknown) => callback,
     useEffect: (effect: () => void) => effects.push(effect),
+    useLayoutEffect: (effect: () => void) => effect(),
     useReducer: (_reducer: unknown, initial: State) => [state ?? initial, (action: Action) => actions.push(action)],
     useRef: (value: unknown) => {
       const index = currentRef++;
@@ -73,6 +75,7 @@ function mountContext(api: {
     react,
     'react/jsx-runtime': { jsx: (_type: unknown, props: unknown) => props },
     '@/lib/queryClient': { queryClient: { removeQueries: noop } },
+    '@/lib/catalogIndex': { catalogIndex },
     '@/lib/desktopApi': { desktopApi: {
       isRemoteLibraryMode: () => false,
       getLibraryIndex: api.getLibraryIndex,

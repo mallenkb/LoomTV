@@ -14,7 +14,7 @@ export type CanonicalSourceProjection = { sourceIds: string[]; available: boolea
 export type CanonicalMediaAccess = ((mediaId: string, locator?: string) => boolean) & {
   projectSources(mediaId: string, sourceIds: readonly string[]): CanonicalSourceProjection;
 };
-export function createCanonicalMediaAccess(database: DatabaseSync, profileId: string): CanonicalMediaAccess;
+export function createCanonicalMediaAccess(database: DatabaseSync, profileId: string, onlyMediaId?: string): CanonicalMediaAccess;
 export function createCanonicalMediaCheck(
   database: DatabaseSync,
   profileId: string,

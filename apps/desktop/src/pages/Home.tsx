@@ -1,3 +1,5 @@
+import { catalogIndex } from '@/lib/catalogIndex';
+import HomeSections from '@/components/HomeSections';
 import { useMemo, useState } from 'react';
 import { Link, useLocation } from '@/lib/navigation';
 import { Film, FolderPlus, Tv } from 'lucide-react';
@@ -65,11 +67,11 @@ function DefaultHome() {
   const listState = useMemo(() => createLibraryListState(lists), [lists]);
   const normalizedQuery = searchQuery(query);
   const hasLibraryItems = movies.length > 0 || tvShows.length > 0 || animeShows.length > 0;
-  const allItems = useMemo(() => [...movies, ...tvShows, ...animeShows], [animeShows, movies, tvShows]);
+  const allItems = catalogIndex({movies,tvShows,animeShows}).items;
   const myListItems = useMemo(() => {
     const entries = lists.filter((entry) => entry.kind === 'watchlist' || entry.kind === 'favorite');
     if (entries.length === 0) return [];
-    const byId = new Map(allItems.map((item) => [item.id, item]));
+    const byId = catalogIndex({movies,tvShows,animeShows}).byId;
     const seen = new Set<string>();
     return entries
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -80,7 +82,7 @@ function DefaultHome() {
       })
       .map((entry) => byId.get(entry.mediaId))
       .filter((item): item is MediaItem => Boolean(item));
-  }, [allItems, lists]);
+  }, [movies, tvShows, animeShows, lists]);
 
   // Recency comes from the active profile's progress, never from the shared
   // catalog, so one profile's viewing cannot reorder Home for another.
@@ -135,6 +137,7 @@ function DefaultHome() {
           <HomeEmptyState error={libraryActionError} isScanning={isScanning} onAddFolder={handleAddFolder} />
         )}
 
+        <HomeSections searching={Boolean(normalizedQuery) || activeFilter !== 'all'}>
         {!normalizedQuery && visibleContinueWatching.length > 0 && (
           <MediaRail title="Continue Watching" className="mb-8">
             {visibleContinueWatching.slice(0, CONTINUE_WATCHING_LIMIT).map((item) => (
@@ -166,6 +169,7 @@ function DefaultHome() {
             <PosterCards items={movieRail} from={currentRoute} isLoading={isLoading} />
           </MediaRail>
         )}
+        </HomeSections>
         {!isLoading && (normalizedQuery || activeFilter !== 'all') && filteredAnime.length === 0 && filteredTVShows.length === 0 && filteredMovies.length === 0 && (
           <div className="py-12 text-center text-[var(--loom-muted)]">
             {activeFilter !== 'all' && !normalizedQuery ? 'No titles match this filter' : 'No local matches found'}

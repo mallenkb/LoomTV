@@ -1,7 +1,12 @@
+import { LibVlcDiagnostics } from './libvlcDiagnostics.ts';
+import {
+  BUFFERING, LENGTH_CHANGED, TRACKS_CHANGED, createOutputProbe, loadPlayerEvents,
+  playbackCache, pollCadence, type PlayerEvents,
+} from './libvlcPerformance.ts';
 import { isAddonRelayUrl } from '../shared/addonPlaybackReference.ts';
 import { normalizeResumeRewind, resumeRewindTarget } from '../shared/resumeRewind.ts';
 import { restoreOffscreenTrack } from './offscreenVideoRestore.ts';
-import { BrowserWindow, type WebContents } from 'electron';
+import { app, BrowserWindow, type WebContents } from 'electron';
 import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -87,6 +92,8 @@ type LibVlcApi = {
   mediaNewLocation: DynamicFunction;
   mediaAddOption: DynamicFunction;
   mediaRelease: DynamicFunction;
+  mediaGetStats?: DynamicFunction;
+  videoGetSize?: DynamicFunction;
   playerNewFromMedia: DynamicFunction;
   playerRelease: DynamicFunction;
   playerPlay: DynamicFunction;
@@ -99,6 +106,11 @@ type LibVlcApi = {
   audioSetVolume: DynamicFunction;
   audioSetMute: DynamicFunction;
   audioGetTrack?: DynamicFunction;
+  nextFrame?: DynamicFunction;
+  createEqualizer?: DynamicFunction;
+  equalizerBand?: DynamicFunction;
+  applyEqualizer?: DynamicFunction;
+  releaseEqualizer?: DynamicFunction;
   playerSetRate: DynamicFunction;
   setDrawable: DynamicFunction;
   videoSetMouseInput?: DynamicFunction;
@@ -119,6 +131,7 @@ type LibVlcApi = {
 };
 
 type LibVlcRuntime = {
+  events?: PlayerEvents;
   api: LibVlcApi;
   loadedLibraries: KoffiLibrary[];
   libraryPath: string;
@@ -434,6 +447,8 @@ function loadRuntime(): { runtime: LibVlcRuntime | null; warning?: string } {
         mediaNewLocation: bind(library, 'libvlc_media_new_location', 'void *', ['void *', 'str']),
         mediaAddOption: bind(library, 'libvlc_media_add_option', 'void', ['void *', 'str']),
         mediaRelease: bind(library, 'libvlc_media_release', 'int', ['void *']),
+        mediaGetStats: optionalBind(library, 'libvlc_media_get_stats', 'int', ['void *', 'void *']),
+        videoGetSize: optionalBind(library, 'libvlc_video_get_size', 'int', ['void *', 'unsigned int', 'void *', 'void *']),
         playerNewFromMedia: bind(library, 'libvlc_media_player_new_from_media', 'void *', ['void *']),
         playerRelease: bind(library, 'libvlc_media_player_release', 'int', ['void *']),
         playerPlay: bind(library, 'libvlc_media_player_play', 'int', ['void *']),
@@ -446,6 +461,11 @@ function loadRuntime(): { runtime: LibVlcRuntime | null; warning?: string } {
         audioSetVolume: bind(library, 'libvlc_audio_set_volume', 'int', ['void *', 'int']),
         audioSetMute: bind(library, 'libvlc_audio_set_mute', 'void', ['void *', 'int']),
         audioGetTrack: optionalBind(library, 'libvlc_audio_get_track', 'int', ['void *']),
+        nextFrame: optionalBind(library, 'libvlc_media_player_next_frame', 'void', ['void *']),
+        createEqualizer: optionalBind(library, 'libvlc_audio_equalizer_new', 'void *', []),
+        equalizerBand: optionalBind(library, 'libvlc_audio_equalizer_set_amp_at_index', 'int', ['void *', 'float', 'unsigned int']),
+        applyEqualizer: optionalBind(library, 'libvlc_media_player_set_equalizer', 'int', ['void *', 'void *']),
+        releaseEqualizer: optionalBind(library, 'libvlc_audio_equalizer_release', 'void', ['void *']),
         playerSetRate: bind(library, 'libvlc_media_player_set_rate', 'int', ['void *', 'float']),
         setDrawable: bind(library, platformBinding.drawableSymbol, 'void', ['void *', 'void *']),
         videoSetMouseInput: optionalBind(library, 'libvlc_video_set_mouse_input', 'void', ['void *', 'int']),
@@ -467,6 +487,7 @@ function loadRuntime(): { runtime: LibVlcRuntime | null; warning?: string } {
       const version = String(api.getVersion() || '').trim() || undefined;
       return { runtime: {
         api,
+        events: loadPlayerEvents(koffi, { libraryPath: candidate.path, version, source: candidate.source }),
         loadedLibraries,
         libraryPath: candidate.path,
         version,
@@ -542,7 +563,7 @@ function nativeHandleForWindow(window: BrowserWindow): NativeDrawable {
 export type NativeViewHost = {
   drawable: NativeDrawable;
   setVisible: (visible: boolean) => void;
-  syncBounds: (viewport?: PlaybackViewport | null) => void;
+  syncBounds: (viewport?: PlaybackViewport | null, contentSize?: number[]) => void;
   /** Hand frame sizing to AppKit so the view tracks an animated window resize. */
   setAutoresize: (enabled: boolean) => void;
   syncHierarchy: (forceRebind?: boolean) => boolean;
@@ -590,7 +611,16 @@ function createMacOsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWind
   const msgSendVoid1Rect = objc.func('objc_msgSend', 'void', ['void *', 'void *', nsRect]);
   const msgSendVoid1Double = objc.func('objc_msgSend', 'void', ['void *', 'void *', 'double']);
 
-  const selector = (name: string): NativeHandle => nativeHandle(selRegisterName(name));
+  // AppKit selectors are stable. Avoid an extra FFI call for every bounds,
+  // clipping and visibility update while resizing.
+  const selectors = new Map<string, NativeHandle>();
+  const selector = (name: string): NativeHandle => {
+    const known = selectors.get(name);
+    if (known !== undefined) return known;
+    const handle = nativeHandle(selRegisterName(name));
+    selectors.set(name, handle);
+    return handle;
+  };
   const nsViewClass = objcGetClass('NSView');
   const visualEffectViewClass = objcGetClass('NSVisualEffectView');
   if (!nsViewClass) throw new Error('The macOS NSView class is unavailable.');
@@ -624,6 +654,8 @@ function createMacOsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWind
   let backdropView: NativeDrawable | null = null;
   const appliedFrames = new Map<NativeDrawable, { x: number; y: number; width: number; height: number }>();
   const controlBackdropViews: NativeDrawable[] = [];
+  // Views past this count are kept hidden for reuse.
+  let activeControlBackdrops = 0;
   let controlBackdropKey = '';
   let hostVisible = true;
   const releaseControlBackdrops = () => {
@@ -631,6 +663,7 @@ function createMacOsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWind
       try { msgSendVoid0(view, selector('removeFromSuperview')); } catch { /* best effort */ }
       try { msgSendVoid0(view, selector('release')); } catch { /* best effort */ }
     }
+    activeControlBackdrops = 0;
     controlBackdropKey = '';
   };
   // Leave these unset until the first attach. The initial call uses the same
@@ -665,30 +698,38 @@ function createMacOsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWind
       };
       msgSendVoid1Rect(view, selector('setFrame:'), rect);
       appliedFrames.set(view, nextFrame);
+      // Autoresizing children follow setFrame: immediately, and AppKit lays
+      // out and redraws the subtree in the same run-loop commit. Do not force
+      // layoutSubtreeIfNeeded/displayIfNeeded here: on the video view they
+      // make the main thread draw the engine's OpenGL layer synchronously
+      // (LibVLC's CAOpenGLLayer or the libmpv NSOpenGLView), which waits on
+      // the lock the engine's render thread holds for a whole frame. That
+      // froze the UI for 100 ms to 2 s on open, resize and fullscreen.
       try { msgSendVoid1Bool(view, selector('setNeedsLayout:'), true); } catch { /* best effort */ }
-      try { msgSendVoid1Bool(view, selector('setNeedsDisplay:'), true); } catch { /* best effort */ }
-      try { msgSendVoid0(view, selector('layoutSubtreeIfNeeded')); } catch { /* best effort */ }
-      try { msgSendVoid0(view, selector('displayIfNeeded')); } catch { /* best effort */ }
     };
     const setHidden = (hidden: boolean) => {
       hostVisible = !hidden;
       msgSendVoid1Bool(nativeView, selector('setHidden:'), hidden);
-      for (const view of controlBackdropViews) msgSendVoid1Bool(view, selector('setHidden:'), hidden);
+      for (const view of controlBackdropViews.slice(0, activeControlBackdrops)) msgSendVoid1Bool(view, selector('setHidden:'), hidden);
     };
     const setBackdropHidden = (hidden: boolean) => msgSendVoid1Bool(backdropView, selector('setHidden:'), hidden);
     let viewport: PlaybackViewport | null = null;
     const syncControlBackdrops = (width: number, height: number) => {
       if (!parentView || !nativeView || !visualEffectViewClass) return;
       const regions = viewport?.controlBackdrops || [];
+      if (!regions.length && !activeControlBackdrops) return;
       const key = JSON.stringify([width, height, regions]);
       if (key === controlBackdropKey) return;
       // NSVisualEffectView samples the native video below it in this window.
       // It stays below WebContents, so all input still goes to the HTML controls.
-      for (const view of controlBackdropViews.splice(regions.length)) {
-        appliedFrames.delete(view);
-        msgSendVoid0(view, selector('removeFromSuperview'));
-        msgSendVoid0(view, selector('release'));
+      // The controls show and hide on every pause, resume and pointer move.
+      // Hide spare views instead of releasing and recreating them each time:
+      // inserting and removing siblings of the video view rebuilds the layer
+      // tree around the engine's OpenGL layer on the main thread.
+      for (const view of controlBackdropViews.slice(regions.length)) {
+        msgSendVoid1Bool(view, selector('setHidden:'), true);
       }
+      activeControlBackdrops = regions.length;
       regions.forEach((region, index) => {
         let view = controlBackdropViews[index];
         if (!view) {
@@ -723,10 +764,10 @@ function createMacOsNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWind
       });
       controlBackdropKey = key;
     };
-    const syncBounds = (nextViewport?: PlaybackViewport | null) => {
+    const syncBounds = (nextViewport?: PlaybackViewport | null, contentSize?: number[]) => {
       if (!nativeView || !backdropView || ownerWindow.isDestroyed()) return;
       if (nextViewport !== undefined) viewport = nextViewport;
-      const [contentWidth, contentHeight] = ownerWindow.getContentSize();
+      const [contentWidth, contentHeight] = contentSize ?? ownerWindow.getContentSize();
       const width = Math.max(1, contentWidth);
       const height = Math.max(1, contentHeight);
       if (!viewport) {
@@ -1041,9 +1082,12 @@ export function createNativeViewHost(koffi: KoffiRuntime, ownerWindow: BrowserWi
   throw new Error('No LibVLC native child-surface host is available for this platform.');
 }
 
+// Long enough for the renderer to repaint over an outgoing video, and too
+// short to notice.
+const SURFACE_HOLD_AFTER_STOP_MS = 200;
 const VLC_SEEK_TIMEOUT_MS = 750;
 const VLC_SEEK_POLL_MS = 3;
-const VLC_SEEK_POLL_WINDOW_MS = 24;
+const VLC_SEEK_POLL_WINDOW_MS = 12;
 
 function nativeStateStatus(state: number): LibVlcPlaybackState['status'] {
   if (state === 3 || state === 4) return 'ready';
@@ -1066,11 +1110,22 @@ class LibVlcPlaybackSession {
   private timer: NodeJS.Timeout | null = null;
   private pollIntervalMs = 0;
   private fastPollUntil = 0;
+  private pausedSince?: number;
+  private loadingSince?: number;
   private readonly nativeTrackDiscoveryDeadline = Date.now() + 5_000;
+  private readonly diagnostics = new LibVlcDiagnostics();
+  private readonly cache: ReturnType<typeof playbackCache>;
+  private cacheAdjusted = false;
+  private eventHandle: NativeHandle = null;
+  private tracksDirty = false;
+  private durationMs = -1;
+  private nextDurationRead = 0;
+  private boundsTimer: NodeJS.Timeout | null = null;
   private nativeSyncTimer: NodeJS.Timeout | null = null;
   private nativeSyncRetryCount = 0;
   private nativeSyncForceRebind = false;
   private nativeViewHost: NativeViewHost | null = null;
+  private surfaceHeldUntil = 0;
   private viewport: PlaybackViewport | null = null;
   private nativeFullscreenTransition = false;
   private stopped = false;
@@ -1098,13 +1153,13 @@ class LibVlcPlaybackSession {
   private subtitleDelaySeconds: number;
   private audioDelaySeconds: number;
   private nativeRearmUntil = 0;
-  private nativeTracksSignature = '';
   private lastNativeTrackRefreshAt = 0;
   private lastOcclusionCheckAt = 0;
   private occludedSince = 0;
   private suspendedVideoTrackId: number | null = null;
   private state: LibVlcPlaybackState;
   private lastSentState: LibVlcPlaybackState | null = null;
+  private lastSentBuffering = false;
   private lastDisplaySleepState: Pick<LibVlcPlaybackState, 'status' | 'paused'> | null = null;
   private readonly windowListeners: Array<() => void> = [];
 
@@ -1139,6 +1194,8 @@ class LibVlcPlaybackSession {
     this.ownsInstance = sharedInstance === null;
     if (!this.instance) throw new Error('LibVLC could not create a media instance.');
     const isRemoteLocation = /^https?:\/\//i.test(filePath);
+    this.cache = playbackCache(filePath, isRemoteLocation,
+      isNetworkLikePath(filePath) || filePath.startsWith('/private/var/automount/'), process.platform);
     let media: NativeHandle;
     try {
       media = nativeHandle(isRemoteLocation
@@ -1158,17 +1215,17 @@ class LibVlcPlaybackSession {
       const platformBinding = libVlcPlatformBinding(process.platform);
       if (!platformBinding) throw new Error('LibVLC playback is not supported on this platform.');
       api.mediaAddOption(media, platformBinding.mediaVoutOption);
+      if (options.normalizeAudio) api.mediaAddOption(media, ':audio-filter=normvol');
       // Seeking only after play can briefly display the beginning of the film.
       // Let the demuxer start at the saved time and keep queuedSeek as fallback.
       if (!isRemoteLocation && resume > 0) {
         api.mediaAddOption(media, `:start-time=${resume.toFixed(3)}`);
         this.openingResume = { seconds: resume };
       }
-      // Keep VLC's buffering defaults for mounted shares, removable drives
-      // and streams. A short read-ahead is sufficient for local Mac files.
-      if (process.platform === 'darwin' && !isRemoteLocation && path.isAbsolute(filePath)
-        && !isNetworkLikePath(filePath) && !filePath.startsWith('/private/var/automount/')) {
-        api.mediaAddOption(media, ':file-caching=150');
+      // Read-ahead is an input option. Never restart an active decoder to change it.
+      if (this.cache.option) api.mediaAddOption(media, this.cache.option);
+      if (this.cache.softwareThreads) {
+        api.mediaAddOption(media, `:avcodec-threads=${this.cache.softwareThreads}`);
       }
       if (options.audioLanguage && /^[a-z0-9_-]+$/i.test(options.audioLanguage)) {
         api.mediaAddOption(media, `:audio-language=${options.audioLanguage}`);
@@ -1203,6 +1260,11 @@ class LibVlcPlaybackSession {
       // window.
       this.nativeViewHost = createNativeViewHost(loadKoffi(), ownerWindow);
       this.configureNativePlayer(this.player);
+      this.diagnostics.start(owner, this.id, runtime.version, this.media, this.player, api, () => {
+        const gpu = app.getAppMetrics().find((process) => process.type === 'GPU');
+        return gpu && gpu.memory.workingSetSize * 1024;
+      });
+      this.observePlayer(this.player);
       if (nativeInt(api.playerPlay(this.player)) < 0) throw new Error('LibVLC rejected the authorized local media source.');
       this.attachNativeViewListeners();
       const stopForDestroyedOwner = () => this.stop();
@@ -1218,6 +1280,26 @@ class LibVlcPlaybackSession {
       this.finish('error', error instanceof Error ? error.message : 'LibVLC could not start local playback.');
       throw error;
     }
+  }
+
+  private observePlayer(player: NativeHandle): void {
+    const events = this.runtime.events;
+    if (this.eventHandle && events) events.close(this.eventHandle);
+    this.eventHandle = player && events ? events.open(player) : null;
+    this.diagnostics.setPlayer(player);
+    this.pausedSince = undefined;
+    this.loadingSince = undefined;
+    if (player) {
+      // A recreated player owns a new set of frame counters. Resolve them
+      // lazily, once, even when the runtime has no optional output plugin.
+      let output: ReturnType<typeof createOutputProbe> | null = null;
+      this.diagnostics.setOutputProbe(() => {
+        if (output === null) output = createOutputProbe(loadKoffi(), this.runtime);
+        return output?.();
+      });
+    }
+    this.nextDurationRead = 0;
+    this.tracksDirty = Boolean(player);
   }
 
   private configureNativePlayer(player: NativeHandle): void {
@@ -1239,8 +1321,15 @@ class LibVlcPlaybackSession {
   }
 
   private attachNativeViewListeners(): void {
+    // Prefer the next renderer viewport. Collapse a burst of window events
+    // into one fallback if the renderer does not submit geometry this frame.
     const syncBounds = () => {
-      if (!this.syncNativeViewBounds()) this.scheduleNativeViewSync(false, 32);
+      if (this.boundsTimer || this.nativeFullscreenTransition || this.stopped) return;
+      this.boundsTimer = setTimeout(() => {
+        this.boundsTimer = null;
+        if (!this.syncNativeViewBounds()) this.scheduleNativeViewSync(false, 32);
+      }, 16);
+      this.boundsTimer.unref();
     };
     // A fullscreen transition resizes the existing NSView hierarchy. Rebinding
     // the LibVLC drawable on every AppKit event can tear down VLC's vout and
@@ -1259,6 +1348,7 @@ class LibVlcPlaybackSession {
     const restoreNativeSurface = () => {
       // Recheck occlusion on the next poll so suspended video returns promptly.
       this.lastOcclusionCheckAt = 0;
+      if (!this.ended) this.resumeFastPolling();
       this.syncNativeViewVisibility();
       // A long idle, display sleep, minimize, or app switch can retire the
       // backing surface without changing the NSView pointers. Refresh the
@@ -1318,11 +1408,16 @@ class LibVlcPlaybackSession {
     this.nativeViewHost.setVisible(true);
   }
 
-  private syncNativeViewBounds(): boolean {
+  private cancelPendingBounds(): void {
+    if (this.boundsTimer) clearTimeout(this.boundsTimer);
+    this.boundsTimer = null;
+  }
+
+  private syncNativeViewBounds(contentSize?: number[]): boolean {
     if (!this.nativeViewHost || this.ownerWindow.isDestroyed()) return false;
     if (this.nativeFullscreenTransition) return true;
     try {
-      this.nativeViewHost.syncBounds(this.viewport);
+      this.nativeViewHost.syncBounds(this.viewport, contentSize);
       return true;
     } catch (error) {
       console.warn('[libvlc] native viewport sync failed:', error instanceof Error ? error.message : error);
@@ -1391,11 +1486,11 @@ class LibVlcPlaybackSession {
       return;
     }
     if (this.occludedSince === 0) this.occludedSince = now;
+    if (now - this.occludedSince < 3_000 || this.nativeFullscreenTransition) return;
     const currentTrackId = Number(api.videoGetTrack(this.player));
     // A replay opens a new input, which selects video again on its own.
     if (this.suspendedVideoTrackId !== null && currentTrackId >= 0) this.suspendedVideoTrackId = null;
-    if (this.suspendedVideoTrackId !== null || now - this.occludedSince < 3_000) return;
-    if (this.nativeFullscreenTransition || !(currentTrackId >= 0)) return;
+    if (this.suspendedVideoTrackId !== null || !(currentTrackId >= 0)) return;
     if (Number(api.videoSetTrack(this.player, -1)) < 0) return;
     this.suspendedVideoTrackId = currentTrackId;
     recordPlaybackDiagnostic('vlc.offscreen', 'video-suspended');
@@ -1410,7 +1505,9 @@ class LibVlcPlaybackSession {
       this.suspendedVideoTrackId = restoreOffscreenTrack(trackId,
         (id) => Boolean(this.player && api.videoSetTrack && Number(api.videoSetTrack(this.player, id)) >= 0),
         () => {
-          const positionMs = Number(api.playerGetTime(this.player));
+          // A frame refresh must not replace an outstanding seek with the
+          // pre-seek clock when the window and decoder return together.
+          const positionMs = this.pendingSeek?.targetMs ?? Number(api.playerGetTime(this.player));
           if (positionMs < 0 || !Number.isFinite(positionMs)) return false;
           api.playerSetTime(this.player, Math.round(positionMs));
           return true;
@@ -1465,6 +1562,7 @@ class LibVlcPlaybackSession {
     // surface are being constructed. Keep the session alive long enough for
     // that legitimate re-arm state instead of tearing the Loom player down.
     this.stopPolling();
+    this.observePlayer(null);
     this.player = null;
     this.beginPlayerOperation(async () => {
       await this.stopAndReleasePlayer(previousPlayer);
@@ -1475,6 +1573,7 @@ class LibVlcPlaybackSession {
       this.player = nextPlayer;
       this.lastPauseCommand = null;
       this.configureNativePlayer(nextPlayer);
+      this.observePlayer(nextPlayer);
       this.initialAudioSelectionApplied = this.preferredAudioTrackId === null;
       this.initialAudioSelectionAttempts = 0;
       if (Number(api.playerPlay(nextPlayer)) < 0) throw new Error('LibVLC could not re-arm the native video output.');
@@ -1556,6 +1655,13 @@ class LibVlcPlaybackSession {
   setFullscreenTransition(sender: WebContents, transitioning: boolean, waitForFinalViewport = true): boolean {
     if (this.stopped || this.owner !== sender) return false;
     this.nativeFullscreenTransition = transitioning;
+    this.cancelPendingBounds();
+    // A pending window notification must not issue another rebind after
+    // the renderer has supplied its final fullscreen geometry.
+    if (this.nativeSyncTimer) clearTimeout(this.nativeSyncTimer);
+    this.nativeSyncTimer = null;
+    this.nativeSyncRetryCount = 0;
+    this.nativeSyncForceRebind = false;
     if (transitioning) {
       // Let AppKit resize the already-attached native view with the same
       // transaction as the Electron window. This avoids holding the old
@@ -1580,7 +1686,8 @@ class LibVlcPlaybackSession {
 
   setViewport(sender: WebContents, viewport: PlaybackViewport): boolean {
     if (this.stopped || this.owner !== sender || !this.nativeViewHost || this.ownerWindow.isDestroyed()) return false;
-    const [contentWidth, contentHeight] = this.ownerWindow.getContentSize();
+    const contentSize = this.ownerWindow.getContentSize();
+    const [contentWidth, contentHeight] = contentSize;
     // ResizeObserver callbacks from the old fullscreen layout can arrive
     // after AppKit has already restored the window. Do not let that stale
     // rectangle stretch the native view back over the new content bounds.
@@ -1588,9 +1695,10 @@ class LibVlcPlaybackSession {
       && (viewport.width > contentWidth * 1.25 + 8 || viewport.height > contentHeight * 1.25 + 8)) {
       return false;
     }
+    this.cancelPendingBounds();
     this.viewport = viewport;
     if (this.nativeFullscreenTransition) return true;
-    if (this.syncNativeViewBounds()) return true;
+    if (this.syncNativeViewBounds(contentSize)) return true;
     this.scheduleNativeViewSync(false, 32);
     return false;
   }
@@ -1608,7 +1716,9 @@ class LibVlcPlaybackSession {
       this.state = { ...this.state, ...patch };
       break;
     }
-    const changed = force || this.state !== this.lastSentState;
+    const buffering = this.diagnostics.buffering;
+    const bufferChanged = buffering !== this.lastSentBuffering;
+    const changed = force || bufferChanged || this.state !== this.lastSentState;
     if (!changed && nativeState === undefined) return;
     const displaySleepState = {
       status: this.state.status,
@@ -1630,8 +1740,15 @@ class LibVlcPlaybackSession {
     // across IPC with every position update; the renderer keeps the last list.
     if (!this.owner.isDestroyed()) {
       const tracksChanged = this.state.tracks !== this.lastSentState?.tracks;
-      this.owner.send('libvlc:state', { ...this.state, tracks: tracksChanged ? this.state.tracks : undefined });
+      this.owner.send('libvlc:state', {
+        ...this.state,
+        tracks: tracksChanged ? this.state.tracks : undefined,
+        // Stop timeline interpolation while VLC reports Playing but its
+        // network cache is empty. Keep ordinary clock ticks lightweight.
+        ...(bufferChanged ? { diagnostics: { buffering } } : {}),
+      });
       this.lastSentState = this.state;
+      this.lastSentBuffering = buffering;
     }
   }
 
@@ -1726,9 +1843,11 @@ class LibVlcPlaybackSession {
 
   private refreshNativeTracks(force = false): void {
     const now = Date.now();
-    // Probe often during stream discovery, then keep new tracks within a second.
-    const interval = now < Math.max(this.nativeTrackDiscoveryDeadline, this.nativeRearmUntil) ? 500 : 1_000;
-    if (!force && now - this.lastNativeTrackRefreshAt < interval) return;
+    // Read changes collected by native event handlers after track discovery.
+    const discovering = now < Math.max(this.nativeTrackDiscoveryDeadline, this.nativeRearmUntil);
+    const interval = discovering ? 500 : this.eventHandle ? 15_000 : 1_000;
+    if (!force && !this.tracksDirty && now - this.lastNativeTrackRefreshAt < interval) return;
+    this.tracksDirty = false;
     this.lastNativeTrackRefreshAt = now;
     const api = this.runtime.api;
     const tracks = [
@@ -1736,10 +1855,13 @@ class LibVlcPlaybackSession {
       ...this.readNativeTrackDescriptions('audio', api.audioGetTrackDescription, api.audioGetTrack),
       ...this.readNativeTrackDescriptions('subtitle', api.subtitleGetTrackDescription, api.subtitleGetTrack),
     ];
-    if (tracks.length === 0 && !this.nativeTracksSignature) return;
-    const signature = JSON.stringify(tracks.map((track) => [track.type, track.id, track.title, track.selected]));
-    if (signature === this.nativeTracksSignature) return;
-    this.nativeTracksSignature = signature;
+    if (tracks.length === 0 && !this.state.tracks) return;
+    const previous = this.state.tracks;
+    if (previous?.length === tracks.length && tracks.every((track, index) => {
+      const other = previous[index];
+      return track.type === other.type && track.id === other.id
+        && track.title === other.title && track.selected === other.selected;
+    })) return;
     this.emit({ tracks });
   }
 
@@ -1748,6 +1870,7 @@ class LibVlcPlaybackSession {
     if (!player || this.stopped) return false;
     const api = this.runtime.api;
     this.stopPolling();
+    this.observePlayer(null);
     this.player = null;
     this.clearOpeningResume();
     this.queuedSeek = position;
@@ -1762,6 +1885,7 @@ class LibVlcPlaybackSession {
         return;
       }
       this.player = player;
+      this.observePlayer(player);
       this.nativeRearmUntil = Date.now() + 5_000;
       if (Number(api.playerPlay(player)) < 0) throw new Error('LibVLC could not resume this video.');
       this.ended = false;
@@ -1808,12 +1932,30 @@ class LibVlcPlaybackSession {
       const api = this.runtime.api;
       const nativeState = Number(api.playerGetState(this.player));
       const status = nativeStateStatus(nativeState);
-      if (status === 'closed' && Date.now() < this.nativeRearmUntil) return;
+      this.pausedSince = nativeState === 4 ? this.pausedSince ?? startedAt : undefined;
+      this.loadingSince = status === 'loading' ? this.loadingSince ?? startedAt : undefined;
+      const prolongedLoad = this.loadingSince !== undefined && startedAt - this.loadingSince >= VLC_SEEK_TIMEOUT_MS;
+      const flags = this.eventHandle ? this.runtime.events?.read(this.eventHandle) ?? 0 : 0;
+      if (flags & TRACKS_CHANGED) this.tracksDirty = true;
+      if ((flags & LENGTH_CHANGED) || (status === 'ready' && this.state.status !== 'ready')) this.nextDurationRead = 0;
+      // VLC 3 can report Playing while the input is rebuffering.
+      const fillingCache = nativeState === 3 && Boolean(flags & BUFFERING);
+      this.diagnostics.state(fillingCache ? 2 : nativeState);
+      if (!this.cacheAdjusted && this.diagnostics.buffering) {
+        this.cache.noteStall();
+        this.cacheAdjusted = true;
+      }
+      if (status === 'closed' && startedAt < this.nativeRearmUntil) {
+        // Do not spin at the 3 ms seek cadence while a decoder is reopening.
+        this.setPollInterval(48);
+        return;
+      }
       if (status === 'ended') {
         if (this.queuedSeek !== null) {
           this.replayFrom(this.queuedSeek, this.requestedPaused);
           return;
         }
+        this.diagnostics.acknowledgeSeek();
         this.ended = true;
         if (!this.previewing) this.requestedPaused = true;
         this.lastPauseCommand = true;
@@ -1871,7 +2013,18 @@ class LibVlcPlaybackSession {
         this.queuedSeek = null;
         return;
       }
-      const durationMs = Number(api.playerGetLength(this.player));
+      if (now >= this.nextDurationRead) {
+        this.durationMs = Number(api.playerGetLength(this.player));
+        // An event-equipped player can invalidate a known length immediately.
+        // Other runtimes need extra samples while discovering a new input.
+        const discoveryMs = Math.max(this.nativeTrackDiscoveryDeadline, this.nativeRearmUntil) - now;
+        const refreshMs = this.durationMs <= 0 ? 1000 : this.eventHandle ? 30_000 : 5_000;
+        // A loading input with no metadata should not cause a duration
+        // query every 16 ms. The ready transition invalidates this deadline.
+        const discovering = !this.eventHandle && discoveryMs > 0 && status === 'ready';
+        this.nextDurationRead = now + (discovering ? (discoveryMs > 4_000 ? 0 : 500) : refreshMs);
+      }
+      const durationMs = this.durationMs;
       const positionMs = Number(api.playerGetTime(this.player));
       if (status === 'ready') {
         if (now >= this.nextTrackRetryAt && (this.pendingRearmTrackSelection || !this.initialAudioSelectionApplied)) {
@@ -1886,6 +2039,7 @@ class LibVlcPlaybackSession {
       if (seek && status === 'loading') {
         // Expose a sustained buffer wait without acknowledging the old clock.
         if (now - seek.startedAt >= VLC_SEEK_TIMEOUT_MS) this.emit({ status }, nativeState);
+        if (prolongedLoad) this.setPollInterval(96);
         return;
       }
       // Allow for playback since set_time without accepting a stale clock
@@ -1894,7 +2048,15 @@ class LibVlcPlaybackSession {
         const elapsed = now - seek.startedAt;
         const aheadMs = nativeState === 4 ? 60 : 90 + elapsed * (this.state.speed ?? 1);
         const delta = positionMs - seek.targetMs;
-        if (elapsed < VLC_SEEK_TIMEOUT_MS && (positionMs < 0 || delta < -60 || delta > aheadMs)) {
+        const staleClock = positionMs < 0 || delta < -60 || delta > aheadMs;
+        if (staleClock && fillingCache && elapsed >= VLC_SEEK_TIMEOUT_MS && elapsed < 3_000) {
+          // Avoid confirming a stale pre-seek timestamp during a network
+          // refill. Limit the wait for servers that never report a full cache.
+          this.emit({ status: 'loading' }, nativeState);
+          this.setPollInterval(96);
+          return;
+        }
+        if (elapsed < VLC_SEEK_TIMEOUT_MS && staleClock) {
           // VLC can drop a paused seek while flushing. Retry the final target
           // once, and never spin on an imprecise or unseekable source.
           if (!this.previewing && nativeState === 4 && !seek.retried && elapsed >= 64) {
@@ -1905,7 +2067,10 @@ class LibVlcPlaybackSession {
         }
       }
       const nativePaused = nativeState === 4;
-      if (nativePaused === this.requestedPaused) this.pauseAcknowledgementDeadline = 0;
+      if (seek && status === 'ready') this.diagnostics.acknowledgeSeek();
+      if (nativePaused === this.requestedPaused || now >= this.pauseAcknowledgementDeadline) {
+        this.pauseAcknowledgementDeadline = 0;
+      }
       this.emit({
         status,
         duration: durationMs > 0 ? durationMs / 1_000 : undefined,
@@ -1916,10 +2081,13 @@ class LibVlcPlaybackSession {
         paused: Date.now() < this.pauseAcknowledgementDeadline ? this.requestedPaused : nativePaused,
       }, nativeState, seek !== null);
       this.pendingSeek = null;
-      // Native subtitle overlays need frame-rate timestamps during playback.
-      // A confirmed pause can idle once seek and pause acknowledgement settle.
-      this.setPollInterval(status === 'ready' && nativePaused && this.state.paused === true
-        && this.pauseAcknowledgementDeadline === 0 && Date.now() >= this.fastPollUntil ? 250 : 16);
+      // The renderer handles subtitle boundaries between clock samples.
+      const settled = status === 'ready' && !this.openingResume && this.pauseAcknowledgementDeadline === 0
+        && nativePaused === this.state.paused && now >= this.fastPollUntil;
+      const remaining = durationMs > 0 && positionMs >= 0 ? durationMs - positionMs : -1;
+      this.setPollInterval(settled
+        ? pollCadence(nativePaused, Boolean(this.eventHandle), remaining, this.state.speed ?? 1, now - (this.pausedSince ?? now))
+        : prolongedLoad ? 96 : 16);
       if (status === 'closed') {
         this.finish('closed');
       } else if (status === 'error') {
@@ -1937,6 +2105,7 @@ class LibVlcPlaybackSession {
     if (this.stopped) return false;
     if (command.type === 'seek') {
       this.previewing = command.preview === true;
+      this.diagnostics.seek();
       this.requestedSeekId = command.seekId;
       // Resume rewind only applies to an ordinary pause. A manual seek is
       // already an explicit choice of where playback should continue.
@@ -1987,6 +2156,7 @@ class LibVlcPlaybackSession {
           this.requestedPaused = command.paused;
           this.pauseAcknowledgementDeadline = Date.now() + 750;
           if (!command.paused) this.resumeFastPolling();
+          else this.setPollInterval(16);
           this.emit({ paused: command.paused });
           return true;
         }
@@ -2017,10 +2187,39 @@ class LibVlcPlaybackSession {
           api.audioSetMute(this.player, command.muted ? 1 : 0);
           this.emit({ muted: command.muted });
           return true;
+        case 'step-frame': {
+          if (command.direction < 0 || !api.nextFrame) return false;
+          this.requestedPaused = true;
+          this.lastPauseCommand = true;
+          this.resumeRewindPending = false;
+          api.playerSetPause(this.player, 1);
+          api.nextFrame(this.player);
+          this.emit({ paused: true });
+          this.resumeFastPolling();
+          return true;
+        }
+        case 'voice': {
+          if (!api.applyEqualizer) return false;
+          if (!command.enabled) return Number(api.applyEqualizer(this.player, null)) === 0;
+          if (!api.createEqualizer || !api.releaseEqualizer || !api.equalizerBand) return false;
+          const eq = api.createEqualizer();
+          if (!eq) return false;
+          try {
+            // Reduce competing bass and treble instead of adding gain to the mix.
+            const gains = [-5, -4, -3, -2, 0, 0, -1, -2, -3, -4];
+            for (const [index, gain] of gains.entries()) {
+              if (Number(api.equalizerBand(eq, gain, index)) !== 0) return false;
+            }
+            return Number(api.applyEqualizer(this.player, eq)) === 0;
+          } finally { api.releaseEqualizer(eq); }
+        }
         case 'set-speed': {
           const speed = clamp(finite(command.speed, 1), 0.25, 3);
           const applied = Number(api.playerSetRate(this.player, speed)) >= 0;
-          if (applied) this.emit({ speed });
+          if (applied && speed !== this.state.speed) {
+            this.resumeFastPolling();
+            this.emit({ speed });
+          }
           return applied;
         }
         case 'set-video-track': {
@@ -2097,6 +2296,8 @@ class LibVlcPlaybackSession {
   }
 
   private release(): void {
+    this.observePlayer(null);
+    this.diagnostics.stop();
     const player = this.player;
     this.player = null;
     const pending = this.playerOperation;
@@ -2107,21 +2308,30 @@ class LibVlcPlaybackSession {
       await pending?.catch(() => undefined);
       if (this.nativePlayerTeardownFailed) return;
       if (player) await this.stopAndReleasePlayer(player);
-      if (this.media) await callLibVlcAsync(this.runtime.api.mediaRelease, this.media);
-      await this.releaseInstance();
-      // Koffi completions return to JS on the main thread. Keep the drawable
-      // retained until VLC has finished closing its input and vout.
-      this.destroyNativeView();
+      // At this point the player has stopped and released its drawable.
+      // Later descriptor or instance failures must not leak the native view.
+      try {
+        if (this.media) await callLibVlcAsync(this.runtime.api.mediaRelease, this.media);
+      } finally {
+        try {
+          await this.releaseInstance();
+        } finally {
+          this.destroyNativeView();
+        }
+      }
     });
   }
 
   private destroyNativeView(): void {
     const nativeViewHost = this.nativeViewHost;
     this.nativeViewHost = null;
-    nativeViewHost?.destroy();
+    const heldFor = this.surfaceHeldUntil - Date.now();
+    if (heldFor > 0) setTimeout(() => nativeViewHost?.destroy(), heldFor);
+    else nativeViewHost?.destroy();
   }
 
   private clearWindowListeners(): void {
+    this.cancelPendingBounds();
     for (const removeListener of this.windowListeners.splice(0)) removeListener();
     if (this.nativeSyncTimer) clearTimeout(this.nativeSyncTimer);
     this.nativeSyncTimer = null;
@@ -2136,10 +2346,21 @@ class LibVlcPlaybackSession {
     this.stopPolling();
     this.clearWindowListeners();
     // A replacement player can start while VLC is stopping on a worker.
-    // Hide the outgoing surface now and retain it until the worker is done.
-    try {
-      if (!this.ownerWindow.isDestroyed()) this.nativeViewHost?.setVisible(false);
-    } catch { /* the window may already be closing */ }
+    // Hide the outgoing surface and retain it until the worker is done.
+    const outgoingViewHost = this.nativeViewHost;
+    const hideOutgoingSurface = () => {
+      try {
+        if (!this.ownerWindow.isDestroyed()) outgoingViewHost?.setVisible(false);
+      } catch { /* the window may already be closing */ }
+    };
+    if (process.platform === 'darwin') {
+      // The renderer is still transparent and needs a frame or two to repaint.
+      // Hiding first leaves nothing behind it, so the desktop flashes through.
+      this.surfaceHeldUntil = Date.now() + SURFACE_HOLD_AFTER_STOP_MS;
+      setTimeout(hideOutgoingSurface, SURFACE_HOLD_AFTER_STOP_MS);
+    } else {
+      hideOutgoingSurface();
+    }
     this.release();
     this.onTerminated(this);
     try {

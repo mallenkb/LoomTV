@@ -29,6 +29,27 @@ test('profiles are scoped to their owning account', async () => {
   assert.equal(everything.length, 2);
 });
 
+test('single-item checks scope source snapshots while catalog checks share one full snapshot', async () => {
+  const { store, canonicalStore } = await makeStore();
+  const profile = await store.createProfile({ name: 'Viewer' }, 'user-a');
+  await store.selectProfile(profile.id, 'user-a', false, 'tv');
+  const scopes = [];
+  canonicalStore.profileAllowsMedia = () => true;
+  canonicalStore.createProfileMediaAccess = (profileId, onlyMediaId) => {
+    assert.equal(profileId, profile.id);
+    scopes.push(onlyMediaId);
+    return (id) => Boolean(id) && (onlyMediaId === undefined || id === onlyMediaId);
+  };
+  const item = { id: 'movie', sourceIds: ['source'] };
+  await store.requireActivePlaybackProfile('user-a', 'tv', item);
+  await store.requireScopedProfile('user-a', profile.id, item);
+  await assert.rejects(store.requireActivePlaybackProfile('user-a', 'tv', { sourceIds: [] }), { code: 'permission_denied' });
+  const check = await store.activePlaybackProfileChecker('user-a', 'tv');
+  check(item);
+  check({ id: 'show', sourceIds: ['episode'] });
+  assert.deepEqual(scopes, ['movie', 'movie', '', undefined]);
+});
+
 test('progress round-trips and derives watched state near the end of playback', async () => {
   const { store } = await makeStore();
   const profile = await store.createProfile({ name: 'Viewer' }, 'user-a');

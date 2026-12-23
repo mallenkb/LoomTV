@@ -349,6 +349,8 @@ export function createHeadlessLibraryScanner({ loadState, saveState, saveScanPro
     return (await loadState()).scan;
   }
 
+  /** @type {WeakMap<ScanMediaRecord[], {length: number; byId: Map<string, ScanMediaRecord>}>} */
+  const itemIndexes = new WeakMap();
   return {
     async listItems() {
       const state = await loadState();
@@ -358,7 +360,13 @@ export function createHeadlessLibraryScanner({ loadState, saveState, saveScanPro
     /** @param {string} itemId */
     async getItem(itemId) {
       const items = await this.listItems();
-      return items.find((item) => item.id === itemId) || null;
+      let index = itemIndexes.get(items);
+      if (!index || index.length !== items.length) {
+        index = { length: items.length, byId: new Map() };
+        for (const item of items) if (!index.byId.has(item.id)) index.byId.set(item.id, item);
+        itemIndexes.set(items, index);
+      }
+      return index.byId.get(itemId) || null;
     },
 
     /** @param {{ rootId?: string, mode?: string }} input */

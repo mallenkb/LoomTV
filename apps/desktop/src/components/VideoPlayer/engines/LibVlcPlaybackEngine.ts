@@ -266,6 +266,8 @@ export default class LibVlcPlaybackEngine implements PlaybackEngine {
   }
   setVolume(volume: number): Promise<void> { return this.volumeController.setVolume(volume); }
   setMuted(muted: boolean): Promise<void> { return this.volumeController.setMuted(muted); }
+  stepFrame(direction: -1 | 1): Promise<void> { return this.requiredCommand({type:'step-frame',direction}, 'Frame stepping is unavailable.'); }
+  shapeAudio(enabled: boolean, normalize: boolean): Promise<void> { return this.requiredCommand({type:'voice',enabled,normalize}, 'Dialogue emphasis unavailable.'); }
   setSpeed(speed: number): Promise<void> { return this.command({ type: 'set-speed', speed }); }
   selectVideo(trackId: number | null): Promise<void> {
     return this.requiredCommand({ type: 'set-video-track', trackId }, 'LibVLC could not change the video track. Playback was left unchanged.');

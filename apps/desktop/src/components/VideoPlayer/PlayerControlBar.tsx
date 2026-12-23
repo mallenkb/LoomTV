@@ -398,45 +398,47 @@ export default function PlayerControlBar({
           </button>
         )}
 
+        <div className="loom-player-view-controls" role="group" aria-label="Playback options" data-player-control>
+          {!isLiveStream && (
+            <button
+              type="button"
+              onClick={openSubtitlesPanel}
+              data-player-panel-toggle="true"
+              className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${showMediaPanel && mediaPanelTab === 'subtitles' ? 'border border-white/20 bg-black/55 text-white shadow-lg backdrop-blur-md' : 'text-white/85 hover:bg-white/10 hover:text-white'}`}
+              title="Subtitles"
+              aria-label="Subtitles"
+              aria-pressed={showMediaPanel && mediaPanelTab === 'subtitles'}
+              aria-expanded={showMediaPanel && mediaPanelTab === 'subtitles'}
+            >
+              <Subtitles className="h-5 w-5" strokeWidth={2.25} />
+            </button>
+          )}
 
+          <button
+            type="button"
+            onClick={openMediaPanel}
+            data-player-panel-toggle="true"
+            className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${showMediaPanel && mediaPanelTab !== 'subtitles' ? 'border border-white/20 bg-black/55 text-white shadow-lg backdrop-blur-md' : 'text-white/85 hover:bg-white/10 hover:text-white'}`}
+            title="Playback settings"
+            aria-label="Playback settings"
+            aria-pressed={showMediaPanel && mediaPanelTab !== 'subtitles'}
+            aria-expanded={showMediaPanel && mediaPanelTab !== 'subtitles'}
+          >
+            <SlidersHorizontal className="h-5 w-5" strokeWidth={2.25} />
+          </button>
 
-        {!isLiveStream && <button
-          type="button"
-          onClick={openSubtitlesPanel}
-          data-player-panel-toggle="true"
-          className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${showMediaPanel && mediaPanelTab === 'subtitles' ? 'border border-white/20 bg-black/55 text-white shadow-lg backdrop-blur-md' : 'text-white/85 hover:bg-white/10 hover:text-white'}`}
-          title="Subtitles"
-          aria-label="Subtitles"
-          aria-pressed={showMediaPanel && mediaPanelTab === 'subtitles'}
-          aria-expanded={showMediaPanel && mediaPanelTab === 'subtitles'}
-        >
-          <Subtitles className="h-5 w-5" strokeWidth={2.25} />
-        </button>}
-
-        <button
-          type="button"
-          onClick={openMediaPanel}
-          data-player-panel-toggle="true"
-          className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)] ${showMediaPanel && mediaPanelTab !== 'subtitles' ? 'border border-white/20 bg-black/55 text-white shadow-lg backdrop-blur-md' : 'text-white/85 hover:bg-white/10 hover:text-white'}`}
-          title="Playback settings"
-          aria-label="Playback settings"
-          aria-pressed={showMediaPanel && mediaPanelTab !== 'subtitles'}
-          aria-expanded={showMediaPanel && mediaPanelTab !== 'subtitles'}
-        >
-          <SlidersHorizontal className="h-5 w-5" strokeWidth={2.25} />
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleFullscreen}
-          className="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-white/85 outline-none transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)]"
-          title={fullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
-          aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-          aria-pressed={fullscreen}
-          aria-keyshortcuts="F"
-        >
-          {fullscreen ? <Minimize className="h-5 w-5" strokeWidth={2.25} /> : <Maximize className="h-5 w-5" strokeWidth={2.25} />}
-        </button>
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-white/85 outline-none transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-[var(--loom-accent)]"
+            title={fullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+            aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            aria-pressed={fullscreen}
+            aria-keyshortcuts="F"
+          >
+            {fullscreen ? <Minimize className="h-5 w-5" strokeWidth={2.25} /> : <Maximize className="h-5 w-5" strokeWidth={2.25} />}
+          </button>
+        </div>
         </div>
         </div>
       </div>

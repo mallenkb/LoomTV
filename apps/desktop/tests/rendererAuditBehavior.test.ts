@@ -93,12 +93,27 @@ test('late progress hydration failure cannot replace a new profile and refresh c
   const exports = {} as typeof import('../src/lib/progress.ts');
   const storage = new Map([['loomtvProgressMigrationVersion', '1']]);
   let publications = 0;
+  let suspended = true;
+  let subscriptions = 0;
   const mocks: Record<string, unknown> = {
-    react: {}, zod: { z },
+    react: {
+      useEffect: () => undefined,
+      useSyncExternalStore(subscribe: (notify: () => void) => () => void, read: () => unknown) {
+        const unsubscribe = subscribe(() => undefined);
+        unsubscribe();
+        return read();
+      },
+    }, zod: { z },
+    '@/contexts/ArtworkSuspensionContext': { useArtworkSuspended: () => suspended },
     '@tanstack/react-query': { replaceEqualDeep: (_previous: unknown, next: unknown) => next },
     '@/lib/desktopApi': { desktopApi: api },
+    '@/lib/libraryFilters': { matchesLibraryFilter: () => assert.fail('unexpected filter hook') },
+    '@/lib/watched': { localProgressPathsForItem: () => assert.fail('unexpected title subscription') },
     '@/lib/desktopDecoders': { parseStoredValue: (_raw: unknown, _schema: unknown, fallback: unknown) => fallback },
-    '@/lib/progressSubscription': { createProgressRefreshSubscription: () => ({ publish: () => { publications++; } }) },
+    '@/lib/progressSubscription': { createProgressRefreshSubscription: () => ({
+      publish: () => { publications++; },
+      subscribe: () => { subscriptions++; return () => undefined; },
+    }) },
   };
   const compiled = ts.transpileModule(readFileSync(new URL('../src/lib/progress.ts', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -110,7 +125,11 @@ test('late progress hydration failure cannot replace a new profile and refresh c
     require: (id: string) => { assert.ok(id in mocks); return mocks[id]; },
   });
   const old = exports.setProgressProfile('old');
+  // Let each profile clear its pending-write recovery barrier and begin its
+  // database read before we force an out-of-order response.
+  await nextTurn();
   const current = exports.setProgressProfile('current');
+  await nextTurn();
   const stored = { position: 30, duration: 100, updatedAt: 1, watched: false };
   reads[1].resolve({ movie: stored });
   await current;
@@ -119,14 +138,23 @@ test('late progress hydration failure cannot replace a new profile and refresh c
   await old;
   assert.equal(publications, published);
   assert.equal(exports.getProgressState('movie').position, 30);
+  assert.equal(exports.useProgressSnapshot().movie.position, 30);
+  exports.useProgressRefreshRevision();
+  assert.equal(subscriptions, 0);
   const refresh = exports.refreshProgressFromDatabase();
+  await nextTurn();
   const write = exports.saveProgress('movie', 50, 100);
   reads[2].resolve({ movie: { ...stored, position: 80, updatedAt: Date.now() + 100_000 } });
   await refresh;
   assert.equal(exports.getProgressState('movie').position, 50);
   writes[0].resolve({ ...stored, position: 50, updatedAt: 2 });
   await write;
+  suspended = false;
+  assert.equal(exports.useProgressSnapshot().movie.position, 50);
+  exports.useProgressRefreshRevision();
+  assert.equal(subscriptions, 2);
   const beforeReset = exports.refreshProgressFromDatabase();
+  await nextTurn();
   const reset = exports.resetProgress(['movie']);
   writes[1].resolve({ ...stored, position: 0, updatedAt: 3 });
   await reset;
@@ -275,6 +303,9 @@ test('poster grid defers overscan artwork only at high velocity and resets at sc
   }
   assert.deepEqual(modes, [true, false, true, false]);
   assert.deepEqual(events[5], [250, false]);
+  now += 8;
+  onScroll(290, true);
+  assert.equal(modes.at(-1), true, 'a 5 px/ms fling on a 120 Hz display must defer artwork');
 });
 
 test('fast overscan holds new artwork and preserves images that already loaded', () => {
@@ -305,6 +336,7 @@ test('continue watching preserves resume ties, next-episode order, and thumbnail
   let watchedKeys = new Set(['next:1:1']);
   const requests: [string, string][] = [];
   const played: unknown[][] = [];
+  const props = { isHidden: true, onPlay: (...args: unknown[]) => played.push(args) };
   const bar = mountComponent('components/ContinueWatchingBar.tsx', {
     'lucide-react': { Play: 'play-icon', X: 'close-icon' },
     '@/contexts/LibraryContext': { useLibrary: () => ({ state: { movies: [], tvShows: shows, animeShows: [] } }) },
@@ -321,13 +353,15 @@ test('continue watching preserves resume ties, next-episode order, and thumbnail
     },
     '@/lib/desktopDecoders': { parseStoredValue: () => ({}) },
     zod: { z },
-  }, {}, { onPlay: (...args: unknown[]) => played.push(args) });
+  }, {}, props);
   const play = () => {
     const button = bar.render().find((node) => node.type === 'button');
     assert.ok(button);
     (button.props.onClick as () => void)();
   };
   bar.render();
+  assert.equal(requests.length, 0);
+  props.isHidden = false;
   play();
   assert.equal(played[0][0], 'show-2');
   assert.equal(played[0][9], 30);

@@ -44,6 +44,36 @@ test('canonical root IDs intersect path grants and scope series playback to its 
   assert.equal(createCanonicalMediaCheck(database, 'viewer', 'show')('show'), false);
 });
 
+test('single-title source snapshots read the requested episode or series and exclude other IDs', (context) => {
+  const database = fixture(context);
+  const rowsRead = [];
+  const counted = {
+    prepare(sql) {
+      const statement = database.prepare(sql);
+      return {
+        get: (...args) => statement.get(...args),
+        all(...args) {
+          const rows = statement.all(...args);
+          rowsRead.push(rows.length);
+          return rows;
+        },
+      };
+    },
+  };
+  const ids = ['allowed-source', 'denied-source'];
+  const episode = createCanonicalMediaAccess(counted, 'viewer', 'allowed');
+  assert.deepEqual(episode.projectSources('allowed', ids), { sourceIds: ['allowed-source'], available: true });
+  assert.deepEqual(episode.projectSources('show', ids), { sourceIds: [], available: false });
+  const show = createCanonicalMediaAccess(counted, 'viewer', 'show');
+  assert.deepEqual(show.projectSources('show', ids), { sourceIds: ids, available: true });
+  assert.equal(show('allowed'), false);
+  assert.deepEqual(show.projectSources('allowed', ids), { sourceIds: [], available: false });
+  database.prepare('INSERT INTO profile_restrictions VALUES(?,?)').run('viewer', '["selected"]');
+  const restricted = createCanonicalMediaAccess(counted, 'viewer', 'show');
+  assert.deepEqual(restricted.projectSources('show', ids), { sourceIds: ['allowed-source'], available: true });
+  assert.deepEqual(rowsRead, [1, 2, 1]);
+});
+
 test('empty canonical grants deny every file while absent grants remain unrestricted', (context) => {
   const database = fixture(context);
   assert.equal(profileAllowsCanonicalMedia(database, 'viewer', 'show'), true);

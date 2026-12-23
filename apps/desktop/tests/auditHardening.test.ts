@@ -114,6 +114,7 @@ function mpvFixture() {
   let hosts = 0;
   let allocated = 0;
   let destroyed = 0;
+  const surfaceHolds: Array<() => void> = [];
   const timers = new Set<() => void>();
   const powers = new Set<string>();
   const states: string[] = [];
@@ -190,17 +191,22 @@ function mpvFixture() {
     console: { warn: () => undefined },
     setInterval: (callback: () => void) => { timers.add(callback); return callback; },
     clearInterval: (callback: () => void) => { timers.delete(callback); },
-    setTimeout, clearTimeout,
+    // A stopped surface stays under the renderer for up to 200 ms. Collect
+    // those waits so the ownership checks can finish them at once.
+    setTimeout: (fn: () => void, ms: number) => (ms > 150 && ms <= 200 ? surfaceHolds.push(fn) : setTimeout(fn, ms)),
+    clearTimeout,
   }) as typeof import('../src/main/libmpvPlayback.ts');
+  const elapseSurfaceHold = () => { for (const fn of surfaceHolds.splice(0)) fn(); };
   const start = () => api.startLibMpvPlayback(owner as never, 'toy.mkv');
   // Native teardown runs on a worker; wait for it before checking ownership.
   const empty = async () => {
     await api.stopAllLibMpvPlayback();
+    elapseSurfaceHold();
     assert.equal(engines, 0); assert.equal(hosts, 0); assert.equal(timers.size, 0);
     assert.equal(powers.size, 0); assert.equal(owner.listenerCount('destroyed'), 0);
     assert.equal(allocated, destroyed);
   };
-  return { api, owner, start, empty, states, timers, sent, setFailure: (value: string) => { failure = value; },
+  return { api, owner, start, empty, elapseSurfaceHold, states, timers, sent, setFailure: (value: string) => { failure = value; },
     counts: () => ({ engines, hosts, allocated, destroyed }), syncDestroyCalls: () => syncDestroyCalls };
 }
 
@@ -208,8 +214,8 @@ for (const failure of ['create', 'host', 'attach', 'loadfile', 'emit']) {
   test(`libmpv transaction releases every allocation on ${failure} failure`, async () => {
     const f = mpvFixture();
     for (let index = 0; index < 20; index++) {
-      f.setFailure(failure); assert.equal(f.start().ok, false); await f.empty();
-      f.setFailure(''); assert.equal(f.start().ok, true);
+      f.setFailure(failure); assert.equal((await f.start()).ok, false); await f.empty();
+      f.setFailure(''); assert.equal((await f.start()).ok, true);
       assert.equal(f.api.stopLibMpvPlayback(), true); await f.empty();
     }
   });
@@ -218,15 +224,15 @@ for (const failure of ['create', 'host', 'attach', 'loadfile', 'emit']) {
 test('libmpv repeated stop, replacement, owner destruction and native failures release ownership', async () => {
   const f = mpvFixture();
   for (let index = 0; index < 30; index++) {
-    const first = f.start(); assert.equal(first.ok, true);
-    const second = f.start(); assert.equal(second.ok, true);
+    const first = await f.start(); assert.equal(first.ok, true);
+    const second = await f.start(); assert.equal(second.ok, true);
     assert.equal(f.owner.listenerCount('destroyed'), 1);
     assert.equal(f.api.stopLibMpvPlayback(first.sessionId), false);
     f.owner.emit('destroyed'); await f.empty();
     assert.equal(f.api.stopLibMpvPlayback(), false);
   }
   for (const failure of ['poll', 'command', 'destroy']) {
-    f.setFailure(''); const started = f.start();
+    f.setFailure(''); const started = await f.start();
     assert.ok(started.sessionId);
     f.setFailure(failure);
     if (failure === 'poll') for (const poll of f.timers) poll();
@@ -243,7 +249,7 @@ test('libmpv repeated stop, replacement, owner destruction and native failures r
 
 test('rejected mpv seeks and display preferences keep the direct session playing', async () => {
   const f = mpvFixture();
-  const started = f.start();
+  const started = await f.start();
   assert.ok(started.sessionId);
   f.setFailure('command');
   assert.equal(f.api.commandLibMpvPlayback(started.sessionId, { type: 'set-video-crop', crop: null }), false);
@@ -255,7 +261,7 @@ test('rejected mpv seeks and display preferences keep the direct session playing
 });
 test('libmpv mutes at the audio output so M takes effect without buffered delay', async () => {
   const f = mpvFixture();
-  const started = f.start();
+  const started = await f.start();
   assert.ok(started.sessionId);
   f.sent.length = 0;
   assert.equal(f.api.commandLibMpvPlayback(started.sessionId, { type: 'set-muted', muted: true }), true);
@@ -285,16 +291,27 @@ test('libmpv destroy is bound with an int return and only ever runs on a worker'
 
   const f = mpvFixture();
   for (let index = 0; index < 5; index++) {
-    assert.equal(f.start().ok, true);
+    assert.equal((await f.start()).ok, true);
     assert.equal(f.api.stopLibMpvPlayback(), true);
   }
   await f.empty();
   assert.equal(f.syncDestroyCalls(), 0);
 });
 
+test('a stopped libmpv video stays behind the renderer until it has repainted', async () => {
+  const f = mpvFixture();
+  assert.equal((await f.start()).ok, true);
+  assert.equal(f.api.stopLibMpvPlayback(), true);
+  await f.api.stopAllLibMpvPlayback();
+  assert.equal(f.counts().engines, 0);
+  assert.equal(f.counts().hosts, 1, 'removing it early shows the desktop through the window');
+  f.elapseSurfaceHold();
+  assert.equal(f.counts().hosts, 0);
+});
+
 test('a hung libmpv destroy cannot hold quit past its timeout, and libmpv starts again afterwards', async () => {
   const f = mpvFixture();
-  assert.equal(f.start().ok, true);
+  assert.equal((await f.start()).ok, true);
   f.setFailure('hang');
   const startedAt = Date.now();
   await f.api.stopAllLibMpvPlayback(50);
@@ -302,7 +319,7 @@ test('a hung libmpv destroy cannot hold quit past its timeout, and libmpv starts
   assert.equal(f.counts().hosts, 1, 'the view stays alive while mpv may still use it');
 
   f.setFailure('');
-  const restarted = f.start();
+  const restarted = await f.start();
   assert.equal(restarted.ok, true, 'a finished shutdown drain must not disable libmpv');
   assert.equal(f.api.stopLibMpvPlayback(), true);
 });

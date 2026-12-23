@@ -23,6 +23,12 @@ From the workspace:
 pnpm --filter loom-media-server-headless start
 ```
 
+To try the standalone server with Bun, install Bun on your PATH and run
+`pnpm server:start:bun` from the workspace root. This experimental command
+uses the same CLI flags and storage format as `pnpm server:start` on Node.
+For a comparison with an empty library, give each run its own data and cache
+directories and stop the first server before starting the second.
+
 Or invoke the entry point directly:
 
 ```sh

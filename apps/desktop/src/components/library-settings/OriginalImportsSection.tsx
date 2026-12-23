@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { SettingsDisclosure, SettingsNote } from '@/components/settings/SettingsLayout';
 import { SettingsDialog, SettingsDialogMessage } from '@/components/settings/SettingsDialog';
@@ -17,15 +17,29 @@ export default function OriginalImportsSection({ disabled }: { disabled: boolean
   const [hasOlder, setHasOlder] = useState(false);
   const [shown, setShown] = useState(50);
   const [deleted, setDeleted] = useState(false);
+  const request = useRef({ generation: 0 });
   const load = useCallback(async (offset = 0) => {
+    const token = ++request.current.generation;
     const next = await desktopApi.listLibraryImports(offset);
+    if (token !== request.current.generation) return;
     setRecords((current) => offset ? [...current, ...next] : next);
     setHasOlder(next.length === 20);
   }, []);
   useEffect(() => {
-    if (!disabled) void load().catch((cause) => setError(String(cause)));
+    if (disabled) return;
+    const state = request.current;
+    let active = true;
+    const refresh = () => {
+      void load().catch((cause) => { if (active) setError(String(cause)); });
+    };
+    refresh();
+    const unsubscribe = desktopApi.onLibraryFilesOrganized(refresh);
+    return () => {
+      active = false;
+      state.generation++;
+      unsubscribe?.();
+    };
   }, [disabled, load]);
-  useEffect(() => desktopApi.onLibraryFilesOrganized(() => { void load().catch((cause) => setError(String(cause))); }), [load]);
 
   const inspect = async (id: string) => {
     setBusy(true);
@@ -107,7 +121,7 @@ export default function OriginalImportsSection({ disabled }: { disabled: boolean
             {!records.some((record) => Boolean(record.removedAt) === deleted) ? <p className="py-2.5 text-xs text-[var(--loom-muted)]">No {deleted ? 'deleted' : 'available'} records.</p> : null}
           </div>
           {hasOlder ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { void load(records.length).catch((cause) => setError(String(cause))); }}>Load older records</Button> : null}
-          <p className="text-[11px] leading-4 text-[var(--loom-faint)]">Records keep names and locations only, not copies of the video. Cleanup files are kept for 30 days.</p>
+          <p className="text-[11px] leading-4 text-[var(--loom-faint)]">Import records keep names and locations. They do not back up videos. Archived cleanup files stay available until restored.</p>
         </div>
       </SettingsDisclosure>
       ) : null}

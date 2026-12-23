@@ -430,8 +430,8 @@ function upsertAccount(database, account, accountType) {
 }
 
 /** @param {DatabaseSync} database @param {Partial<import('./server-state-types.js').AdminState>} state */
-function replaceAdminState(database, state) {
-  const previousSources = state.scan?.state === 'completed'
+function replaceAdminState(database, state, catalogUnchanged = false) {
+  const previousSources = !catalogUnchanged && state.scan?.state === 'completed'
     ? /** @type {Array<{sourceId: string; rootId: string | null}>} */ (database.prepare(`SELECT s.id sourceId,s.root_id rootId FROM media_sources s
       WHERE s.id=(SELECT s2.id FROM media_sources s2 WHERE s2.media_id=s.media_id ORDER BY s2.state='online' DESC,s2.indexed_at DESC LIMIT 1)`).all()) : [];
   const names = new Set();
@@ -489,7 +489,7 @@ function replaceAdminState(database, state) {
     VALUES(?,?,?,'available',?,?) ON CONFLICT(id) DO UPDATE SET locator=excluded.locator,kind=excluded.kind,state='available',last_scan_at=excluded.last_scan_at`);
   for (const root of state.roots || []) {
     desiredRoots.add(root.id);
-    upsertRoot.run(root.id, root.path, root.kind, root.createdAt, root.lastScanAt ?? null);
+    if (!catalogUnchanged) upsertRoot.run(root.id, root.path, root.kind, root.createdAt, root.lastScanAt ?? null);
   }
   for (const { id } of /** @type {Array<import('./server-state-types.js').SqlRows['library_roots']>} */ (database.prepare('SELECT id FROM library_roots').all())) {
     if (!desiredRoots.has(id)) {
@@ -515,7 +515,7 @@ function replaceAdminState(database, state) {
     last_seen_at=excluded.last_seen_at,probe_json=CASE
       WHEN excluded.size_bytes=media_sources.size_bytes AND excluded.modified_at_ms=media_sources.modified_at_ms
       THEN COALESCE(excluded.probe_json,media_sources.probe_json) ELSE excluded.probe_json END,extension_json=excluded.extension_json`);
-  for (const item of state.catalog || []) {
+  for (const item of catalogUnchanged ? [] : state.catalog || []) {
     if (!desiredRoots.has(item.rootId)) continue;
     const now = Number(item.indexedAt) || Date.now();
     upsertItem.run(item.id, item.type, item.kind, item.title, item.year ?? null, item.animeLikely === true ? 1 : 0,
@@ -529,7 +529,7 @@ function replaceAdminState(database, state) {
   }
   // Scans carry one projected source per catalog item. Secondary canonical
   // sources are not absent merely because that legacy projection omitted them.
-  if (state.scan?.state === 'completed') {
+  if (!catalogUnchanged && state.scan?.state === 'completed') {
     const presentSources = new Set((state.catalog || []).map((item) => item.sourceId || `${item.id}:primary`));
     for (const item of previousSources) {
       if (!item.rootId || !item.sourceId || !desiredRoots.has(item.rootId) || (state.scan.rootId && item.rootId !== state.scan.rootId)
@@ -544,6 +544,30 @@ function replaceAdminState(database, state) {
   const insertLog = database.prepare('INSERT INTO operational_logs(timestamp,payload_json) VALUES(?,?)');
   for (const entry of [...(state.logs || [])].reverse()) insertLog.run(Number(entry.timestamp) || Date.now(), json(entry));
   pruneOperationalLogs(database);
+}
+
+/** Insert, update and delete triggers on five catalog tables, created by the desktop app. */
+const CATALOG_TRIGGERS = 15;
+
+/**
+ * Describe the state that cached admin and catalog projections depend on.
+ * Desktop databases keep `native_catalog_revision` current with triggers on the
+ * catalog tables. Without them this returns null, and every external commit
+ * counts as a change.
+ * @param {DatabaseSync} database @returns {string | null}
+ */
+function externalFingerprint(database) {
+  const triggers = database.prepare("SELECT COUNT(*) total FROM sqlite_master WHERE type='trigger' AND name LIKE 'video_catalog_%'").get()?.total;
+  const catalog = database.prepare("SELECT value FROM meta WHERE key='native_catalog_revision'").get()?.value;
+  if (triggers !== CATALOG_TRIGGERS || !catalog) return null;
+  const hash = createHash('sha256').update(String(catalog));
+  for (const table of ['accounts', 'account_credentials', 'owner_account', 'account_sessions', 'login_attempts',
+    'profile_restrictions', 'profile_path_grants', 'scan_state', 'backup_state']) {
+    hash.update(`\n${table}`).update(json(database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+  }
+  hash.update(json(database.prepare('SELECT COUNT(*) total,MAX(rowid) newest,TOTAL(created_at) created FROM media_identity_aliases').get()));
+  hash.update(json(database.prepare('SELECT MAX(sequence) newest FROM operational_logs').get()));
+  return hash.digest('hex');
 }
 
 /** @param {DatabaseSync} database @param {number} [currentTime] */
@@ -620,8 +644,13 @@ function readAdminState(database) {
   };
 }
 
-/** @param {DatabaseSync} database @param {Partial<import('./server-state-types.js').ClientState>} state */
-function replaceClientState(database, state) {
+/**
+ * Replace client state. With `tables`, only those tables are rewritten.
+ * @param {DatabaseSync} database @param {Partial<import('./server-state-types.js').ClientState>} state @param {ClientTables | null} [tables]
+ */
+function replaceClientState(database, state, tables = null) {
+  /** @param {keyof import('./server-state-types.js').ClientState} key */
+  const has = (key) => !tables || tables.has(key);
   const enabledAccounts = new Set(/** @type {Array<{id: string}>} */ (database.prepare('SELECT id FROM accounts WHERE disabled=0').all()).map((account) => account.id));
   const managedProfiles = new Set((state.assignments || []).filter((item) => item.access === 'manage' && enabledAccounts.has(item.accountId)).map((item) => item.profileId));
   const unmanaged = (state.profiles || []).find((profile) => !managedProfiles.has(profile.id));
@@ -648,79 +677,115 @@ function replaceClientState(database, state) {
       Number(profile.createdAt) || Date.now(), Number(profile.updatedAt) || Date.now(), profile.lastUsedAt ?? null);
   }
   for (const { id } of /** @type {Array<import('./server-state-types.js').SqlRows['profiles']>} */ (database.prepare('SELECT id FROM profiles').all())) if (!desired.has(id)) database.prepare('DELETE FROM profiles WHERE id=?').run(id);
-  database.exec(`DELETE FROM profile_credentials; DELETE FROM profile_assignments; DELETE FROM profile_selections;
-    DELETE FROM watch_progress; DELETE FROM watch_history; DELETE FROM profile_preferences; DELETE FROM profile_restrictions;
-    DELETE FROM profile_list_entries; DELETE FROM track_preferences;`);
+  for (const [key, table] of CLIENT_TABLES) if (has(key)) database.exec(`DELETE FROM ${table}`);
   const credentials = database.prepare("INSERT INTO profile_credentials(profile_id,pin_salt,pin_hash,pin_algorithm,updated_at) VALUES(?,?,?,'scrypt',?)");
-  for (const item of state.profileCredentials || []) credentials.run(item.profileId, item.pinSalt, item.pinHash, item.updatedAt);
+  for (const item of has('profileCredentials') ? state.profileCredentials || [] : []) credentials.run(item.profileId, item.pinSalt, item.pinHash, item.updatedAt);
   const assignments = database.prepare('INSERT INTO profile_assignments(profile_id,account_id,access,created_at) VALUES(?,?,?,?)');
-  for (const item of state.assignments || []) assignments.run(item.profileId, item.accountId, item.access, item.createdAt);
+  for (const item of has('assignments') ? state.assignments || [] : []) assignments.run(item.profileId, item.accountId, item.access, item.createdAt);
   const selections = database.prepare('INSERT INTO profile_selections(account_id,device_id,profile_id,revision,automatic_sign_in,selected_at) VALUES(?,?,?,?,?,?)');
-  for (const item of state.selections || []) selections.run(item.accountId, item.deviceId, item.profileId || null, item.revision || 0, item.automaticSignIn ? 1 : 0, item.selectedAt ?? null);
+  for (const item of has('selections') ? state.selections || [] : []) selections.run(item.accountId, item.deviceId, item.profileId || null, item.revision || 0, item.automaticSignIn ? 1 : 0, item.selectedAt ?? null);
   const progress = database.prepare('INSERT INTO watch_progress(profile_id,media_id,position_seconds,duration_seconds,watched,updated_at) VALUES(?,?,?,?,?,?)');
-  for (const item of state.progress || []) progress.run(item.profileId, item.mediaId, item.positionSeconds, item.durationSeconds, item.watched ? 1 : 0, item.updatedAt);
+  for (const item of has('progress') ? state.progress || [] : []) progress.run(item.profileId, item.mediaId, item.positionSeconds, item.durationSeconds, item.watched ? 1 : 0, item.updatedAt);
   const history = database.prepare('INSERT INTO watch_history(id,profile_id,media_id,event,position_seconds,occurred_at) VALUES(?,?,?,?,?,?)');
-  for (const item of state.history || []) history.run(item.id, item.profileId, item.mediaId, item.event, item.positionSeconds || 0, item.occurredAt);
+  for (const item of has('history') ? state.history || [] : []) history.run(item.id, item.profileId, item.mediaId, item.event, item.positionSeconds || 0, item.occurredAt);
   const preferences = database.prepare('INSERT INTO profile_preferences(profile_id,payload_json,updated_at) VALUES(?,?,?)');
-  for (const item of state.profilePreferences || []) preferences.run(item.profileId, json(item.preferences || {}), item.updatedAt);
+  for (const item of has('profilePreferences') ? state.profilePreferences || [] : []) preferences.run(item.profileId, json(item.preferences || {}), item.updatedAt);
   const restrictions = database.prepare('INSERT INTO profile_restrictions(profile_id,allowed_root_ids_json,payload_json,revision) VALUES(?,?,?,?)');
-  for (const item of state.profileRestrictions || []) {
+  for (const item of has('profileRestrictions') ? state.profileRestrictions || [] : []) {
     const { profileId, allowedRootIds, revision, ...rest } = item;
     restrictions.run(profileId, allowedRootIds === null ? null : json(allowedRootIds || []), json(rest), revision || 0);
   }
   const entries = database.prepare('INSERT INTO profile_list_entries(profile_id,media_id,kind,created_at) VALUES(?,?,?,?)');
-  for (const item of state.profileListEntries || []) entries.run(item.profileId, item.mediaId, item.kind, item.createdAt);
+  for (const item of has('profileListEntries') ? state.profileListEntries || [] : []) entries.run(item.profileId, item.mediaId, item.kind, item.createdAt);
   const tracks = database.prepare('INSERT INTO track_preferences(profile_id,scope,payload_json,updated_at) VALUES(?,?,?,?)');
-  for (const item of state.trackPreferences || []) {
+  for (const item of has('trackPreferences') ? state.trackPreferences || [] : []) {
     const { profileId, scope, updatedAt, preferences, ...canonicalPreferences } = item;
     tracks.run(profileId, scope, json(preferences || canonicalPreferences), updatedAt);
   }
   reconcileInvitationScopes(database);
 }
 
-/** @param {DatabaseSync} database @returns {import('./server-state-types.js').ClientState} */
-function readClientState(database) {
-  return {
-    profiles: /** @type {Array<import('./server-state-types.js').SqlRows['profiles']>} */ (database.prepare('SELECT * FROM profiles ORDER BY sort_order,created_at').all()).map((row) => ({
+/** @type {ReadonlyArray<readonly [keyof import('./server-state-types.js').ClientState, string]>} */
+const CLIENT_TABLES = [
+  ['profileCredentials', 'profile_credentials'], ['assignments', 'profile_assignments'], ['selections', 'profile_selections'],
+  ['progress', 'watch_progress'], ['history', 'watch_history'], ['profilePreferences', 'profile_preferences'],
+  ['profileRestrictions', 'profile_restrictions'], ['profileListEntries', 'profile_list_entries'], ['trackPreferences', 'track_preferences'],
+];
+
+/** @typedef {Set<keyof import('./server-state-types.js').ClientState>} ClientTables */
+
+/**
+ * Load each table on first use and record which ones were used.
+ * @param {ClientTables} touched
+ * @param {{[Key in keyof import('./server-state-types.js').ClientState]: () => import('./server-state-types.js').ClientState[Key]}} loaders
+ * @returns {import('./server-state-types.js').ClientState}
+ */
+function lazyClientState(touched, loaders) {
+  const state = {};
+  for (const key of /** @type {Array<keyof import('./server-state-types.js').ClientState>} */ (Object.keys(loaders))) {
+    /** @type {unknown} */
+    let value;
+    let loaded = false;
+    Object.defineProperty(state, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!loaded) { value = loaders[key](); loaded = true; touched.add(key); }
+        return value;
+      },
+      set(next) { value = next; loaded = true; touched.add(key); },
+    });
+  }
+  return /** @type {import('./server-state-types.js').ClientState} */ (state);
+}
+
+/**
+ * Tables load on first use, so a caller that needs one consistent snapshot must
+ * read what it needs inside a transaction.
+ * @param {DatabaseSync} database @param {ClientTables} [touched] @returns {import('./server-state-types.js').ClientState}
+ */
+function readClientState(database, touched = new Set()) {
+  return lazyClientState(touched, {
+    profiles: () => /** @type {Array<import('./server-state-types.js').SqlRows['profiles']>} */ (database.prepare('SELECT * FROM profiles ORDER BY sort_order,created_at').all()).map((row) => ({
       id: row.id, name: row.name, kind: row.kind, avatarKey: row.avatar_key, colorKey: row.color_key,
       hasPin: row.has_pin === 1, isGuest: row.kind === 'guest', ...(row.guest_device_id ? { guestDeviceId: row.guest_device_id } : {}),
       sortOrder: Number(row.sort_order), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
       ...(row.last_used_at === null ? {} : { lastUsedAt: Number(row.last_used_at) }),
     })),
-    profileCredentials: /** @type {Array<import('./server-state-types.js').SqlRows['profile_credentials']>} */ (database.prepare('SELECT * FROM profile_credentials').all()).map((row) => ({
+    profileCredentials: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_credentials']>} */ (database.prepare('SELECT * FROM profile_credentials').all()).map((row) => ({
       profileId: row.profile_id, pinSalt: row.pin_salt, pinHash: row.pin_hash, pinAlgorithm: row.pin_algorithm, updatedAt: Number(row.updated_at),
     })),
-    assignments: /** @type {Array<import('./server-state-types.js').SqlRows['profile_assignments']>} */ (database.prepare('SELECT * FROM profile_assignments ORDER BY created_at').all()).map((row) => ({
+    assignments: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_assignments']>} */ (database.prepare('SELECT * FROM profile_assignments ORDER BY created_at').all()).map((row) => ({
       profileId: row.profile_id, accountId: row.account_id, access: row.access, createdAt: Number(row.created_at),
     })),
-    selections: /** @type {Array<import('./server-state-types.js').SqlRows['profile_selections']>} */ (database.prepare('SELECT * FROM profile_selections').all()).map((row) => ({
+    selections: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_selections']>} */ (database.prepare('SELECT * FROM profile_selections').all()).map((row) => ({
       accountId: row.account_id, deviceId: row.device_id, profileId: row.profile_id, revision: Number(row.revision),
       automaticSignIn: row.automatic_sign_in === 1, ...(row.selected_at === null ? {} : { selectedAt: Number(row.selected_at) }),
     })),
-    progress: /** @type {Array<import('./server-state-types.js').SqlRows['watch_progress']>} */ (database.prepare('SELECT * FROM watch_progress').all()).map((row) => ({
+    progress: () => /** @type {Array<import('./server-state-types.js').SqlRows['watch_progress']>} */ (database.prepare('SELECT * FROM watch_progress').all()).map((row) => ({
       profileId: row.profile_id, mediaId: row.media_id, positionSeconds: Number(row.position_seconds),
       durationSeconds: Number(row.duration_seconds), watched: row.watched === 1, updatedAt: Number(row.updated_at),
     })),
-    history: /** @type {Array<import('./server-state-types.js').SqlRows['watch_history']>} */ (database.prepare('SELECT * FROM watch_history ORDER BY occurred_at').all()).map((row) => ({
+    history: () => /** @type {Array<import('./server-state-types.js').SqlRows['watch_history']>} */ (database.prepare('SELECT * FROM watch_history ORDER BY occurred_at').all()).map((row) => ({
       id: row.id, profileId: row.profile_id, mediaId: row.media_id, event: row.event,
       positionSeconds: Number(row.position_seconds), occurredAt: Number(row.occurred_at),
     })),
-    profilePreferences: /** @type {Array<import('./server-state-types.js').SqlRows['profile_preferences']>} */ (database.prepare('SELECT * FROM profile_preferences').all()).map((row) => ({
+    profilePreferences: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_preferences']>} */ (database.prepare('SELECT * FROM profile_preferences').all()).map((row) => ({
       profileId: row.profile_id, preferences: parseRequiredJson(row.payload_json, 'profile preferences'), updatedAt: Number(row.updated_at),
     })),
-    profileRestrictions: /** @type {Array<import('./server-state-types.js').SqlRows['profile_restrictions']>} */ (database.prepare('SELECT * FROM profile_restrictions').all()).map((row) => ({
+    profileRestrictions: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_restrictions']>} */ (database.prepare('SELECT * FROM profile_restrictions').all()).map((row) => ({
       ...parseRequiredJson(row.payload_json, 'profile restrictions'), profileId: row.profile_id,
       allowedRootIds: row.allowed_root_ids_json === null ? null : parseRequiredJson(row.allowed_root_ids_json, 'profile restriction roots'),
       revision: Number(row.revision),
     })),
-    profileListEntries: /** @type {Array<import('./server-state-types.js').SqlRows['profile_list_entries']>} */ (database.prepare('SELECT * FROM profile_list_entries').all()).map((row) => ({
+    profileListEntries: () => /** @type {Array<import('./server-state-types.js').SqlRows['profile_list_entries']>} */ (database.prepare('SELECT * FROM profile_list_entries').all()).map((row) => ({
       profileId: row.profile_id, mediaId: row.media_id, kind: row.kind, createdAt: Number(row.created_at),
     })),
-    trackPreferences: /** @type {Array<import('./server-state-types.js').SqlRows['track_preferences']>} */ (database.prepare('SELECT * FROM track_preferences').all()).map((row) => ({
+    trackPreferences: () => /** @type {Array<import('./server-state-types.js').SqlRows['track_preferences']>} */ (database.prepare('SELECT * FROM track_preferences').all()).map((row) => ({
       ...parseRequiredJson(row.payload_json, 'track preferences'), profileId: row.profile_id, scope: row.scope,
       updatedAt: Number(row.updated_at),
     })),
-  };
+  });
 }
 
 /** @param {DatabaseSync} database @param {import('./server-state-types.js').CanonicalState} [state] */
@@ -935,6 +1000,7 @@ function validateCanonicalSnapshot(snapshot, database) {
 
 /** @param {DatabaseSync} database */
 function reconcileInvitationScopes(database) {
+  if (!database.prepare('SELECT 1 FROM invitations LIMIT 1').get()) return;
   const profiles = new Set(/** @type {Array<{id: string}>} */ (database.prepare('SELECT id FROM profiles').all()).map((row) => row.id));
   const roots = new Set(/** @type {Array<{id: string}>} */ (database.prepare("SELECT id FROM library_roots WHERE state!='removed'").all()).map((row) => row.id));
   const media = new Set(/** @type {Array<{id: string}>} */ (database.prepare('SELECT id FROM catalog_items').all()).map((row) => row.id));
@@ -1275,7 +1341,10 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
   /** @type {DatabaseSync | null} */
   let database = null;
   let generation = 0;
-  let heartbeatChanges = 0;
+  let unrelatedChanges = 0;
+  let externalGeneration = 0;
+  /** @type {{version: number; own: number; fingerprint: string | null} | null} */
+  let external = null;
   /** @type {import('./server-state-types.js').MigrationMarker | null} */
   let marker = null;
   /** @type {import('./server-state-types.js').EvidenceAvailability} */
@@ -1284,15 +1353,56 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
     if (!database) throw codedError('canonical_state_closed', 'Canonical state is not open.');
     return database;
   };
+  const totalChanges = () => Number(/** @type {{value: number}} */ (requireDatabase().prepare('SELECT total_changes() AS value').get()).value);
+  // Own writes, except the ones that cannot change a cached projection.
+  const ownRevision = () => totalChanges() - unrelatedChanges;
+  /**
+   * Count commits from other connections that change cached admin or catalog
+   * state. The desktop app saves progress on its own connection every few
+   * seconds, and those commits must not discard the catalog.
+   */
+  const externalRevision = () => {
+    const active = requireDatabase();
+    const dataVersion = () => /** @type {{data_version: number}} */ (active.prepare('PRAGMA data_version').get()).data_version;
+    const own = ownRevision();
+    if (external?.version === dataVersion() && external.own === own) return externalGeneration;
+    // One snapshot, so a commit between the two reads cannot be recorded as seen.
+    const { fingerprint, version } = inReadTransaction(active, () => ({ fingerprint: externalFingerprint(active), version: dataVersion() }));
+    // If both connections wrote since the last check, the fingerprint cannot
+    // separate the two, so treat it as an external change.
+    if (external && external.version !== version
+      && (external.own !== own || fingerprint === null || external.fingerprint !== fingerprint)) externalGeneration += 1;
+    external = { version, own, fingerprint };
+    return externalGeneration;
+  };
+  /**
+   * Run a write that leaves cached projections valid. `refresh` is for writes to
+   * fingerprinted tables that the caller has already applied to its cached copy.
+   * @template T @param {() => T} operation @param {{refresh?: boolean}} [options] @returns {T}
+   */
+  const unrelatedWrite = (operation, { refresh = false } = {}) => {
+    const active = requireDatabase();
+    let changed = 0;
+    /** @type {string | null} */
+    let fingerprint = null;
+    const result = inTransaction(active, () => {
+      // Record external changes first. The write lock keeps new ones out until commit.
+      if (refresh) externalRevision();
+      const before = totalChanges();
+      const value = operation();
+      changed = totalChanges() - before;
+      if (refresh) fingerprint = externalFingerprint(active);
+      return value;
+    });
+    // Only a committed write is excluded. A failed one still discards the cache.
+    unrelatedChanges += changed;
+    if (refresh && external) external.fingerprint = fingerprint;
+    return result;
+  };
   return {
     databasePath,
     catalogRevision() {
-      const active = requireDatabase();
-      // Own writes and commits from other connections both invalidate cached
-      // projections, including permission changes and snapshot restores.
-      const own = Number(/** @type {{value: number}} */ (active.prepare('SELECT total_changes() AS value').get()).value) - heartbeatChanges;
-      const external = /** @type {{data_version: number}} */ (active.prepare('PRAGMA data_version').get()).data_version;
-      return `${generation}:${own}:${external}`;
+      return `${generation}:${ownRevision()}:${externalRevision()}`;
     },
     async start() {
       if (database) return redactedMarker(marker, availability);
@@ -1326,7 +1436,8 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
         availability = marker.sourceFingerprint === 'fresh-install' ? { backup: null, report: null } : await evidenceAvailability(marker);
         database = next;
         generation += 1;
-        heartbeatChanges = 0;
+        unrelatedChanges = 0;
+        external = null;
         return redactedMarker(marker, availability);
       } catch (error) { next.close(); throw error; }
     },
@@ -1346,8 +1457,7 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
     },
     readAdminState: () => inReadTransaction(requireDatabase(), () => {
       const active = requireDatabase();
-      const version = active.prepare('PRAGMA data_version').get()?.data_version;
-      return Object.defineProperty(readAdminState(active),ADMIN_WRITE_REVISION,{value:version,enumerable:true});
+      return Object.defineProperty(readAdminState(active),ADMIN_WRITE_REVISION,{value:externalRevision(),enumerable:true});
     }),
     nativeOwnerPasswordPending() {
       return requireDatabase().prepare("SELECT value FROM meta WHERE key='native_owner_password_pending'").get()?.value === '1';
@@ -1374,9 +1484,9 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
     profileAllowsMedia(profileId, mediaId, locator) {
       return profileAllowsCanonicalMedia(requireDatabase(),profileId,mediaId,locator);
     },
-    /** @param {string} profileId */
-    createProfileMediaAccess(profileId) {
-      return createCanonicalMediaAccess(requireDatabase(),profileId);
+    /** @param {string} profileId @param {string} [onlyMediaId] */
+    createProfileMediaAccess(profileId, onlyMediaId) {
+      return createCanonicalMediaAccess(requireDatabase(), profileId, onlyMediaId);
     },
     /** Replace only the scan status row; scan checkpoints use this. @param {import('./server-admin-types.js').Scan} scan */
     updateScanState(scan) {
@@ -1390,13 +1500,13 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
     },
     /** @param {import('./server-state-types.js').AdminState['logs'][number]} entry */
     appendOperationalLog(entry, currentTime = Date.now()) {
-      return inTransaction(requireDatabase(), () => {
+      return unrelatedWrite(() => {
         const active = requireDatabase();
         active.prepare('INSERT INTO operational_logs(timestamp,payload_json) VALUES(?,?)')
           .run(Number(entry.timestamp) || currentTime, json(entry));
         pruneOperationalLogs(active, currentTime);
         return true;
-      });
+      }, { refresh: true });
     },
     readRemotePolicy() {
       return remotePolicyView(/** @type {(import('./server-state-types.js').SqlRows['remote_policy']) | undefined} */ (requireDatabase().prepare('SELECT * FROM remote_policy WHERE singleton=1').get()));
@@ -1709,7 +1819,7 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
       // Authentication updates only these timestamps. It must not discard the
       // catalog cache on every device request. Revocation/permission writes
       // still advance the revision normally.
-      heartbeatChanges += changed;
+      unrelatedChanges += changed;
       return changed === 1;
     },
     /** @param {string} deviceId */
@@ -1834,15 +1944,35 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
       }
       requireDatabase().prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run(name, String(value));
     },
-    /** @param {Partial<import('./server-state-types.js').AdminState>} state */
-    replaceAdminState: (state) => inTransaction(requireDatabase(), () => {
+    /**
+     * `catalogUnchanged` skips rewriting the catalog and library roots.
+     * @param {Partial<import('./server-state-types.js').AdminState>} state
+     * @param {{catalogUnchanged?: boolean}} [options]
+     */
+    replaceAdminState: (state, { catalogUnchanged = false } = {}) => inTransaction(requireDatabase(), () => {
       const active = requireDatabase();
-      if (ADMIN_WRITE_REVISION in state && state[ADMIN_WRITE_REVISION] !== active.prepare('PRAGMA data_version').get()?.data_version) {
+      if (ADMIN_WRITE_REVISION in state && state[ADMIN_WRITE_REVISION] !== externalRevision()) {
         throw Object.assign(codedError('canonical_state_changed','Video state changed on another client. Reload and retry.'),{status:409});
       }
-      return replaceAdminState(active,state);
+      return replaceAdminState(active, state, catalogUnchanged);
     }),
-    readClientState: () => inReadTransaction(requireDatabase(), () => readClientState(requireDatabase())),
+    /** @param {string} profileId @param {string} mediaId */
+    readWatchProgress(profileId, mediaId) {
+      const row = requireDatabase().prepare('SELECT * FROM watch_progress WHERE profile_id=? AND media_id=?').get(profileId, mediaId);
+      return row ? { positionSeconds: Number(row.position_seconds), durationSeconds: Number(row.duration_seconds), watched: row.watched === 1, updatedAt: Number(row.updated_at) } : null;
+    },
+    /**
+     * Permission data is read as one snapshot. Viewing data loads on first use,
+     * so checking a profile does not read every progress row. `complete` reads
+     * everything as one snapshot.
+     * @param {{complete?: boolean}} [options]
+     */
+    readClientState: ({ complete = false } = {}) => inReadTransaction(requireDatabase(), () => {
+      const state = readClientState(requireDatabase());
+      if (complete) return { ...state };
+      void [state.profiles, state.profileCredentials, state.assignments, state.selections, state.profileRestrictions];
+      return state;
+    }),
     /** @param {Partial<import('./server-state-types.js').ClientState>} state */
     replaceClientState: (state) => inTransaction(requireDatabase(), () => replaceClientState(requireDatabase(), state)),
     /** @param {import('./server-state-types.js').CanonicalState} state */
@@ -1856,7 +1986,7 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
      */
     saveWatchProgress(entry, authorize) {
       const database = requireDatabase();
-      return inTransaction(database, () => {
+      return unrelatedWrite(() => {
         const exists = Boolean(database.prepare('SELECT 1 AS found FROM profiles WHERE id=?').get(entry.profileId));
         const assignments = /** @type {Array<{ accountId: string; access: string }>} */ (database.prepare(
           'SELECT account_id AS accountId, access FROM profile_assignments WHERE profile_id=?',
@@ -1884,10 +2014,14 @@ export function createCanonicalStateStore({ dataDir, openDatabase = (filename) =
     },
     /** @template T @param {(state: import('./server-state-types.js').ClientState) => T} mutation @returns {T} */
     mutateClientState(mutation) {
-      return inTransaction(requireDatabase(), () => {
-        const state = readClientState(requireDatabase());
+      const active = requireDatabase();
+      /** @type {ClientTables} */
+      const touched = new Set(['profiles']);
+      // Only the tables the mutation read or assigned can have changed.
+      return unrelatedWrite(() => {
+        const state = readClientState(active, touched);
         const result = mutation(state);
-        replaceClientState(requireDatabase(), state);
+        replaceClientState(active, state, touched);
         return result;
       });
     },

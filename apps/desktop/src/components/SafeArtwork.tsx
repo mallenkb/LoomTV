@@ -4,7 +4,8 @@ import { DeferPosterArtworkContext } from '@/contexts/DeferPosterArtworkContext'
 
 // Warm nearby artwork without decoding several offscreen rails on every page
 // mount. Distant artwork releases its decoded image resource.
-const ARTWORK_PRELOAD_MARGIN = '256px 400px';
+const memoryGB = (globalThis.navigator as Navigator & { deviceMemory?: number })?.deviceMemory;
+const ARTWORK_PRELOAD_MARGIN = memoryGB !== undefined && memoryGB <= 4 ? '128px 200px' : '256px 400px';
 const MAX_LOCAL_ARTWORK_RETRIES = 2;
 const LOCAL_ARTWORK_PATHS = new Set(['/api/cached-artwork', '/api/thumbnail', '/api/local-image', '/api/custom-artwork']);
 const artworkVisibilityCallbacks = new Map<Element, (visible: boolean) => void>();
@@ -80,7 +81,7 @@ export default function SafeArtwork({
   const failedSourcesRef = useRef<Set<string>>(new Set());
   const localRetryCountRef = useRef(0);
   const sources = useMemo(() => normalizeSources(src), [src]);
-  const sourceKey = JSON.stringify(sources);
+  const sourceKey = useMemo(() => JSON.stringify(sources), [sources]);
   const hasFailedLocalSource = sources.some((source) => failedSourcesRef.current.has(source) && isLocalArtworkSource(source));
   const currentSource = sources[sourceIndex] || '';
   const sourceLoaded = loadedSource === currentSource;

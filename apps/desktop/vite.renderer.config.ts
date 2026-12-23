@@ -97,6 +97,9 @@ export default defineConfig({
     // move to another port silently, because another app may own the original
     // address and would then appear inside LoomTV.
     strictPort: true,
+    // Compile the launch path while Electron is still starting, so the first
+    // window does not wait for each module in turn.
+    warmup: { clientFiles: ['./src/renderer.tsx', './src/App.tsx', './src/components/*.tsx', './src/contexts/*.tsx', './src/lib/*.ts'] },
     watch: {
       ignored: ['**/dist/**', '**/out/**', '**/.vite/**'],
     },

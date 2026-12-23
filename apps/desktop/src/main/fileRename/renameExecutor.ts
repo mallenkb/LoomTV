@@ -159,8 +159,10 @@ export type RenameExecutorDeps = {
   /** Called after each disk step is journaled; lets a test stop the process mid-batch. */
   onStepCompleted?: (completed: number) => void;
   /** The metadata sources' verdict on an item's match, or null while unchecked. */
+  manualOnly?: (file: string) => boolean;
   verifyMatch?: (item: MediaItem) => { status: 'confirmed' | 'waiting' | 'conflict'; note: string; knownTitles: string[] } | null;
   /** Keeps each file's first name; called after every batch that moved files. */
+  prepareOriginalNames?: () => void;
   recordOriginalNames?: (moves: ReadonlyArray<{ from: string; to: string }>) => void;
   inventory?: ReturnType<typeof createImportInventory>;
 };
@@ -262,6 +264,40 @@ function revisionChanges(data: LibraryData, mapPath: (value: string) => string):
 }
 
 /** Everything in the database that is keyed by a path, an ID, or a revision. */
+function remapVideoLocations(database: BetterSqlite3.Database, canonical: boolean, mapPath: (path:string)=>string,
+  aliases: ReadonlyMap<string,string>, revisions: ReadonlyArray<[string,string]>) {
+  if (canonical) {
+    // Canonical progress and lists reference stable media IDs. Move the
+    // source locator first so saving the renamed item reuses that source
+    // and progress never gets copied to an unresolved path identity.
+    const sources = database.prepare('SELECT id,locator FROM media_sources').all() as Array<{ id: string; locator: string }>;
+    const moveSource = database.prepare(`UPDATE media_sources SET locator=?,
+      root_id=(SELECT id FROM library_roots WHERE state!='removed' AND loom_contains(locator,?) ORDER BY length(locator) DESC LIMIT 1),
+      relative_path=loom_relative(COALESCE((SELECT locator FROM library_roots WHERE state!='removed' AND loom_contains(locator,?) ORDER BY length(locator) DESC LIMIT 1),?),?) WHERE id=?`);
+    for (const source of sources) {
+      const target = mapPath(source.locator);
+      if (target !== source.locator) moveSource.run(target, target, target, target, target, source.id);
+    }
+    for (const table of ['video_series_locations', 'native_progress_locators']) {
+      const locations = database.prepare(`SELECT DISTINCT locator FROM ${table}`).all() as Array<{ locator: string }>;
+      const moveLocation = database.prepare(`UPDATE ${table} SET locator=? WHERE locator=?`);
+      for (const location of locations) {
+        const target = mapPath(location.locator);
+        if (target !== location.locator) moveLocation.run(target, location.locator);
+      }
+    }
+  }
+  remapStoredState(database, mapPath, aliases, revisions);
+}
+
+/** Called only inside the scan commit, after a one-to-one filesystem match. */
+export function followScannedMoves(database: BetterSqlite3.Database, previous: LibraryData,
+  moves: ReadonlyMap<string,string>, aliases: ReadonlyMap<string,string>) {
+  const mapPath = (file:string) => moves.get(file) ?? file;
+  const canonical = Boolean(database.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='native_media_items'").get());
+  remapVideoLocations(database, canonical, mapPath, aliases, revisionChanges(previous, mapPath));
+}
+
 function remapStoredState(
   database: BetterSqlite3.Database,
   mapPath: (value: string) => string,
@@ -520,6 +556,10 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
       result.entries = result.entries.filter((entry) => owns(entry.from) && entry.sidecars.every((sidecar) => owns(sidecar.from)));
       result.skipped = result.skipped.filter((skip) => owned.has(skip.filePath));
     }
+    if (options.automatic && deps.manualOnly) {
+      result.entries = result.entries.filter(entry => !deps.manualOnly?.(entry.from)
+        && !entry.sidecars.some(sidecar => deps.manualOnly?.(sidecar.from)));
+    }
     const delays = [...deferred.values()];
     return { ...result, waitingFiles: deferred.size, ...(delays.length ? { retryAfterMs: Math.max(1000, Math.min(...delays) + 1000) } : {}) };
   }
@@ -572,6 +612,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
     if (database.prepare('SELECT 1 FROM media_rename_journal LIMIT 1').get()) {
       throw new RenameError('An unfinished rename needs recovery. Restore access to the affected files and restart LoomTV before renaming again.');
     }
+    deps.prepareOriginalNames?.();
     const data = deps.loadLibrary();
     const mapPath = createPathMapper(pathMoves(operations));
     const revisions = revisionChanges(data, mapPath);
@@ -589,7 +630,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
     if (direction === 'apply' && deps.inventory) {
       const roots = deps.libraryRoots(data);
       deps.inventory.captureLibrary(allItems(data), roots);
-      deps.inventory.capturePaths(diskOperations.filter((op) => op.from && pathExists(op.from)).map((op) => op.from), roots);
+      deps.inventory.capturePaths(diskOperations.filter((op) => op.from && pathExists(op.from)).map((op) => op.from), roots, { folders: true });
     }
     for (const operation of diskOperations) {
       if (!operation.from || !pathExists(operation.from) || operation.role === 'rmdir') continue;
@@ -611,28 +652,7 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
     }
     try {
       database.transaction(() => {
-        if (canonical) {
-          // Canonical progress and lists reference stable media IDs. Move the
-          // source locator first so saving the renamed item reuses that source
-          // and progress never gets copied to an unresolved path identity.
-          const sources = database.prepare('SELECT id,locator FROM media_sources').all() as Array<{ id: string; locator: string }>;
-          const moveSource = database.prepare(`UPDATE media_sources SET locator=?,
-            root_id=(SELECT id FROM library_roots WHERE state!='removed' AND loom_contains(locator,?) ORDER BY length(locator) DESC LIMIT 1),
-            relative_path=loom_relative(COALESCE((SELECT locator FROM library_roots WHERE state!='removed' AND loom_contains(locator,?) ORDER BY length(locator) DESC LIMIT 1),?),?) WHERE id=?`);
-          for (const source of sources) {
-            const target = mapPath(source.locator);
-            if (target !== source.locator) moveSource.run(target, target, target, target, target, source.id);
-          }
-          for (const table of ['video_series_locations', 'native_progress_locators']) {
-            const locations = database.prepare(`SELECT DISTINCT locator FROM ${table}`).all() as Array<{ locator: string }>;
-            const moveLocation = database.prepare(`UPDATE ${table} SET locator=? WHERE locator=?`);
-            for (const location of locations) {
-              const target = mapPath(location.locator);
-              if (target !== location.locator) moveLocation.run(target, location.locator);
-            }
-          }
-        }
-        remapStoredState(database, mapPath, aliases, revisions);
+        remapVideoLocations(database, canonical, mapPath, aliases, revisions);
         deps.remapMediaIds(aliases);
         deps.inventory?.moved(diskOperations, false, direction === 'apply');
         finalize(database);
@@ -723,13 +743,17 @@ export function createRenameExecutor(deps: RenameExecutorDeps) {
      * one undoable batch through the same journal as a reviewed apply. Files
      * changed in the last few minutes wait. Null when there is nothing to do.
      */
-    applyAutomatic(): { batchId: string; renamed: number; retryAfterMs?: number } | null {
+    automaticPlan() {
       const planned = plan({ automatic: true });
-      const retryAfterMs = planned.retryAfterMs;
-      // Apply provider agreement or a provider corroborated by local file metadata.
-      const entries = planned.entries.filter((entry) => !entry.verification || entry.verification.status === 'confirmed');
-      if (entries.length === 0) return retryAfterMs === undefined ? null : { batchId: '', renamed: 0, retryAfterMs };
-      return { ...this.apply(entries.map((entry) => entry.id), true), retryAfterMs };
+      return {
+        ids: planned.entries.filter(entry => !entry.verification || entry.verification.status === 'confirmed').map(entry => entry.id),
+        retryAfterMs: planned.retryAfterMs,
+      };
+    },
+    applyAutomatic(): { batchId: string; renamed: number; retryAfterMs?: number } | null {
+      const { ids, retryAfterMs } = this.automaticPlan();
+      if (!ids.length) return retryAfterMs === undefined ? null : { batchId: '', renamed: 0, retryAfterMs };
+      return { ...this.apply(ids, true), retryAfterMs };
     },
 
     apply(entryIds: readonly string[], automatic = false, importId?: string): { batchId: string; renamed: number } {

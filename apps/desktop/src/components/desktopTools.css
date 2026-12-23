@@ -1,0 +1,130 @@
+.loom-tools {
+  width: min(720px, 94vw);
+  max-height: 88vh;
+  margin: auto;
+  padding: 0;
+  background: var(--loom-surface);
+  color: var(--loom-text, inherit);
+  border: 1px solid var(--loom-border);
+  border-radius: 18px;
+  box-shadow: 0 22px 100px #0007;
+  font-size: 14px;
+  -webkit-app-region: no-drag;
+}
+.loom-tools::backdrop {
+  background: #0009;
+  backdrop-filter: blur(6px);
+}
+.loom-tools > div {
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  max-height: 87vh;
+  gap: 14px;
+}
+.loom-tools :is(header, nav, label, .tools-actions, .tools-row, form) {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.loom-tools header {
+  justify-content: space-between;
+  font-size: 18px;
+}
+.loom-tools section {
+  min-height: 0;
+  overflow: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: stretch;
+}
+.loom-tools section > * {
+  flex-shrink: 0;
+}
+.loom-tools :is(button, select, input:not([type='checkbox'])) {
+  background: var(--loom-surface-2);
+  border: 1px solid var(--loom-border);
+  padding: 8px 12px;
+  border-radius: 9px;
+  color: inherit;
+  font-size: 14px;
+}
+.loom-tools button {
+  cursor: pointer;
+}
+.loom-tools button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.loom-tools button:enabled:hover,
+.loom-tools [aria-pressed='true'] {
+  border-color: var(--loom-accent);
+}
+.loom-tools :focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 1px;
+}
+.loom-tools :is(p, small) {
+  display: block;
+  color: var(--loom-muted);
+  line-height: 1.55;
+}
+.loom-tools :is(small, label, article) {
+  overflow-wrap: anywhere;
+}
+.loom-tools :is(h2, h3) {
+  margin-top: 6px;
+  font-weight: 600;
+  font-size: 16px;
+}
+.loom-tools [role='alert'] {
+  color: var(--loom-accent);
+}
+.loom-tools .tools-key {
+  width: 55px;
+  text-align: center;
+  margin-left: auto;
+}
+.loom-tools label {
+  padding: 6px 0;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.loom-tools input[type='checkbox'] {
+  accent-color: var(--loom-accent);
+  flex: none;
+}
+.loom-tools .tools-row label {
+  flex: 1;
+}
+.loom-tools .tools-list {
+  max-height: 25vh;
+  overflow: auto;
+  display: grid;
+  gap: 4px;
+  padding: 4px;
+}
+.loom-tools .tools-list button {
+  text-align: left;
+}
+.loom-tools .tools-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.loom-tools article {
+  border: 1px solid var(--loom-border);
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 6px;
+}
+.loom-tools .tools-list label small {
+  margin-left: auto;
+  max-width: 44%;
+}
+.loom-tools .tools-list label span small {
+  max-width: none;
+}

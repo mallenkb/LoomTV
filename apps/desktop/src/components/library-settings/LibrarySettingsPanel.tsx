@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { openTools } from '@/lib/desktopLayout';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { DotsSixVertical } from '@phosphor-icons/react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -166,45 +167,59 @@ function useMediaLibraryRoots() {
   const api = typeof window !== 'undefined' ? window.desktopApi?.mediaLibraries : undefined;
   const { activeProfile } = useProfiles();
   const canRead = activeProfile?.type === 'owner' && !desktopApi.isRemoteLibraryMode();
-  const [roots, setRoots] = useState<MediaRoots>(() => emptyMediaRoots());
+  const [savedRoots, setRoots] = useState<MediaRoots>(() => emptyMediaRoots());
   const [loading, setLoading] = useState(Boolean(api));
   const [error, setError] = useState('');
+  const requests = useRef({ generation: 0, loading: false });
+  const roots = useMemo(() => canRead ? savedRoots : emptyMediaRoots(), [canRead, savedRoots]);
 
-  const refresh = useCallback(async (background = false) => {
-    if (!canRead) {
-      setRoots(emptyMediaRoots());
-      setLoading(false);
-      return;
+  const refresh = useCallback(async (poll = false) => {
+    const state = requests.current;
+    if (!canRead || (poll && state.loading)) return;
+    const request = ++state.generation;
+    state.loading = true;
+    try {
+      const entries = await Promise.all(MEDIA_LIBRARY_KINDS.map(async (kind) => [kind, await desktopApi.getMediaRoots(kind)] as const));
+      if (request !== state.generation) return;
+      setRoots(Object.fromEntries(entries) as MediaRoots);
+      setError('');
+    } catch (cause) {
+      if (request !== state.generation) return;
+      setError(errorMessage(cause, 'Media libraries could not be loaded.'));
+      throw cause;
+    } finally {
+      if (request === state.generation) {
+        state.loading = false;
+        setLoading(false);
+      }
     }
-    if (!background) setLoading(true);
-    const entries = await Promise.all(MEDIA_LIBRARY_KINDS.map(async (kind) => [kind, await desktopApi.getMediaRoots(kind)] as const));
-    setRoots(Object.fromEntries(entries) as MediaRoots);
-    setError('');
-    setLoading(false);
   }, [canRead]);
 
   useEffect(() => {
-    let active = true;
-    void refresh().catch((cause) => {
-      if (!active) return;
-      setError(errorMessage(cause, 'Media libraries could not be loaded.'));
-      setLoading(false);
-    });
-    return () => {
-      active = false;
+    if (!canRead) return;
+    const state = requests.current;
+    const poll = () => {
+      if (!document.hidden) void refresh(true).catch(() => { /* The next poll retries. */ });
     };
-  }, [refresh]);
+    poll();
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      document.removeEventListener('visibilitychange', poll);
+      state.generation++;
+      state.loading = false;
+    };
+  }, [canRead, refresh]);
 
   const scanning = MEDIA_LIBRARY_KINDS.some((kind) => roots[kind].some((root) => root.scanning));
   useEffect(() => {
-    if (!canRead) return undefined;
+    if (!canRead) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh(true).catch(() => setLoading(false));
+      if (!document.hidden) void refresh(true).catch(() => { /* The next poll retries. */ });
     }, scanning ? 1200 : 3000);
     return () => window.clearInterval(timer);
   }, [canRead, refresh, scanning]);
 
-  return { api, roots, loading, error, refresh, scanning };
+  return { api, roots, loading: canRead && loading, error: canRead ? error : '', refresh, scanning };
 }
 
 function libraryStatusLabel(library: UnifiedLibrary): string {
@@ -418,6 +433,7 @@ export default function LibrarySettingsPanel({
     await refreshLibrary();
   };
 
+  const legacyFolderNumber = useRef(0);
   const addFolderForKind = async (kind: LibraryKind, folderPath?: string): Promise<WizardFolder | null> => {
     if (kind === 'photos') {
       if (!photoLibrary.api) throw new Error('Photo libraries are available from the Loom desktop host.');
@@ -452,7 +468,7 @@ export default function LibrarySettingsPanel({
     await Promise.resolve(addLibraryFolder(legacyKind));
     await refreshLibrary();
     notifyLibraryRootsChanged();
-    return { id: `legacy-${Date.now()}`, path: 'Folder selected', name: 'Folder selected' };
+    return { id: `legacy-${++legacyFolderNumber.current}`, path: 'Folder selected', name: 'Folder selected' };
   };
 
   const canAddFolder = useCallback((kind: LibraryKind) => {
@@ -807,6 +823,12 @@ export default function LibrarySettingsPanel({
         ) : null}
       </SettingsGroup>
 
+      {!desktopApi.isRemoteLibraryMode() && <div className="flex flex-wrap gap-2">
+        <button type="button" className="rounded-lg border border-[var(--loom-border)] px-4 py-2 text-sm" onClick={() => openTools('Layout')}>Home layout and shortcuts</button>
+        <button type="button" className="rounded-lg border border-[var(--loom-border)] px-4 py-2 text-sm" onClick={() => openTools('Maintenance')}>Review files and background tasks</button>
+        <button type="button" className="rounded-lg border border-[var(--loom-border)] px-4 py-2 text-sm" onClick={() => openTools('Library')}>Edit metadata and locks</button>
+        <button type="button" className="rounded-lg border border-[var(--loom-border)] px-4 py-2 text-sm" onClick={() => openTools('Compare')}>Compare editions</button>
+      </div>}
       <LibraryHealthCard disabled={anyScanning} />
 
       <SettingsGroup

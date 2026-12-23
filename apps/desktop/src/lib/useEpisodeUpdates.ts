@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
+import { useArtworkSuspended } from '@/contexts/ArtworkSuspensionContext';
 import { desktopApi } from '@/lib/desktopApi';
 import type { LibraryEpisodeUpdates } from '@/shared/desktopProtocol';
 import { msUntilNextLocalMidnight } from '@/lib/localMidnight';
 
 const EMPTY: LibraryEpisodeUpdates = { shows: [], newlyAdded: [] };
 
-// Progress saves fire every few seconds during playback; one reload after
-// they settle is enough to clear "new" badges and pick the next episode.
+// Coalesce bursts of changes while the library is visible.
 const RELOAD_DEBOUNCE_MS = 2_000;
 
 /**
@@ -17,8 +17,11 @@ const RELOAD_DEBOUNCE_MS = 2_000;
  */
 export function useEpisodeUpdates(enabled = true): LibraryEpisodeUpdates {
   const [updates, setUpdates] = useState<LibraryEpisodeUpdates>(EMPTY);
+  // The library stays mounted behind the player. Resume with one fresh read
+  // instead of racing the two-second playback checkpoint with the debounce.
+  const suspended = useArtworkSuspended();
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || suspended) return;
     let cancelled = false;
     let debounce: ReturnType<typeof setTimeout> | undefined;
     let midnight: ReturnType<typeof setTimeout> | undefined;
@@ -53,6 +56,6 @@ export function useEpisodeUpdates(enabled = true): LibraryEpisodeUpdates {
       window.removeEventListener('loomtv:library-roots-changed', loadSoon);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [enabled]);
+  }, [enabled, suspended]);
   return updates;
 }

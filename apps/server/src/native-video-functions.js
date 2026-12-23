@@ -6,11 +6,12 @@ import { createHash } from 'node:crypto';
  * projectSources: (mediaId: string, sourceIds: readonly string[]) => CanonicalSourceProjection
  * }} CanonicalMediaAccess */
 
-/** Snapshot root and subfolder grants once for a catalog request.
+/** Snapshot root and subfolder grants for a catalog or a single title and its episodes.
  * @param {import('node:sqlite').DatabaseSync} database @param {string} profileId
+ * @param {string} [onlyMediaId]
  * @returns {CanonicalMediaAccess} */
-export function createCanonicalMediaAccess(database, profileId) {
-  return snapshotMediaAccess(database, profileId, true);
+export function createCanonicalMediaAccess(database, profileId, onlyMediaId) {
+  return snapshotMediaAccess(database, profileId, true, onlyMediaId);
 }
 
 /** Desktop callers need permission checks only. A detail request can use the
@@ -49,7 +50,7 @@ function snapshotMediaAccess(database, profileId, includeSources, onlyMediaId) {
         SELECT 1 FROM profile_path_grants WHERE profile_id=? AND loom_contains(folder_path,s.locator))) ${scope}`)
       .all(roots, roots, profileId, profileId, ...(onlyMediaId === undefined ? [] : [onlyMediaId, onlyMediaId]))) {
       for (const id of [row.media_id, row.series_id]) {
-        if (typeof id !== 'string') continue;
+        if (typeof id !== 'string' || (onlyMediaId !== undefined && id !== onlyMediaId)) continue;
         if (includeSources) {
           if (!sources.has(id)) sources.set(id, new Map());
           sources.get(id)?.set(String(row.id), row.state === 'online');

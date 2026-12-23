@@ -389,14 +389,14 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
     return { restrictions: next, changed: true };
   };
 
-  /** @param {string} profileId @param {boolean} [snapshot] @returns {import('./server-state-types.js').ProfileMediaAccess | null} */
-  const profileMediaAccess = (profileId, snapshot = false) => {
-    if (snapshot && store.createProfileMediaAccess) return store.createProfileMediaAccess(profileId);
+  /** @param {string} profileId @param {boolean} [snapshot] @param {string} [onlyMediaId] @returns {import('./server-state-types.js').ProfileMediaAccess | null} */
+  const profileMediaAccess = (profileId, snapshot = false, onlyMediaId = undefined) => {
+    if (snapshot && store.createProfileMediaAccess) return store.createProfileMediaAccess(profileId, onlyMediaId);
     if (snapshot && store.readMeta?.('native_video_storage_version')) {
       throw Object.assign(new Error('Native source access rules are unavailable.'), { status: 503, code: 'policy_unavailable' });
     }
     if (store.profileAllowsMedia) return (mediaId, locator) => store.profileAllowsMedia(profileId, mediaId, locator);
-    if (store.createProfileMediaAccess) return store.createProfileMediaAccess(profileId);
+    if (store.createProfileMediaAccess) return store.createProfileMediaAccess(profileId, onlyMediaId);
     if (store.readMeta?.('native_video_storage_version')) {
       throw Object.assign(new Error('Native folder access rules are unavailable.'), { status: 503, code: 'policy_unavailable' });
     }
@@ -404,7 +404,12 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
   };
 
   /** @param {import('./server-state-types.js').ClientState} state @param {string} accountId @param {import('./server-state-types.js').Profile} profile @param {Pick<import('@loom-media-server/video-contracts').ProfileAssignment, 'access'>} assignment @param {import('./server-state-types.js').ProfileMedia | undefined} media @param {{ deviceId: string; selectionRevision: number }} context @param {import('./server-state-types.js').ProfileMediaAccess | null} [mediaAccess] @returns {import('./server-state-types.js').PlaybackProfileContext} */
-  const restrictedProfileContext = (state, accountId, profile, assignment, media, context, mediaAccess = profileMediaAccess(profile.id, media?.sourceLocator === undefined && Array.isArray(media?.sourceIds))) => {
+  const restrictedProfileContext = (state, accountId, profile, assignment, media, context, mediaAccess = profileMediaAccess(
+    profile.id,
+    media?.sourceLocator === undefined && Array.isArray(media?.sourceIds),
+    // Bulk checkers supply their own snapshot. A missing item ID must never request the whole catalog.
+    media ? media.id || '' : undefined,
+  )) => {
     const restrictions = state.profileRestrictions.find((item) => item.profileId === profile.id) || null;
     if (profile.kind === 'child' && (!restrictions || !RESTRICTION_COUNTRIES.has(restrictions.country)
       || restrictions.maximumAge === null || !Number.isSafeInteger(restrictions.maximumAge)
@@ -490,7 +495,7 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
         return repairedIds;
       });
     },
-    async exportState() { return legacySnapshot(store.readClientState()); },
+    async exportState() { return legacySnapshot(store.readClientState({ complete: true })); },
     /** @param {unknown} raw */
     async importState(raw) {
       const normalized = normalizeHeadlessClientState(raw);
@@ -921,7 +926,8 @@ export function createHeadlessClientState({ store, validateAccount = async () =>
     async getProgress(profileId, mediaId, accountId, canSeeAll = false) {
       const state = store.readClientState();
       requireProfile(state, profileId, accountId, canSeeAll);
-      const item = state.progress.find((entry) => entry.profileId === profileId && entry.mediaId === String(mediaId));
+      const item = store.readWatchProgress ? store.readWatchProgress(profileId, String(mediaId))
+        : state.progress.find((entry) => entry.profileId === profileId && entry.mediaId === String(mediaId));
       return item ? { position: item.positionSeconds, duration: item.durationSeconds, watched: item.watched, updatedAt: item.updatedAt } : null;
     },
     /** @param {string} profileId @param {string} mediaId @param {{position?: unknown; duration?: unknown; watched?: unknown}} input @param {string} accountId */
