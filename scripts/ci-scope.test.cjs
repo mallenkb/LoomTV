@@ -73,6 +73,19 @@ test('main pushes and merge groups keep release validation coverage', () => {
   assert.equal(plan({ ...compare, GITHUB_EVENT_NAME: 'push', BASE_SHA: base }, () => 'apps/desktop/index.html').runnerBenchmark, false);
 });
 
+test('release notes and docs add no builds of their own', () => {
+  const base = '1'.repeat(40);
+  const change = (event, ...paths) => plan({ GITHUB_EVENT_NAME: event, BASE_SHA: base }, () => paths.join('\0') + '\0');
+  const release = change('pull_request', 'CHANGELOG.md', 'apps/desktop/package.json', 'docs/releases/v2.0.44.md');
+  assert.deepEqual([release.desktop, release.mobile, release.fast], [true, false, 'desktop']);
+  const docs = change('pull_request', 'README.md', 'docs/ci.md');
+  assert.deepEqual([docs.fast, docs.full, docs.desktopTests], ['docs', true, true]);
+  assert.deepEqual([docs.desktop, docs.mobile, docs.rust, docs.container], [false, false, false, false]);
+  assert.equal(change('push', 'docs/ci.md').desktop, true);
+  for (const file of ['THIRD_PARTY_NOTICES.md', 'new-docs/ci.md']) assert.equal(change('pull_request', file).mobile, true, file);
+  assert.equal(plan({ GITHUB_EVENT_NAME: 'pull_request', BASE_SHA: base }, () => '').mobile, true);
+});
+
 test('desktop lockfile changes stay scoped while shared and optional transitive changes fan out', () => {
   const ref = { version: '1' };
   const lock = {
@@ -98,9 +111,9 @@ test('desktop lockfile changes stay scoped while shared and optional transitive 
 test('the required gate rejects a hidden mobile build, a missing test shard job and a failing audit', () => {
   const workflow = parse(fs.readFileSync('.github/workflows/validate.yml', 'utf8'));
   const jobs = Object.fromEntries(workflow.jobs.gate.needs.map(name => [name, { result: 'success' }]));
-  jobs.scope.outputs = { desktop: 'true', mobile: 'true', full: 'true', container: 'true', fast: 'all' };
-  const check = () => spawnSync('bash', ['-e', '-c', workflow.jobs.gate.steps[0].run], {
-    env: { ...process.env, REQUIRE_FULL: 'true', RESULTS: JSON.stringify(jobs) },
+  jobs.scope.outputs = { desktop: 'true', mobile: 'true', full: 'true', container: 'true', fast: 'all', reused: '[]' };
+  const check = (event = 'pull_request') => spawnSync('bash', ['-e', '-c', workflow.jobs.gate.steps[0].run], {
+    env: { ...process.env, REQUIRE_FULL: 'true', EVENT: event, RESULTS: JSON.stringify(jobs) },
   }).status;
   assert.equal(check(), 0);
   for (const name of ['mobile-release', 'desktop-tests', 'rust', 'workspaces', 'unsigned-package']) {
@@ -108,6 +121,15 @@ test('the required gate rejects a hidden mobile build, a missing test shard job 
     assert.equal(check(), 1, name);
     jobs[name].result = 'success';
   }
+  jobs.scope.outputs.reused = '["unsigned-package"]';
+  jobs['unsigned-package'].result = 'skipped';
+  assert.equal(check('push'), 0);
+  assert.equal(check('pull_request'), 1);
+  jobs['unsigned-package'].result = 'failure';
+  assert.equal(check('push'), 1);
+  jobs['unsigned-package'].result = 'success';
+  jobs.rust.result = 'skipped';
+  assert.equal(check('push'), 1);
 });
 
 test('CI trend reports separate queue and setup and only flag sustained regressions', () => {

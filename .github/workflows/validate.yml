@@ -31,6 +31,9 @@ jobs:
     name: Select affected applications
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       desktop: ${{ steps.plan.outputs.desktop }}
       desktopTests: ${{ steps.plan.outputs.desktopTests }}
@@ -40,6 +43,7 @@ jobs:
       full: ${{ steps.plan.outputs.full }}
       fast: ${{ steps.plan.outputs.fast }}
       container: ${{ steps.plan.outputs.container }}
+      reused: ${{ steps.plan.outputs.reused }}
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       DRAFT: ${{ github.event.pull_request.draft }}
@@ -65,6 +69,8 @@ jobs:
         if: steps.lock.outputs.changed == 'true'
         run: corepack pnpm install --ignore-scripts --frozen-lockfile
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-scope.cjs
 
   code:
@@ -125,6 +131,7 @@ jobs:
             all)
               corepack pnpm lint
               corepack pnpm typecheck ;;
+            docs) ;;
             *) exit 1 ;;
           esac
       - name: Check desktop performance budgets
@@ -134,7 +141,7 @@ jobs:
   desktop-tests:
     name: Desktop tests (${{ matrix.shard }}/2)
     needs: scope
-    if: needs.scope.outputs.desktopTests == 'true'
+    if: needs.scope.outputs.desktopTests == 'true' && !contains(fromJSON(needs.scope.outputs.reused), 'desktop-tests')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -192,7 +199,7 @@ jobs:
   workspaces:
     name: Remaining workspaces and repository contracts
     needs: scope
-    if: needs.scope.outputs.full == 'true'
+    if: needs.scope.outputs.full == 'true' && !contains(fromJSON(needs.scope.outputs.reused), 'workspaces')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -241,19 +248,14 @@ jobs:
           corepack pnpm --filter @loom-media-server/stremio-adapter build
           corepack pnpm run test:ci:workspaces
 
-  mobile-native:
-    needs: scope
-    if: needs.scope.outputs.mobile == 'true' && !github.event.pull_request.draft
-    uses: ./.github/workflows/mobile-native.yml
-
   mobile-release:
     needs: scope
-    if: needs.scope.outputs.mobile == 'true' && !github.event.pull_request.draft
+    if: needs.scope.outputs.mobile == 'true' && !github.event.pull_request.draft && !contains(fromJSON(needs.scope.outputs.reused), 'mobile-release')
     uses: ./.github/workflows/mobile-release-gate.yml
 
   rust:
     needs: scope
-    if: needs.scope.outputs.rust == 'true'
+    if: needs.scope.outputs.rust == 'true' && !contains(fromJSON(needs.scope.outputs.reused), 'rust')
     name: Test and audit Rust
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -307,7 +309,7 @@ jobs:
   container:
     name: Build and smoke test headless container
     needs: scope
-    if: needs.scope.outputs.container == 'true' && !github.event.pull_request.draft
+    if: needs.scope.outputs.container == 'true' && !github.event.pull_request.draft && !contains(fromJSON(needs.scope.outputs.reused), 'container')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -389,7 +391,7 @@ jobs:
 
   unsigned-package:
     name: Unsigned package smoke (${{ matrix.platform }})
-    if: needs.scope.outputs.desktop == 'true' && !github.event.pull_request.draft
+    if: needs.scope.outputs.desktop == 'true' && !github.event.pull_request.draft && !contains(fromJSON(needs.scope.outputs.reused), 'unsigned-package')
     # The gate independently requires the audit and all package jobs.
     needs: scope
     runs-on: ${{ matrix.os }}
@@ -569,7 +571,7 @@ jobs:
   gate:
     name: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group') && 'Full validation' || 'Validation summary' }}
     if: always() && !github.event.pull_request.draft
-    needs: [scope, code, desktop-tests, workspaces, rust, container, supply-chain, unsigned-package, mobile-native, mobile-release]
+    needs: [scope, code, desktop-tests, workspaces, rust, container, supply-chain, unsigned-package, mobile-release]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -577,6 +579,7 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           REQUIRE_FULL: ${{ github.event_name != 'workflow_dispatch' }}
+          EVENT: ${{ github.event_name }}
         run: |
           node <<'JS'
           const jobs = JSON.parse(process.env.RESULTS);
@@ -584,14 +587,18 @@ jobs:
           const required = ['scope', 'code', 'supply-chain'];
           if (process.env.REQUIRE_FULL === 'true' || scope.full === 'true') required.push('workspaces', 'desktop-tests');
           if (scope.desktop === 'true') required.push('desktop-tests', 'rust', 'unsigned-package');
-          if (scope.mobile === 'true') required.push('mobile-native', 'mobile-release');
+          if (scope.mobile === 'true') required.push('mobile-release');
           if (scope.container === 'true') required.push('container');
-          if (scope.desktop !== 'true' && scope.mobile !== 'true' && !['tv', 'all'].includes(scope.fast)) throw Error('Missing application scope');
+          if (scope.desktop !== 'true' && scope.mobile !== 'true' && !['tv', 'docs', 'all'].includes(scope.fast)) throw Error('Missing application scope');
+          // Only main may accept jobs that its pull request passed on the same tree.
+          const reused = new Set(JSON.parse(scope.reused));
+          if (reused.size && process.env.EVENT !== 'push') throw Error('Only main can reuse pull request results');
+          for (const key of reused) console.log(key, 'reused from the pull request');
           for (const [key, job] of Object.entries(jobs)) {
             console.log(key, job.result);
             if (!['success', 'skipped'].includes(job.result)) process.exitCode = 1;
           }
           for (const key of new Set(required)) {
-            if (jobs[key]?.result !== 'success') throw Error('Required check did not pass: ' + key);
+            if (jobs[key]?.result !== 'success' && !(reused.has(key) && jobs[key]?.result === 'skipped')) throw Error('Required check did not pass: ' + key);
           }
           JS

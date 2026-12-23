@@ -4,7 +4,7 @@ LoomTV treats pull-request validation and production release as separate trust z
 
 ## Invariants
 
-- `.github/workflows/validate.yml` is the only workflow that executes pull-request code. It declares `contents: read`, does not reference protected secrets, and contains no publishing operation.
+- `.github/workflows/validate.yml` is the only workflow that executes pull-request code. It declares `contents: read`, does not reference protected secrets, and contains no publishing operation. Its scope job also has `actions: read` so a push to `main` can look up the pull request run that tested the same Git tree.
 - Every external action and reusable workflow is pinned to a full commit SHA. Dependency installs use the frozen lockfile.
 - `.github/workflows/release.yml` operates only on an existing stable `vMAJOR.MINOR.PATCH` tag. Manual dispatch derives the tag from `github.ref_name` and rejects branch refs and free-form tag inputs. Signing jobs and the publishing job use the protected `production-release` environment.
 - Only `publish-release` receives `contents: write`; build jobs remain read-only except for the narrow OIDC, attestation, and artifact-metadata permissions required to create GitHub/SLSA attestations. Signing credentials are scoped to their platform-specific release steps.
