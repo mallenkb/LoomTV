@@ -8,7 +8,7 @@ export class LoomWindow extends EventEmitter {
   native: NativeWindow;
   destroyed = false;
   minimum: [number, number] = [1180, 768];
-  webContents: EventEmitter & Record<string, any>;
+  readonly webContents;
   constructor(
     private gateway: Gateway,
     hidden: boolean,

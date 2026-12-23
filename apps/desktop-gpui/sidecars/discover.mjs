@@ -229,6 +229,8 @@ function configuration(passed = {}) {
       if (field.required) throw new DiscoverError('Fill in the required add-on settings.');
       continue;
     }
+    // Strip or reject ASCII control characters in external input.
+    // oxlint-disable-next-line no-control-regex
     if (value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) throw new DiscoverError('An add-on setting is too long or contains invalid characters.');
     if (field.type === 'number' && !Number.isFinite(Number(value))) throw new DiscoverError('Enter numbers for number settings.');
     if (['checkbox', 'boolean'].includes(field.type) && !['true', 'false'].includes(value)) throw new DiscoverError('Choose true or false for boolean settings.');

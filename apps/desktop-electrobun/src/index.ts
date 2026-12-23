@@ -142,14 +142,14 @@ Electrobun.events.on("before-quit", (event) => {
   media.close();
 });
 const methods = {
-  handle(channel: string, handler: (...args: any[]) => unknown) {
+  handle(channel: string, handler: (...args: unknown[]) => unknown) {
     if (handlers.has(channel)) throw new Error("Duplicate desktop command: " + channel);
     handlers.set(channel, handler);
   },
 };
 const dialog = {
-  async showOpenDialog(...args: any[]) {
-    const options = args.at(-1);
+  async showOpenDialog(...args: unknown[]) {
+    const options = args.at(-1) as Electron.OpenDialogOptions;
     const paths = await action(() =>
       Utils.openFileDialog({
         canChooseFiles:
@@ -158,18 +158,18 @@ const dialog = {
         allowsMultipleSelection: options.properties?.includes("multiSelections"),
         ...(options.defaultPath ? { startingFolder: options.defaultPath } : {}),
         allowedFileTypes:
-          options.filters?.flatMap((filter: any) => filter.extensions).join(",") || "*",
+          options.filters?.flatMap((filter) => filter.extensions).join(",") || "*",
       }),
     );
     return { canceled: paths.length === 0, filePaths: paths };
   },
-  async showSaveDialog(...args: any[]) {
-    const { defaultPath = "Untitled", title = "Save file" } = args.at(-1);
+  async showSaveDialog(...args: unknown[]) {
+    const { defaultPath = "Untitled", title = "Save file" } = args.at(-1) as Electron.SaveDialogOptions;
     return action(async () => {
       const script =
         'on run argv\ntry\nreturn POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))\non error number -128\nreturn ""\nend try\nend run';
       const child = Bun.spawn(
-        ["/usr/bin/osascript", "-e", script, title, defaultPath.split("/").pop()],
+        ["/usr/bin/osascript", "-e", script, title, defaultPath.split("/").pop() || "Untitled"],
         { stdout: "pipe", stderr: "pipe" },
       );
       const path = (await new Response(child.stdout).text()).trimEnd();
@@ -177,8 +177,8 @@ const dialog = {
       return { canceled: !path, filePath: path || undefined };
     });
   },
-  showMessageBox(...args: any[]) {
-    return action(() => Utils.showMessageBox(args.at(-1)));
+  showMessageBox(...args: unknown[]) {
+    return action(() => Utils.showMessageBox(args.at(-1) as Parameters<typeof Utils.showMessageBox>[0]));
   },
   showErrorBox(title: string, message: string) {
     console.error(title, message);
@@ -289,7 +289,7 @@ const platform = {
 let tray: Tray | undefined;
 const trayPort = {
   isServerTrayMenuWindow: () => false,
-  createServerTray(options: any) {
+  createServerTray(options: { iconPath: string; iconIsTemplate: boolean; onOpen(): void; onOpenWeb(): void; onOpenAdmin(): void; onQuit(): void }) {
     if (background) return null;
     tray = new Tray({ image: options.iconPath, template: options.iconIsTemplate });
     const actions = new Map([
@@ -305,7 +305,7 @@ const trayPort = {
       { type: "separator" },
       { type: "normal", label: "Quit Loom", action: "quit" },
     ]);
-    tray.on("tray-clicked", (event: any) => actions.get(event.data?.action)?.());
+    tray.on("tray-clicked", (event) => actions.get((event as {data: {action: string}}).data?.action)?.());
     return tray;
   },
   destroyServerTray() {
@@ -356,7 +356,8 @@ const updates = {
         ],
       },
     ]);
-    ApplicationMenu.on("application-menu-clicked", (event: any) => {
+    ApplicationMenu.on("application-menu-clicked", (raw) => {
+      const event = raw as {data: {action: string}};
       if (event.data.action === "quit") app.quit();
       if (event.data.action === "settings") {
         windowManager.createWindow();

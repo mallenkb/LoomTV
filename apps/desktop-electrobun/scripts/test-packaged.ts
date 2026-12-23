@@ -38,6 +38,8 @@ async function until<T>(poll: () => Promise<T>, accept: (value: T) => boolean, l
       .catch(() => null));
   throw new Error("Timed out waiting for " + accept.toString() + " on " + JSON.stringify(screen));
 }
+// The packaged app returns heterogeneous values over the browser bridge.
+// oxlint-disable-next-line typescript/no-explicit-any
 function evaluate<T = any>(script: string) {
   return view!.evaluate(script) as Promise<T>;
 }
@@ -243,12 +245,12 @@ try {
   report("Packaged HTTP API discovery, owner sign-in, profile listing and session revocation");
 
   const created = await call("createProfile", { name: "Fixture viewer" });
-  const viewer = created.find((profile: any) => profile.name === "Fixture viewer");
+  const viewer = created.find((profile: {name: string; id: string}) => profile.name === "Fixture viewer");
   assert.ok(viewer);
   const updated = await call("updateProfile", viewer.id, { name: "Renamed viewer" });
-  assert.equal(updated.find((profile: any) => profile.id === viewer.id).name, "Renamed viewer");
+  assert.equal(updated.find((profile: {name: string; id: string}) => profile.id === viewer.id).name, "Renamed viewer");
   const remaining = await call("deleteProfile", viewer.id);
-  assert.ok(!remaining.some((profile: any) => profile.id === viewer.id));
+  assert.ok(!remaining.some((profile: {name: string; id: string}) => profile.id === viewer.id));
   await call("saveProfilePreferences", { autoplayNextEnabled: false }, owner.id);
   assert.equal((await call("getProfilePreferences")).autoplayNextEnabled, false);
   report("Profile creation, editing, deletion and per-profile preferences");
@@ -263,7 +265,7 @@ try {
   report("Native scanner, movie details and unchanged-catalog refresh");
   const movieId = index.movies[0].id;
   await call("setProfileListEntry", movieId, "watchlist", true, owner.id);
-  assert.ok((await call("getProfileLists", "watchlist")).some((entry: any) => entry.mediaId === movieId));
+  assert.ok((await call("getProfileLists", "watchlist")).some((entry: {mediaId: string}) => entry.mediaId === movieId));
   await call("setProfileListEntry", movieId, "watchlist", false, owner.id);
   assert.equal((await call("getProfileLists", "watchlist")).length, 0);
   assert.ok(Array.isArray(await call("listMediaRenames")));
@@ -334,16 +336,16 @@ try {
       await call(engine + ".command", started.sessionId, { type: "set-paused", paused: true });
       await until(state, (s) => s?.paused === true);
       const tracks = await until(state, (s) =>
-        s?.tracks?.some((track: any) => track.type === "subtitle" && track.id >= 0),
+        s?.tracks?.some((track: {type: string; id: number; selected?: boolean}) => track.type === "subtitle" && track.id >= 0),
       );
-      const sub = tracks.tracks.find((track: any) => track.type === "subtitle" && track.id >= 0);
+      const sub = tracks.tracks.find((track: {type: string; id: number; selected?: boolean}) => track.type === "subtitle" && track.id >= 0);
       await call(engine + ".command", started.sessionId, {
         type: "set-subtitle-track",
         trackId: sub.id,
       });
       await until(state, (s) =>
         s?.tracks?.some(
-          (track: any) => track.type === "subtitle" && track.id === sub.id && track.selected,
+          (track: {type: string; id: number; selected?: boolean}) => track.type === "subtitle" && track.id === sub.id && track.selected,
         ),
       );
     } finally {

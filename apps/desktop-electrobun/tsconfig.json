@@ -4,7 +4,7 @@
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "lib": ["ESNext", "DOM", "DOM.Iterable"],
-    "types": ["bun", "node"],
+    "types": ["bun", "node", "electron"],
     "strict": true,
     "allowJs": true,
     "noEmit": true,
@@ -13,7 +13,7 @@
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "paths": {
-      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts"],
+      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts", "./sdk-contract.d.ts"],
       "@/*": ["../desktop/src/*"]
     }
   },

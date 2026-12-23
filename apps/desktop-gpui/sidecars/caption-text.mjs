@@ -13,6 +13,8 @@ export function captionTextToSrt(data) {
   if (!cues.length) return {error:'This file has no readable timed captions.'};
   // Give the decoder only numbered, timed, plain-text cues.
   const srt = cues.map((cue, index) => {
+    // Strip or reject ASCII control characters in external input.
+    // oxlint-disable-next-line no-control-regex
     const text = cue.text.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').replace(/\n\s*\n/g, '\n')
       .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     return `${index + 1}\n${timestamp(cue.start)} --> ${timestamp(cue.end)}\n${text}\n`;
