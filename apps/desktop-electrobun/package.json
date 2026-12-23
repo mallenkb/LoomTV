@@ -6,6 +6,7 @@
   "scripts": {
     "build": "bun scripts/build.ts",
     "build:mac": "bun scripts/build.ts --stable",
+    "test": "node --experimental-strip-types --test media.test.mjs",
     "test:packaged": "bun scripts/test-packaged.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
