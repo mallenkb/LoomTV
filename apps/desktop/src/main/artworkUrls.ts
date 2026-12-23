@@ -75,11 +75,11 @@ export function createArtworkUrls(deps: ArtworkUrlsDeps) {
     }
   }
 
-  function isLocalImageFilePath(source: string): boolean {
-    return isImageFileName(source) && fs.existsSync(source);
+  function isLocalImageFilePath(source: string, exists: (path: string) => boolean = fs.existsSync): boolean {
+    return isImageFileName(source) && exists(source);
   }
 
-  function artworkDeliveryUrl(source?: string | null, ownerId?: string): string {
+  function artworkDeliveryUrl(source?: string | null, ownerId?: string, imageExists?: (path: string) => boolean): string {
     if (isInlineArtworkSource(source)) return String(source).trim();
 
     const durableSource = durableArtworkSource(source);
@@ -104,7 +104,7 @@ export function createArtworkUrls(deps: ArtworkUrlsDeps) {
             'https://image.tmdb.org/t/p/w1280/',
           )
           : customDataUrl;
-        return artworkDeliveryUrl(deliverySource, ownerId);
+        return artworkDeliveryUrl(deliverySource, ownerId, imageExists);
       }
       if (!/^data:image\/[^;,]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(customDataUrl)) return '';
       // The reference itself is content-independent, so without a version the
@@ -136,7 +136,7 @@ export function createArtworkUrls(deps: ArtworkUrlsDeps) {
       return `http://127.0.0.1:${getMediaServerPort()}/api/cached-artwork?${params.toString()}`;
     }
 
-    if (isLocalImageFilePath(durableSource)) {
+    if (isLocalImageFilePath(durableSource, imageExists)) {
       return getLocalImageUrl(durableSource);
     }
 
@@ -212,8 +212,8 @@ export function createArtworkUrls(deps: ArtworkUrlsDeps) {
     return source;
   }
 
-  function artworkDeliveryUrls(sources?: string[]): string[] {
-    return Array.from(new Set((sources || []).map((source) => artworkDeliveryUrl(source)).filter(Boolean)));
+  function artworkDeliveryUrls(sources?: string[], imageExists?: (path: string) => boolean): string[] {
+    return Array.from(new Set((sources || []).map((source) => artworkDeliveryUrl(source, undefined, imageExists)).filter(Boolean)));
   }
 
   function customArtworkForRenderer(mediaId: string): Record<string, string> {

@@ -61,6 +61,19 @@ test('native catalog and server records are the same rows in both directions', (
   );
 });
 
+test('legacy last_played updates advance the catalog revision and profile progress updates leave it alone', (context) => {
+  const { database, movie } = fixture(context);
+  movie();
+  const revision = () => database.prepare("SELECT value FROM meta WHERE key='native_catalog_revision'").get()?.value;
+  const before = revision();
+  database.prepare(nativeVideoSql("UPDATE media_items SET last_played=250 WHERE id='movie-1'")).run();
+  const after = revision();
+  assert.ok(after && after !== before);
+  database.prepare(`INSERT INTO watch_progress(profile_id,media_id,position_seconds,duration_seconds,watched,updated_at)
+    VALUES('owner-profile','movie-1',30,600,0,250)`).run();
+  assert.equal(revision(), after);
+});
+
 test('native progress uses canonical media identity and server updates appear immediately', (context) => {
   const { database, movie } = fixture(context);
   movie();

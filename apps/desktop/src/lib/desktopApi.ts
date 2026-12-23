@@ -467,9 +467,6 @@ const BROWSER_LOCAL_SESSION_KEY = 'loomtv:browser-local-session-token.v1';
 let resolvedServerBase: string | null = null;
 let resolvedLocalAccessToken: string | null = null;
 let remoteCatalogCache: { identity: string; etag: string; index: LibraryIndexPayload } | null = null;
-// The last local index, returned again when the host reports it unchanged so
-// the renderer can recognize the same object and skip re-applying it.
-let lastLocalIndex: LibraryIndexPayload | null = null;
 let remoteCatalogGeneration = 0;
 
 function clearRemoteCatalogCache(): void {
@@ -906,57 +903,54 @@ function browserMediaSessionDiagnostics(): MediaSessionDiagnostics {
   };
 }
 
-const desktopTransport = {
-  async getLibraryIndex(): Promise<LibraryIndexPayload | null> {
-    if (isRemoteDesktopMode()) {
-      const identity = remoteCatalogIdentity();
-      if (remoteCatalogCache && remoteCatalogCache.identity !== identity) clearRemoteCatalogCache();
-      const generation = remoteCatalogGeneration;
-      const cached = remoteCatalogCache?.identity === identity ? remoteCatalogCache : null;
-      const response = await remoteRequest('/api/v2/library/index', {
-        headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
-      });
-      if (generation !== remoteCatalogGeneration || !isRemoteDesktopMode() || remoteCatalogIdentity() !== identity) {
-        throw new DOMException('Remote catalog request was superseded.', 'AbortError');
-      }
-      if (response.status === 304 && cached) return cached.index;
-      if (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 501) return null;
-      if (!response.ok) {
-        if (response.status === 409) throw new Error('Select a profile from the host first.');
-        throw new Error(response.status === 401 ? 'Pairing was revoked on the host.' : 'Could not load the shared catalog.');
-      }
-      const index = remoteLibraryIndexSources(await readJsonResponse(response, desktopLibraryIndexSchema, 'Library index'));
-      if (generation !== remoteCatalogGeneration || !isRemoteDesktopMode() || remoteCatalogIdentity() !== identity) {
-        throw new DOMException('Remote catalog request was superseded.', 'AbortError');
-      }
-      const etag = response.headers.get('ETag') || '';
-      remoteCatalogCache = { identity, etag, index };
-      updateRemoteDesktopSession({
-        library: { movies: [], tvShows: [], animeShows: [], libraryFolders: [] },
-        libraryEtag: etag,
-      });
-      return index;
+function getLibraryIndex(): Promise<LibraryIndexPayload | null>;
+function getLibraryIndex(knownFingerprint: string | undefined): Promise<LibraryIndexPayload | LibraryIndexUnchanged | null>;
+async function getLibraryIndex(knownFingerprint?: string): Promise<LibraryIndexPayload | LibraryIndexUnchanged | null> {
+  if (isRemoteDesktopMode()) {
+    const identity = remoteCatalogIdentity();
+    if (remoteCatalogCache && remoteCatalogCache.identity !== identity) clearRemoteCatalogCache();
+    const generation = remoteCatalogGeneration;
+    const cached = remoteCatalogCache?.identity === identity ? remoteCatalogCache : null;
+    const response = await remoteRequest('/api/v2/library/index', {
+      headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
+    });
+    if (generation !== remoteCatalogGeneration || !isRemoteDesktopMode() || remoteCatalogIdentity() !== identity) {
+      throw new DOMException('Remote catalog request was superseded.', 'AbortError');
     }
-    if (window.desktopApi?.getLibraryIndexIfChanged) {
-      const known = lastLocalIndex?.fingerprint;
-      const response = await window.desktopApi.getLibraryIndexIfChanged(known);
-      if ('unchanged' in response) {
-        if (lastLocalIndex && response.fingerprint === known) return lastLocalIndex;
-        lastLocalIndex = null;
-        const fresh = await window.desktopApi.getLibraryIndexIfChanged();
-        if ('unchanged' in fresh) throw new Error('The host reported an unchanged catalog without one to compare.');
-        lastLocalIndex = fresh;
-        return fresh;
-      }
-      lastLocalIndex = response;
-      return response;
-    }
-    if (window.desktopApi?.getLibraryIndex) return window.desktopApi.getLibraryIndex();
-    const response = await fetchLocalResponse('/api/renderer/library/index');
+    if (response.status === 304 && cached) return cached.index;
     if (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 501) return null;
-    if (!response.ok) throw new Error(`Could not load the local catalog (${response.status}).`);
-    return readJsonResponse(response, desktopLibraryIndexSchema, 'Library index');
-  },
+    if (!response.ok) {
+      if (response.status === 409) throw new Error('Select a profile from the host first.');
+      throw new Error(response.status === 401 ? 'Pairing was revoked on the host.' : 'Could not load the shared catalog.');
+    }
+    const index = remoteLibraryIndexSources(await readJsonResponse(response, desktopLibraryIndexSchema, 'Library index'));
+    if (generation !== remoteCatalogGeneration || !isRemoteDesktopMode() || remoteCatalogIdentity() !== identity) {
+      throw new DOMException('Remote catalog request was superseded.', 'AbortError');
+    }
+    const etag = response.headers.get('ETag') || '';
+    remoteCatalogCache = { identity, etag, index };
+    updateRemoteDesktopSession({
+      library: { movies: [], tvShows: [], animeShows: [], libraryFolders: [] },
+      libraryEtag: etag,
+    });
+    return index;
+  }
+  if (window.desktopApi?.getLibraryIndexIfChanged) {
+    const response = await window.desktopApi.getLibraryIndexIfChanged(knownFingerprint);
+    if (!('unchanged' in response) || (knownFingerprint && response.fingerprint === knownFingerprint)) return response;
+    const full = await window.desktopApi.getLibraryIndexIfChanged();
+    if ('unchanged' in full) throw new Error('The host returned an unchanged catalog without a matching fingerprint.');
+    return full;
+  }
+  if (window.desktopApi?.getLibraryIndex) return window.desktopApi.getLibraryIndex();
+  const response = await fetchLocalResponse('/api/renderer/library/index');
+  if (response.status === 403 || response.status === 404 || response.status === 410 || response.status === 501) return null;
+  if (!response.ok) throw new Error(`Could not load the local catalog (${response.status}).`);
+  return readJsonResponse(response, desktopLibraryIndexSchema, 'Library index');
+}
+
+const desktopTransport = {
+  getLibraryIndex,
 
   async getLibraryItem(mediaId: string): Promise<LibraryItemDetailsPayload | null> {
     const encodedId = encodeURIComponent(mediaId);

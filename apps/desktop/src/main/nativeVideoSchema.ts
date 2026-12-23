@@ -65,6 +65,16 @@ function view(
   }
 }
 
+export function installVideoRevisionTriggers(database: BetterSqlite3.Database, tables: string[]): void {
+  for (const table of tables) {
+    for (const event of ['INSERT', 'UPDATE', 'DELETE'])
+      database.exec(`
+      CREATE TRIGGER IF NOT EXISTS ${quote(`video_catalog_${table}_${event.toLowerCase()}`)} AFTER ${event} ON ${quote(table)}
+      BEGIN INSERT INTO meta(key,value) VALUES('native_catalog_revision',lower(hex(randomblob(16))))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;`);
+  }
+}
+
 /** Called inside the consolidated database's migration transaction. */
 export function createNativeVideoSchema(database: BetterSqlite3.Database): void {
   database.exec(`
@@ -87,13 +97,7 @@ export function createNativeVideoSchema(database: BetterSqlite3.Database): void 
       profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
       media_id TEXT NOT NULL,locator TEXT NOT NULL,PRIMARY KEY(profile_id,media_id));
   `);
-  for (const table of ['catalog_items', 'media_sources', 'library_roots', 'video_seasons', 'video_series_locations']) {
-    for (const event of ['INSERT', 'UPDATE', 'DELETE'])
-      database.exec(`
-      CREATE TRIGGER IF NOT EXISTS ${quote(`video_catalog_${table}_${event.toLowerCase()}`)} AFTER ${event} ON ${quote(table)}
-      BEGIN INSERT INTO meta(key,value) VALUES('native_catalog_revision',lower(hex(randomblob(16))))
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;`);
-  }
+  installVideoRevisionTriggers(database, ['catalog_items', 'media_sources', 'library_roots', 'video_seasons', 'video_series_locations']);
   view(
     database,
     'library_folders',

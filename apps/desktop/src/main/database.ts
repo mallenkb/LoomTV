@@ -88,7 +88,7 @@ import type {
   ProviderCacheEntry,
 } from './skipSegments/types';
 import { profilesMigrationPending } from './databaseMigrations.ts';
-import { openConsolidatedVideoDatabase, videoDatabaseRevision, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
+import { openConsolidatedVideoDatabase, videoDatabaseRevision, catalogProfilePolicy, canonicalVideoConnection } from './consolidatedVideoDatabase.ts';
 import {
   clearDeviceProfileSelection as clearDeviceProfileSelectionRecord,
   createProfile as createProfileRecord,
@@ -745,6 +745,10 @@ export function getProfilePreferences(profileId: string): ProfilePreferences {
 
 export function saveProfilePreferences(profileId: string, patch: ProfilePreferences): ProfilePreferences {
   return saveProfilePreferencesRecord(getDb(), profileId, patch);
+}
+
+export function getCatalogProfilePolicy(profileId: string) {
+  return catalogProfilePolicy(getDb(), profileId);
 }
 
 export function getProfileRestrictionState(profileId: string): { restrictions: ProfileRestrictions; configured: boolean } {

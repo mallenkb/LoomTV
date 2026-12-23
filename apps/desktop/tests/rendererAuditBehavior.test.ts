@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { queryObjects } from 'node:v8';
+import { createLibraryMutationCoordinator } from '../src/contexts/libraryMutationCoordinator.ts';
 import { runInNewContext } from 'node:vm';
 import * as ts from 'typescript';
 import { z } from 'zod';
@@ -35,6 +37,11 @@ function mountComponent(path: string, mocks: Record<string, unknown>, globals: R
       const index = cursor++;
       if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial };
       return [slots[index].value, (value: unknown) => { slots[index].value = typeof value === 'function' ? (value as (current: unknown) => unknown)(slots[index].value) : value; }];
+    },
+    useReducer(reduce: (state: unknown, action: unknown) => unknown, initial: unknown) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { value: initial };
+      return [slots[index].value, (action: unknown) => { slots[index].value = reduce(slots[index].value, action); }];
     },
     useRef(initial: unknown) {
       const index = cursor++;
@@ -415,3 +422,103 @@ for (const outcome of ['success', 'failure'] as const) {
     await nextTurn();
   });
 }
+
+function catalogTransport(window: object, remoteDesktop: object = { isRemoteDesktopMode: () => false }) {
+  const module = { exports: {} as typeof import('../src/lib/desktopApi.ts') };
+  const imports: Record<string, unknown> = {
+    './queryClient': { cachedDesktopRead: (_family: string, _args: unknown[], read: () => unknown) => read() },
+    './remoteDesktop': remoteDesktop,
+    './desktopDecoders': { readJsonResponse: (response: Response) => response.json() },
+    '../../package.json': { default: { version: 'test' } }, zod: { z },
+  };
+  const transport = ts.transpileModule(readFileSync(new URL('../src/lib/desktopApi.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  runInNewContext(transport, { module, exports: module.exports, window, Headers, Response, require: (id: string) => imports[id] || {} });
+  return module.exports;
+}
+
+test('local refresh releases the index, skips unchanged cards and recovers cleared display state', async () => {
+  const calls: Array<string | undefined> = [];
+  const fingerprint = '0123456789abcdef0123456789abcdef';
+  let conversions = 0;
+  class Index {
+    catalogVersion = 1;
+    revision = 1;
+    fingerprint = fingerprint;
+    get movies() { conversions++; return [{ id: 'film', title: 'Film' }]; }
+    tvShows = [];
+    animeShows = [];
+  }
+  let pending: ReturnType<typeof deferred<void>> | undefined;
+  const window = {
+    desktopApi: {
+      async getLibraryIndexIfChanged(known?: string) {
+        calls.push(known);
+        if (pending) await pending.promise;
+        return known === fingerprint ? { catalogVersion: 1, unchanged: true, fingerprint } : new Index();
+      },
+    },
+    setTimeout: () => 1, setInterval: () => 1, clearInterval: () => undefined,
+    addEventListener: () => undefined, removeEventListener: () => undefined,
+  };
+  const profile = { id: 'owner', type: 'owner' };
+  const panel = mountComponent('contexts/LibraryContext.tsx', {
+    '@/lib/desktopApi': catalogTransport(window), '@/lib/queryClient': { queryClient: { removeQueries: () => undefined } },
+    './libraryMutationCoordinator': { createLibraryMutationCoordinator },
+    './ProfileContext': { useProfiles: () => ({ activeProfile: profile }) },
+    '@/lib/customArtwork': {}, '@/lib/progress': {},
+  }, { window, document: { addEventListener: () => undefined, removeEventListener: () => undefined } }, {}, 'LibraryProvider');
+  type Context = {
+    refreshLibrary: () => Promise<void>;
+    dispatch: (action: { type: string; payload: unknown[] }) => void;
+    state: { movies: Array<{ title: string }> };
+  };
+  const render = () => panel.render()[0].props.value as Context;
+  render();
+  await nextTurn();
+  let context = render();
+  assert.equal(context.state.movies[0].title, 'Film');
+  assert.equal(queryObjects(Index, { format: 'count' }), 0, 'only the converted display item is retained');
+  const before = context.state;
+  await context.refreshLibrary();
+  context = render();
+  assert.equal(context.state, before);
+  assert.equal(conversions, 1);
+  assert.deepEqual(calls, [undefined, fingerprint]);
+
+  pending = deferred<void>();
+  const refresh = context.refreshLibrary();
+  context.dispatch({ type: 'SET_MOVIES', payload: [] });
+  render();
+  pending.resolve();
+  pending = undefined;
+  await refresh;
+  assert.equal(render().state.movies[0].title, 'Film');
+  assert.deepEqual(calls, [undefined, fingerprint, fingerprint, undefined]);
+  assert.equal(conversions, 2);
+  panel.unmount();
+});
+
+test('remote index reads send the ETag and reuse the remote catalog on 304', async () => {
+  const sent: Array<string | undefined> = [];
+  const window = { desktopApi: {
+    remoteLibraryRequest: async (_path: string, request: { headers: Record<string, string> }) => {
+      const known = request.headers['if-none-match'];
+      sent.push(known);
+      return {
+        status: known ? 304 : 200, headers: { ETag: '"one"' },
+        body: JSON.stringify({ catalogVersion: 1, revision: 1, movies: [], tvShows: [], animeShows: [] }),
+      };
+    },
+  } };
+  const { desktopApi } = catalogTransport(window, {
+    isRemoteDesktopMode: () => true,
+    getRemoteDesktopSession: () => ({ baseUrl: 'https://host', deviceId: 'device', selectedProfileId: 'owner' }),
+    updateRemoteDesktopSession: () => undefined,
+  });
+  const index = await desktopApi.getLibraryIndex();
+  assert.ok(index);
+  assert.equal(await desktopApi.getLibraryIndex(undefined), index);
+  assert.deepEqual(sent, [undefined, '"one"']);
+});

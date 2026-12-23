@@ -125,7 +125,15 @@ export interface LibraryFolderStatus {
   message: string;
 }
 
+interface AppliedCatalog {
+  profileId: string;
+  fingerprint?: string;
+  // A remote 304 reuses the ETag cache's object.
+  index?: WeakRef<LibraryIndexPayload>;
+}
+
 interface LibraryState {
+  appliedCatalog?: AppliedCatalog;
   movies: MediaItem[];
   tvShows: TVShow[];
   animeShows: TVShow[];
@@ -145,6 +153,7 @@ type LibraryAction =
   | {
       type: 'SET_LIBRARY_DATA';
       payload: {
+        appliedCatalog?: AppliedCatalog;
         movies?: MediaItem[];
         tvShows?: TVShow[];
         animeShows?: TVShow[];
@@ -244,11 +253,13 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
         && libraryFolders === state.libraryFolders
         && libraryFolderGroups === state.libraryFolderGroups
         && libraryFolderStatuses === state.libraryFolderStatuses
+        && action.payload.appliedCatalog === state.appliedCatalog
         && catalogRevision === state.catalogRevision
         && catalogTransport === state.catalogTransport
       ) return state;
       return {
         ...state,
+        appliedCatalog: action.payload.appliedCatalog,
         movies,
         tvShows,
         animeShows,
@@ -261,23 +272,23 @@ function libraryReducer(state: LibraryState, action: LibraryAction): LibraryStat
     }
     case 'SET_MOVIES': {
       const movies = reconcileMediaItems(state.movies, action.payload);
-      return movies === state.movies ? state : { ...state, movies };
+      return movies === state.movies ? state : { ...state, movies, appliedCatalog: undefined };
     }
     case 'SET_TV_SHOWS': {
       const tvShows = reconcileMediaItems(state.tvShows, action.payload);
-      return tvShows === state.tvShows ? state : { ...state, tvShows };
+      return tvShows === state.tvShows ? state : { ...state, tvShows, appliedCatalog: undefined };
     }
     case 'SET_ANIME_SHOWS': {
       const animeShows = reconcileMediaItems(state.animeShows, action.payload);
-      return animeShows === state.animeShows ? state : { ...state, animeShows };
+      return animeShows === state.animeShows ? state : { ...state, animeShows, appliedCatalog: undefined };
     }
     case 'SET_LIBRARY_FOLDERS': {
       const libraryFolders = reuseIfEqual(state.libraryFolders, action.payload);
-      return libraryFolders === state.libraryFolders ? state : { ...state, libraryFolders };
+      return libraryFolders === state.libraryFolders ? state : { ...state, libraryFolders, appliedCatalog: undefined };
     }
     case 'SET_LIBRARY_FOLDER_GROUPS': {
       const libraryFolderGroups = reuseIfEqual(state.libraryFolderGroups, action.payload);
-      return libraryFolderGroups === state.libraryFolderGroups ? state : { ...state, libraryFolderGroups };
+      return libraryFolderGroups === state.libraryFolderGroups ? state : { ...state, libraryFolderGroups, appliedCatalog: undefined };
     }
     case 'SET_SCANNING':
       return state.isScanning === action.payload ? state : { ...state, isScanning: action.payload };
@@ -478,6 +489,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   }, [activeProfileId]);
 
   const applyLibraryData = useCallback((data: {
+    appliedCatalog?: AppliedCatalog;
     movies?: MediaItem[];
     tvShows?: MediaItem[];
     animeShows?: MediaItem[];
@@ -516,39 +528,40 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return true;
   }, [activeProfileId, clearDetailStateIfScopeChanged, isCurrentLibraryMutation]);
 
-  const lastAppliedIndexRef = useRef<{ index: LibraryIndexPayload; compact: ReturnType<typeof libraryDataFromIndex> } | null>(null);
   const applyCompactIndex = useCallback((index: LibraryIndexPayload, mutationToken?: LibraryMutationToken) => {
-    if (activeProfileIdRef.current !== activeProfileId) return null;
-    // The transport hands back the same object when the host reports the
-    // catalog unchanged; skip re-mapping and reconciling every card.
-    const last = lastAppliedIndexRef.current;
-    if (!mutationToken && last?.index === index
-      && libraryProfileIdRef.current === activeProfileId
-      && stateRef.current.catalogRevision === index.revision) {
-      return last.compact;
-    }
-    const compact = libraryDataFromIndex(index);
-    if (!applyLibraryData(compact, mutationToken)) return null;
-    lastAppliedIndexRef.current = { index, compact };
-    return compact;
-  }, [activeProfileId, applyLibraryData]);
+    if (activeProfileIdRef.current !== activeProfileId || !isCurrentLibraryMutation(mutationToken)) return false;
+    const current = stateRef.current.appliedCatalog;
+    if (current?.profileId === activeProfileId && current.index?.deref() === index) return true;
+    return applyLibraryData({
+      ...libraryDataFromIndex(index),
+      appliedCatalog: index.fingerprint
+        ? { profileId: activeProfileId, fingerprint: index.fingerprint }
+        : { profileId: activeProfileId, index: new WeakRef(index) },
+    }, mutationToken);
+  }, [activeProfileId, applyLibraryData, isCurrentLibraryMutation]);
 
   const loadPrimaryCatalog = useCallback(async (mutationToken?: LibraryMutationToken) => {
-    const requestProfileId = activeProfileId;
-    const index = await desktopApi.getLibraryIndex();
-    if (activeProfileIdRef.current !== requestProfileId) return null;
-    if (!isCurrentLibraryMutation(mutationToken)) return null;
+    const applied = stateRef.current.appliedCatalog;
+    const known = applied?.profileId === activeProfileId ? applied.fingerprint : undefined;
+    let index = await desktopApi.getLibraryIndex(known);
+    if (activeProfileIdRef.current !== activeProfileId || !isCurrentLibraryMutation(mutationToken)) return false;
+    if (index && 'unchanged' in index) {
+      if (applied === stateRef.current.appliedCatalog && known === index.fingerprint) return hasConfiguredFolders(stateRef.current);
+      // The display was replaced or cleared while the conditional read was in flight.
+      index = await desktopApi.getLibraryIndex();
+      if (activeProfileIdRef.current !== activeProfileId || !isCurrentLibraryMutation(mutationToken)) return false;
+    }
     if (index?.catalogVersion === 1) {
-      return applyCompactIndex(index, mutationToken);
+      return applyCompactIndex(index, mutationToken) && hasConfiguredFolders(index);
     }
 
     legacyFallbackCountRef.current += 1;
     console.warn(`[catalog] Compact index unavailable; using legacy library payload (fallback ${legacyFallbackCountRef.current}).`);
     const legacy = await desktopApi.getLibrary();
-    if (activeProfileIdRef.current !== requestProfileId) return null;
-    if (!isCurrentLibraryMutation(mutationToken)) return null;
+    if (activeProfileIdRef.current !== activeProfileId) return false;
+    if (!isCurrentLibraryMutation(mutationToken)) return false;
     const fallback = { ...legacy, catalogRevision: null, catalogTransport: 'legacy' as const };
-    return applyLibraryData(fallback, mutationToken) ? fallback : null;
+    return applyLibraryData(fallback, mutationToken) && hasConfiguredFolders(fallback);
   }, [activeProfileId, applyCompactIndex, applyLibraryData, isCurrentLibraryMutation]);
 
   const applyScanCatalog = useCallback(async (index: LibraryIndexPayload, mutationToken: LibraryMutationToken) => {
@@ -772,10 +785,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const prepareLibrary = async () => {
       dispatch({ type: 'SET_LOADING', payload: true });
       dispatch({ type: 'SET_STARTUP_PREPARED', payload: false });
-      let cached: Awaited<ReturnType<typeof loadPrimaryCatalog>> | null = null;
+      let hasStartupFolders = false;
       const startupMutation = beginLibraryMutation('catalog');
       try {
-        cached = await loadPrimaryCatalog(startupMutation);
+        hasStartupFolders = await loadPrimaryCatalog(startupMutation);
         if (cancelled) return;
       } catch (error) {
         const mutationError = toLibraryMutationError('refresh', error);
@@ -809,7 +822,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           });
         }
 
-        if (cached && activeProfile?.type === 'owner' && hasConfiguredFolders(cached)) {
+        if (hasStartupFolders && activeProfile?.type === 'owner') {
           isScanningRef.current = true;
           dispatch({ type: 'SET_SCANNING', payload: true });
           dispatch({ type: 'SET_SCAN_PROGRESS', payload: 0 });
