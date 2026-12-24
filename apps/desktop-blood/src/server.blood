@@ -1,0 +1,29 @@
+namespace loom
+
+/// WebKit owns the session and credentials. Only the server origin crosses
+/// this boundary. A local connection uses Electron's published identity.
+pub extern service ServerHost {
+    fn prompt(mut origin: [u8], mut written: u64) -> i32 = "loom_server_prompt"
+    fn connect(origin: [u8]) -> i32 = "loom_open_server"
+}
+
+pub fn open_server() -> str needs { ServerHost } {
+    provide { std.mem.Arena } {
+        let address: [u8] = std.slice.new<u8>(2048u64, 0u8)
+        let length: u64 = 0u64
+        let action = ServerHost.prompt(mut address, mut length)
+        if action == 0i32 { return "" }
+        if action == 2i32 && (length == 0u64 || length > 2048u64) {
+            return "Enter an HTTPS server address."
+        }
+        if action != 1i32 && action != 2i32 {
+            return "Could not open the server dialog."
+        }
+        let result = ServerHost.connect(address[0u64..length])
+        if result == 1i32 { return "Start LoomTV Electron on this Mac, then try again." }
+        if result == 2i32 { return "Use an HTTPS address without a path, credentials or query." }
+        if result == 3i32 { return "Restart LoomTV Electron to refresh its server identity." }
+        if result != 0i32 { return "Could not open the viewer." }
+        ""
+    }
+}

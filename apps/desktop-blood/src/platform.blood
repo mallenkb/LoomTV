@@ -1,0 +1,19 @@
+namespace loom
+
+pub extern service Platform {
+    fn choose(mode: u64, mut path: [u8]) -> u64 = "loom_choose_path"
+    fn poster(path: [u8], mut pixels: [u8]) -> u64 = "loom_poster"
+}
+
+priv fn choose_path(mode: u64) -> str needs { Platform } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(4096, 0u8)
+        let n = Platform.choose(mode, mut bytes)
+        if n == 0 || n > bytes.len() { return "" }
+        std.text.from_utf8_slice(bytes[..n]) ?? ""
+    }
+}
+
+pub fn choose_folder() -> str needs { Platform } { choose_path(1) }
+pub fn choose_video() -> str needs { Platform } { choose_path(0) }
+pub fn choose_subtitle() -> str needs { Platform } { choose_path(2) }

@@ -1,0 +1,18 @@
+Package {
+    name: "loom"
+    entry: "loom.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["loom_choose_path", "loom_poster", "loom_player_*", "loom_open_server", "loom_server_prompt"]
+        macos: Link {
+            c_sources: ["native/platform.m", "native/server.m", "native/player.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "UniformTypeIdentifiers"]
+        }
+    } }
+}

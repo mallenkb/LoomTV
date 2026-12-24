@@ -1,0 +1,241 @@
+namespace loom
+
+@derive(Eq, Copy)
+enum Page { Home, Movies, Series, Favorites, History, Folders }
+
+enum Msg {
+    Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
+    AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
+    Favorite(u64), Watched(u64), Play(u64), Restart(u64)
+    Tick(u64), Pause, Seek(i64), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
+    Dismiss
+}
+
+const PAGE_SIZE: u64 = 24
+
+struct State {
+    prefs: Preferences
+    scan: Scan = Scan {}
+    posters: Posters
+    player: PlayerState
+    items: Vec<Media>
+    results: Vec<u64>
+    page: Page = .Home
+    offset: u64 = 0
+    query: str = ""
+    detail: Option<u64> = .None
+    status: str = ""
+    playing: str = ""
+    playing_title: str = ""
+    generation: u64 = 0
+    last_saved: u64 = 0
+}
+
+fn find_item(s: State, path: str) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn filter_items(mut s: State) {
+    let indices = Vec.new<u64>()
+    if s.page == .History {
+        for watch in s.prefs.history {
+            if find_item(s, watch.path) is .Some(i) {
+                if media_matches(s.items[i], s.query) { indices.push(i) }
+            }
+        }
+    } else if s.page != .Folders {
+        for i in 0..s.items.len() {
+            let item = s.items[i]
+            let include = match s.page {
+                .Movies => item.kind == "Movie"
+                .Series => item.kind == "Series"
+                .Favorites => is_favorite(s.prefs, item.path)
+                _ => true
+            }
+            if include && media_matches(item, s.query) { indices.push(i) }
+        }
+    }
+    s.results = move indices
+    if s.offset >= s.results.len() { s.offset = 0 }
+}
+
+fn reload(mut s: State) needs { std.sys.Fs } {
+    s.scan = begin_scan(s.prefs.roots)
+    s.status = ""
+}
+
+fn advance_scan(mut s: State) needs { std.sys.Fs } {
+    scan_batch(mut s.scan)
+    if s.scan.pending.len() > 0 { return }
+    let scan = std.mem.replace(mut s.scan, Scan {})
+    if scan.skipped == 1 { s.status = "Could not read one folder. Check its permissions and scan again." }
+    if scan.skipped > 1 { s.status = "Could not read ${scan.skipped} folders. Check their permissions and scan again." }
+    scan.found.sort_by(|a: Media, b: Media| -> std.Ordering {
+        a.title.cmp(b.title).then(a.episode_order.cmp(b.episode_order)).then(a.path.cmp(b.path))
+    })
+    s.items = move scan.found
+    s.detail = .None
+    s.offset = 0
+    filter_items(mut s)
+}
+
+fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !save_preferences(s.prefs) {
+        s.status = "LoomTV could not save your changes. Check access to the preferences folder."
+    }
+}
+
+fn save_progress(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let position = player_position(s.player)
+    if s.playing == "" || position == 0 { return }
+    record_watch(mut s.prefs, s.playing, position, player_duration(s.player))
+    s.last_saved = position
+    persist(mut s)
+    if s.page == .History { filter_items(mut s) }
+}
+
+fn finish(mut s: State) needs { std.sys.Fs, std.sys.Env, Player } {
+    if s.playing != "" {
+        let _ = player_active(mut s.player)
+        save_progress(mut s)
+        player_stop(mut s.player)
+        s.playing = ""
+        s.playing_title = ""
+    }
+}
+
+fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    finish(mut s)
+    let resume = if restart { 0u64 } else { resume_seconds(s.prefs, path) }
+    s.status = player_play(mut s.player, path, resume)
+    if s.status != "" { return }
+    s.playing = path.clone()
+    s.playing_title = title.clone()
+    s.last_saved = resume
+    s.generation += 1
+    player_volume(s.prefs.volume)
+    cmds.after(std.time.seconds(1), .Tick(s.generation))
+}
+
+fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    if generation != s.generation || s.playing == "" { return }
+    if !player_active(mut s.player) {
+        s.status = player_error(s.player)
+        save_progress(mut s)
+        player_stop(mut s.player)
+        s.playing = ""
+        s.playing_title = ""
+        return
+    }
+    let pos = player_position(s.player)
+    if pos >= s.last_saved + 15 || pos < s.last_saved { save_progress(mut s) }
+    cmds.after(std.time.seconds(1), .Tick(generation))
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost } {
+    match move msg {
+        .Go(page) => {
+            s.page = page
+            s.detail = .None
+            s.offset = 0
+            s.query = ""
+            filter_items(mut s)
+        }
+        .Query(value) => {
+            s.query = move value
+            s.offset = 0
+            s.detail = .None
+            filter_items(mut s)
+        }
+        .Clear => { s.query = ""; s.offset = 0; filter_items(mut s) }
+        .Next => if s.offset + PAGE_SIZE < s.results.len() { s.offset += PAGE_SIZE }
+        .Previous => if s.offset >= PAGE_SIZE { s.offset -= PAGE_SIZE }
+        .Detail(i) => if i < s.items.len() { s.detail = .Some(i) }
+        .Back => s.detail = .None
+        .AddFolder => {
+            let folder = choose_folder()
+            if folder == "" { return }
+            add_root(mut s.prefs, folder)
+            s.page = .Home
+            s.query = ""
+            reload(mut s)
+            persist(mut s)
+        }
+        .RemoveFolder(i) => {
+            if i >= s.prefs.roots.len() { return }
+            let path = s.prefs.roots[i].clone()
+            remove_root(mut s.prefs, path)
+            reload(mut s)
+            persist(mut s)
+        }
+        .Refresh => reload(mut s)
+        .OpenFile => {
+            let path = choose_video()
+            if path == "" { return }
+            let item = media_for_file(path)
+            start_video(mut s, path, item.title, false, mut cmds)
+        }
+        .Connect => s.status = open_server()
+        .Favorite(i) => {
+            if i >= s.items.len() { return }
+            toggle_favorite(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
+        .Watched(i) => {
+            if i >= s.items.len() { return }
+            toggle_watched(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
+        .Play(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            let title = s.items[i].title.clone()
+            start_video(mut s, path, title, false, mut cmds)
+        }
+        .Restart(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            let title = s.items[i].title.clone()
+            start_video(mut s, path, title, true, mut cmds)
+        }
+        .Tick(generation) => poll_video(mut s, generation, mut cmds)
+        .Pause => { player_pause(); save_progress(mut s) }
+        .Seek(delta) => player_seek(delta)
+        .SeekTo(seconds) => player_seek_to(mut s.player, seconds)
+        .AddSubtitle => {
+            let path = choose_subtitle()
+            if path != "" { player_add_subtitle(path) }
+        }
+        .Stop => finish(mut s)
+        .Volume(level) => {
+            s.prefs.volume = level
+            player_volume(level)
+            persist(mut s)
+        }
+        .Mute => player_mute()
+        .Audio => player_audio()
+        .Subtitles => player_subtitles()
+        .Fullscreen => player_fullscreen()
+        .Dismiss => s.status = ""
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+    let s = State {
+        prefs: load_preferences(), posters: Posters {}, player: new_player()
+        items: Vec.new<Media>(), results: Vec.new<u64>()
+    }
+    reload(mut s)
+    if s.prefs.version == 0 {
+        s.status = "Could not read preferences. Changes will only last until LoomTV closes."
+    }
+    provide { ui.WindowHost, Platform, Player, ServerHost } { run_desktop(move s) }
+}

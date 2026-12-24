@@ -1,0 +1,139 @@
+namespace loom
+
+@derive(std.Json)
+pub struct Watch {
+    path: str,
+    position_seconds: u64,
+    duration_seconds: u64,
+    completed: bool,
+}
+
+@derive(std.Json)
+pub struct Preferences {
+    version: u64,
+    roots: Vec<str>,
+    favorites: Vec<str>,
+    history: Vec<Watch>,
+    volume: u64,
+}
+
+// Version zero is a read-only session. Never replace unreadable or newer state.
+priv fn initial_preferences(version: u64) -> Preferences {
+    Preferences { version, roots: [], favorites: [], history: [], volume: 80 }
+}
+
+priv fn state_child(parent: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), parent, child)
+}
+
+pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return initial_preferences(0) }
+    let file = state_child(state_child(base, "loomtv-blood"), "preferences.json")
+    try {
+        if !std.sys.Fs.exists(file)? { return initial_preferences(1) }
+        let data = std.sys.Fs.read_text(file)?
+        let p = std.json.decode<Preferences>(data)?
+        if p.version != 1 { return initial_preferences(0) }
+        if p.volume > 100 { p.volume = 100 }
+        move p
+    } catch { _ => initial_preferences(0) }
+}
+
+pub fn save_preferences(p: Preferences) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if p.version != 1 || base == "" { return false }
+    let dir = state_child(base, "loomtv-blood")
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        // Fs.write replaces the file atomically, preserving the previous save on failure.
+        std.sys.write_text(state_child(dir, "preferences.json"), std.json.encode(p))?
+        true
+    } catch { _ => false }
+}
+
+pub fn add_root(mut p: Preferences, path: str) {
+    if path == "" { return }
+    for root in p.roots {
+        if root == path { return }
+    }
+    p.roots.push(path.clone())
+}
+
+pub fn remove_root(mut p: Preferences, path: str) {
+    p.roots.retain(|root: str| -> bool { root != path })
+}
+
+pub fn is_favorite(p: Preferences, path: str) -> bool {
+    for item in p.favorites {
+        if item == path { return true }
+    }
+    false
+}
+
+pub fn toggle_favorite(mut p: Preferences, path: str) {
+    if path == "" { return }
+    if is_favorite(p, path) {
+        p.favorites.retain(|item: str| -> bool { item != path })
+    } else {
+        p.favorites.push(path.clone())
+    }
+}
+
+pub fn watched(p: Preferences, path: str) -> bool {
+    for item in p.history {
+        if item.path == path { return item.completed }
+    }
+    false
+}
+
+pub fn resume_seconds(p: Preferences, path: str) -> u64 {
+    for item in p.history {
+        if item.path != path { continue }
+        if item.completed || item.position_seconds <= 10 { return 0 }
+        if item.duration_seconds > 0 {
+            if item.position_seconds >= item.duration_seconds { return 0 }
+            if item.duration_seconds - item.position_seconds <= 8 { return 0 }
+        }
+        return item.position_seconds
+    }
+    0
+}
+
+// Maintain one entry per path, with the most recent playback first.
+priv fn remember_watch(mut p: Preferences, path: str, position: u64, duration: u64, completed: bool) {
+    p.history.retain(|item: Watch| -> bool { item.path != path })
+    let entry = Watch {
+        path: path.clone(),
+        position_seconds: position,
+        duration_seconds: duration,
+        completed,
+    }
+    p.history.insert(0, move entry) ?? ()
+}
+
+pub fn record_watch(mut p: Preferences, path: str, position_seconds: u64, duration_seconds: u64) {
+    if path == "" || position_seconds == 0 { return }
+    let position = if duration_seconds > 0 && position_seconds > duration_seconds {
+        duration_seconds
+    } else { position_seconds }
+    // Match the desktop client's 90% threshold without overflowing a u64.
+    let completed = duration_seconds > 0 && position >= duration_seconds - duration_seconds / 10
+    remember_watch(mut p, path, position, duration_seconds, completed)
+}
+
+pub fn toggle_watched(mut p: Preferences, path: str) {
+    if path == "" { return }
+    if watched(p, path) {
+        p.history.retain(|item: Watch| -> bool { item.path != path })
+    } else {
+        let duration = 0u64
+        for item in p.history {
+            if item.path == path { duration = item.duration_seconds }
+        }
+        remember_watch(mut p, path, duration, duration, true)
+    }
+}

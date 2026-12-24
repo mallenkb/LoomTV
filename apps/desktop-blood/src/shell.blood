@@ -1,0 +1,365 @@
+namespace loom
+
+// Match the dark desktop palette and the warm default profile accent.
+fn accent() -> ui.Color { ui.Color.from_rgb(0xffac38, 1.0) }
+fn ink() -> ui.Color { ui.Color.from_rgb(0xfafaf9, 1.0) }
+fn muted() -> ui.Color { ui.Color.from_rgb(0xaaaab2, 1.0) }
+fn black() -> ui.Color { ui.Color.from_rgb(0x050608, 1.0) }
+fn panel() -> ui.Color { ui.Color.from_rgb(0x151518, 1.0) }
+
+fn type_style(mut v: ui.View<Msg>, size: f32, color: ui.Color, strong: bool) -> ui.StyleId {
+    let face = if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), clip_children: true })
+}
+
+fn action(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(13.0, 8.0), radius: 9.0
+        bg: .Some(if primary { accent() } else { ui.Color.from_rgb(0x242428, 1.0) })
+        hover_bg: .Some(if primary { ui.Color.from_rgb(0xffc671, 1.0) } else { ui.Color.from_rgb(0x39393d, 1.0) })
+        pressed_bg: .Some(if primary { ui.Color.from_rgb(0xea9418, 1.0) } else { ui.Color.from_rgb(0x48484e, 1.0) })
+        color: .Some(if primary { black() } else { ink() })
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+fn title_for(page: Page) -> str {
+    match page {
+        .Home => "Home"
+        .Movies => "Movies"
+        .Series => "Series"
+        .Favorites => "My list"
+        .History => "History"
+        .Folders => "Folders"
+    }
+}
+
+fn clock_text(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let rest = seconds % 60
+    if rest < 10 { "${minutes}:0${rest}" } else { "${minutes}:${rest}" }
+}
+
+fn metadata(item: Media) -> str {
+    let text = item.kind.clone()
+    if item.year != "" { text.push("   ${item.year}") }
+    if item.episode != "" { text.push("   ${item.episode}") }
+    move text
+}
+
+fn resume_item(s: State) -> Option<u64> {
+    if s.page != .Home || s.offset > 0 || s.query != "" { return .None }
+    for watch in s.prefs.history {
+        if !watch.completed && watch.position_seconds > 10 && (watch.duration_seconds == 0 || (watch.duration_seconds > 8 && watch.position_seconds < watch.duration_seconds - 8)) {
+            if find_item(s, watch.path) is .Some(i) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn page_end(s: State) -> u64 {
+    if s.results.len() < s.offset + PAGE_SIZE { s.results.len() } else { s.offset + PAGE_SIZE }
+}
+
+fn visible_posters(s: State) -> Vec<str> {
+    let posters = Vec.new<str>()
+    if s.detail is .Some(i) {
+        if s.items[i].poster != "" { posters.push(s.items[i].poster.clone()) }
+    } else {
+        if resume_item(s) is .Some(i) {
+            if s.items[i].poster != "" { posters.push(s.items[i].poster.clone()) }
+        }
+        for pos in s.offset..page_end(s) {
+            let item = s.items[s.results[pos]]
+            if item.poster != "" { posters.push(item.poster.clone()) }
+        }
+    }
+    move posters
+}
+
+fn navigate(s: State, mut v: ui.View<Msg>) {
+    let pages: [Page; 6] = [.Home, .Movies, .Series, .Favorites, .History, .Folders]
+    let mark = type_style(mut v, 23.0, accent(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let compact = v.width() < 910.0
+    v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("logo", "LoomTV", mark)
+        v.on_click(.Go(.Home))
+        v.space()
+        action(mut v, "open", "Open file", false, .OpenFile)
+        action(mut v, "connect", "Connect to server", false, .Connect)
+        action(mut v, "folder", "Add folder", true, .AddFolder)
+    }
+    v.row("tabs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for page in pages {
+            let title = title_for(page)
+            action(mut v, title, title, s.page == page && s.detail is .None, .Go(page))
+        }
+        v.space()
+        if !compact && s.page != .Folders {
+            v.text("count", "${s.items.len()} videos", soft)
+        }
+        if s.scan.active {
+            v.text("scanning", "Scanning · ${s.scan.found.len()} found", soft)
+        } else { action(mut v, "refresh", "Rescan", false, .Refresh) }
+    }
+}
+
+fn search(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 22.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let field = v.style(ui.Style {
+        bg: .Some(panel()), color: .Some(ink()), radius: 10.0, border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x37373c, 1.0)), pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let title = if s.query != "" { "Results" } else if s.page == .Home { "Library" } else { title_for(s.page) }
+    v.row("tools", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.text("heading", title, heading)
+        v.text("count", "${s.results.len()}", soft)
+        v.space()
+        v.text("label", "Search", soft)
+        v.field("search", "Search titles, years or episodes", s.query, ui.FieldSpec {
+            w: .Fixed(260.0), h: .Fixed(36.0), style: field
+        }, |move value| .Query(move value))
+        if s.query != "" { action(mut v, "clear", "Clear", false, .Clear) }
+    }
+}
+
+fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let h = w * 1.5
+    let image = poster_id(s.posters, item.poster)
+    let frame = v.style(ui.Style {
+        bg: .Some(if item.kind == "Series" { ui.Color.from_rgb(0x1c2532, 1.0) } else { ui.Color.from_rgb(0x2c2421, 1.0) })
+        clip_children: true, radius: 10.0, corners: .Squircle
+    })
+    v.col("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame, justify: .Center }) { mut v =>
+        if !image.is_none() {
+            v.image("poster", ui.Size { w, h }, image)
+        } else {
+            let gold = type_style(mut v, 12.0, accent(), true)
+            let name = type_style(mut v, 17.0, ink(), true)
+            v.col("cover", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.text("tag", "LoomTV", gold)
+                v.space()
+                v.text_box("name", item.title, .Fill, .Fixed(24.0), name)
+                v.text_box("meta", metadata(item), .Fill, .Fixed(18.0), gold)
+            }
+        }
+    }
+}
+
+fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let card = v.style(ui.Style {
+        radius: 12.0, clip_children: true, pad: ui.Insets.all(5.0)
+        hover_bg: .Some(ui.Color.from_rgb(0x29292e, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x473725, 1.0))
+    })
+    let title = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 12.0, muted(), false)
+    let resume = resume_seconds(s.prefs, item.path)
+    let meta = if watched(s.prefs, item.path) { "Watched" }
+        else if resume > 0 { "Resume at ${clock_text(resume)}" } else { metadata(item) }
+    v.col_ix(i, ui.Box { w: .Fixed(width), style: card, gap: 5.0 }) { mut v =>
+        artwork(s, i, width - 10.0, mut v)
+        v.text_box("title", item.title, .Fill, .Fixed(19.0), title)
+        v.text_box("meta", meta, .Fill, .Fixed(16.0), soft)
+    }
+    v.on_click(.Detail(i))
+}
+
+fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let resume = resume_seconds(s.prefs, item.path)
+    let hero = v.style(ui.Style { radius: 16.0, bg: .Some(panel()), pad: ui.Insets.all(18.0), clip_children: true })
+    let title = type_style(mut v, if detail { 32.0 } else { 24.0 }, ink(), true)
+    let gold = type_style(mut v, 13.0, accent(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let primary = if resume > 0 { "Resume at ${clock_text(resume)}" } else { "Play" }
+    let w = if detail && v.width() > 900.0 { 236.0 } else if detail { 160.0 } else { 102.0 }
+    v.row("feature", ui.Box { gap: 24.0, align: .Center, style: hero }) { mut v =>
+        artwork(s, i, w, mut v)
+        v.col("info", ui.Box { gap: 12.0, w: .Fill }) { mut v =>
+            v.text("label", if detail { metadata(item) } else { "Continue watching" }, gold)
+            v.text_box("title", item.title, .Fill, .Fixed(if detail { 42.0 } else { 32.0 }), title)
+            if detail {
+                v.text_box("file", item.description, .Fill, .Fixed(20.0), soft)
+            } else {
+                v.text("meta", metadata(item), soft)
+            }
+            v.row("playback", ui.Box { gap: 8.0 }) { mut v =>
+                action(mut v, "play", primary, true, .Play(i))
+                if detail && resume > 0 { action(mut v, "restart", "Start over", false, .Restart(i)) }
+                if !detail { action(mut v, "info", "Details", false, .Detail(i)) }
+            }
+            if detail {
+                let favorite = if is_favorite(s.prefs, item.path) { "Remove from my list" } else { "Add to my list" }
+                let seen = if watched(s.prefs, item.path) { "Mark unwatched" } else { "Mark watched" }
+                v.row("manage", ui.Box { gap: 8.0 }) { mut v =>
+                    action(mut v, "favorite", favorite, false, .Favorite(i))
+                    action(mut v, "seen", seen, false, .Watched(i))
+                }
+                v.text_box("path", item.path, .Fill, .Fixed(20.0), soft)
+            }
+        }
+    }
+}
+
+fn empty_library(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 26.0, ink(), true)
+    let soft = type_style(mut v, 15.0, muted(), false)
+    if s.scan.active {
+        v.text("scan", "Looking for movies and episodes…", soft)
+        return
+    }
+    let blank = s.prefs.roots.len() == 0
+    let label = if s.query != "" { "No matching titles" } else if blank { "Your library starts here" }
+        else if s.page == .History { "No viewing history yet" }
+        else if s.page == .Favorites { "Your list is empty" } else { "No videos found" }
+    let hint = if s.query != "" { "Try a different title, year or episode." }
+        else if blank { "Add a folder of movies or episodes, or connect to a LoomTV server." }
+        else if s.page == .History { "Play a title from your library to see it here." }
+        else if s.page == .Favorites { "Open a title and select Add to my list." }
+        else { "Check your library folders or scan again." }
+    v.col("empty", ui.Box { gap: 16.0, align: .Center, justify: .Center, h: .Fixed(280.0) }) { mut v =>
+        v.text("title", label, heading)
+        v.text("hint", hint, soft)
+        if s.query != "" { action(mut v, "clear", "Clear search", false, .Clear) }
+        else if blank { action(mut v, "add", "Choose a folder", true, .AddFolder) }
+        else { action(mut v, "library", "Browse library", false, .Go(.Home)) }
+    }
+}
+
+fn library_grid(s: State, mut v: ui.View<Msg>) {
+    if s.results.len() == 0 { empty_library(s, mut v); return }
+    let w = v.width() - 76.0
+    let cols: u64 = if w >= 1060.0 { 6 } else if w >= 846.0 { 5 } else if w >= 672.0 { 4 }
+        else if w >= 486.0 { 3 } else if w >= 322.0 { 2 } else { 1 }
+    let cell = (w - (cols - 1).to_f32() * 10.0) / cols.to_f32()
+    let width = if cell > 40.0 { cell } else { 40.0 }
+    let end = page_end(s)
+    for start in s.offset..end {
+        if (start - s.offset) % cols != 0 { continue }
+        v.row_ix(start, ui.Box { gap: 10.0 }) { mut v =>
+            for j in 0..cols {
+                if start + j >= end { break }
+                tile(s, s.results[start + j], width, mut v)
+            }
+        }
+    }
+    if s.results.len() > PAGE_SIZE {
+        let soft = type_style(mut v, 13.0, muted(), false)
+        v.row("pages", ui.Box { gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            if s.offset > 0 { action(mut v, "previous", "Previous", false, .Previous) }
+            v.text("count", "${s.offset + 1} to $end of ${s.results.len()}", soft)
+            if end < s.results.len() { action(mut v, "next", "Next", false, .Next) }
+        }
+    }
+}
+
+fn folders(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 23.0, ink(), true)
+    let soft = type_style(mut v, 14.0, muted(), false)
+    let name = type_style(mut v, 14.0, ink(), true)
+    v.text("head", "Library folders", heading)
+    v.text("hint", "Removing a folder from LoomTV leaves your files on disk.", soft)
+    for i in 0..s.prefs.roots.len() {
+        v.row_ix(i, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.text_box("folder", s.prefs.roots[i], .Fill, .Fixed(25.0), name)
+            action(mut v, "remove", "Remove", false, .RemoveFolder(i))
+        }
+    }
+    if s.prefs.roots.len() == 0 { empty_library(s, mut v) }
+}
+
+fn episode_links(s: State, i: u64, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    if item.episode == "" { return }
+    let before = i > 0 && s.items[i - 1].title == item.title && s.items[i - 1].episode != ""
+    let after = i + 1 < s.items.len() && s.items[i + 1].title == item.title && s.items[i + 1].episode != ""
+    if !before && !after { return }
+    v.row("episodes", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if before {
+            action(mut v, "prev", "Previous · ${s.items[i - 1].episode}", false, .Detail(i - 1))
+        }
+        v.space()
+        if after {
+            action(mut v, "next", "Next · ${s.items[i + 1].episode}", false, .Detail(i + 1))
+            action(mut v, "play", "Play next episode", true, .Play(i + 1))
+        }
+    }
+}
+
+fn player_controls(s: State, mut v: ui.View<Msg>) {
+    let title = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 12.0, muted(), false)
+    let pause = if player_paused(s.player) { "Resume" } else { "Pause" }
+    let position = clock_text(player_position(s.player))
+    let duration = clock_text(player_duration(s.player))
+    let vol = s.prefs.volume
+    let seek_width = v.width() - 100.0
+    let strip = v.style(ui.Style { bg: .Some(panel()), radius: 14.0, pad: ui.Insets.all(14.0) })
+    v.col("controls", ui.Box { gap: 10.0, style: strip }) { mut v =>
+        v.row("info", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("title", s.playing_title, .Fill, .Fixed(20.0), title)
+            v.text("timer", "$position / $duration", soft)
+            action(mut v, "audio", "Audio", false, .Audio)
+            action(mut v, "subtitles", "Subtitles", false, .Subtitles)
+            action(mut v, "add-subs", "Add subtitles", false, .AddSubtitle)
+            action(mut v, "fullscreen", "Full screen", false, .Fullscreen)
+        }
+        if player_duration(s.player) > 0 {
+            ui.kit.slider(mut v, "position", "Playback position", player_position(s.player).to_f32(),
+                ui.kit.SliderSpec { max: player_duration(s.player).to_f32(), width: seek_width, step: 1.0 },
+                .Dark, |value| .SeekTo(value.to_u64()))
+        }
+        v.row("transport", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            action(mut v, "back", "Back 10s", false, .Seek(-10))
+            action(mut v, "pause", pause, true, .Pause)
+            action(mut v, "forward", "Skip 10s", false, .Seek(10))
+            action(mut v, "stop", "Stop", false, .Stop)
+            v.space()
+            action(mut v, "mute", "Mute", false, .Mute)
+            action(mut v, "lower", "−", false, .Volume(if vol > 5 { vol - 5 } else { 0 }))
+            v.text("volume", "$vol%", soft)
+            action(mut v, "raise", "+", false, .Volume(if vol < 95 { vol + 5 } else { 100 }))
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(black()), pad: ui.Insets.xy(28.0, 20.0) })
+    let warning = type_style(mut v, 14.0, accent(), false)
+    v.col("loom", ui.Box { style, gap: 18.0, h: .Fill }) { mut v =>
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .OpenFile)
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .AddFolder)
+        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+        navigate(s, mut v)
+        if s.status != "" {
+            v.row("status", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text_box("message", s.status, .Fill, .Fixed(22.0), warning)
+                action(mut v, "dismiss", "Dismiss", false, .Dismiss)
+            }
+        }
+        if s.detail is .Some(i) {
+            v.key(.Escape, ui.Mods {}, .Back)
+            v.scroll("details", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+                action(mut v, "back", "Back to ${title_for(s.page)}", false, .Back)
+                feature(s, i, true, mut v)
+                episode_links(s, i, mut v)
+            }
+        } else if s.page == .Folders {
+            v.scroll("folders", ui.Box { h: .Fill, gap: 18.0 }) { mut v => folders(s, mut v) }
+        } else {
+            search(s, mut v)
+            let scroll_key = "${title_for(s.page)}-${s.offset}-${s.query}"
+            v.scroll(scroll_key, ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                if resume_item(s) is .Some(i) { feature(s, i, false, mut v) }
+                library_grid(s, mut v)
+            }
+        }
+        if s.playing != "" { player_controls(s, mut v) }
+    }
+}

@@ -1,0 +1,151 @@
+namespace loom
+
+pub extern service Player {
+    fn open() -> u64 = "loom_player_open"
+    fn write(frame: [u8]) -> u64 = "loom_player_write"
+    fn read(mut frame: [u8]) -> i64 = "loom_player_read"
+    fn close() = "loom_player_close"
+}
+
+pub struct PlayerState {
+    running: bool,
+    loaded: bool,
+    paused: bool,
+    seconds: u64,
+    duration: u64,
+    error: str,
+}
+
+pub fn new_player() -> PlayerState {
+    PlayerState { running: false, loaded: false, paused: false, seconds: 0, duration: 0, error: "" }
+}
+
+pub fn player_position(p: PlayerState) -> u64 { p.seconds }
+pub fn player_duration(p: PlayerState) -> u64 { p.duration }
+pub fn player_paused(p: PlayerState) -> bool { p.paused }
+pub fn player_error(p: PlayerState) -> str { p.error.clone() }
+
+pub fn player_stop(mut p: PlayerState) needs { Player } {
+    Player.close()
+    p.running = false
+    p.paused = false
+}
+
+pub fn player_play(mut p: PlayerState, path: str, resume_seconds: u64) -> str needs { Player } {
+    player_stop(mut p)
+    p = new_player()
+    if !path.starts_with("/") { return "Choose a local video file." }
+    let status = Player.open()
+    if status == 1 { return "Install mpv to play local videos." }
+    if status != 0 { return "Could not start mpv." }
+
+    // Keep file paths off the command line. JSON escaping protects the line framing.
+    let file = std.json.encode(path)
+    let watch_time = "{\"command\":[\"observe_property\",1,\"time-pos\"]}\n"
+    let watch_duration = "{\"command\":[\"observe_property\",2,\"duration\"]}\n"
+    let watch_pause = "{\"command\":[\"observe_property\",3,\"pause\"]}\n"
+    let start = "{\"command\":[\"set_property\",\"start\",\"${resume_seconds}\"]}\n"
+    let load = "{\"command\":[\"loadfile\",${file}],\"request_id\":1}\n"
+    if Player.write("${watch_time}${watch_duration}${watch_pause}${start}${load}") != 1 {
+        Player.close()
+        return "Could not open the video in mpv."
+    }
+    p.running = true
+    p.seconds = resume_seconds
+    ""
+}
+
+pub fn player_pause() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"pause\"]}\n")
+}
+
+pub fn player_seek(delta_seconds: i64) needs { Player } {
+    let _ = Player.write("{\"command\":[\"seek\",${delta_seconds},\"relative+exact\"]}\n")
+}
+
+pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {
+    if seconds > p.duration || !p.running { return }
+    if Player.write("{\"command\":[\"seek\",${seconds},\"absolute+exact\"]}\n") == 1 {
+        p.seconds = seconds
+    }
+}
+
+pub fn player_add_subtitle(path: str) needs { Player } {
+    if !path.starts_with("/") { return }
+    let file = std.json.encode(path)
+    let _ = Player.write("{\"command\":[\"sub-add\",${file},\"select\"]}\n")
+}
+
+pub fn player_volume(volume: u64) needs { Player } {
+    let level = if volume > 100 { 100u64 } else { volume }
+    let _ = Player.write("{\"command\":[\"set_property\",\"volume\",${level}]}\n")
+}
+
+pub fn player_fullscreen() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"fullscreen\"]}\n")
+}
+
+pub fn player_mute() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"mute\"]}\n")
+}
+
+pub fn player_subtitles() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"sid\"]}\n")
+}
+
+pub fn player_audio() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"aid\"]}\n")
+}
+
+priv fn mpv_text(msg: std.json.Value, key: str) -> str {
+    let .Some(value) = msg.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn mpv_event(mut p: PlayerState, frame: [u8]) {
+    let msg = std.json.Value.parse_bytes(frame) ?? std.json.Value.Null
+    let event = mpv_text(msg, "event")
+    if event == "file-loaded" { p.loaded = true }
+    if event == "end-file" {
+        let why = mpv_text(msg, "reason")
+        if why == "redirect" { return }
+        if why == "error" { p.error = "mpv could not play this file." }
+        if why == "eof" && p.duration > 0 { p.seconds = p.duration }
+        p.running = false
+    }
+    if event == "" && msg.get_view("request_id") is .Some(_) && mpv_text(msg, "error") != "success" {
+        p.error = "mpv could not open this file."
+        p.running = false
+    }
+    if event != "property-change" { return }
+    let name = mpv_text(msg, "name")
+    let .Some(value) = msg.get_view("data") else { return }
+    if name == "pause" { p.paused = value.as_bool() ?? false }
+    let .Some(seconds) = value.as_f64() else { return }
+    if seconds < 0.0 || seconds > 9007199254740991.0 { return }
+    if name == "duration" { p.duration = seconds.to_u64() }
+    if name == "time-pos" { p.seconds = seconds.to_u64() }
+}
+
+// Drain a bounded number of frames per UI tick. Keep the last valid sample after close.
+pub fn player_active(mut p: PlayerState) -> bool needs { Player } {
+    if !p.running { return false }
+    provide { std.mem.Arena } {
+        let frame: [u8] = std.slice.new<u8>(65536u64, 0u8)
+        for _ in 0u64..256u64 {
+            let count = Player.read(mut frame)
+            if count == 0 { break }
+            if count < 0 {
+                if count < -1 || !p.loaded { p.error = "Playback ended unexpectedly." }
+                player_stop(mut p)
+                break
+            }
+            mpv_event(mut p, frame[0u64..count.to_u64()])
+            if !p.running {
+                player_stop(mut p)
+                break
+            }
+        }
+    }
+    p.running
+}

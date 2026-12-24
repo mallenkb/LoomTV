@@ -1,0 +1,96 @@
+namespace loom
+
+struct Cover {
+    path: str
+    image: ui.ImageId
+}
+
+struct Posters { entries: Vec<Cover> = [] }
+
+fn poster_id(cache: Posters, path: str) -> ui.ImageId {
+    for entry in cache.entries {
+        if entry.path == path { return entry.image }
+    }
+    ui.ImageId.none()
+}
+
+priv fn load_cover(mut window: ui.Window, path: str) -> ui.ImageId needs { Platform, ui.WindowHost } {
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(320 * 480 * 4, 0u8)
+        if Platform.poster(path, mut pixels) == 0 { return ui.ImageId.none() }
+        window.upload_image(pixels, 320, 480)
+    }
+}
+
+// Only keep textures for the current page. Failed decodes stay cached until
+// the card leaves the page so a broken file never stalls every frame.
+priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>) -> bool
+    needs { Platform, ui.WindowHost } {
+    let changed = false
+    let i = cache.entries.len()
+    while i > 0 {
+        i -= 1
+        let keep = false
+        for path in paths {
+            if path == cache.entries[i].path { keep = true; break }
+        }
+        if !keep {
+            window.release_image(cache.entries[i].image)
+            let _ = cache.entries.try_remove(i)
+            changed = true
+        }
+    }
+    let loaded: u64 = 0
+    for path in paths {
+        if path == "" { continue }
+        let found = false
+        for entry in cache.entries {
+            if entry.path == path { found = true; break }
+        }
+        if found { continue }
+        let image = load_cover(mut window, path)
+        cache.entries.push(Cover { path: path.clone(), image })
+        changed = true
+        loaded += 1
+        if loaded == 3 { break }
+    }
+    changed
+}
+
+fn run_desktop(move s: State) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost } {
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    runner.set_idle_wait_ms(12)
+    defer runner.close()
+    defer finish(mut s)
+    while runner.next(mut s,
+        |_, mut shell| {
+            shell.window_with(ui.app.MAIN, "LoomTV", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1250.0, h: 820.0 }
+                    min: .Some(ui.app.Size { w: 920.0, h: 640.0 })
+                }
+                capacity: 1024
+            })
+        },
+        |_, state, mut v| { draw(state, mut v) },
+        |mut state, move msg, mut cmds| { on(mut state, move msg, mut cmds) }
+    ) {
+        if runner.open_error_count() > 0 { return 2u8 }
+        let scanning = s.scan.active
+        if scanning { advance_scan(mut s) }
+        let refresh = scanning && !s.scan.active
+        let paths = visible_posters(s)
+        let changed = false
+        let _ = runner.with_window(ui.app.MAIN, |mut window| {
+            if refresh {
+                for entry in s.posters.entries { window.release_image(entry.image) }
+                s.posters.entries.clear()
+            }
+            changed = sync_posters(mut s.posters, mut window, paths)
+        })
+        if scanning || changed { runner.invalidate(ui.app.MAIN) }
+        runner.set_idle_wait_ms(if scanning || changed { 12u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+    }
+    0u8
+}
