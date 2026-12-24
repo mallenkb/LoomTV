@@ -1,0 +1,30 @@
+namespace loom
+
+test "XMLTV timestamps honor offsets and leap years" {
+    assert xmltv_time("19700102000000 +0000") == 86400
+    assert xmltv_time("197001020100 +0100") == 86400
+    assert xmltv_time("19700101183000 -0530") == 86400
+    assert xmltv_time("20240229000000") == 1709164800
+    assert xmltv_time("20230229000000") == 0
+    assert xmltv_time("20240230240000 +2560") == 0
+    assert xmltv_time("2024") == 0
+}
+
+test "XMLTV now and next match M3U IDs or display names and decode entities" {
+    let schedule = parse_schedule(r#"<tv><channel id="a"><display-name>Weather</display-name></channel><programme channel="a" start="19700102020000 +0000" stop="19700102030000 +0000"><title>Rain</title></programme><programme channel="a" start="19700102000000 +0000" stop="19700102020000 +0000"><title>Sun &amp; Sky</title></programme></tv>"#)?
+    assert schedule.programs.len() == 2
+    let channel = HubEntry { name: "Weather" }
+    assert current_program(schedule, channel, 86400) == "Now  Sun & Sky     Next  Rain"
+    let other = HubEntry { id: "a", name: "Another name" }
+    assert current_program(schedule, other, 93600) == "Now  Rain"
+    assert current_program(schedule, other, 97200) == ""
+    assert current_program(schedule, HubEntry { name: "No match" }, 86400) == ""
+}
+
+test "playlist replacement clears the previous guide and keeps the new channel ID" {
+    let s = addon_fixture()
+    s.hub.guide.schedule = .Some(parse_schedule("<tv/>")?)
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1 tvg-id=\"station\",News\nhttps://example.org/video.m3u8")
+    assert s.hub.channels[0].id == "station"
+    assert s.hub.guide.schedule is .None
+}

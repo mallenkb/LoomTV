@@ -2,7 +2,7 @@
 import { randomBytes, X509Certificate } from 'node:crypto';
 import { fstatSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { isIPv4 } from 'node:net';
 import { resolveRuntimePaths } from '@loom-media-server/runtime-paths';
@@ -10,12 +10,16 @@ import { createCanonicalVideoServer, isCanonicalSetupRequired, readServerVersion
 import { loadOrCreateLanTlsIdentity } from './identity.mjs';
 
 // No shared Electron profile, inherited listener settings or public bootstrap output.
+const portable = process.argv[4] === '--portable';
 if (!fstatSync(0).isFIFO() || !fstatSync(1).isFIFO()) process.exit(1);
+if (portable && !isAbsolute(process.env.LOOMTV_BLOOD_DATA || '')) process.exit(1);
 process.umask(0o077);
-process.env.LOOMTV_FFMPEG_PATH = join(import.meta.dirname, "..", "ffmpeg", "mac", "ffmpeg");
-process.env.LOOMTV_FFPROBE_PATH = join(import.meta.dirname, "..", "ffmpeg", "mac", "ffprobe");
+if (!portable) {
+  process.env.LOOMTV_FFMPEG_PATH = join(import.meta.dirname, '..', 'ffmpeg', 'mac', 'ffmpeg');
+  process.env.LOOMTV_FFPROBE_PATH = join(import.meta.dirname, '..', 'ffmpeg', 'mac', 'ffprobe');
+}
 const paths = resolveRuntimePaths({
-  dataDir: join(process.env.HOME, 'Library', 'Application Support', 'LoomTV Blood', 'Server'),
+  dataDir: portable ? process.env.LOOMTV_BLOOD_DATA : join(process.env.HOME, 'Library', 'Application Support', 'LoomTV Blood', 'Server'),
   mediaDir: process.argv[2] || null,
   env: {},
 });
@@ -29,8 +33,9 @@ function isPrivateInterface() {
   if (!isIPv4(host)) return false;
   const [a, b] = host.split('.').map(Number);
   if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return false;
+  const adapter = portable ? /^(?:eth\d+|en[a-z0-9]+|wl[a-z0-9]+|Wi-Fi(?: \d+)?|Ethernet(?: \d+)?)$/i : /^en[0-9]+$/;
   return Object.entries(networkInterfaces()).some(([name, entries]) =>
-    /^en[0-9]+$/.test(name) && entries.some((entry) => !entry.internal && entry.address === host));
+    adapter.test(name) && entries.some((entry) => !entry.internal && entry.address === host));
 }
 if (lan) {
   if (!isPrivateInterface()) process.exit(20);

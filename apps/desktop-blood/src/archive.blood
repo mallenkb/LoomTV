@@ -1,0 +1,226 @@
+namespace loom
+
+struct ArchiveSession {
+    open: bool = false
+    query: str = ""
+    year: str = ""
+    recent: bool = false
+    page: u64 = 1
+    more: bool = false
+    selected: u64 = 0
+    films: Vec<HubEntry> = []
+}
+
+enum ArchiveAction {
+    Open, Back, Title(str), Year(str), Search, Order, Earlier, More, Resolve(u64), Play(u64), Save(u64)
+}
+
+// Match the Electron catalog filters. Quote the title separately from URL escaping.
+fn archive_url(a: ArchiveSession) -> str {
+    let licenses = Vec.new<str>()
+    for scheme in ["https", "http"] {
+        for suffix in ["publicdomain/mark/1.0/", "publicdomain/zero/1.0/", "licenses/publicdomain/"] {
+            licenses.push("licenseurl:\"${scheme}://creativecommons.org/${suffix}\"")
+        }
+    }
+    let terms = "mediatype:movies AND collection:feature_films AND ("
+    terms.push(std.text.join(licenses, " OR "))
+    terms.push(") AND NOT subject:(adult OR nudity OR sex OR porn OR pornography OR exploitation)")
+    let title = a.query.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+    if title != "" { terms.push(" AND title:\"${title}\"") }
+    if a.year != "" { terms.push(" AND year:${a.year}") }
+    let url = "https://archive.org/advancedsearch.php?q="
+    std.url.encode_component(mut url, terms)
+    for field in ["identifier", "title", "year", "licenseurl"] { url.push("&fl%5B%5D=$field") }
+    let sort = if a.recent { "publicdate" } else { "downloads" }
+    url.push("&sort%5B%5D=${sort}%20desc&rows=30&page=${a.page}&output=json")
+    move url
+}
+
+fn archive_id(id: str) -> bool {
+    id.len() > 0 && id.len() <= 200 && std.text.is_ascii_alnum(id.byte(0)) && catalog_part(id) && !id.contains(":")
+}
+
+priv fn archive_field(row: std.json.Value, key: str) -> str {
+    let .Some(v) = row.get_view(key) else { return "" }
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(part) {
+                let text = part.as_str() ?? ""
+                if text != "" { return move text }
+            }
+        }
+    }
+    if (v.as_u64() ?? 0) > 0 {
+        let n = v.as_u64() ?? 0
+        return "$n"
+    }
+    v.as_str() ?? ""
+}
+
+priv fn archive_public(row: std.json.Value) -> bool {
+    let value = archive_field(row, "licenseurl").replace("http://", "https://")
+    value == "https://creativecommons.org/publicdomain/mark/1.0/" ||
+        value == "https://creativecommons.org/publicdomain/zero/1.0/" ||
+        value == "https://creativecommons.org/licenses/publicdomain/"
+}
+
+priv fn archive_restricted(row: std.json.Value, key: str) -> bool {
+    let .Some(v) = row.get_view(key) else { return false }
+    let flag = std.text.lower(archive_field(row, key))
+    (v.as_bool() ?? false) || flag == "true" || flag == "1"
+}
+
+// Build a URL from known components. The record cannot supply a host or a
+// redirect URL. Select the best full-length direct file, then prefer larger copies.
+fn archive_source(id: str, data: std.json.Value) -> str {
+    if !archive_id(id) || archive_restricted(data, "is_dark") { return "" }
+    let .Some(meta) = data.get_view("metadata") else { return "" }
+    if archive_restricted(meta, "access_restricted") || !archive_public(meta) { return "" }
+    if hub_field(meta, "identifier") != id { return "" }
+    let .Some(files) = data.get_view("files") else { return "" }
+    if !files.is_array() { return "" }
+    let best: u64 = 0
+    let largest: u64 = 0
+    let selected = ""
+    for i in 0..files.len() {
+        let .Some(file) = files.at_view(i) else { continue }
+        if archive_restricted(file, "private") { continue }
+        let name = hub_field(file, "name")
+        if name.len() == 0 || name.len() > 4096 || name.contains("\\") { continue }
+        let size = std.num.parse_u64(archive_field(file, "size")) ?? 0
+        if size == 0 { continue }
+        let low = std.text.ascii_lower_str(name)
+        let rank: u64 = match std.path.extension(low) ?? "" {
+            "mp4" => if low.contains("512kb") || low.contains("lowres") { 70 } else { 100 },
+            "m4v" => 95, "webm" => 90, "mkv" | "mov" | "avi" | "ts" => 60, _ => 0
+        }
+        if rank == 0 || rank < best || (rank == best && size <= largest) { continue }
+        let bad = false
+        for n in 0..name.len() { if name.byte(n) < 32 || name.byte(n) == 127 { bad = true } }
+        for word in low.replace(".", " ").replace("_", " ").replace("-", " ").replace("/", " ").split_whitespace() {
+            if word == "sample" || word == "preview" || word == "trailer" || word == "thumb" { bad = true }
+        }
+        let url = "https://archive.org/download/$id"
+        for part in name.split("/") {
+            if part == "" || part == "." || part == ".." { bad = true; break }
+            url.push("/")
+            std.url.encode_component(mut url, part)
+        }
+        if bad || !media_https(url) { continue }
+        selected = move url
+        best = rank
+        largest = size
+    }
+    move selected
+}
+
+fn archive_response(mut s: State, text: str, purpose: u64) {
+    let data = std.json.Value.parse(text) ?? std.json.Value.Null
+    if purpose == 8 {
+        let i = s.hub.archive.selected
+        if i >= s.hub.archive.films.len() { return }
+        let url = archive_source(s.hub.archive.films[i].id, data)
+        if url == "" { s.status = "Archive.org has no eligible public video for this film."; return }
+        s.hub.archive.films[i].url = move url
+        return
+    }
+    s.hub.archive.films.clear()
+    s.hub.archive.more = false
+    s.status = "Archive.org returned an unreadable catalog."
+    let .Some(response) = data.get_view("response") else { return }
+    let .Some(docs) = response.get_view("docs") else { return }
+    if !docs.is_array() || docs.len() > 30 { return }
+    s.hub.archive.more = episode_number_field(response, "numFound") > s.hub.archive.page * 30
+    for i in 0..docs.len() {
+        let .Some(doc) = docs.at_view(i) else { continue }
+        let id = hub_field(doc, "identifier")
+        if !archive_id(id) || !archive_public(doc) { continue }
+        let title = archive_field(doc, "title")
+        let name = if title == "" { id.clone() } else { title.clone() }
+        s.hub.archive.films.push(HubEntry { id: move id, name: move name, info: archive_field(doc, "year") })
+    }
+    s.status = if s.hub.archive.films.len() == 0 { "No films matched your search." } else { "" }
+}
+
+fn archive_action(mut s: State, move op: ArchiveAction, mut cmds: ui.Cmds<Msg>)
+    needs { Player, MediaHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child { return }
+    match move op {
+        .Open => s.hub.archive = ArchiveSession { open: true }
+        .Back => {
+            if s.hub.pending == 7 || s.hub.pending == 8 { MediaHost.cancel(0); s.hub.pending = 0 }
+            s.hub.archive = ArchiveSession {}
+            return
+        }
+        .Title(value) => { s.hub.archive.query = move value; return }
+        .Year(value) => { s.hub.archive.year = move value; return }
+        .Search => s.hub.archive.page = 1
+        .Order => { s.hub.archive.page = 1; s.hub.archive.recent = !s.hub.archive.recent }
+        .Earlier => if s.hub.archive.page > 1 { s.hub.archive.page -= 1 }
+        .More => if s.hub.archive.more { s.hub.archive.page += 1 }
+        .Resolve(i) => {
+            if i >= s.hub.archive.films.len() { return }
+            s.hub.archive.selected = i
+            let url = "https://archive.org/metadata/${s.hub.archive.films[i].id}"
+            request_feed(mut s, url, 8)
+            return
+        }
+        .Play(i) => {
+            if i >= s.hub.archive.films.len() { return }
+            let url = s.hub.archive.films[i].url.clone()
+            let label = s.hub.archive.films[i].name.clone()
+            launch_stream(mut s, url, label, mut cmds)
+            return
+        }
+        .Save(i) => {
+            if i >= s.hub.archive.films.len() { return }
+            let url = s.hub.archive.films[i].url.clone()
+            start_transfer(mut s, url)
+            return
+        }
+    }
+    let year = std.num.parse_u64(s.hub.archive.year) ?? 0
+    if s.hub.archive.year != "" && (s.hub.archive.year.len() != 4 || year < 1800 || year > 2099) {
+        s.status = "Enter a four-digit year or leave the year blank."
+        return
+    }
+    if s.hub.archive.query.len() > 512 { s.status = "Try a shorter title."; return }
+    let url = archive_url(s.hub.archive)
+    s.hub.archive.films.clear()
+    s.hub.archive.more = false
+    request_feed(mut s, url, 7)
+}
+
+fn archive_panel(s: State, mut v: ui.View<Msg>) {
+    let a = s.hub.archive
+    let field = v.style(ui.Style { bg: .Some(panel()), color: .Some(ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let text = type_style(mut v, 13.0, muted(), false)
+    media_header(mut v, "archive-header", "Archive.org", "Feature films marked as public domain. Searches go to Archive.org.")
+    v.row("archive-search", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        action(s, mut v, "back", "Back", false, .MediaOp(.Archive(.Back)))
+        v.field("title", "Film title", a.query, ui.FieldSpec { style: field, w: .Fill }, |move q| .MediaOp(.Archive(.Title(move q))))
+        v.field("year", "Year", a.year, ui.FieldSpec { style: field, w: .Fixed(88.0) }, |move y| .MediaOp(.Archive(.Year(move y))))
+        action(s, mut v, "find", "Search", true, .MediaOp(.Archive(.Search)))
+        action(s, mut v, "sort", if a.recent { "Recently added" } else { "Popular" }, false, .MediaOp(.Archive(.Order)))
+    }
+    pending_feed(s, mut v)
+    if s.hub.pending != 0 { return }
+    v.row("archive-page", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if a.page > 1 { action(s, mut v, "previous", "Previous", false, .MediaOp(.Archive(.Earlier))) }
+        v.text("page", "Page ${a.page}", text)
+        if a.more { action(s, mut v, "next", "Next", false, .MediaOp(.Archive(.More))) }
+    }
+    for i in 0..a.films.len() {
+        let film = a.films[i]
+        v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            media_caption(mut v, film.name, film.info)
+            if film.url == "" {
+                action(s, mut v, "resolve", "Find video", false, .MediaOp(.Archive(.Resolve(i))))
+            } else {
+                action(s, mut v, "play", "Play", true, .MediaOp(.Archive(.Play(i))))
+                action(s, mut v, "save", "Download", false, .MediaOp(.Archive(.Save(i))))
+            }
+        }
+    }
+}

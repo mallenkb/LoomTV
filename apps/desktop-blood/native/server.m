@@ -80,8 +80,69 @@ static NSTimeInterval stopDeadline;
 static NSString *const browseFolder = @"LoomBloodServerMediaRoot";
 
 
+// Each published snapshot belongs to one viewer window and one selection.
+// Switching profiles invalidates even an outstanding asynchronous response.
+static __weak LoomServerViewer *catalogViewer;
+static uint64_t catalogEpoch = 1;
+static NSData *catalogJSON;
+static BOOL catalogPending;
+
+static void clearCatalog(LoomServerViewer *next) {
+    catalogViewer = next;
+    catalogJSON = nil;
+    catalogPending = NO;
+    catalogEpoch++;
+}
+
+static BOOL viewerPath(NSURL *url) {
+    return [url.path isEqual:@"/app"] || [url.path isEqual:@"/app/"];
+}
+
+@interface ProfileObserver : NSObject <WKScriptMessageHandler>
+@end
+
+@implementation ProfileObserver
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (message.frameInfo.mainFrame && message.webView == catalogViewer.window.contentView) {
+        clearCatalog(catalogViewer);
+    }
+}
+@end
+
+static void observeProfile(WKWebViewConfiguration *config) {
+    NSString *watch = @"const app = document.getElementById('appView'), active = document.getElementById('activeProfile');"
+                       "if (app && active) {"
+                       "let last = app.className + active.textContent;"
+                       "const observer = new MutationObserver(() => {"
+                       "  const next = app.className + active.textContent;"
+                       "  if (next !== last) { last = next; window.loomScope = null;"
+                       "    window.webkit.messageHandlers.changed.postMessage(true); }"
+                       "});"
+                       "observer.observe(app,{attributeFilter:['class']});"
+                       "observer.observe(active,{childList:true,subtree:true,characterData:true});"
+                       "}";
+    WKContentWorld *world = WKContentWorld.defaultClientWorld;
+    [config.userContentController addScriptMessageHandler:[ProfileObserver new] contentWorld:world name:@"changed"];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:watch
+        injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES inContentWorld:world]];
+}
+
 @implementation LoomServerViewer
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    WKWebView *web = (WKWebView *)self.window.contentView;
+    if (catalogViewer != self && viewerPath(web.URL) && [self matches:web.URL]) clearCatalog(self);
+}
+
+- (void)webView:(WKWebView *)web didStartProvisionalNavigation:(WKNavigation *)navigation {
+    if (self == catalogViewer) clearCatalog(nil);
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
+    if (self == catalogViewer) clearCatalog(nil);
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
+    if (self == catalogViewer) clearCatalog(nil);
     WKWebView *web = (WKWebView *)self.window.contentView;
     web.navigationDelegate = nil;
     [web stopLoading];
@@ -136,6 +197,7 @@ static NSString *const browseFolder = @"LoomBloodServerMediaRoot";
 }
 
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    if (viewerPath(web.URL) && [self matches:web.URL]) clearCatalog(self);
     if (self == localViewer && [self matches:web.URL] &&
         ([web.URL.path isEqual:@"/setup"] || [web.URL.path isEqual:@"/setup/"]) && localClaim) {
         // Supply the one-time claim only to the pinned bundled server's setup form.
@@ -231,6 +293,8 @@ static LoomServerViewer *showViewer(NSURL *origin, NSData *pin, BOOL local) {
     window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     window.contentMinSize = NSMakeSize(640, 400);
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    observeProfile(configuration);
+    if (local && !localSession) localSession = WKWebsiteDataStore.nonPersistentDataStore;
     configuration.websiteDataStore = local ? localSession : WKWebsiteDataStore.nonPersistentDataStore;
     WKWebView *web = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:configuration];
     web.navigationDelegate = client;
@@ -456,4 +520,49 @@ uint64_t loom_server_root(uint8_t *bytes, size_t capacity) {
 void loom_server_shutdown(void) {
     [viewer.window close];
     requestStop();
+}
+
+uint64_t loom_server_epoch(void) { return catalogEpoch; }
+
+uint64_t loom_server_snapshot(uint8_t *data, size_t capacity) {
+    const size_t n = catalogJSON.length;
+    if (n && n <= capacity) [catalogJSON getBytes:data length:n];
+    return n;
+}
+
+int32_t loom_server_sync(int32_t op, const uint8_t *payload, size_t length) {
+    if (op == -1) {
+        [viewer.window close];
+        [localViewer.window close];
+        localSession = nil;
+        clearCatalog(nil);
+        return 1;
+    }
+    LoomServerViewer *client = catalogViewer;
+    WKWebView *web = (WKWebView *)client.window.contentView;
+    if (!client || !viewerPath(web.URL) || ![client matches:web.URL]) return 0;
+    if (catalogPending) return 2;
+    if (op < 0 || op > 5 || length > 16384) return 0;
+    NSURL *path = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Server/sync.js"];
+    NSString *script = [NSString stringWithContentsOfURL:path encoding:NSUTF8StringEncoding error:nil];
+    if (!script.length) return 0;
+    NSDictionary *request = length ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:payload length:length]
+        options:0 error:nil] : @{};
+    if (![request isKindOfClass:NSDictionary.class]) return 0;
+    const uint64_t generation = catalogEpoch;
+    catalogPending = YES;
+    if (op == 4) [client.window makeKeyAndOrderFront:nil];
+    [web callAsyncJavaScript:[script stringByAppendingString:@"\nreturn await syncProfile(originURL, operation, input);"]
+                   arguments:@{@"originURL":client.origin.absoluteString, @"operation":@(op), @"input":request}
+                     inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+           completionHandler:^(id result, NSError *error) {
+        if (generation != catalogEpoch || client != catalogViewer) return;
+        NSData *json = !error && [result isKindOfClass:NSDictionary.class] ?
+            [NSJSONSerialization dataWithJSONObject:result options:0 error:nil] : nil;
+        catalogJSON = json.length && json.length <= 16 * 1024 * 1024 ? json :
+            [@"{\"issue\":2}" dataUsingEncoding:NSUTF8StringEncoding];
+        catalogPending = NO;
+        catalogEpoch++;
+    }];
+    return 1;
 }

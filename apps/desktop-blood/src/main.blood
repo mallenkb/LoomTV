@@ -17,6 +17,10 @@ const PAGE_SIZE: u64 = 24
 
 struct State {
     prefs: Preferences
+    locked: bool = false
+    profile_generation: u64 = 0
+    detection: Detection = Detection {}
+    server_catalog: ServerCatalog = ServerCatalog {}
     commands: Commands = Commands {}
     markers: Markers = Markers {}
     sort_order: u64 = 0
@@ -50,6 +54,14 @@ fn find_item(s: State, path: str) -> Option<u64> {
 }
 
 fn reload(mut s: State) needs { std.sys.Fs } {
+    if s.locked { return }
+    if s.prefs.child {
+        s.scan = Scan {}
+        s.items = child_library(s.prefs)
+        s.detail = .None
+        filter_items(mut s)
+        return
+    }
     s.scan = begin_scan(s.prefs.roots)
     s.status = ""
 }
@@ -80,7 +92,7 @@ fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 
 fn save_progress(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     let position = player_position(s.player)
-    if !s.playing.starts_with("/") || position == 0 { return }
+    if !is_local_media_path(s.playing) || position == 0 { return }
     record_watch(mut s.prefs, s.playing, position, player_duration(s.player))
     s.last_saved = position
     persist(mut s)
@@ -110,6 +122,13 @@ fn open_local(mut s: State, path: str, mut cmds: ui.Cmds<Msg>)
 
 fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.Cmds<Msg>)
     needs { std.sys.Fs, std.sys.Env, Player } {
+    if s.prefs.child {
+        let resolved = std.sys.Fs.resolve(path) ?? ""
+        if resolved != path || !allowed_media(s.prefs, path) {
+            s.status = "This video is unavailable."
+            return
+        }
+    }
     finish(mut s)
     let resume = if restart { 0u64 } else { resume_seconds(s.prefs, path) }
     s.status = player_play(mut s.player, path, resume)
@@ -119,12 +138,13 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
     s.last_saved = resume
     s.generation += 1
     player_volume(s.prefs.volume)
+    apply_playback_defaults(mut s)
     cmds.after(std.time.seconds(1), .Tick(s.generation))
 }
 
 // Only the decoder's natural completion event can start another episode.
 fn next_episode(s: State) -> Option<u64> {
-    if !s.prefs.autoplay || !s.player.eof || !s.playing.starts_with("/") { return .None }
+    if !s.prefs.autoplay || !s.player.eof || !is_local_media_path(s.playing) { return .None }
     let .Some(i) = find_item(s, s.playing) else { return .None }
     let item = s.items[i]
     if item.episode == "" { return .None }
@@ -161,7 +181,8 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost } {
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost } {
+    if !profile_permits(s, msg) { return }
     match move msg {
         .Commands(a) => command_action(mut s, move a, mut cmds)
         .RevealPath(path) => MediaHost.show(path, 1)
@@ -170,12 +191,32 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Transport(a) => transport(mut s, move a)
         .Metadata(a) => metadata_action(mut s, move a)
         .Settings(a) => {
-            let profile = s.prefs.profile.clone()
-            let importing = a is .Import
+            let profile_generation = s.profile_generation
+            let was_locked = s.locked
             settings_action(mut s, move a)
-            if importing || s.prefs.profile != profile {
+            if was_locked != s.locked || s.profile_generation != profile_generation {
+                server_detach(mut s)
+                DetectionHost.cancel()
+                s.detection = Detection {}
+                close_monitor()
+                s.metadata = MetadataBook {}
+                s.markers = Markers {}
+                s.hub = MediaHub {}
+                MediaHost.shutdown()
+                s.scan = Scan {}
+                s.items.clear()
+                s.results.clear()
+                s.browse = Browse {}
+                s.detail = .None
+                s.query = ""
+                s.offset = 0
                 reset_commands(mut s)
-                reset_hub(mut s)
+                if !s.locked && !s.prefs.child {
+                    s.metadata = load_metadata()
+                    s.markers = load_markers()
+                    load_hub(mut s)
+                }
+                reload(mut s)
                 s.sort_order = 0
                 s.watch_filter = 0
                 filter_items(mut s)
@@ -277,11 +318,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
         prefs: load_preferences(), posters: Posters {}, player: new_player()
         items: Vec.new<Media>(), results: Vec.new<u64>()
     }
-    s.metadata = load_metadata()
-    s.markers = load_markers()
+    s.locked = s.prefs.pin_required
+    if !s.locked && !s.prefs.child {
+        s.metadata = load_metadata()
+        s.markers = load_markers()
+    }
     reload(mut s)
     if s.prefs.version == 0 {
         s.status = "Could not read preferences. Changes will only last until LoomTV closes."
     }
-    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost } { load_hub(mut s); run_desktop(move s) }
+    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost } {
+        if !s.locked && !s.prefs.child { load_hub(mut s) }
+        run_desktop(move s)
+    }
 }

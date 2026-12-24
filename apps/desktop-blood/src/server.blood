@@ -3,6 +3,9 @@ namespace loom
 /// Keep sign-in state inside ephemeral WebKit sessions. The app owns only
 /// the server lifecycle, published origin and optional browse folder.
 pub extern service ServerHost {
+    fn sync(op: i32, payload: [u8]) -> i32 = "loom_server_sync"
+    fn snapshot(mut data: [u8]) -> u64 = "loom_server_snapshot"
+    fn epoch() -> u64 = "loom_server_epoch"
     fn poll() -> i32 = "loom_server_poll"
     fn control(command: i32) = "loom_server_control"
     fn shutdown() = "loom_server_shutdown"
@@ -25,7 +28,7 @@ pub fn open_server() -> str needs { ServerHost } {
             return "Could not open the server dialog."
         }
         let result = ServerHost.connect(address[0u64..length])
-        if result == 1i32 { return "Start LoomTV Electron on this Mac, then try again." }
+        if result == 1i32 { return "Start LoomTV Electron on this computer, then try again." }
         if result == 2i32 { return "Use an HTTPS address without a path, credentials or query." }
         if result == 3i32 { return "Restart LoomTV Electron to refresh its server identity." }
         if result != 0i32 { return "Could not open the viewer." }
@@ -33,7 +36,12 @@ pub fn open_server() -> str needs { ServerHost } {
     }
 }
 
-enum ServerAction { Start, Share, Info, Stop, Choose, Admin, Viewer, Remote }
+enum ServerAction { Start, Share, Info, Stop, Choose, Admin, Viewer, Remote, Catalog(CatalogAction) }
+
+fn server_detach(mut s: State) needs { ServerHost } {
+    let _ = ServerHost.sync(-1i32, "")
+    s.server_catalog = ServerCatalog {}
+}
 
 fn server_shutdown() needs { ServerHost } {
     ServerHost.shutdown()
@@ -48,9 +56,10 @@ priv fn server_folder() -> str needs { ServerHost } {
     }
 }
 
-fn server_poll(mut s: State) -> bool needs { ServerHost } {
+fn server_poll(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys.Env } {
+    let changed = receive_catalog(mut s)
     let code = ServerHost.poll()
-    if code == s.server_code && s.server_root != "" { return false }
+    if code == s.server_code && s.server_root != "" { return changed }
     s.server_root = server_folder()
     s.server_code = code
     true
@@ -58,7 +67,9 @@ fn server_poll(mut s: State) -> bool needs { ServerHost } {
 
 fn server_action(mut s: State, move operation: ServerAction) needs { ServerHost, std.sys.Fs, std.sys.Env, Platform } {
     s.status = ""
+    if s.locked || s.prefs.child { return }
     match move operation {
+        .Catalog(a) => catalog_action(mut s, move a)
         .Start => ServerHost.control(1i32)
         .Share => ServerHost.control(5i32)
         .Info => ServerHost.control(6i32)
@@ -79,19 +90,20 @@ fn server_action(mut s: State, move operation: ServerAction) needs { ServerHost,
 
 priv fn server_label(code: i32) -> str {
     if code == 1i32 { return "Starting…" }
-    if code == 2i32 { return "Running on this Mac" }
+    if code == 2i32 { return "Running on this computer" }
     if code == 3i32 { return "Stopping…" }
     if code == 4i32 { return "Server unavailable. Check storage access and try again." }
-    if code == 5i32 { return "Rebuild LoomTV with the bundled server." }
+    if code == 5i32 { return "Check the server package and Node installation." }
     if code == 6i32 { return "Another LoomTV Blood window is hosting this library." }
     if code == 7i32 { return "Sharing on the local network" }
     if code == 8i32 { return "Connect to a private Wi-Fi or Ethernet network to share." }
-    if code == 9i32 { return "Start locally and finish owner setup in Manage server before sharing." }
+    if code == 9i32 { return "Start locally and finish owner setup before sharing." }
     if code == 10i32 { return "The server certificate does not match this address." }
     "Stopped"
 }
 
 fn server_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
     let heading = type_style(mut v, 20.0, ink(), true)
     let text = type_style(mut v, 14.0, muted(), false)
     let label = type_style(mut v, 14.0, accent(s), true)
@@ -110,7 +122,9 @@ fn server_panel(s: State, mut v: ui.View<Msg>) {
                 if ready {
                     action(s, mut v, "admin", "Manage server", true, .Server(.Admin))
                     action(s, mut v, "viewer", "Open viewer", false, .Server(.Viewer))
-                    if shared { action(s, mut v, "details", "Connection details", false, .Server(.Info)) }
+                    if shared || !(std.os.target() is .MacOs) {
+                        action(s, mut v, "details", "Connection details", false, .Server(.Info))
+                    }
                     v.space()
                     action(s, mut v, "stop", "Stop server", false, .Server(.Stop))
                 } else if s.server_code == 1i32 {
@@ -124,17 +138,22 @@ fn server_panel(s: State, mut v: ui.View<Msg>) {
             if shared {
                 v.text("shared", "Stopping the server or quitting LoomTV ends network sharing.", text)
             } else if ready {
-                v.text("scope", "Only this Mac can connect. Stop the server to switch to LAN sharing.", text)
+                v.text("scope", "Only this computer can connect. Stop the server to switch to LAN sharing.", text)
             } else if s.server_code == 0i32 {
-                v.text("tip", "Start locally and open Manage server to create your first account.", text)
+                let tip = if std.os.target() is .MacOs { "Start locally and open Manage server to create your first account." }
+                    else { "Start locally and select Sync profile to create your first account." }
+                v.text("tip", tip, text)
             }
         }
         v.col("external", ui.Box { style: card, gap: 14.0 }) { mut v =>
             v.text("title", "Existing library", heading)
-            v.text("details", "Sign in to another LoomTV server or use Electron’s running library.", text)
+            let detail = if std.os.target() is .MacOs { "Sign in to another LoomTV server or use Electron's running library." }
+                else { "Use HTTPS for remote servers. The browser and desktop sign in separately." }
+            v.text("details", detail, text)
             v.row("remote", ui.Box {}) { mut v =>
                 action(s, mut v, "connect", "Connect to server", false, .Server(.Remote))
             }
         }
+        catalog_panel(s, mut v)
     }
 }

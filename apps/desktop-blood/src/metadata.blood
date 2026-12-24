@@ -100,7 +100,7 @@ fn folder_health(s: State, mut v: ui.View<Msg>) {
     let missing_poster: u64 = 0
     let missing_year: u64 = 0
     for item in s.items {
-        if !item.path.starts_with("/") { continue }
+        if !is_local_media_path(item.path) { continue }
         if item.poster == "" { missing_poster += 1 }
         if item.year == "" { missing_year += 1 }
     }
@@ -119,7 +119,7 @@ fn folder_health(s: State, mut v: ui.View<Msg>) {
 }
 
 fn metadata_panel(s: State, i: u64, mut v: ui.View<Msg>) {
-    if i >= s.items.len() || !s.items[i].path.starts_with("/") { return }
+    if s.prefs.child || i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
     v.col("metadata-tools", ui.Box { gap: 8.0, w: .Fill }) { mut v =>
         v.row("details", ui.Box { gap: 8.0 }) { mut v =>
             action(s, mut v, "edit", "Edit details", false, .Metadata(.Edit(i)))
@@ -129,7 +129,7 @@ fn metadata_panel(s: State, i: u64, mut v: ui.View<Msg>) {
         }
         v.row("files", ui.Box { gap: 8.0 }) { mut v =>
             action(s, mut v, "info", "File info", false, .Metadata(.Info(i)))
-            action(s, mut v, "finder", "Show in Finder", false, .Metadata(.Reveal(i)))
+            action(s, mut v, "finder", "Show in folder", false, .Metadata(.Reveal(i)))
             action(s, mut v, "organize", "Rename or move", false, .Metadata(.Organize(i)))
         }
     }
@@ -147,7 +147,7 @@ priv fn update_local(mut s: State, i: u64, mode: u64)
     needs { MetadataHost, std.sys.Fs, std.sys.Env } {
     if i >= s.items.len() || !(s.detail is .Some(selected) && selected == i) { return }
     let old = as_edit(s.items[i])
-    if !old.path.starts_with("/") { return }
+    if !is_local_media_path(old.path) { return }
     if mode != 3 && mode != 4 {
         if s.metadata.saved.version != 1 {
             s.status = "Local metadata is read-only. Check metadata.json."

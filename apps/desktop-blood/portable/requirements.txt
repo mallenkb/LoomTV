@@ -1,0 +1,5 @@
+pyinstaller==6.22.3
+Pillow==13.0.0
+keyring==25.7.0
+pywin32-ctypes==0.2.3 ; sys_platform == "win32"
+SecretStorage==3.5.0 ; sys_platform == "linux"

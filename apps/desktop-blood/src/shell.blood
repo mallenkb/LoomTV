@@ -98,13 +98,13 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
         }
         v.on_click(.Go(.Home))
         v.scroll("pages", ui.Box { gap: 3.0, h: .Fill }) { mut v =>
-            for page in top_pages { nav_link(s, page, mut v) }
+            for page in top_pages { if !s.prefs.child || page == .Home { nav_link(s, page, mut v) } }
             v.spacer("before-library", .Fill, .Fixed(12.0))
             v.text("library", "   LIBRARY", soft)
-            for page in library { nav_link(s, page, mut v) }
+            for page in library { if !s.prefs.child || page == .Movies || page == .Series { nav_link(s, page, mut v) } }
             v.spacer("before-profile", .Fill, .Fixed(12.0))
             v.text_box("profile", "   ${s.prefs.profile}", .Fill, .Fixed(18.0), soft)
-            for page in personal { nav_link(s, page, mut v) }
+            for page in personal { if !s.prefs.child || page != .Lists { nav_link(s, page, mut v) } }
         }
         nav_link(s, .Settings, mut v)
     }
@@ -120,14 +120,16 @@ fn toolbar(s: State, mut v: ui.View<Msg>) {
             v.text("page", title_for(s.page), heading)
         }
         v.space()
-        action(s, mut v, "commands", "Commands  ⌘K", false, .Commands(.Open))
-        if s.scan.active {
-            v.text("scan", "Scanning… ${s.scan.found.len()}", soft)
-        } else {
-            action(s, mut v, "refresh", "Refresh", false, .Refresh)
+        if !s.prefs.child {
+            action(s, mut v, "commands", "Commands  ${command_modifier()}K", false, .Commands(.Open))
+            if s.scan.active {
+                v.text("scan", "Scanning… ${s.scan.found.len()}", soft)
+            } else {
+                action(s, mut v, "refresh", "Refresh", false, .Refresh)
+            }
+            action(s, mut v, "open", "Open file", false, .OpenFile)
+            action(s, mut v, "folder", "Add folder", true, .AddFolder)
         }
-        action(s, mut v, "open", "Open file", false, .OpenFile)
-        action(s, mut v, "folder", "Add folder", true, .AddFolder)
     }
 }
 
@@ -248,7 +250,7 @@ fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
                     action(s, mut v, "favorite", favorite, false, .Favorite(i))
                     action(s, mut v, "seen", seen, false, .Watched(i))
                 }
-                v.text_box("path", item.path, .Fill, .Fixed(20.0), soft)
+                if !s.prefs.child { v.text_box("path", item.path, .Fill, .Fixed(20.0), soft) }
             }
         }
     }
@@ -266,7 +268,7 @@ fn onboarding(s: State, mut v: ui.View<Msg>) {
         v.text("heading", "Welcome to LoomTV", heading)
         v.row("sources", ui.Box { gap: 16.0 }) { mut v =>
             v.col("local", ui.Box { w: .Fill, gap: 12.0, style: card }) { mut v =>
-                v.text("title", "On this Mac", title)
+                v.text("title", "Local files", title)
                 v.text("hint", "Browse movies and episodes in a folder.", text)
                 v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
                     action(s, mut v, "add", "Add folder", true, .AddFolder)
@@ -282,7 +284,7 @@ fn onboarding(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.text("hint", "Press ⌘K to find commands and recent files.", text)
+        v.text("hint", "Press ${command_modifier()}K to find commands and recent files.", text)
     }
 }
 
@@ -293,7 +295,12 @@ fn empty_library(s: State, mut v: ui.View<Msg>) {
         v.text("scan", "Looking for movies and episodes…", soft)
         return
     }
-    let blank = s.prefs.roots.len() == 0
+    let blank = !s.prefs.child && s.prefs.roots.len() == 0
+    if s.prefs.child && s.items.len() == 0 {
+        let note = type_style(mut v, 16.0, muted(), false)
+        v.text("empty-child", "Ask a parent to add videos to this profile.", note)
+        return
+    }
     if blank && s.page == .Home && s.query == "" { onboarding(s, mut v); return }
     let label = if s.query != "" { "No matching titles" } else if blank { "Your library starts here" }
         else if s.watch_filter != 0 { "No videos match this filter" }
@@ -416,7 +423,7 @@ fn content(s: State, mut v: ui.View<Msg>) {
         v.scroll("detail$i", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
             feature(s, i, true, mut v)
             list_actions(s, i, mut v)
-            metadata_panel(s, i, mut v)
+            if !s.prefs.child { metadata_panel(s, i, mut v) }
             episode_links(s, i, mut v)
         }
         return
@@ -432,7 +439,7 @@ fn content(s: State, mut v: ui.View<Msg>) {
             .Downloads => downloads_panel(s, mut v)
             .Photos => photos_panel(s, mut v)
             .Folders => folders(s, mut v)
-            .History => { recent_panel(s, mut v); library_grid(s, mut v) }
+            .History => { if !s.prefs.child { recent_panel(s, mut v) }; if s.results.len() > 0 || s.prefs.recent_files.len() == 0 { library_grid(s, mut v) } }
             .Lists => { list_panel(s, mut v); library_grid(s, mut v) }
             .Home if is_shelf_view(s) => home_shelves(s, mut v)
             _ => library_grid(s, mut v)
@@ -441,11 +448,12 @@ fn content(s: State, mut v: ui.View<Msg>) {
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
+    if s.locked { locked_panel(s, mut v); return }
     if s.playing != "" && player_embedded(s.player) { player_controls(s, mut v); return }
     if s.commands.active { command_palette(s, mut v); return }
     let style = v.style(ui.Style { bg: .Some(black()) })
     v.col("loom", ui.Box { style, h: .Fill }) { mut v =>
-        desktop_shortcuts(mut v)
+        if !s.prefs.child { desktop_shortcuts(mut v) }
         if s.detail is .None && has_catalog(s.page) {
             if s.query != "" { v.key(.Escape, ui.Mods {}, .Clear) }
             if s.offset > 0 { v.key(.Left, ui.Mods { cmd: true, shift: true }, .Previous) }

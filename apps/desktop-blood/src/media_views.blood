@@ -27,6 +27,10 @@ fn pending_feed(s: State, mut v: ui.View<Msg>) {
         1 => "Loading playlist…"
         2 => "Reading add-on manifest…"
         3 => "Loading titles…"
+        5 => "Loading episodes…"
+        6 => "Loading XMLTV guide…"
+        7 => "Searching Archive.org…"
+        8 => "Looking for a playable video…"
         _ => "Looking for HTTPS streams…"
     }
     v.row("pending", ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -59,7 +63,7 @@ fn photo_thumbnail(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
     v.col_ix(i, ui.Box { w: .Fixed(width), style: st, gap: 7.0 }) { mut v =>
         if image.is_none() {
             v.col("preview", ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
-                v.text("label", "Quick Look", text)
+                v.text("label", "Preview", text)
             }
         } else { v.image("preview", ui.Size { w, h }, image) }
         v.text_box("file", media_name(path), .Fill, .Fixed(19.0), text)
@@ -68,6 +72,7 @@ fn photo_thumbnail(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
 }
 
 fn photos_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
     let count = s.hub.photos.len()
     let offset = s.hub.photo_page
     let end = media_end(offset, count, 18)
@@ -83,7 +88,7 @@ fn photos_panel(s: State, mut v: ui.View<Msg>) {
         return
     }
     let hint = type_style(mut v, 13.0, muted(), false)
-    v.text("hint", "Select a photo to open it in Quick Look.", hint)
+    v.text("hint", "Select a photo to preview it.", hint)
     let size = catalog_width(mut v)
     let cols: u64 = if size >= 820.0 { 6 } else { 3 }
     let width = (size - (cols - 1).to_f32() * 10.0) / cols.to_f32()
@@ -100,18 +105,22 @@ fn photos_panel(s: State, mut v: ui.View<Msg>) {
 }
 
 fn live_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
     media_header(mut v, "intro", "Channel playlists", "Import an M3U or M3U8 playlist. LoomTV only plays HTTPS streams.")
     v.row("sources", ui.Box { gap: 8.0 }) { mut v =>
         action(s, mut v, "local", "Open playlist", true, .MediaOp(.Local))
         action(s, mut v, "remote", "Load from HTTPS", false, .MediaOp(.Remote))
         action(s, mut v, "direct", "Play stream URL", false, .MediaOp(.Direct))
+        action(s, mut v, "manage", "Playlists and groups", s.hub.guide.showing, .MediaOp(.Guide(.Manage)))
     }
     pending_feed(s, mut v)
+    guide_panel(s, mut v)
     if s.hub.channels.len() == 0 { return }
+    schedule_controls(s, mut v)
     let field = v.style(ui.Style { bg: .Some(panel()), color: .Some(ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
     let text = type_style(mut v, 13.0, muted(), false)
     v.row("filter", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-        v.text("label", "Channel or group", text)
+        action(s, mut v, "order", "Sort A to Z", false, .MediaOp(.Guide(.Sort)))
         v.field("query", "Channel or group", s.hub.filter, ui.FieldSpec { style: field, w: .Fill },
             |move q| .MediaOp(.Filter(move q)))
         if s.hub.filter != "" { action(s, mut v, "clear", "Clear", false, .MediaOp(.Filter(""))) }
@@ -120,15 +129,22 @@ fn live_panel(s: State, mut v: ui.View<Msg>) {
     let query = std.text.lower(s.hub.filter.trim())
     let offset = s.hub.channel_page
     let total: u64 = 0
+    let stars = Map.new<str, bool>()
+    for name in s.prefs.channel_favorites { stars.insert(name.clone(), true) }
     for i in 0..s.hub.channels.len() {
         let entry = s.hub.channels[i]
+        if s.hub.guide.group != "" && entry.info != s.hub.guide.group { continue }
         if query != "" && !std.text.lower("${entry.name} ${entry.info}").contains(query) { continue }
-        let starred = channel_favorite(s, i)
+        let starred = stars.contains(entry.name)
         if s.hub.favorites && !starred { continue }
         total += 1
         if total <= offset || total > offset + 20 { continue }
         v.row_ix(i, ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            media_caption(mut v, entry.name, entry.info)
+            let program = match s.hub.guide.schedule {
+                .Some(schedule) => current_program(schedule, entry, s.hub.guide.now)
+                .None => ""
+            }
+            media_caption(mut v, entry.name, if program != "" { program.clone() } else { entry.info.clone() })
             action(s, mut v, "star", if starred { "Unfavorite" } else { "Favorite" }, false, .MediaOp(.Star(i)))
             action(s, mut v, "play", "Play", true, .MediaOp(.Channel(i)))
         }
@@ -138,7 +154,7 @@ fn live_panel(s: State, mut v: ui.View<Msg>) {
 }
 
 @derive(Copy, Eq)
-enum HubPage { Photos, Channels, Manifest, Results, Streams, Downloads }
+enum HubPage { Photos, Channels, Manifest, Results, Streams, Downloads, Groups, Episodes }
 
 fn page_message(section: HubPage, offset: u64) -> Msg {
     let op: MediaOp = match section {
@@ -148,6 +164,8 @@ fn page_message(section: HubPage, offset: u64) -> Msg {
         .Results => .Results(offset)
         .Streams => .StreamPage(offset)
         .Downloads => .DownloadPage(offset)
+        .Groups => .Guide(.Groups(offset))
+        .Episodes => .Addon(.Episodes(offset))
     }
     .MediaOp(move op)
 }
@@ -171,14 +189,15 @@ fn feed_rows(s: State, section: HubPage, entries: Vec<HubEntry>, offset: u64, mu
         let entry = entries[i]
         v.row_ix(i, ui.Box { gap: 9.0, align: .Center }) { mut v =>
             media_caption(mut v, entry.name, if entry.info == "" { entry.kind.clone() } else { entry.info.clone() })
-            if section == .Streams {
-                if !s.hub.downloading { action(s, mut v, "save", "Save", false, .MediaOp(.Save(i))) }
-                action(s, mut v, "play", "Play", true, .MediaOp(.Stream(i)))
-            } else if section == .Manifest {
+            if section == .Manifest {
+                if entry.search { action(s, mut v, "search", "Search", false, .MediaOp(.Addon(.Search(i)))) }
                 action(s, mut v, "browse", "Browse", false, .MediaOp(.Browse(i)))
             } else {
-                let label = if s.hub.endpoint == "" { "Find in library" } else { "Show streams" }
-                action(s, mut v, "select", label, false, .MediaOp(.Select(i)))
+                if s.hub.endpoint == "" {
+                    action(s, mut v, "library", "Find in library", false, .MediaOp(.Select(i)))
+                }
+                let label = if entry.kind == "series" || entry.kind == "anime" { "Episodes" } else { "Providers" }
+                action(s, mut v, "details", label, false, .MediaOp(.Addon(.Details(i))))
             }
         }
     }
@@ -186,28 +205,34 @@ fn feed_rows(s: State, section: HubPage, entries: Vec<HubEntry>, offset: u64, mu
 }
 
 fn discover_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    if s.hub.archive.open { archive_panel(s, mut v); return }
     media_header(mut v, "provider", "Cinemeta", "Browse movies and series or search Cinemeta for a title to find in your library.")
     v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
         action(s, mut v, "movies", "Movies", false, .MediaOp(.Catalog("movie")))
         action(s, mut v, "series", "Series", false, .MediaOp(.Catalog("series")))
         action(s, mut v, "search-movies", "Search movies", false, .MediaOp(.Search("movie")))
         action(s, mut v, "search-series", "Search series", false, .MediaOp(.Search("series")))
+        action(s, mut v, "archive", "Archive.org", false, .MediaOp(.Archive(.Open)))
     }
     v.row("addon", ui.Box { gap: 9.0, align: .Center }) { mut v =>
         media_caption(mut v, "Stremio add-on", "Use a trusted HTTPS manifest. Only direct HTTPS streams are supported.")
+        action(s, mut v, "manager", "Installed", s.hub.provider.manager, .MediaOp(.Addon(.Manage)))
         action(s, mut v, "add", "Open manifest", true, .MediaOp(.Manifest))
     }
     pending_feed(s, mut v)
-    if s.hub.streams.len() > 0 {
-        v.col("streams", ui.Box { gap: 12.0 }) { mut v =>
-            media_header(mut v, "streams-header", s.hub.heading, "Direct HTTPS streams")
-            feed_rows(s, .Streams, s.hub.streams, s.hub.stream_page, mut v)
-        }
-    }
+    if s.hub.provider.id != "" { provider_details(s, mut v); return }
+    installed_addons(s, mut v)
     if s.hub.catalog.len() > 0 {
         v.col("results", ui.Box { gap: 12.0 }) { mut v =>
-            media_header(mut v, "titles", if s.hub.streams.len() > 0 { "Titles" } else { s.hub.heading.clone() }, "")
+            media_header(mut v, "titles", s.hub.heading, "")
             feed_rows(s, .Results, s.hub.catalog, s.hub.catalog_page, mut v)
+        }
+    }
+    if s.hub.provider.can_skip && s.hub.pending == 0 {
+        v.row("remote-pages", ui.Box { gap: 10.0 }) { mut v =>
+            if s.hub.provider.catalog_offset > 0 { action(s, mut v, "first", "First results", false, .MediaOp(.Addon(.Earlier))) }
+            if s.hub.catalog.len() > 0 { action(s, mut v, "more", "Fetch more titles", false, .MediaOp(.Addon(.More))) }
         }
     }
     if s.hub.catalogs.len() > 0 {
@@ -219,6 +244,7 @@ fn discover_panel(s: State, mut v: ui.View<Msg>) {
 }
 
 fn downloads_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
     v.row("transfer", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         if s.hub.downloading {
             let status = if s.hub.percent == 0 { "Downloading…" } else { "Downloading ${s.hub.percent}%" }
@@ -239,7 +265,7 @@ fn downloads_panel(s: State, mut v: ui.View<Msg>) {
         let path = s.prefs.downloads[i]
         v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
             media_caption(mut v, media_name(path), path)
-            action(s, mut v, "reveal", "Show in Finder", false, .MediaOp(.Reveal(i)))
+            action(s, mut v, "reveal", "Show in folder", false, .MediaOp(.Reveal(i)))
             action(s, mut v, "forget", "Remove", false, .MediaOp(.Forget(i)))
             action(s, mut v, "play", "Play", true, .MediaOp(.File(i)))
         }

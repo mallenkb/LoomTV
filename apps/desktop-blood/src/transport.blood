@@ -1,13 +1,45 @@
 namespace loom
 
 enum TransportAction {
-    Marker(MarkerAction), Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
+    Marker(MarkerAction), Detection, Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
+}
+
+priv fn apply_speed(mut p: PlayerState, percent: u64) -> bool needs { Player } {
+    if !p.running { return true }
+    let value = percent.to_f64() / 100.0
+    if Player.write("{\"command\":[\"set_property\",\"speed\",${value}]}\n") != 1 { return false }
+    p.speed = percent
+    true
+}
+
+priv fn apply_subtitle_scale(mut p: PlayerState, percent: u64) -> bool needs { Player } {
+    if !p.running { return true }
+    let value = percent.to_f64() / 100.0
+    if Player.write("{\"command\":[\"set_property\",\"sub-scale\",${value}]}\n") != 1 { return false }
+    p.sub_scale = percent
+    true
+}
+
+fn apply_playback_defaults(mut s: State) needs { Player } {
+    s.detection.enabled = !s.locked && !s.prefs.child && s.prefs.detect_skips
+    if s.prefs.playback_speed != 100 && !apply_speed(mut s.player, s.prefs.playback_speed) {
+        s.status = "Could not apply the saved playback speed."
+    }
+    if s.prefs.subtitle_scale != 100 && !apply_subtitle_scale(mut s.player, s.prefs.subtitle_scale) {
+        s.status = "Could not apply the saved subtitle size."
+    }
 }
 
 fn transport(mut s: State, move action: TransportAction) needs { Player, Platform, std.sys.Fs, std.sys.Env } {
-    if !s.player.running { return }
+    if s.locked { return }
+    if !s.player.running && !(action is .Detection | .Speed(_) | .CaptionSize(_)) { return }
     match move action {
-        .Marker(edit) => edit_marker(mut s.markers, s.playing, s.player, move edit)
+        .Marker(edit) => if !s.locked && !s.prefs.child { edit_marker(mut s.markers, s.playing, s.player, move edit) }
+        .Detection => if !s.prefs.child {
+            s.prefs.detect_skips = !s.prefs.detect_skips
+            s.detection.enabled = s.prefs.detect_skips
+            persist(mut s)
+        }
         .Section(page) => s.player.section = page
         .Chapter(index) => {
             if index < s.player.chapter_titles.len() {
@@ -16,16 +48,18 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, Platfor
         }
         .Speed(percent) => {
             if percent < 25 || percent > 400 { return }
-            let value = percent.to_f64() / 100.0
-            if Player.write("{\"command\":[\"set_property\",\"speed\",${value}]}\n") == 1 {
-                s.player.speed = percent
+            if !apply_speed(mut s.player, percent) { s.status = "Could not change playback speed."; return }
+            if !s.prefs.child && s.prefs.playback_speed != percent {
+                s.prefs.playback_speed = percent
+                persist(mut s)
             }
         }
         .CaptionSize(percent) => {
             if percent < 50 || percent > 250 { return }
-            let value = percent.to_f64() / 100.0
-            if Player.write("{\"command\":[\"set_property\",\"sub-scale\",${value}]}\n") == 1 {
-                s.player.sub_scale = percent
+            if !apply_subtitle_scale(mut s.player, percent) { s.status = "Could not change subtitle size."; return }
+            if !s.prefs.child && s.prefs.subtitle_scale != percent {
+                s.prefs.subtitle_scale = percent
+                persist(mut s)
             }
         }
         .CaptionDelay(ms) => {
@@ -108,7 +142,7 @@ priv fn transport_strip(s: State, mut v: ui.View<Msg>) {
             action(s, mut v, "audio", "Audio", section == 1, .Transport(.Section(1)))
             action(s, mut v, "subtitles", "Subtitles", section == 2, .Transport(.Section(2)))
             action(s, mut v, "chapters", "Chapters", section == 3, .Transport(.Section(3)))
-            if s.playing.starts_with("/") && s.player.duration > 0 {
+            if is_local_media_path(s.playing) && s.player.duration > 0 && !s.locked && !s.prefs.child {
                 action(s, mut v, "markers", "Markers", section >= 4, .Transport(.Section(4)))
             }
             action(s, mut v, "fullscreen", "Full screen", false, .Fullscreen)

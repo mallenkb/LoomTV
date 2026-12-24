@@ -1,41 +1,54 @@
 # LoomTV desktop in Blood
 
-This experimental Apple Silicon client runs alongside LoomTV Electron. Blood handles the interface, local library, profiles and playback controls. Objective-C connects Blood to macOS, libmpv and WebKit. The app bundles the existing Node media server, libmpv, FFmpeg and FFprobe.
+This experimental client keeps its own library and runs alongside LoomTV Electron. Blood handles the interface, library, profiles, playback controls and server catalog. The macOS app uses Objective-C for system dialogs, libmpv and WebKit. It bundles Node, the existing LoomTV server, FFmpeg and FFprobe.
 
-## Build
+## Build for Apple Silicon
 
-Use macOS 15 or newer, Xcode Command Line Tools 16.3 or newer, Git, standalone arm64 Node.js with TypeScript stripping and SQLite, and the workspace's pinned pnpm. The development build used Node 26.15.1. A Node binary linked to Homebrew libraries cannot be redistributed by this build script.
+Use macOS 15 or newer, Xcode Command Line Tools 16.3 or newer, Git, standalone arm64 Node.js 26 and the workspace version of pnpm. The packaging script checks that Node only links to system libraries.
 
-From the repository root, install the workspace dependencies and build the app.
+From the repository root, run these commands.
 
 ```sh
 corepack pnpm install --frozen-lockfile
-bash apps/desktop-blood/build.sh
-open "apps/desktop-blood/out/LoomTV Blood.app"
+bash apps/desktop-blood/build.sh --archive
 ```
 
-The pnpm shortcuts are `desktop:blood:build` and `desktop:blood`. The first build fetches Blood 0.0.22, verifies the compiler archive and fetches the locked libraries. Set `BLOOD_BIN` to use an existing compiler. The build uses the pinned desktop runtime archives and signs the app locally. It does not publish or notarize it.
+The build checks the Blood 0.0.22 compiler archive, fetches locked dependencies and verifies the app’s ad hoc signature. Set `BLOOD_BIN` to use an existing compiler. The app appears in `apps/desktop-blood/out/LoomTV Blood.app`. The optional `--archive` flag also creates a ZIP and SHA-256 checksum. Use `pnpm desktop:blood:build` to build just the app or `pnpm desktop:blood` to build and launch it.
 
-## Local library
+See the [Windows and Linux instructions](portable/README.md) for experimental x64 builds. The manual **Package Blood desktop** workflow creates build artifacts for all three targets. It does not publish a release.
 
-- Use Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Automatic scans wait for playback to finish. Large directories can still delay the interface.
-- The scanner recognizes episode names such as `S01E03` and `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Hidden files and symlinks inside a folder are skipped.
-- Open a title to manage lists, edit metadata, choose artwork or organize the video. Moving a video leaves separate subtitles and artwork in place. Cinemeta lookup sends the title you approve to the provider.
-- In Settings, choose a local profile, manage history, change the accent, enable autoplay or back up profiles. Local profiles are for organization. They do not restrict access. Backups include paths and history and exclude videos, metadata edits, skip markers and the server database.
-- The app keeps local preferences in `$XDG_STATE_HOME/loomtv-blood` or `~/.local/state/loomtv-blood`. These files are independent of the Electron library.
+## Local library and profiles
 
-## Playback and online sources
+- Press Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Use Ctrl on Windows and Linux. Background scans wait for playback to finish.
+- Name episodes with a season and episode number such as `S01E03` or `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Scans skip hidden files and symlinks inside a folder.
+- Open a title to manage lists, edit metadata, choose artwork or organize the video. Moving a video leaves separate subtitles and artwork in place. Cinemeta lookup sends the approved title to the provider.
+- In Settings, lock an adult profile with the device’s guardian PIN or create a child profile. Approve individual titles from an adult profile. Child profiles only show approved local videos. The PIN controls in-app access. Anyone with access to the files can still read them.
+- Backups include profiles, paths and history in plain JSON. They exclude PINs, videos, metadata edits, skip markers and server data. Keep backups private. macOS stores the PIN in Keychain and supports resetting it through system authentication.
+- Preferences live in the operating system’s state directory under `loomtv-blood`. On macOS this defaults to `~/.local/state/loomtv-blood`, unless `XDG_STATE_HOME` is set.
 
-The player uses bundled libmpv, with an external mpv fallback. Use Space to pause, Left or Right to seek, F for full screen and Escape to stop. Playback controls include track selection, speed, subtitle timing, chapter navigation and manual skip markers. Set `LOOMTV_MPV_PATH` to select an external mpv executable.
+## Playback and discovery
 
-Live TV reads local or HTTPS M3U playlists with HTTPS channels. Discover supports Cinemeta and trusted Stremio manifests with direct HTTPS streams. Downloads saves a direct video URL to a location you choose. Photos shows a selected folder and uses Quick Look for previews.
+Press Space to pause, Left or Right to seek, F for full screen and Escape to stop. Select tracks, adjust timing, navigate chapters or set manual skip markers. The player can suggest intro, recap and credit ranges from chapters and local analysis. Save a suggestion to keep it. Profiles remember playback speed, subtitle size and detection preferences.
 
-## Server
+- **Live TV** opens local and HTTPS M3U playlists. Choose an XMLTV file or HTTPS feed for current and upcoming programs. Local playlist paths persist per profile. Remote playlists and program guides last for the session.
+- **Discover** browses Cinemeta, Internet Archive films and compatible Stremio catalogs. You choose a provider before requesting streams. Only public root manifests persist. Configured URLs stay in memory. Playback and downloads require direct HTTPS video links. Torrents and streams requiring custom proxy headers are unsupported.
+- **Photos** browses a selected folder. macOS uses Quick Look for previews.
 
-Start the server locally and use the admin window to configure the owner and media folders. The server stores its own data under `~/Library/Application Support/LoomTV Blood/Server`. LAN sharing is a separate opt-in start mode after setup. The server stops when the app exits.
+## Server and sync
 
-Connect to a remote HTTPS server or use the running Electron server on this Mac. The WebKit viewer handles server sign-in, browsing and playback. Closing the viewer ends its temporary session. Local profiles, history and lists do not sync to the server.
+Start the local server and open the admin window to set up an owner and media folders on macOS. The server stores data under `~/Library/Application Support/LoomTV Blood/Server`. LAN sharing requires a separate start after setup. The server stops when the app exits.
 
-## Remaining differences
+Connect to a remote HTTPS server or open the local viewer. Sign in and choose an unlocked server profile. Sync the catalog to browse titles inside Blood, change favorites and watchlists, and mark titles watched. Link a local file to copy progress and favorite status in either direction. Review which copy you want to keep before syncing. Links expire with the session.
 
-The Blood client currently targets Apple Silicon only. The Electron and Blood apps do not yet have equivalent add-on coverage, library synchronization, automatic skip detection, platform support or update and distribution workflows. Remote browsing and administration use the existing web interfaces. Runtime and visual parity still need verification.
+## Verification and limitations
+
+Run the isolated checks from `apps/desktop-blood` after building with the bundled compiler.
+
+```sh
+export XDG_STATE_HOME="$(mktemp -d)" BLOOD_OFFLINE=1
+out/blood-0.0.22/blood test src/*_tests.blood --engine native
+node --test scripts/detection.test.mjs scripts/server-sync.test.mjs
+python3 -B portable/test_host.py
+```
+
+The layout tests use synthetic text metrics and open no windows. They cannot verify playback, keyboard focus, real credentials or visual fidelity. Windows and Linux use external mpv and browser windows. The server viewer handles remote playback. **Check for updates** opens the project's releases page. Automatic installation, notarization and migration from Electron are unavailable.

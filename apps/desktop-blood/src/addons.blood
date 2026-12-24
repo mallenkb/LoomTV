@@ -1,0 +1,275 @@
+namespace loom
+
+// Only a public root is stored. A configured manifest can contain credentials
+// in its path. That path stays in memory and never becomes a display label.
+@derive(std.Json)
+pub struct Addon {
+    name: str
+    endpoint: str
+    streams: bool = false
+    catalogs: bool = false
+    metadata: bool = false
+    enabled: bool = true
+}
+
+struct ProviderSession {
+    preview: Option<Addon> = .None
+    title: str = ""
+    details: str = ""
+    kind: str = ""
+    id: str = ""
+    video: str = ""
+    episode: str = ""
+    episodes: Vec<HubEntry> = []
+    episode_page: u64 = 0
+    provider: str = ""
+    manager: bool = false
+    resolution: u64 = 0
+    catalog_base: str = ""
+    catalog_offset: u64 = 0
+    can_skip: bool = false
+}
+
+@derive(Copy)
+enum ProviderOp {
+    Manage, Install, Toggle(u64), Remove(u64), Open(u64)
+    Search(u64), More, Earlier, Details(u64), Back
+    Episodes(u64), Episode(u64), Provider(u64), Quality
+}
+
+fn public_endpoint(endpoint: str) -> bool {
+    if !endpoint.starts_with("https://") || endpoint.len() <= 8 || endpoint.len() > 267 { return false }
+    for i in 8..endpoint.len() {
+        let c = endpoint.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+            || c == '-' || c == '.' || c == ':') { return false }
+    }
+    true
+}
+
+fn media_https(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 || url.len() > 8192 || url.byte(8) == '/' { return false }
+    let authority = true
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' { authority = false }
+        if c <= 32 || c == 127 || c == 92 || c == '#' || (authority && c == '@') { return false }
+    }
+    true
+}
+
+fn has_resource(data: std.json.Value, key: str, name: str) -> bool {
+    let .Some(list) = data.get_view(key) else { return false }
+    for i in 0..list.len() {
+        let .Some(resource) = list.at_view(i) else { continue }
+        if (resource.as_str() ?? "") == name || hub_field(resource, "name") == name { return true }
+    }
+    false
+}
+
+fn provider_manifest(mut s: State, data: std.json.Value) {
+    let title = hub_field(data, "name")
+    if title == "" || title.len() > 150 || hub_field(data, "id") == "" {
+        s.status = "This manifest has no valid add-on name or ID."
+        return
+    }
+    let streams = has_resource(data, "resources", "stream")
+    let metadata = has_resource(data, "resources", "meta")
+    let catalogs = s.hub.catalogs.len() > 0
+    if !streams && !metadata && !catalogs {
+        s.status = "This add-on has no supported catalogs, title details or streams."
+        return
+    }
+    s.hub.provider.preview = .Some(Addon {
+        name: move title, endpoint: s.hub.endpoint.clone(), streams, metadata, catalogs
+    })
+    s.status = ""
+}
+
+fn open_manifest(mut s: State, url: str) needs { MediaHost } {
+    if url == "" { return }
+    let suffix = "/manifest.json"
+    if !media_https(url) || !url.ends_with(suffix) || url.contains("?") {
+        s.status = "Enter an HTTPS address ending in /manifest.json."
+        return
+    }
+    s.hub.endpoint = url[..url.len() - suffix.len()].clone()
+    s.hub.provider = ProviderSession {}
+    s.hub.heading = "Add-on catalogs"
+    s.hub.catalogs.clear()
+    s.hub.catalog.clear()
+    s.hub.streams.clear()
+    request_feed(mut s, url, 2)
+}
+
+fn reset_selection(mut s: State) {
+    s.hub.provider.title = ""
+    s.hub.provider.details = ""
+    s.hub.provider.id = ""
+    s.hub.provider.kind = ""
+    s.hub.provider.video = ""
+    s.hub.provider.episode = ""
+    s.hub.provider.episodes.clear()
+    s.hub.provider.episode_page = 0
+    s.hub.provider.provider = ""
+    s.hub.provider.resolution = 0
+    s.hub.streams.clear()
+    s.hub.stream_page = 0
+}
+
+fn provider_catalog(mut s: State, i: u64, query: str) needs { MediaHost } {
+    if i >= s.hub.catalogs.len() { return }
+    let entry = s.hub.catalogs[i]
+    let base = "${s.hub.endpoint}/catalog/${entry.kind}/${entry.id}"
+    let url = if query == "" { "$base.json" } else { "$base/search=$query.json" }
+    s.hub.heading = entry.name.clone()
+    s.hub.provider.can_skip = entry.skip && query == ""
+    s.hub.provider.catalog_base = move base
+    s.hub.provider.catalog_offset = 0
+    s.hub.catalog.clear()
+    reset_selection(mut s)
+    request_feed(mut s, url, 3)
+}
+
+fn episode_number_field(obj: std.json.Value, field: str) -> u64 {
+    let .Some(value) = obj.get_view(field) else { return 0 }
+    value.as_u64() ?? 0
+}
+
+fn parse_episodes(mut s: State, data: std.json.Value) {
+    let .Some(meta) = data.get_view("meta") else { s.status = "No episode information is available."; return }
+    let .Some(videos) = meta.get_view("videos") else { s.status = "No episodes are available."; return }
+    let entries = Vec.new<HubEntry>()
+    for i in 0..videos.len() {
+        if entries.len() >= 2000 { break }
+        let .Some(video) = videos.at_view(i) else { continue }
+        let id = hub_field(video, "id")
+        if !catalog_part(id) { continue }
+        let n = episode_number_field(video, "episode")
+        let season = episode_number_field(video, "season")
+        let ep = if n == 0 { i + 1 } else { n }
+        if ep > 99999 || season > 9999 { continue }
+        let title = hub_field(video, "title")
+        let label = if season == 0 { "Episode $ep" } else { "S${season} E${ep}" }
+        entries.push(HubEntry {
+            id: move id, name: move label, info: move title, order: season * 100000 + ep
+        })
+    }
+    entries.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering { a.order.cmp(b.order) })
+    if entries.len() == 0 { s.status = "No episodes are available." }
+    s.hub.provider.episodes = move entries
+    s.hub.provider.episode_page = 0
+}
+
+fn show_provider_title(mut s: State, i: u64) needs { MediaHost } {
+    if i >= s.hub.catalog.len() { return }
+    reset_selection(mut s)
+    let item = s.hub.catalog[i]
+    s.hub.provider.title = item.name.clone()
+    s.hub.provider.details = item.info.clone()
+    s.hub.provider.kind = item.kind.clone()
+    s.hub.provider.id = item.id.clone()
+    if item.kind == "series" || item.kind == "anime" {
+        let base = if s.hub.endpoint == "" { "https://v3-cinemeta.strem.io" } else { s.hub.endpoint.clone() }
+        let url = "$base/meta/${item.kind}/${item.id}.json"
+        request_feed(mut s, url, 5)
+    } else {
+        s.hub.provider.video = item.id.clone()
+    }
+}
+
+fn select_provider(mut s: State, addon: Addon) needs { MediaHost } {
+    if !addon.enabled || s.hub.provider.id == "" { return }
+    let kind = s.hub.provider.kind.clone()
+    let id = s.hub.provider.video.clone()
+    if id == "" && addon.metadata {
+        let url = "${addon.endpoint}/meta/$kind/${s.hub.provider.id}.json"
+        request_feed(mut s, url, 5)
+    } else if id != "" && addon.streams {
+        let url = "${addon.endpoint}/stream/$kind/$id.json"
+        s.hub.provider.provider = addon.name.clone()
+        s.hub.provider.resolution = 0
+        s.hub.streams.clear()
+        request_feed(mut s, url, 4)
+    }
+}
+
+fn provider_action(mut s: State, move op: ProviderOp) needs { std.sys.Env, std.sys.Fs, MediaHost } {
+    match op {
+        .Manage => s.hub.provider.manager = !s.hub.provider.manager
+        .Open(i) => if i < s.prefs.addons.len() && s.prefs.addons[i].enabled {
+            let manifest = "${s.prefs.addons[i].endpoint}/manifest.json"
+            open_manifest(mut s, manifest)
+        }
+        .Install => {
+            let .Some(preview) = s.hub.provider.preview else { return }
+            if !public_endpoint(preview.endpoint) { return }
+            let addon = preview.clone()
+            for i in 0..s.prefs.addons.len() {
+                if s.prefs.addons[i].endpoint == addon.endpoint {
+                    s.prefs.addons[i] = move addon
+                    s.status = "Add-on updated."
+                    persist(mut s)
+                    return
+                }
+            }
+            if s.prefs.addons.len() >= 24 { s.status = "Remove an add-on before installing another."; return }
+            s.prefs.addons.push(move addon)
+            s.status = "Add-on installed for this profile."
+            persist(mut s)
+        }
+        .Toggle(i) | .Remove(i) => if i < s.prefs.addons.len() {
+            if op is .Remove(_) { let _ = s.prefs.addons.try_remove(i) }
+            else { s.prefs.addons[i].enabled = !s.prefs.addons[i].enabled }
+            if s.hub.pending > 1 { MediaHost.cancel(0); s.hub.pending = 0 }
+            s.hub.provider = ProviderSession { manager: true }
+            s.hub.endpoint = ""
+            s.hub.catalogs.clear()
+            s.hub.catalog.clear()
+            s.hub.streams.clear()
+            persist(mut s)
+        }
+        .Search(i) => if i < s.hub.catalogs.len() && s.hub.catalogs[i].search {
+            let query = media_input(6)
+            if query != "" { provider_catalog(mut s, i, query) }
+        }
+        .More | .Earlier => if s.hub.provider.can_skip {
+            let offset = s.hub.provider.catalog_offset
+            if op is .More && s.hub.catalog.len() > 0 {
+                s.hub.provider.catalog_offset += s.hub.catalog.len()
+            } else if op is .Earlier && offset > 0 { s.hub.provider.catalog_offset = 0 }
+            else { return }
+            let url = "${s.hub.provider.catalog_base}/skip=${s.hub.provider.catalog_offset}.json"
+            reset_selection(mut s)
+            s.hub.catalog.clear()
+            request_feed(mut s, url, 3)
+        }
+        .Details(i) => show_provider_title(mut s, i)
+        .Back => {
+            if s.hub.pending > 1 { MediaHost.cancel(0); s.hub.pending = 0 }
+            reset_selection(mut s)
+        }
+        .Episodes(n) => s.hub.provider.episode_page = n
+        .Episode(i) => if i < s.hub.provider.episodes.len() {
+            s.hub.provider.video = s.hub.provider.episodes[i].id.clone()
+            s.hub.provider.episode = s.hub.provider.episodes[i].name.clone()
+            s.hub.streams.clear()
+            s.hub.provider.provider = ""
+        }
+        .Provider(i) => {
+            if i == s.prefs.addons.len() {
+                if s.hub.provider.preview is .Some(preview) {
+                    let addon = preview.clone()
+                    select_provider(mut s, addon)
+                }
+            } else if i < s.prefs.addons.len() {
+                let addon = s.prefs.addons[i].clone()
+                select_provider(mut s, addon)
+            }
+        }
+        .Quality => {
+            s.hub.provider.resolution = (s.hub.provider.resolution + 1) % 4
+            s.hub.stream_page = 0
+        }
+    }
+}

@@ -1,0 +1,24 @@
+namespace loom
+
+test "Archive.org filters and pagination remain inside the catalog query" {
+    let url = archive_url(ArchiveSession { query: "Film & Other", year: "1927", page: 2, recent: true })
+    assert url.starts_with("https://archive.org/advancedsearch.php?q=")
+    assert url.contains("feature_films") && url.contains("licenseurl") && url.contains("1927")
+    assert url.contains("%26") && url.contains("publicdate") && url.contains("&page=2&")
+}
+
+test "Archive.org catalog filters licenses and rejects invalid identifiers" {
+    let s = addon_fixture()
+    archive_response(mut s, r#"{"response":{"numFound":45,"docs":[{"identifier":"film1","title":["Example"],"year":1927,"licenseurl":["https://creativecommons.org/publicdomain/zero/1.0/"]},{"identifier":"../bad","licenseurl":"https://creativecommons.org/publicdomain/zero/1.0/"},{"identifier":"other","licenseurl":"unknown"}]}}"#, 7)
+    assert s.hub.archive.more && s.hub.archive.films.len() == 1
+    assert s.hub.archive.films[0].info == "1927"
+    assert s.hub.archive.films[0].name == "Example"
+}
+
+test "Archive.org chooses a public full-length file and encodes individual path components" {
+    let record = std.json.Value.parse(r#"{"metadata":{"identifier":"fixture","licenseurl":"http://creativecommons.org/publicdomain/mark/1.0/"},"files":[{"name":"part one/file.mp4","size":"5000"},{"name":"other.mp4","size":2000},{"name":"../escape.mp4","size":"99999"},{"name":"trailer.mp4","size":"10000"},{"name":"private.mp4","private":true,"size":15000}]}"#)?
+    assert archive_source("fixture", record) == "https://archive.org/download/fixture/part%20one/file.mp4"
+    assert archive_source("unknown", record) == ""
+    let restricted = std.json.Value.parse(r#"{"metadata":{"identifier":"fixture","licenseurl":"https://creativecommons.org/publicdomain/zero/1.0/","access_restricted":"true"},"files":[{"name":"file.mp4","size":10}]}"#)?
+    assert archive_source("fixture", restricted) == ""
+}

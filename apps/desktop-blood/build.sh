@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
-  echo "The Blood desktop client requires an Apple Silicon Mac." >&2
+  echo "This script builds for Apple Silicon. For Windows and Linux, see portable/README.md." >&2
   exit 1
 fi
 
@@ -38,8 +38,16 @@ cp ../desktop/native/libmpv/render-bridge/include/mpv/*.h native/mpv-headers/mpv
 cp Info.plist "$app/Contents/"
 cp ../desktop/resources/icon.icns "$app/Contents/Resources/Loom.icns"
 node scripts/server-package.mjs "$app"
+node scripts/detection-package.mjs "$app"
 bash scripts/package-media.sh "$app"
 codesign --force --sign - "$app"
+codesign --verify --strict --deep "$app"
+if [[ "${1:-}" == "--archive" ]]; then
+  archive="LoomTV-Blood-macos-arm64.zip"
+  ditto -c -k --keepParent --sequesterRsrc "$app" "$stage/$archive"
+  (cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
+  mv "$stage/$archive" "$stage/$archive.sha256" out/
+fi
 if [[ -e "out/$name" ]]; then mv "out/$name" "$stage/previous.app"; fi
 mv "$app" out/
 printf 'Built %s/out/%s\n' "$PWD" "$name"

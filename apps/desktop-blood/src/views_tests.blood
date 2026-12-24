@@ -1,0 +1,37 @@
+namespace loom
+
+// Exercise the same declarations and layout as the desktop without opening
+// a window, creating a graphics device or starting any platform services.
+fn check_layout(s: State, width: f32, height: f32) {
+    let v = ui.View.new<Msg>(4096, width, height)
+    draw(s, mut v)
+    assert v.decl.len() > 0 && v.decl.len() < 4096
+    let laid = ui.engine.Laid.new(4096)
+    ui.engine.place(v.decl, width, height, ui.TestText.default_fractional(), mut laid)
+    assert laid.target.len() == v.decl.len()
+    for box in laid.target {
+        assert box.w >= 0.0 && box.h >= 0.0
+    }
+}
+
+test "desktop routes build headless layouts at the minimum window size" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video("/fixture/a.mkv", "Sample.2024.mkv", ""),
+                describe_video("/fixture/b.mkv", "Series.S01E01.mkv", "")],
+        results: []
+    }
+    let routes: Vec<Page> = [.Home, .Movies, .Series, .Favorites, .History, .Folders, .Lists,
+                             .Settings, .Server, .Live, .Discover, .Downloads, .Photos]
+    for route in routes {
+        s.page = route
+        filter_items(mut s)
+        check_layout(s, 920.0, 640.0)
+    }
+    s.page = .Home
+    s.detail = .Some(0)
+    check_layout(s, 1250.0, 820.0)
+    s.detail = .None
+    s.locked = true
+    check_layout(s, 920.0, 640.0)
+}

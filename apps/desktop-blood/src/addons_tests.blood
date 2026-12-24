@@ -1,0 +1,82 @@
+namespace loom
+
+// These fixtures exercise only parsing, selection and in-memory state.
+fn addon_fixture() -> State {
+    State {
+        prefs: Preferences { version: 1, roots: [], favorites: [], history: [], volume: 75 }
+        posters: Posters {}, player: new_player(), items: [], results: []
+    }
+}
+
+test "installed add-on endpoints exclude configured paths and URL credentials" {
+    assert public_endpoint("https://shows.example:8443")
+    assert !public_endpoint("https://shows.example/configured")
+    assert !public_endpoint("https://shows.example?config=private")
+    assert !public_endpoint("https://user@shows.example")
+    assert !public_endpoint("http://shows.example")
+    assert media_https("https://shows.example/configured/manifest.json")
+    assert !media_https("https://user@shows.example/private.mp4")
+    assert !media_https("https:///missing-host")
+    assert !media_https("file:///fiction.mp4")
+}
+
+test "manifest supports both resource encodings and retains catalog search features" {
+    let s = addon_fixture()
+    s.hub.endpoint = "https://shows.example"
+    parse_catalog(mut s, r#"{"id":"fiction","name":"Fiction","resources":["stream",{"name":"meta"}],"catalogs":[{"id":"series","type":"series","extra":[{"name":"search"},{"name":"skip"}]},{"id":"../not-valid","type":"series"}]}"#, 2)
+    assert s.hub.catalogs.len() == 1
+    assert s.hub.catalogs[0].search && s.hub.catalogs[0].skip
+    assert s.hub.provider.preview is .Some(_)
+    if s.hub.provider.preview is .Some(item) {
+        assert item.streams && item.metadata && item.catalogs && item.enabled
+        assert item.endpoint == "https://shows.example"
+    }
+    assert s.prefs.addons.len() == 0
+}
+
+test "stream-only manifests are valid and malformed manifests stay uninstalled" {
+    let s = addon_fixture()
+    s.hub.endpoint = "https://shows.example"
+    parse_catalog(mut s, r#"{"name":"Sources","id":"video","resources":["stream"]}"#, 2)
+    assert s.hub.provider.preview is .Some(_)
+    let other = addon_fixture()
+    parse_catalog(mut other, r#"{"catalogs":[{"name":"Unknown","type":"movie","id":"a"}]}"#, 2)
+    assert other.hub.provider.preview is .None
+    assert other.hub.catalogs.len() == 0 && other.status != ""
+}
+
+test "episode metadata sorts seasons numerically and ignores unsafe ids" {
+    let s = addon_fixture()
+    parse_catalog(mut s, r#"{"meta":{"videos":[{"id":"a:10:1","season":10,"episode":1},{"id":"a:2:3","season":2,"episode":3,"title":"Rain"},{"id":"bad/id","season":1}]}}"#, 5)
+    assert s.hub.provider.episodes.len() == 2
+    assert s.hub.provider.episodes[0].info == "Rain"
+    assert s.hub.provider.episodes[0].name == "S2 E3"
+    assert s.hub.provider.episodes[1].id == "a:10:1"
+}
+
+test "unsupported streams do not become play or download choices" {
+    let s = addon_fixture()
+    parse_catalog(mut s, r#"{"streams":[{"url":"http://video.example/a.mp4"},{"url":"https://video.example/proxy","behaviorHints":{"proxyHeaders":{}}},{"infoHash":"fiction"},{"url":"https://video.example/b.mp4","name":"Video","description":"1080p"}]}"#, 4)
+    assert s.hub.streams.len() == 1
+    assert matches_quality(s.hub.streams[0], 2)
+    assert !matches_quality(s.hub.streams[0], 1)
+    parse_catalog(mut s, r#"{"streams":[]}"#, 4)
+    assert s.hub.streams.len() == 0 && s.status != ""
+}
+
+test "local M3U groups, favorites and failed imports preserve the previous list" {
+    let s = addon_fixture()
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1 tvg-name=\"Rain\" group-title=\"Weather\",\nhttps://tv.example/rain\n#EXTINF:-1,Music\n#EXTGRP:Audio\nhttps://tv.example/music\nhttp://tv.example/ignored\n")
+    assert s.hub.channels.len() == 2
+    assert s.hub.channels[0].name == "Rain"
+    assert s.hub.guide.groups.len() == 2
+    assert s.hub.guide.groups[0] == "Audio"
+    s.prefs.channel_favorites.push("Music")
+    assert channel_favorite(s, 1)
+    import_channels(mut s, "not a playlist")
+    assert s.hub.channels.len() == 2 && s.status != ""
+    remember_playlist(mut s, "/fiction/one.m3u")
+    remember_playlist(mut s, "/fiction/two.m3u")
+    remember_playlist(mut s, "/fiction/one.m3u")
+    assert s.prefs.playlists.len() == 2
+}

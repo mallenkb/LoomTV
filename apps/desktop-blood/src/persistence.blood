@@ -26,12 +26,20 @@ pub struct LocalProfile {
     resume: bool = true,
     track_history: bool = true,
     autoplay: bool = false,
+    detect_skips: bool = true,
+    playback_speed: u64 = 100,
+    subtitle_scale: u64 = 100,
     accent_rgb: u32 = 0xffac38,
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
     playlist: str = "",
     channel_favorites: Vec<str> = [],
+    playlists: Vec<str> = [],
+    addons: Vec<Addon> = [],
+    pin_required: bool = false,
+    child: bool = false,
+    allowed_paths: Vec<str> = [],
 }
 
 // Keep the active profile at the top level so the original single-profile
@@ -49,12 +57,20 @@ pub struct Preferences {
     resume: bool = true,
     track_history: bool = true,
     autoplay: bool = false,
+    detect_skips: bool = true,
+    playback_speed: u64 = 100,
+    subtitle_scale: u64 = 100,
     accent_rgb: u32 = 0xffac38,
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
     playlist: str = "",
     channel_favorites: Vec<str> = [],
+    playlists: Vec<str> = [],
+    addons: Vec<Addon> = [],
+    pin_required: bool = false,
+    child: bool = false,
+    allowed_paths: Vec<str> = [],
     others: Vec<LocalProfile> = [],
 }
 
@@ -77,6 +93,7 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         let p = std.json.decode<Preferences>(data)?
         if p.version != 1 { return initial_preferences(0) }
         if p.volume > 100 { p.volume = 100 }
+        if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
         move p
     } catch { _ => initial_preferences(0) }
 }
@@ -196,18 +213,32 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         recent_files: std.mem.replace(mut p.recent_files, move next.recent_files),
         playlist: std.mem.replace(mut p.playlist, move next.playlist),
         channel_favorites: std.mem.replace(mut p.channel_favorites, move next.channel_favorites),
+        playlists: std.mem.replace(mut p.playlists, move next.playlists),
+        addons: std.mem.replace(mut p.addons, move next.addons),
+        allowed_paths: std.mem.replace(mut p.allowed_paths, move next.allowed_paths),
+        child: p.child,
+        pin_required: p.pin_required,
         selected_list: p.selected_list,
         volume: p.volume,
         resume: p.resume,
         track_history: p.track_history,
         autoplay: p.autoplay,
+        detect_skips: p.detect_skips,
+        playback_speed: p.playback_speed,
+        subtitle_scale: p.subtitle_scale,
         accent_rgb: p.accent_rgb,
     }
+    p.child = next.child
+    p.pin_required = next.pin_required
     p.selected_list = next.selected_list
     p.volume = next.volume
     p.resume = next.resume
     p.track_history = next.track_history
     p.autoplay = next.autoplay
+    p.detect_skips = next.detect_skips
+    p.playback_speed = next.playback_speed
+    p.subtitle_scale = next.subtitle_scale
+    if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
     p.accent_rgb = next.accent_rgb
     p.others.push(move previous)
 }
@@ -244,10 +275,12 @@ fn update_profile_paths(mut favorites: Vec<str>, mut lists: Vec<MediaList>, mut 
 }
 
 fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
+    replace_path(mut p.allowed_paths, old_path, new_path)
     replace_path(mut p.downloads, old_path, new_path)
     replace_path(mut p.recent_files, old_path, new_path)
     update_profile_paths(mut p.favorites, mut p.lists, mut p.history, old_path, new_path)
     for i in 0..p.others.len() {
+        replace_path(mut p.others[i].allowed_paths, old_path, new_path)
         replace_path(mut p.others[i].downloads, old_path, new_path)
         replace_path(mut p.others[i].recent_files, old_path, new_path)
         update_profile_paths(mut p.others[i].favorites, mut p.others[i].lists, mut p.others[i].history, old_path, new_path)
@@ -302,8 +335,50 @@ fn valid_profile(name: str, roots: Vec<str>, lists: Vec<MediaList>, favorites: V
     true
 }
 
+fn valid_playback(speed: u64, scale: u64) -> bool {
+    speed >= 25 && speed <= 400 && scale >= 50 && scale <= 250
+}
+
 fn valid_accent(rgb: u32) -> bool {
     rgb == 0xffac38 || rgb == 0x85baff || rgb == 0x76deb8 || rgb == 0xc3a4ff || rgb == 0xff96ac
+}
+
+fn valid_sources(addons: Vec<Addon>, playlists: Vec<str>, allowed: Vec<str>) -> bool {
+    for source in addons { if !public_endpoint(source.endpoint) { return false } }
+    for path in playlists { if !local_path(path) { return false } }
+    for path in allowed { if !local_path(path) || !video_file(path) { return false } }
+    true
+}
+
+fn has_guardian(p: Preferences) -> bool {
+    if p.pin_required || p.child { return true }
+    for profile in p.others { if profile.pin_required || profile.child { return true } }
+    false
+}
+
+fn approved(paths: Vec<str>, path: str) -> bool {
+    for entry in paths { if entry == path { return true } }
+    false
+}
+
+fn allowed_media(p: Preferences, path: str) -> bool {
+    !p.child || approved(p.allowed_paths, path)
+}
+
+// Never enumerate siblings or inherit a folder poster for a child profile.
+fn child_library(p: Preferences) -> Vec<Media> needs { std.sys.Fs } {
+    let items = Vec.new<Media>()
+    for path in p.allowed_paths {
+        if !local_path(path) || !video_file(path) { continue }
+        let resolved = std.sys.Fs.resolve(path) ?? ""
+        if resolved != path { continue }
+        let present = try { std.sys.Fs.stat(path)?.kind == .File } catch { _ => false }
+        if present { items.push(media_for_file(path)) }
+    }
+    items.sort_by(|a: Media, b: Media| -> std.Ordering {
+        a.title.cmp(b.title).then(a.episode_order.cmp(b.episode_order)).then(a.path.cmp(b.path))
+    })
+    move items
 }
 
 fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
@@ -312,16 +387,23 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         if info.kind != .File || info.len > 33554432 { return .None }
         let data = std.sys.Fs.read_text(path)?
         let p = std.json.decode<Preferences>(data)?
+        if !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
+        if !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
         if p.version != 1 || !valid_accent(p.accent_rgb) || !valid_profile(p.profile, p.roots, p.lists, p.favorites, p.history,
             p.selected_list, p.volume, p.photo_root, p.downloads, p.playlist, p.recent_files) { return .None }
         let names = Map.new<str, bool>()
+        let adult_present = !p.child
         names.insert(p.profile.clone(), true)
         for other in p.others {
+            if !other.child { adult_present = true }
+            if !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
+            if !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
             if !valid_accent(other.accent_rgb) || names.contains(other.profile) { return .None }
             names.insert(other.profile.clone(), true)
             if !valid_profile(other.profile, other.roots, other.lists, other.favorites, other.history,
                 other.selected_list, other.volume, other.photo_root, other.downloads, other.playlist, other.recent_files) { return .None }
         }
+        if !adult_present { return .None }
         Option.Some(move p)
     } catch { _ => .None }
 }

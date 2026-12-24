@@ -1,0 +1,137 @@
+namespace loom
+
+pub extern service DetectionHost {
+    fn start(request: [u8]) -> i32 = "loom_detection_start"
+    fn read(mut result: [u8]) -> i32 = "loom_detection_read"
+    fn cancel() = "loom_detection_cancel"
+}
+
+@derive(std.Json)
+struct DetectedRange { kind: str, begin: u64, until: u64 }
+
+@derive(std.Json)
+struct DetectionResult { ranges: Vec<DetectedRange> }
+
+@derive(std.Json)
+struct DetectionRequest {
+    path: str, peer: str, duration: u64, intro: bool, recap: bool, credits: bool, opening: u64
+}
+
+// Suggestions stay in the current playback session. Only explicit saves become
+// manual markers. A restart invalidates the previous worker, even for the same path.
+struct Detection {
+    enabled: bool = true
+    generation: u64 = 0
+    started: bool = false
+    running: bool = false
+    failed: bool = false
+    suggestions: Vec<DetectedRange> = []
+}
+
+priv fn chapter_kind(title: str) -> str {
+    let words = std.text.ascii_lower_str(title.trim()).replace("-", " ").replace("_", " ")
+    match words {
+        "intro" | "introduction" | "opening" | "opening theme" | "opening credits" | "op" => "intro",
+        "recap" | "previously" | "previously on" | "summary" | "last episode" => "recap",
+        "credits" | "end credits" | "production credits" | "closing credits" | "outro"
+        | "ending" | "ending theme" | "closing theme" | "ed" => "credits",
+        _ => "",
+    }
+}
+
+fn chapter_marker(p: PlayerState, kind: str, now: u64) -> (u64, u64) {
+    if p.chapter_titles.len() != p.chapter_times.len() { return (p.duration, 0u64) }
+    for i in 0..p.chapter_times.len() {
+        if chapter_kind(p.chapter_titles[i]) != kind { continue }
+        let begin = p.chapter_times[i]
+        let until = if i + 1 < p.chapter_times.len() { p.chapter_times[i+1] } else { p.duration }
+        if until <= begin || until > p.duration || until <= now { continue }
+        // A chapter named "Opening" can cover the entire film in sparse chapter lists.
+        let limit = if kind == "credits" { 1200u64 } else { 600u64 }
+        if until - begin > limit || until - begin < 2 || until - begin >= p.duration { continue }
+        return (begin, until)
+    }
+    (p.duration, 0u64)
+}
+
+priv fn suggestion(s: State, kind: str, now: u64) -> (u64, u64) {
+    if !s.detection.enabled || s.locked || s.prefs.child { return (s.player.duration, 0u64) }
+    let chapter = chapter_marker(s.player, kind, now)
+    if chapter.1 > 0 { return chapter }
+    if s.detection.generation == s.generation {
+        for r in s.detection.suggestions {
+            if r.kind == kind && r.until > now && r.begin < r.until && r.until <= s.player.duration {
+                return (r.begin, r.until)
+            }
+        }
+    }
+    (s.player.duration, 0u64)
+}
+
+priv fn detection_peer(s: State) -> str {
+    let .Some(i) = find_item(s, s.playing) else { return "" }
+    let current = s.items[i]
+    if current.kind != "Series" || current.episode == "" { return "" }
+    let closest = ""
+    let best: u64 = 1000
+    for item in s.items {
+        if item.kind != "Series" || item.episode == "" || item.title != current.title || item.path == current.path { continue }
+        if item.year != "" && current.year != "" && item.year != current.year { continue }
+        if item.episode_order / 1000 != current.episode_order / 1000 || !is_local_media_path(item.path) { continue }
+        let gap = if item.episode_order > current.episode_order { item.episode_order - current.episode_order }
+            else { current.episode_order - item.episode_order }
+        if gap > 0 && gap < best { best = gap; closest = item.path.clone() }
+    }
+    move closest
+}
+
+priv fn known_range(s: State, kind: str) -> (u64, u64) {
+    let pair = marker_range(s.markers, s.playing, kind, s.player.duration)
+    if pair.0 < s.player.duration { return pair }
+    chapter_marker(s.player, kind, 0)
+}
+
+priv fn begin_detection(mut s: State) needs { DetectionHost } {
+    s.detection.started = true
+    let duration = s.player.duration
+    if duration < 300 || duration > 86400 { return }
+    let opening = known_range(s, "intro").0
+    let peer = if opening == duration { detection_peer(s) } else { "" }
+    let intro = peer != ""
+    let recap = (intro || (opening >= 10 && opening <= 180)) && known_range(s, "recap").0 == duration
+    let credits = known_range(s, "credits").0 == duration
+    if !intro && !recap && !credits { return }
+    let request = DetectionRequest { path: s.playing.clone(), peer: move peer, duration, intro, recap, credits, opening }
+    s.detection.running = DetectionHost.start(std.json.encode(request)) == 1i32
+    s.detection.failed = !s.detection.running
+}
+
+fn poll_detection(mut s: State) -> bool needs { DetectionHost } {
+    let allowed = !s.locked && !s.prefs.child && s.detection.enabled && s.player.running && is_local_media_path(s.playing)
+    if !allowed || s.detection.generation != s.generation {
+        if s.detection.running { DetectionHost.cancel() }
+        let enabled = s.detection.enabled
+        if s.detection.started || s.detection.generation != s.generation {
+            s.detection = Detection { enabled, generation: s.generation }
+        }
+        if !allowed { return false }
+    }
+    if !s.detection.started && s.player.loaded && s.player.duration > 0 {
+        begin_detection(mut s)
+        return true
+    }
+    if !s.detection.running { return false }
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(4096, 0u8)
+        let n = DetectionHost.read(mut bytes)
+        if n == 0 { return false }
+        s.detection.running = false
+        s.detection.failed = true
+        if n < 0 || n > 4096 { return true }
+        let payload = std.text.from_utf8_slice(bytes[..n.to_u64()]) ?? ""
+        let result = try { std.json.decode<DetectionResult>(payload)? } catch { _ => return true }
+        s.detection.suggestions = move result.ranges
+        s.detection.failed = false
+    }
+    true
+}

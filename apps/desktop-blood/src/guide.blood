@@ -1,0 +1,117 @@
+namespace loom
+
+struct Guide {
+    now: u64 = 0
+    schedule: Option<Schedule> = .None
+    groups: Vec<str> = []
+    group: str = ""
+    group_page: u64 = 0
+    showing: bool = false
+}
+
+enum GuideOp { ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage, Groups(u64), Group(u64), All, Sort }
+
+fn guide_attribute(line: str, field: str) -> str {
+    let parts = std.text.split(line, "$field=\"")
+    if parts.len() < 2 { return "" }
+    let end = parts[1].find("\"") ?? 0
+    parts[1][..end].clone()
+}
+
+fn remember_playlist(mut s: State, path: str) {
+    if s.prefs.playlist != "" {
+        let old = s.prefs.playlist.clone()
+        s.prefs.playlists.retain(|p: str| -> bool { p != old })
+        s.prefs.playlists.push(move old)
+    }
+    s.prefs.playlists.retain(|p: str| -> bool { p != path })
+    s.prefs.playlists.push(path.clone())
+    if s.prefs.playlists.len() > 12 { let _ = s.prefs.playlists.try_remove(0) }
+    s.prefs.playlist = path.clone()
+}
+
+fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env, MediaHost } {
+    match op {
+        .ScheduleFile => {
+            let path = media_input(8)
+            if path == "" { return }
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            let text = media_text(2, path)
+            if text == "" { s.status = "Choose a readable XMLTV file up to 4 MB."; return }
+            import_schedule(mut s, text)
+        }
+        .ScheduleUrl => {
+            let url = media_input(7)
+            if url != "" { request_feed(mut s, url, 6) }
+        }
+        .ClearSchedule => {
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            s.hub.guide.schedule = .None
+        }
+        .Manage => s.hub.guide.showing = !s.hub.guide.showing
+        .Open(i) => if i < s.prefs.playlists.len() {
+            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            let path = s.prefs.playlists[i].clone()
+            let text = media_text(2, path)
+            import_channels(mut s, text)
+            if s.status == "" { s.prefs.playlist = move path; persist(mut s) }
+        }
+        .Remove(i) => if i < s.prefs.playlists.len() {
+            if s.prefs.playlists[i] == s.prefs.playlist {
+                s.prefs.playlist = ""
+                s.hub.guide = Guide {}
+                s.hub.channels.clear()
+            }
+            let _ = s.prefs.playlists.try_remove(i)
+            persist(mut s)
+        }
+        .Group(i) => if i < s.hub.guide.groups.len() {
+            s.hub.guide.group = s.hub.guide.groups[i].clone()
+            s.hub.channel_page = 0
+            s.hub.guide.showing = false
+        }
+        .Groups(n) => s.hub.guide.group_page = n
+        .All => { s.hub.guide.group = ""; s.hub.channel_page = 0 }
+        .Sort => {
+            s.hub.channels.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering { a.name.cmp(b.name) })
+            s.hub.channel_page = 0
+        }
+    }
+}
+
+fn guide_panel(s: State, mut v: ui.View<Msg>) {
+    let soft = type_style(mut v, 13.0, muted(), false)
+    if s.hub.guide.group != "" {
+        v.row("active-group", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text_box("name", s.hub.guide.group, .Fill, .Fixed(20.0), soft)
+            action(s, mut v, "clear", "All groups", false, .MediaOp(.Guide(.All)))
+        }
+    }
+    if !s.hub.guide.showing { return }
+    v.col("playlists", ui.Box { gap: 10.0 }) { mut v =>
+        v.text("title", "Local playlists", soft)
+        if s.prefs.playlists.len() == 0 { v.text("empty", "Open a local M3U playlist to remember it here.", soft) }
+        for i in 0..s.prefs.playlists.len() {
+            let path = s.prefs.playlists[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("name", media_name(path), .Fill, .Fixed(20.0), soft)
+                action(s, mut v, "open", "Load", false, .MediaOp(.Guide(.Open(i))))
+                action(s, mut v, "remove", "Forget", false, .MediaOp(.Guide(.Remove(i))))
+            }
+        }
+    }
+    let groups = s.hub.guide.groups.len()
+    if groups == 0 { return }
+    let start = s.hub.guide.group_page
+    let end = media_end(start, groups, 20)
+    v.col("groups", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "$groups channel groups", soft)
+        for i in start..end {
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("group", s.hub.guide.groups[i], .Fill, .Fixed(20.0), soft)
+                action(s, mut v, "choose", "Show channels", false, .MediaOp(.Guide(.Group(i))))
+            }
+        }
+        media_pager(s, mut v, "pages", .Groups, start, groups)
+    }
+}

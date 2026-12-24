@@ -32,14 +32,14 @@ priv fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
     } catch { _ => false }
 }
 
-enum MarkerAction { Begin, End, Clear }
+enum MarkerAction { Begin, End, Clear, Use(u64, u64) }
 
 priv fn marker_kind(page: u64) -> str {
     if page == 5 { "recap" } else if page == 6 { "credits" } else { "intro" }
 }
 
 // The duration is outside the valid start interval. An end of zero is unfinished.
-priv fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u64) {
+fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u64) {
     for r in m.ranges {
         if r.path == path && r.kind == kind && r.begin < duration {
             return (r.begin, if r.until <= duration { r.until } else { 0u64 })
@@ -50,7 +50,7 @@ priv fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u
 
 fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerAction)
     needs { std.sys.Fs, std.sys.Env } {
-    if m.version != 1 || !path.starts_with("/") || p.duration == 0 { return }
+    if m.version != 1 || !is_local_media_path(path) || p.duration == 0 { return }
     let kind = marker_kind(p.section)
     let (start, end) = marker_range(m, path, kind, p.duration)
     let now = p.seconds
@@ -64,6 +64,10 @@ fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerActio
             (start, now)
         }
         .Clear => (p.duration, 0u64)
+        .Use(a, b) => {
+            if start < p.duration || a >= b || b > p.duration { return }
+            (a, b)
+        }
     }
     m.ranges.retain(|r: SkipRange| -> bool { r.path != path || r.kind != kind })
     if begin < p.duration {
@@ -79,20 +83,42 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
     action(s, mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
     action(s, mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
     action(s, mut v, "credits", "Credits", section == 6, .Transport(.Section(6)))
-    let (begin, until) = marker_range(s.markers, s.playing, marker_kind(section), s.player.duration)
+    let kind = marker_kind(section)
+    let manual = marker_range(s.markers, s.playing, kind, s.player.duration)
+    let offered = suggestion(s, kind, 0)
+    let auto = manual.0 == s.player.duration && offered.1 > 0
+    let (begin, until) = if auto { offered } else { manual }
     let start = if begin < s.player.duration { clock_text(begin) } else { "--:--" }
     let end = if until > begin { clock_text(until) } else { "--:--" }
-    v.text_box("range", "$start to $end", .Fill, .Fixed(20.0), style)
+    let label = if auto { "Detected  $start to $end" }
+        else if manual.0 < s.player.duration { "$start to $end" }
+        else if s.detection.running { "Analyzing video…" }
+        else if s.detection.failed { "Chapter data only" }
+        else { "No marker" }
+    v.text_box("range", label, .Fill, .Fixed(20.0), style)
+    let enabled = s.detection.enabled
+    action(s, mut v, "detection", if enabled { "Detect on" } else { "Detect off" }, enabled, .Transport(.Detection))
+    if auto { action(s, mut v, "save-detected", "Save", false, .Transport(.Marker(.Use(begin, until)))) }
     action(s, mut v, "start", "Set start", false, .Transport(.Marker(.Begin)))
-    if s.player.seconds > begin { action(s, mut v, "end", "Set end", false, .Transport(.Marker(.End))) }
-    if begin < s.player.duration { action(s, mut v, "clear", "Clear", false, .Transport(.Marker(.Clear))) }
+    if s.player.seconds > manual.0 { action(s, mut v, "end", "Set end", false, .Transport(.Marker(.End))) }
+    if manual.0 < s.player.duration { action(s, mut v, "clear", "Clear", false, .Transport(.Marker(.Clear))) }
 }
 
 fn skip_action(s: State, mut v: ui.View<Msg>) {
-    if !s.playing.starts_with("/") { return }
+    if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return }
     for r in s.markers.ranges {
         if r.path == s.playing && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
             action(s, mut v, "skip", "Skip ${r.kind}", true, .SeekTo(r.until))
+            return
+        }
+    }
+    if !s.detection.enabled { return }
+    for kind in ["recap", "intro", "credits"] {
+        // An unfinished manual edit also overrides the detector.
+        if marker_range(s.markers, s.playing, kind, s.player.duration).0 < s.player.duration { continue }
+        let (begin, until) = suggestion(s, kind, s.player.seconds)
+        if begin <= s.player.seconds && s.player.seconds < until {
+            action(s, mut v, "skip-detected", "Skip $kind", true, .SeekTo(until))
             return
         }
     }

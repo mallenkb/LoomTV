@@ -23,30 +23,31 @@ static NSURL *secureURL(NSString *text) {
 // URL prompts keep playlist addresses and access parameters out of the catalog.
 uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
     @autoreleasepool {
-        if (kind == 0) {
+        if (kind == 0 || kind == 8) {
             NSOpenPanel *panel = NSOpenPanel.openPanel;
-            panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"m3u"],
+            panel.allowedContentTypes = kind == 8 ? @[UTTypeXML, [UTType typeWithFilenameExtension:@"xmltv"]] : @[[UTType typeWithFilenameExtension:@"m3u"],
                                           [UTType typeWithFilenameExtension:@"m3u8"]];
             if ([panel runModal] != NSModalResponseOK || !panel.URL.fileURL) return 0;
             return copyResult(panel.URL.path, out, capacity);
         }
         NSArray *titles = @[@"", @"Open an M3U playlist", @"Play an HTTPS stream", @"Download a video",
-                            @"Browse an add-on", @"Search Cinemeta"];
+                            @"Browse an add-on", @"Search Cinemeta", @"Search add-on catalog", @"Load an XMLTV guide"];
         if (kind >= titles.count) return 0;
         NSAlert *prompt = NSAlert.new;
         prompt.messageText = titles[kind];
-        prompt.informativeText = kind == 5 ? @"Send this title to Cinemeta to find matching movies or series." :
+        prompt.informativeText = kind == 6 ? @"Send this search to the selected catalog provider." :
+            kind == 5 ? @"Send this title to Cinemeta to find matching movies or series." :
             kind == 4 ? @"Use a trusted Stremio manifest URL. LoomTV requests its catalog and direct HTTPS streams." :
             @"Enter an HTTPS address you trust. LoomTV only keeps the address for this session.";
         NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
-        input.placeholderString = kind == 5 ? @"Title" : kind == 4 ? @"https://example.org/manifest.json" : @"https://";
+        input.placeholderString = (kind == 5 || kind == 6) ? @"Title" : kind == 4 ? @"https://example.org/manifest.json" : @"https://";
         prompt.accessoryView = input;
         prompt.window.initialFirstResponder = input;
         [prompt addButtonWithTitle:@"Continue"];
         [prompt addButtonWithTitle:@"Cancel"];
         if ([prompt runModal] != NSAlertFirstButtonReturn) return 0;
         NSString *text = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (kind == 5) text = [text stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+        if (kind == 5 || kind == 6) text = [text stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
         return copyResult(text, out, capacity);
     }
 }
@@ -143,6 +144,7 @@ int64_t loom_media_start(const uint8_t *url, size_t length, uint64_t download) {
 }
 
 int64_t loom_media_poll(uint64_t download) {
+    if (download == 2) return (int64_t)NSDate.date.timeIntervalSince1970;
     LoomTransfer *job = download ? movie : feed;
     if (!job) return -1;
     if (job.result) return job.result;

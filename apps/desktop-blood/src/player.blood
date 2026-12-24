@@ -16,6 +16,7 @@ pub struct PlayerState {
     eof: bool = false,
     chapter: u64 = 0,
     chapter_titles: Vec<str> = [],
+    chapter_times: Vec<u64> = [],
     audio_track: str = "Default",
     sub_track: str = "Off",
     speed: u64 = 100,
@@ -46,8 +47,14 @@ pub fn player_stop(mut p: PlayerState) needs { Player } {
     p.paused = false
 }
 
+pub fn is_local_media_path(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    if flavor is .Windows { return std.path.is_fully_qualified_win(path) }
+    std.path.is_abs_in(flavor, path)
+}
+
 pub fn player_play(mut p: PlayerState, path: str, resume_seconds: u64) -> str needs { Player } {
-    if !path.starts_with("/") { return "Choose a local video file." }
+    if !is_local_media_path(path) { return "Choose a local video file." }
     launch_player(mut p, path, resume_seconds, 0)
 }
 
@@ -101,7 +108,7 @@ pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {
 }
 
 pub fn player_add_subtitle(path: str) needs { Player } {
-    if !path.starts_with("/") { return }
+    if !is_local_media_path(path) { return }
     let file = std.json.encode(path)
     let _ = Player.write("{\"command\":[\"sub-add\",${file},\"select\"]}\n")
 }
@@ -150,8 +157,11 @@ priv fn selected_tracks(mut p: PlayerState, tracks: std.json.Value) {
 
 priv fn chapter_names(mut p: PlayerState, chapters: std.json.Value) {
     p.chapter_titles.clear()
+    p.chapter_times.clear()
     for i in 0..chapters.len() {
         let .Some(entry) = chapters.at_view(i) else { continue }
+        let time = if entry.get_view("time") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }
+        p.chapter_times.push(if time >= 0.0 && time < 9007199254740991.0 { time.to_u64() } else { 0u64 })
         let title = mpv_text(entry, "title")
         if title == "" { p.chapter_titles.push("Chapter ${i + 1}") }
         else { p.chapter_titles.push(move title) }
