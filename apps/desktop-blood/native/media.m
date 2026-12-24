@@ -13,6 +13,23 @@ static uint64_t copyResult(NSString *value, uint8_t *out, size_t capacity) {
     return bytes.length;
 }
 
+// Called serially during XMLTV import. Autoupdating settings pick up the
+// system's locale and time zone on the next import.
+uint64_t loom_media_clock(uint64_t seconds, uint8_t *out, size_t capacity) {
+    @autoreleasepool {
+        static NSDateFormatter *clock;
+        if (!clock) {
+            clock = [[NSDateFormatter alloc] init];
+            clock.locale = NSLocale.autoupdatingCurrentLocale;
+            clock.timeZone = NSTimeZone.localTimeZone;
+            clock.dateStyle = NSDateFormatterNoStyle;
+            clock.timeStyle = NSDateFormatterShortStyle;
+        }
+        NSDate *instant = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)seconds];
+        return copyResult([clock stringFromDate:instant], out, capacity);
+    }
+}
+
 static NSURL *secureURL(NSString *text) {
     NSURLComponents *parts = [NSURLComponents componentsWithString:text];
     if (![parts.scheme.lowercaseString isEqual:@"https"] || !parts.host.length ||
@@ -58,16 +75,35 @@ uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
 @property(nonatomic,strong) NSMutableData *body;
 @property(nonatomic,strong) NSURL *target;
 @property(nonatomic) int64_t result;
+@property(nonatomic) BOOL poster;
 @end
 
 static LoomTransfer *feed;
 static LoomTransfer *movie;
+// Modes 3 through 6 fetch only the visible, explicitly requested catalog page.
+// Keep the files private and release them together when the page closes.
+static LoomTransfer *covers[4];
+static NSMutableArray<NSURL *> *coverFiles;
+
+static BOOL coverMode(uint64_t mode) { return mode >= 3 && mode <= 6; }
+
+static uint64_t takeCover(LoomTransfer *job, uint8_t *out, size_t capacity) {
+    if (job.result != 1) return 0;
+    NSString *mime = job.task.response.MIMEType.lowercaseString;
+    if (!mime || ![@[@"image/jpeg", @"image/png", @"image/webp", @"image/avif"] containsObject:mime]) return 0;
+    NSString *name = [@"loom-cover-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    if (![job.body writeToURL:file options:NSDataWritingWithoutOverwriting error:nil]) return 0;
+    if (!coverFiles) coverFiles = NSMutableArray.array;
+    [coverFiles addObject:file];
+    return copyResult(file.path, out, capacity);
+}
 
 @implementation LoomTransfer
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
     completionHandler:(void (^)(NSURLRequest *))complete {
-    complete(secureURL(request.URL.absoluteString) ? request : nil);
+    complete(!self.poster && secureURL(request.URL.absoluteString) ? request : nil);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     if (data.length + self.body.length > 4194304) {
@@ -97,20 +133,29 @@ static void cancelJob(LoomTransfer *job) {
 }
 
 void loom_media_cancel(uint64_t download) {
-    if (download) { cancelJob(movie); movie = nil; }
+    if (download == 7) {
+        for (int i = 0; i < 4; ++i) { cancelJob(covers[i]); covers[i] = nil; }
+        for (NSURL *file in coverFiles) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        coverFiles = nil;
+    } else if (coverMode(download)) {
+        cancelJob(covers[download-3]);
+        covers[download-3] = nil;
+    } else if (download == 1) { cancelJob(movie); movie = nil; }
     else { cancelJob(feed); feed = nil; }
 }
 void loom_media_shutdown(void) {
     loom_media_cancel(0);
     loom_media_cancel(1);
+    loom_media_cancel(7);
 }
 
 int64_t loom_media_start(const uint8_t *url, size_t length, uint64_t download) {
     @autoreleasepool {
         NSURL *address = secureURL(stringFrom(url, length));
-        if (!address) return -1;
+        if (!address || (download > 1 && !coverMode(download))) return -1;
         LoomTransfer *job = LoomTransfer.new;
-        if (download) {
+        job.poster = coverMode(download);
+        if (download == 1) {
             if (movie) return -2;
             NSSavePanel *picker = NSSavePanel.savePanel;
             picker.message = @"Save a direct video file under a new name. Existing files are never replaced.";
@@ -129,12 +174,13 @@ int64_t loom_media_start(const uint8_t *url, size_t length, uint64_t download) {
         cfg.HTTPCookieStorage = nil;
         cfg.URLCredentialStorage = nil;
         job.session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:NSOperationQueue.mainQueue];
-        if (download) {
+        if (download == 1) {
             movie = job;
             job.task = [job.session downloadTaskWithURL:address];
         } else {
-            loom_media_cancel(0);
-            feed = job;
+            loom_media_cancel(download);
+            if (job.poster) covers[download-3] = job;
+            else feed = job;
             job.body = NSMutableData.data;
             job.task = [job.session dataTaskWithURL:address];
         }
@@ -145,7 +191,7 @@ int64_t loom_media_start(const uint8_t *url, size_t length, uint64_t download) {
 
 int64_t loom_media_poll(uint64_t download) {
     if (download == 2) return (int64_t)NSDate.date.timeIntervalSince1970;
-    LoomTransfer *job = download ? movie : feed;
+    LoomTransfer *job = coverMode(download) ? covers[download-3] : download ? movie : feed;
     if (!job) return -1;
     if (job.result) return job.result;
     int64_t total = job.task.countOfBytesExpectedToReceive;
@@ -153,6 +199,11 @@ int64_t loom_media_poll(uint64_t download) {
 }
 
 uint64_t loom_media_take(uint64_t download, uint8_t *out, size_t capacity) {
+    if (coverMode(download)) {
+        uint64_t n = takeCover(covers[download-3], out, capacity);
+        covers[download-3] = nil;
+        return n;
+    }
     if (download) {
         uint64_t n = copyResult(movie.target.path, out, capacity);
         movie = nil;

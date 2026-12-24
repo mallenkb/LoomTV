@@ -59,11 +59,11 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
                 if child {
                     nav_link(s, .History, "history", mut v)
                 } else {
-                    nav_link(s, .Live, "radio", mut v)
+                    if s.page == .Live || s.hub.channels.len() > 0 || s.prefs.playlist != "" || s.prefs.playlists.len() > 0 {
+                        nav_link(s, .Live, "radio", mut v)
+                    }
                     if s.prefs.photo_root != "" || s.page == .Photos { nav_link(s, .Photos, "photos", mut v) }
                     if s.prefs.downloads.len() > 0 || s.page == .Downloads { nav_link(s, .Downloads, "download", mut v) }
-                    let more = s.page is .History | .Lists | .Server | .Folders
-                    nav_button(s, mut v, "More commands", "ellipsis", more, .Commands(.Open))
                 }
             }
         }
@@ -73,12 +73,59 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
         let profile = v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0))
             hover_bg: .Some(accent(s)), radius: 18.0,
-            border: .Some(ui.Color.from_rgb(0xffffff, if s.page == .Settings { 1.0 } else { 0.2 })), border_w: 1.0
+            border: .Some(white_overlay(0.20)), border_w: 1.0
         })
         v.row("profile", ui.Box { style: profile, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
             glyph(s, mut v, "avatar", "smile", 24.0)
         }
-        v.on_click(.Go(.Settings))
+        v.on_click(.ProfileMenu)
         v.describe(0u8, "${s.prefs.profile}, profiles and settings")
+    }
+}
+
+priv fn profile_item(s: State, mut v: ui.View<Msg>, key: str, name: str, symbol: str, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(white_overlay(0.12)), radius: 8.0 })
+    let label = type_style(mut v, 14.0, ink(), true)
+    v.row(key, ui.Box { style, h: .Fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        glyph(s, mut v, "symbol", symbol, 16.0)
+        v.text_box("name", name, .Fill, .Fixed(18.0), label)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, name)
+}
+
+fn profile_popup(s: State, mut v: ui.View<Msg>) {
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: false, frost: 1.0, radius: 12.0
+        bg: .Some(ui.Color.from_rgb(0x111111, 0.94)), border_w: 1.0,
+        border: .Some(white_overlay(0.12)), shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.62
+    })
+    let hairline = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
+    v.stack("profiles", ui.Box { style: overlay, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ProfileMenu)
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.ProfileMenu)
+        v.col("anchor", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 22.0, bottom: 64.0 } }) { mut v =>
+            v.col("menu", ui.Box { style: card, w: .Fixed(194.0), pad: ui.Insets.all(5.0), gap: 2.0 }) { mut v =>
+                let height = std.num.min<f32>((s.prefs.others.len()+1).to_f32()*40.0, 216.0)
+                v.scroll("list", ui.Box { h: .Fixed(height) }) { mut v =>
+                    profile_item(s, mut v, "current", s.prefs.profile, "check", .ProfileMenu)
+                    for n in 0..s.prefs.others.len() {
+                        let other = s.prefs.others[n]
+                        profile_item(s, mut v, "profile$n", other.profile, if other.child { "smile" } else { "user-round" }, .Settings(.SwitchProfile(n)))
+                    }
+                }
+                v.rect("rule", ui.Box { h: .Fixed(1.0), style: hairline })
+                if !s.prefs.child {
+                    profile_item(s, mut v, "new", "Add profile", "plus", .Settings(.CreateProfile))
+                    profile_item(s, mut v, "manage", "Manage profiles", "user-round", .ManageProfiles)
+                    profile_item(s, mut v, "quick", "Quick scan", "refresh-cw", .Settings(.QuickSync))
+                    profile_item(s, mut v, "scan", if s.scan.active { "Scanning…" } else { "Full scan" }, "refresh-cw", .Refresh)
+                    profile_item(s, mut v, "commands", "More commands", "ellipsis", .Commands(.Open))
+                }
+                profile_item(s, mut v, "settings", "Settings", "settings", .Go(.Settings))
+            }
+        }
     }
 }

@@ -1,14 +1,14 @@
 namespace loom
 
 @derive(Eq, Copy)
-enum Page { Home, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
+enum Page { Home, Pinned, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
 
 enum Msg {
     Commands(CommandAction), PlayPath(str), RevealPath(str)
-    Hero(u64), HeroMore, Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
+    ProfileMenu, ManageProfiles, Hero(u64), HeroMore, Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
-    Favorite(u64), Watched(u64), Play(u64), Restart(u64)
+    Favorite(u64), Bookmark(u64), Watched(u64), Play(u64), Restart(u64)
     Tick(u64), Pause, Seek(i64), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
     Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
     Transport(TransportAction), MediaOp(MediaOp), Dismiss
@@ -26,7 +26,10 @@ struct State {
     commands: Commands = Commands {}
     settings: SettingsView = SettingsView {}
     rail: RailState = RailState {}
+    sync_schedule: SyncSchedule = SyncSchedule {}
+    profile_menu: bool = false
     hero_more: bool = false
+    hero_started_ms: u64 = 0
     searching: bool = false
     filters: bool = false
     markers: Markers = Markers {}
@@ -198,6 +201,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if !profile_permits(s, msg) { return }
     // Keep profile and path references stable until a confirmed file move finishes.
     if s.organize.applying && !(msg is .Tick(_)) { return }
+    s.hero_started_ms = 0
+    if !(msg is .ProfileMenu | .Tick(_)) { s.profile_menu = false }
     if msg is .Go(_) | .Detail(_) | .Back | .Settings(_) | .Commands(_) {
         s.hero_more = false
         s.filters = false
@@ -216,7 +221,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let focus_settings = a is .OpenSearch
             settings_action(mut s, move a)
             if focus_settings {
-                cmds.focus(ui.key("loom").child("desktop").child("body").child("settings").child("tabs").child("query"))
+                cmds.focus(ui.key("loom").child("stage").child("desktop").child("body").child("settings").child("tabs").child("query"))
             }
             if was_locked != s.locked || s.profile_generation != profile_generation {
                 server_detach(mut s)
@@ -258,17 +263,32 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .MediaOp(a) => media_action(mut s, move a, mut cmds)
         .Import(a) => import_action(mut s, move a)
-        .Details(a) => details_action(mut s, move a)
+        .Details(a) => {
+            let opening = a is .Open
+            let closing = a is .Cancel
+            details_action(mut s, move a)
+            if opening && details_modal_open(s) { cmds.focus(details_query_id()) }
+            if closing { cmds.focus(ui.Id.none()) }
+        }
         .Organize(a) => organize_action(mut s, move a)
         .Captions(a) => captions_action(mut s, move a)
         .Previews(a) => previews_action(mut s, move a)
         .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
+        .ProfileMenu => {
+            s.profile_menu = !s.profile_menu
+            s.filters = false
+            s.hero_more = false
+        }
+        .ManageProfiles => {
+            s.settings = SettingsView { tab: 5 }
+            cmds.send(.Go(.Settings))
+        }
         .Hero(i) => hero_select(mut s, i)
         .HeroMore => s.hero_more = !s.hero_more
         .Rail(page, offset) => move_rail(mut s, page, offset)
         .ToggleFilters => s.filters = !s.filters
-        .WatchMode(mode) => if mode < 4 {
+        .WatchMode(mode) => if mode < 8 {
             s.watch_filter = mode
             s.filters = false
             s.offset = 0
@@ -323,6 +343,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .OpenFile => open_local(mut s, choose_video(), mut cmds)
         .Connect => s.status = open_server()
+        .Bookmark(i) => {
+            if i >= s.items.len() { return }
+            toggle_bookmark(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
         .Favorite(i) => {
             if i >= s.items.len() { return }
             toggle_favorite(mut s.prefs, s.items[i].path)

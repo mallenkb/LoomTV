@@ -54,7 +54,7 @@ fn palette_rows(s: State, query: str) -> Vec<PaletteRow> {
     palette_add(mut rows, q, "Play stream", "HTTPS link", .Stream)
     palette_add(mut rows, q, "Download video", "HTTPS link", .Download)
     palette_add(mut rows, q, "Choose photo folder", "Photos", .Photos)
-    let pages: [Page; 14] = [.Home, .Movies, .Series, .Favorites, .History, .Discover, .Live, .Downloads, .Folders, .Server, .Photos, .Lists, .Anime, .Settings]
+    let pages: [Page; 15] = [.Home, .Movies, .Series, .Favorites, .History, .Discover, .Live, .Downloads, .Folders, .Server, .Photos, .Lists, .Anime, .Settings, .Pinned]
     for n in 0..pages.len() {
         let hint = if n < 9 { "${cmd}${n + 1}" } else if pages[n] == .Settings { "${cmd}," } else { "Go to" }
         palette_add(mut rows, q, title_for(pages[n]), hint, .Navigate(pages[n]))
@@ -133,7 +133,7 @@ fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) 
             }
             s.detail = .None
             s.searching = true
-            cmds.focus(ui.key("loom").child("desktop").child("body").child("surface").child("tools").child("search"))
+            cmds.focus(ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("tools").child("search"))
         }
         .Change(value) => {
             if !s.commands.active { return }

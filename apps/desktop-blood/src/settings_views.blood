@@ -6,7 +6,7 @@ fn settings_title(i: u64, compact: bool) -> str {
     match i {
         0 => "Library"
         1 => "Playback"
-        2 => "Metadata"
+        2 => if compact { "Metadata" } else { "Metadata keys" }
         3 => "Add-ons"
         4 => "Live TV"
         5 => "Profiles"
@@ -18,7 +18,7 @@ fn settings_title(i: u64, compact: bool) -> str {
 
 fn settings_hint(i: u64) -> str {
     match i {
-        0 => "Folders, automatic sync, file organization, backups and Electron import"
+        0 => "Folders, library health, shortcuts, automatic sync, file organization, backups and Electron import"
         1 => "Volume, history, resume, autoplay, intro detection, speed and subtitles"
         2 => "Match titles, edit details, choose posters and lock metadata"
         3 => "Stremio manifests, catalogs and streaming sources"
@@ -31,7 +31,8 @@ fn settings_hint(i: u64) -> str {
 }
 
 fn settings_matches(tab: u64, query: str) -> bool {
-    let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)}")
+    let keywords = if tab == 0 { "home layout rows pinned poster size scale grid spacing player shortcuts quick sync interval schedule hours scan unmatched compare editions rename files refresh metadata tasks" } else { "" }
+    let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
     for word in std.text.split_whitespace(std.text.lower(query)) {
         if !fields.contains(word) { return false }
     }
@@ -46,25 +47,25 @@ fn settings_card(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
     })
 }
 
-priv fn settings_rail(mut v: ui.View<Msg>, active: bool, pad: f32, font: f32) -> ui.StyleId {
+priv fn settings_rail(mut v: ui.View<Msg>, active: bool, pad: f32) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(if active { ink() } else { ui.Color.from_rgb(0x181818, 1.0) }),
-        color: .Some(if active { black() } else { ui.Color.from_rgb(0xb7b7ba, 1.0) }),
+        bg: if active { .Some(ink()) } else { .None },
         hover_bg: .Some(if active { ink() } else { ui.Color.from_rgb(0x2c2c2c, 1.0) }),
-        radius: 18.0, pad: ui.Insets.xy(pad, 0.0), font: ui.Font.sized(font, ui.FACE_REGULAR)
+        radius: 18.0, pad: ui.Insets.xy(pad, 0.0)
     })
 }
 
 priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
     let compact = v.width() < 1140.0
     let small = v.width() < 1000.0
-    let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 16.0 }
+    let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 16.75 }
     let font = if small { 13.0 } else { 14.0 }
-    let active = settings_rail(mut v, true, pad, font)
-    let idle = settings_rail(mut v, false, pad, font)
+    let active = settings_rail(mut v, true, pad)
+    let idle = settings_rail(mut v, false, pad)
     let bar = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x181818, 1.0)), radius: 23.0, pad: ui.Insets.all(5.0),
-        border: .Some(ui.Color.from_rgb(0x242424, 1.0)), border_w: 1.0
+        overlay: true, blocks_input: false, frost: 1.0,
+        bg: .Some(ui.Color.from_rgb(0x0a0a0c, 0.94)), radius: 23.0, pad: ui.Insets.all(5.0),
+        border: .Some(ui.Color.from_rgb(0x171719, 1.0)), border_w: 1.0
     })
     v.row("tabs", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
         if s.settings.searching {
@@ -80,14 +81,21 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
         } else {
             v.row("sections", ui.Box { w: .Hug, h: .Fixed(46.0), style: bar, align: .Center }) { mut v =>
                 for i in 0..9 {
-                    v.button_box("tab$i", settings_title(i, compact), .Hug, .Fixed(36.0),
-                        if s.settings.tab == i { active } else { idle }, .Settings(.Tab(i)))
+                    let selected = s.settings.tab == i
+                    let label = settings_title(i, compact)
+                    let text = type_style(mut v, font, if selected { black() } else { muted() }, false)
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style: if selected { active } else { idle }, align: .Center }) { mut v =>
+                        v.text("label", label, text)
+                    }
+                    v.on_click(.Settings(.Tab(i)))
+                    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
                 }
             }
             v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: bar }) { mut v =>
-                glyph(s, mut v, "search", "search", 16.0)
+                settings_icon(s, mut v, "search", "search", 16.0)
             }
             v.on_click(.Settings(.OpenSearch))
+            v.describe(0u8, "Search settings")
         }
     }
 }
@@ -163,8 +171,36 @@ fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
 }
 
 priv fn settings_line(mut v: ui.View<Msg>, name: str) {
-    let border = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x242424, 1.0)) })
+    let border = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1d1d1d, 1.0)) })
     v.rect(name, ui.Box { h: .Fixed(1.0), w: .Fill, style: border })
+}
+
+priv fn settings_icon(s: State, mut v: ui.View<Msg>, key: str, symbol: str, size: f32) {
+    let faint = v.style(ui.Style { opacity: 0.38, hover_opacity: .Some(1.0) })
+    v.row(key, ui.Box { style: faint, w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        glyph(s, mut v, "icon", symbol, size)
+    }
+}
+
+priv fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, symbol: str, primary: bool, move msg: Msg) {
+    let bg = if primary { accent(s) } else { ui.Color.from_rgb(0x0b0b0b, 1.0) }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(bg.mix_srgb(ink(), 0.12)), radius: 18.0,
+        border_w: 1.0, border: .Some(if primary { bg } else { ui.Color.from_rgb(0x191919, 1.0) }),
+        pad: ui.Insets.xy(13.0, 0.0)
+    })
+    let text = type_style(mut v, 14.0, if primary { accent_label(s.prefs.accent_rgb) } else { ink() }, false)
+    v.row(key, ui.Box { style, w: .Hug, h: .Fixed(36.0), align: .Center, gap: 6.0 }) { mut v =>
+        if symbol == "plus" && primary {
+            v.row("icon", ui.Box { w: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("plus", "+", text)
+            }
+        }
+        else if symbol != "" { glyph(s, mut v, "icon", symbol, 14.0) }
+        v.text("label", label, text)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
 }
 
 priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySummary) {
@@ -177,10 +213,10 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
     let folders = if row.folders.len() == 1 { "1 folder" } else { "${row.folders.len()} folders" }
     let count = if i == 3 { "Mixed media" } else if row.count == 1 { "1 item" } else { "${row.count} items" }
     v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
-        v.row("heading", ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(14.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(13.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
             v.row("info", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
                 v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: badge, align: .Center, justify: .Center }) { mut v =>
-                    glyph(s, mut v, "type", symbol, 20.0)
+                    settings_icon(s, mut v, "type", symbol, 20.0)
                 }
                 v.col("labels", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     v.text("name", title, label)
@@ -188,9 +224,9 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
                 }
             }
             v.on_click(.Settings(.Expand(i + 1)))
-            action(s, mut v, "add", "+  Add folder", false, .AddFolder)
+            settings_button(s, mut v, "add", "Add folder", "plus", false, .AddFolder)
             v.row("expand", ui.Box { w: .Fixed(32.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
-                glyph(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
+                settings_icon(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
             }
             v.on_click(.Settings(.Expand(i + 1)))
         }
@@ -209,25 +245,139 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
     }
 }
 
+// Library rows reserve disclosure IDs 1 through 4.
+const HOME_SHORTCUTS: u64 = 5
+const FILE_TASKS: u64 = 6
+const EDITIONS: u64 = 7
+const UNMATCHED: u64 = 8
+const RENAME_FILES: u64 = 9
+const REVIEW_SIZE: u64 = 12
+
+priv fn settings_tool(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        radius: 19.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x141414, 1.0)),
+        hover_bg: .Some(panel()), pad: ui.Insets.xy(17.0, 0.0)
+    })
+    let text = type_style(mut v, 14.0, ink(), false)
+    v.row(key, ui.Box { style, w: .Hug, h: .Fixed(38.0), align: .Center }) { mut v =>
+        v.text("title", title, text)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, title)
+}
+
+fn review_items(s: State, kind: u64) -> Vec<u64> {
+    let items = Vec.new<u64>()
+    if s.locked || s.prefs.child { return move items }
+    let seen = Map.new<str, bool>()
+    if kind == EDITIONS {
+        for item in s.items {
+            let key = "${title_key(item)}:${item.episode}"
+            let repeated = seen.contains(key)
+            seen.insert(move key, repeated)
+        }
+    }
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if kind == EDITIONS {
+            let key = "${title_key(item)}:${item.episode}"
+            if seen.get(key) ?? false { items.push(i) }
+        } else if kind == UNMATCHED {
+            if title_for_item(s, i) is .Some(_) { continue }
+            if item.kind == "Series" {
+                let key = title_key(item)
+                if seen.contains(key) { continue }
+                seen.insert(move key, true)
+            }
+            items.push(i)
+        } else if kind == RENAME_FILES { items.push(i) }
+    }
+    move items
+}
+
+priv fn library_review(s: State, mut v: ui.View<Msg>) {
+    let kind = s.settings.expanded
+    let rows = review_items(s, kind)
+    let label = type_style(mut v, 14.0, ink(), false)
+    let note = type_style(mut v, 12.0, muted(), false)
+    let start = if s.settings.review_offset >= rows.len() { 0u64 } else { s.settings.review_offset }
+    let end = std.num.min<u64>(start + REVIEW_SIZE, rows.len())
+    if rows.len() == 0 { v.text("none", "No titles have multiple files for the same movie or episode.", note) }
+    for j in start..end {
+        let i = rows[j]
+        let item = s.items[i]
+        settings_line(mut v, "line$j")
+        v.row_ix(j, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.col("info", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text_box("name", "${item.title} ${item.year} ${item.episode}", .Fill, .Fixed(19.0), label)
+                v.text_box("path", item.path, .Fill, .Fixed(17.0), note)
+            }
+            if kind == EDITIONS { settings_button(s, mut v, "show", "Show file", "folder", false, .RevealPath(item.path.clone())) }
+            settings_button(s, mut v, "open", "Open title", "", false, .Detail(i))
+        }
+    }
+    if rows.len() > REVIEW_SIZE {
+        v.row("pages", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if start >= REVIEW_SIZE { settings_button(s, mut v, "back", "Previous", "", false, .Settings(.ReviewOffset(start - REVIEW_SIZE))) }
+            v.text("page", "${start + 1}–$end of ${rows.len()}", note)
+            if end < rows.len() { settings_button(s, mut v, "next", "Next", "", false, .Settings(.ReviewOffset(end))) }
+        }
+    }
+}
+
+priv fn settings_tools(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 14.0, ink(), false)
+    let note = type_style(mut v, 13.0, muted(), false)
+    let inset = settings_card(mut v, 16.0)
+    let compact = v.width() < 1100.0
+    v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
+        settings_tool(mut v, "commands", if compact { "Home and shortcuts" } else { "Home layout and shortcuts" }, .Settings(.Expand(HOME_SHORTCUTS)))
+        settings_tool(mut v, "files", if compact { "Files and tasks" } else { "Review files and background tasks" }, .Settings(.Expand(FILE_TASKS)))
+        settings_tool(mut v, "edit", if compact { "Edit metadata" } else { "Edit metadata and locks" }, .Settings(.Tab(2)))
+        settings_tool(mut v, "editions", "Compare editions", .Settings(.Expand(EDITIONS)))
+    }
+    if s.settings.expanded == HOME_SHORTCUTS {
+        settings_home_layout(s, mut v)
+    } else if s.settings.expanded == FILE_TASKS {
+        v.col("tasks", ui.Box { style: inset, gap: 10.0 }) { mut v =>
+            folder_health(s, mut v)
+            if s.scan.active { v.text("scan", "Scanning library folders…", note) }
+            if s.details.running { v.text("match", "Looking up titles…", note) }
+            if s.importer.running { v.text("import", "Importing library…", note) }
+            if s.organize.running { v.text("organizing", "Organising files…", note) }
+            if s.captions.running { v.text("captions", "Checking subtitles…", note) }
+            if s.previews.running { v.text("previews", "Generating previews…", note) }
+            if !s.scan.active && !jobs_running(s) { v.text("idle", "No library tasks are running.", note) }
+            settings_button(s, mut v, "folders", "Review folders", "folder", false, .Go(.Folders))
+        }
+    } else if s.settings.expanded == EDITIONS {
+        v.col("editions", ui.Box { style: inset, gap: 10.0 }) { mut v =>
+            v.text("title", "Compare editions", label)
+            library_review(s, mut v)
+        }
+    }
+}
+
 priv fn settings_library(s: State, mut v: ui.View<Msg>) {
     let headline = type_style(mut v, 12.0, muted(), true)
-    let label = type_style(mut v, 14.0, ink(), true)
+    let label = type_style(mut v, 14.0, ink(), false)
     let note = type_style(mut v, 12.0, muted(), false)
     let card = settings_card(mut v, 0.0)
     let inset = settings_card(mut v, 16.0)
     let rows = summarize_libraries(s)
     let total = rows[0].count + rows[1].count + rows[2].count
-    let folders = if s.prefs.roots.len() == 1 { "1 folder" } else { "${s.prefs.roots.len()} folders" }
+    let folders = if s.prefs.roots.len() == 1 { "1 library" } else { "${s.prefs.roots.len()} libraries" }
     let items = if total == 1 { "1 item" } else { "$total items" }
-    v.col("libraries", ui.Box { gap: 8.0 }) { mut v =>
+    v.col("libraries", ui.Box {}) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.text("heading", "LIBRARIES", headline)
             v.space()
-            action(s, mut v, "new", "+  New library", true, .AddFolder)
+            settings_button(s, mut v, "new", "New library", "plus", true, .AddFolder)
         }
+        v.spacer("before-list", .Fill, .Fixed(8.0))
         v.col("list", ui.Box { style: card }) { mut v =>
             let visible: u64 = 0
-            for i in 0..rows.len() {
+            for i in [2u64, 1, 0, 3] {
                 if s.settings.hide_empty && rows[i].count == 0 && rows[i].folders.len() == 0 { continue }
                 if visible > 0 { settings_line(mut v, "line$i") }
                 library_type_row(s, mut v, i, rows[i])
@@ -236,37 +386,40 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             if visible == 0 { v.text("empty", "No libraries yet. Use New library to add your first folder.", note) }
             if visible < 4 || !s.settings.hide_empty {
                 settings_line(mut v, "footer")
-                v.row("filter", ui.Box { pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                v.row("filter", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
                     let text = if s.settings.hide_empty { "Show more library types" } else { "Hide empty library types" }
                     v.text("label", text, note)
                 }
                 v.on_click(.Settings(.HideEmpty))
             }
         }
-        v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
-            action(s, mut v, "commands", "Keyboard shortcuts", false, .Commands(.Open))
-            action(s, mut v, "files", "Review files and folders", false, .Go(.Folders))
-            action(s, mut v, "edit", "Edit metadata and locks", false, .Settings(.Tab(2)))
-        }
-    }
-    v.col("health", ui.Box { gap: 8.0 }) { mut v =>
-        v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        settings_tools(s, mut v)
+        v.row("health-heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.text("heading", "LIBRARY HEALTH", headline)
             v.space()
-            if !s.scan.active { action(s, mut v, "check", "Check again", false, .Refresh) }
+            if !s.scan.active { settings_button(s, mut v, "check", "Check again", "refresh-cw", false, .Refresh) }
         }
-        v.col("status", ui.Box { style: inset, gap: 6.0 }) { mut v =>
+        v.spacer("before-health", .Fill, .Fixed(8.0))
+        v.col("status", ui.Box { style: inset, gap: 10.0 }) { mut v =>
             if s.scan.active { v.text("scanning", "Scanning library folders…", note) }
             else {
                 let missing = rows[0].missing + rows[1].missing + rows[2].missing
                 if missing > 0 {
-                    v.row("missing", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                        v.col("details", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    let expanded = s.settings.expanded == UNMATCHED
+                    let badge = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x332910, 1.0)) })
+                    let yellow = type_style(mut v, 12.0, ui.Color.from_rgb(0xffdf88, 1.0), true)
+                    v.row("missing", ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                             v.text("title", "Not matched", label)
-                            v.text("hint", "Open a title to find cast and episode details.", note)
+                            v.text("hint", "LoomTV could not identify these titles. Open one and use Find on Cinemeta.", note)
                         }
-                        v.text("count", "$missing", note)
+                        v.row("count", ui.Box { style: badge, w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            v.text("number", "$missing", yellow)
+                        }
+                        settings_icon(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
                     }
+                    v.on_click(.Settings(.Expand(UNMATCHED)))
+                    if expanded { library_review(s, mut v) }
                 }
                 if s.metadata.skipped > 0 {
                     v.text("unreadable", "Unreadable folders  ${s.metadata.skipped}", note)
@@ -285,14 +438,58 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 v.text("heading", "SYNC AND ORGANISE", headline)
                 v.text("count", "$folders · $items", note)
             }
-            if !s.scan.active { action(s, mut v, "scan", "Full rescan", true, .Refresh) }
-        }
-        v.row("automatic", ui.Box { style: inset, gap: 12.0, align: .Center }) { mut v =>
-            v.col("sync", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                v.text("heading", "Automatic sync", label)
-                v.text("hint", "Loom checks for changes in your library folders when playback ends.", note)
+            if !s.scan.active {
+                settings_button(s, mut v, "quick", "Quick sync", "refresh-cw", false, .Settings(.QuickSync))
+                v.spacer("gap", .Fixed(8.0), .Fill)
+                settings_button(s, mut v, "scan", "Full scan", "", true, .Refresh)
+            } else {
+                v.text("scanning", "Scanning library folders", note)
             }
-            v.text("status", if s.prefs.roots.len() == 0 { "No folders" } else if s.metadata.monitor_ok { "Watching for changes" } else { "Manual refresh" }, note)
+        }
+        v.col("sync", ui.Box { style: card }) { mut v =>
+            v.row("automatic", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+                v.col("sync", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("heading", "Automatic sync", label)
+                    v.text("hint", "Runs a quick sync on a schedule.", note)
+                }
+                settings_button(s, mut v, "interval", sync_interval_label(s.prefs.sync_hours),
+                    if s.settings.expanded == SYNC_OPTIONS { "chevron-down" } else { "chevron-right" },
+                    false, .Settings(.Expand(SYNC_OPTIONS)))
+            }
+            if s.settings.expanded == SYNC_OPTIONS {
+                v.col("intervals", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    for row in [0u64, 1] {
+                        v.row("options$row", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                            for hours in [0u64, 6, 12, 24, 72, 168] {
+                                if (row == 0 && hours > 12) || (row == 1 && hours <= 12) { continue }
+                                settings_button(s, mut v, "hours$hours", sync_interval_label(hours), "",
+                                    s.prefs.sync_hours == hours, .Settings(.SyncInterval(hours)))
+                            }
+                        }
+                    }
+                }
+            }
+            settings_line(mut v, "refresh-line")
+            v.row("metadata", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+                v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("heading", "Refresh metadata", label)
+                    v.text("hint", "Reloads saved title matches, artwork and file details.", note)
+                }
+                if !s.scan.active { settings_button(s, mut v, "refresh", "Refresh", "", false, .Settings(.RefreshMetadata)) }
+            }
+            settings_line(mut v, "rename-line")
+            v.row("rename", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+                v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("heading", "Rename files after sync", label)
+                    v.text("hint", "Open a title to preview and approve its new filename.", note)
+                }
+                if s.items.len() > 0 {
+                    settings_button(s, mut v, "review", if s.settings.expanded == RENAME_FILES { "Close" } else { "Review files" }, "", false, .Settings(.Expand(RENAME_FILES)))
+                }
+            }
+            if s.settings.expanded == RENAME_FILES {
+                v.col("files", ui.Box { gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v => library_review(s, mut v) }
+            }
         }
     }
     v.col("advanced", ui.Box { style: inset, gap: 14.0 }) { mut v =>
@@ -301,7 +498,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 v.text("title", "Advanced", label)
                 v.text("hint", "Profile backups and Electron library import", note)
             }
-            glyph(s, mut v, "more", if s.settings.advanced { "chevron-down" } else { "chevron-right" }, 16.0)
+            settings_icon(s, mut v, "more", if s.settings.advanced { "chevron-down" } else { "chevron-right" }, 16.0)
         }
         v.on_click(.Settings(.Advanced))
         if s.settings.advanced { settings_backup(s, mut v) }
@@ -313,6 +510,8 @@ priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 13.0, muted(), false)
     let panel_style = settings_card(mut v, 16.0)
     v.col("metadata", ui.Box { gap: 12.0, style: panel_style }) { mut v =>
+        v.text("provider", "Cinemeta", label)
+        v.text("key", "Cinemeta does not require an API key.", note)
         v.text("title", "Edit metadata and locks", label)
         v.text("hint", "Open a title to choose artwork, edit file details or lock a Cinemeta match. Cinemeta searches only run when you request them.", note)
         v.row("browse", ui.Box { gap: 8.0 }) { mut v =>
@@ -326,7 +525,7 @@ priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
 fn settings_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked { return }
     let inset = frame_inset(mut v)
-    v.col("settings", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(inset, 24.0) }) { mut v =>
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: inset, right: inset, top: 24.0 } }) { mut v =>
         if !s.prefs.child {
             settings_tabs(s, mut v)
             v.spacer("after-tabs", .Fill, .Fixed(50.0))

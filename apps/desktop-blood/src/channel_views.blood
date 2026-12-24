@@ -14,23 +14,23 @@ fn channel_progress(item: Airing, now: u64) -> f32 {
 }
 
 priv fn channel_program(s: State, airing: Airing, width: f32, mut v: ui.View<Msg>) {
-    let soft = type_style(mut v, 11.0, muted(), false)
+    let soft = type_style(mut v, 11.0, ui.Color.from_rgb(0x666666, 1.0), false)
     if airing.title == "" {
         if airing.following != "" { v.text_box("coming", "Next  ${airing.following}", .Fill, .Fixed(16.0), soft) }
         return
     }
-    let label = type_style(mut v, 12.0, ink(), true)
-    let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x303031, 1.0)), radius: 2.0 })
+    let label = type_style(mut v, 12.0, ink(), false)
+    let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 2.0 })
     let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
     let elapsed = channel_progress(airing, s.hub.guide.now)
-    let time = "${channel_clock(airing.start)} - ${channel_clock(airing.stop)} UTC"
-    if airing.following != "" { time.push("  ·  Next  ${airing.following}") }
+    let time = "${guide_time(s.hub.guide, airing.start)} - ${guide_time(s.hub.guide, airing.stop)}"
+    if airing.following != "" { time.push(" · Next: ${airing.following}") }
     v.col("programme", ui.Box { gap: 4.0 }) { mut v =>
         v.text_box("current", airing.title, .Fill, .Fixed(16.0), label)
         v.row("time", ui.Box { h: .Fixed(4.0), style: line }) { mut v =>
             v.rect("progress", ui.Box { w: .Fixed(width * elapsed), h: .Fill, style: fill })
         }
-        v.text_box("following", time, .Fill, .Fixed(16.0), soft)
+        v.text_box("following", time, .Fill, .Fixed(17.0), soft)
     }
 }
 
@@ -41,38 +41,200 @@ fn channel_card(s: State, i: u64, width: f32, starred: bool, mut v: ui.View<Msg>
         .None => Airing {}
     }
     let heading = type_style(mut v, 14.0, ink(), true)
-    let caption = type_style(mut v, 12.0, muted(), false)
+    let caption = type_style(mut v, 12.0, ui.Color.from_rgb(0x666666, 1.0), false)
     let card = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x151515, 1.0)), pad: ui.Insets.all(12.0), radius: 12.0,
-        border: .Some(white_overlay(0.10)), border_w: 1.0, clip_children: true,
+        bg: .Some(ui.Color.from_rgb(0x0a0a0a, 1.0)), pad: ui.Insets.all(13.0), radius: 12.0,
+        border: .Some(ui.Color.from_rgb(0x222222, 1.0)), border_w: 1.0, clip_children: true,
         hover_bg: .Some(ui.Color.from_rgb(0x222223, 1.0))
     })
     let logo = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0b0c, 1.0)), radius: 8.0 })
     v.col_ix(i, ui.Box { w: .Fixed(width), style: card, gap: 12.0 }) { mut v =>
+        let scope = v.scope_id()
+        let hover = v.hover_within(scope)
         v.row("station", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.row("logo", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center, style: logo }) { mut v =>
-                glyph(s, mut v, "television", "tv", 30.0)
+                glyph(s, mut v, "television", "television-placeholder", 32.0)
             }
             v.col("station-name", ui.Box { gap: 1.0 }) { mut v =>
                 v.text_box("name", channel.name, .Fill, .Fixed(20.0), heading)
                 if channel.info != "" { v.text_box("group", channel.info.replace(";", " · "), .Fill, .Fixed(16.0), caption) }
             }
+            if hover {
+                let play = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222223, 1.0)), radius: 16.0 })
+                v.row("play", ui.Box { style: play, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                    glyph(s, mut v, "play-icon", "play", 16.0)
+                }
+            }
             let star = v.style(ui.Style {
                 color: .Some(if starred { accent(s) } else { muted() }), radius: 16.0,
                 hover_bg: .Some(white_overlay(0.10)), font: ui.Font.sized(19.0, ui.FACE_REGULAR)
             })
-            v.button_box("favorite", if starred { "★" } else { "☆" }, .Fixed(32.0), .Fixed(32.0), star, .MediaOp(.Star(i)))
+            if starred || hover {
+                v.button_box("favorite", if starred { "★" } else { "☆" }, .Fixed(32.0), .Fixed(32.0), star, .MediaOp(.Star(i)))
+                v.describe(0u8, if starred { "Remove from Favorites" } else { "Add to Favorites" })
+            } else {
+                v.spacer("favorite-space", .Fixed(32.0), .Fixed(32.0))
+            }
         }
-        channel_program(s, program, width - 24.0, mut v)
+        channel_program(s, program, width - 26.0, mut v)
     }
     v.on_click(.MediaOp(.Channel(i)))
 }
 
 fn channel_matches(s: State, query: str, i: u64, starred: bool) -> bool {
     let entry = s.hub.channels[i]
-    if s.hub.guide.group != "" && entry.info != s.hub.guide.group { return false }
+    let guide = s.hub.guide
     if s.hub.favorites && !starred { return false }
+    if guide.geo == 1 && entry.geo_blocked || guide.geo == 2 && !entry.geo_blocked { return false }
+    if guide.recent_only {
+        let found = false
+        let key = channel_key(entry)
+        for item in s.prefs.recent_channels { if item == key { found = true; break } }
+        if !found { return false }
+    }
+    if !channel_in_group(entry.info, guide.group) || !channel_in_group(entry.info, guide.subcategory) { return false }
     query == "" || std.text.lower("${entry.name} ${entry.info}").contains(query)
+}
+
+priv fn live_choice(hub: MediaHub, menu: GuideMenu) -> str {
+    let g = hub.guide
+    match menu {
+        .Group => if g.group == "" { "All groups" } else { g.group.clone() }
+        .Subcategory => if g.subcategory == "" { "All subcategories" } else { g.subcategory.clone() }
+        .Collection => if g.recent_only { "Recently watched" } else if hub.favorites { "Favorites" } else { "All channels" }
+        .Availability => if g.geo == 1 { "Hide geo-blocked" } else if g.geo == 2 { "Only geo-blocked" } else { "All channels" }
+        .Sort => if g.sort == 1 { "A–Z" } else if g.sort == 2 { "Z–A" } else { "Categories" }
+        .Closed => ""
+    }
+}
+
+priv fn live_picker(s: State, mut v: ui.View<Msg>, key: str, menu: GuideMenu, width: f32) {
+    let active = s.hub.guide.menu == menu
+    let frame = v.style(ui.Style {
+        radius: 16.0, bg: .Some(ui.Color.from_rgb(if active { 0x202022 } else { 0x0c0c0c }, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x212123, 1.0)), border_w: 1.0,
+        hover_bg: .Some(ui.Color.from_rgb(0x18181a, 1.0))
+    })
+    let label = type_style(mut v, 14.0, ink(), false)
+    v.row(key, ui.Box { style: frame, w: .Fixed(width), h: .Fixed(32.0), gap: 6.0, pad: ui.Insets.xy(13.0, 0.0), align: .Center }) { mut v =>
+        v.text_box("choice", live_choice(s.hub, menu), .Fill, .Fixed(20.0), label)
+        glyph(s, mut v, "down", "chevron-down", 16.0)
+    }
+    v.on_click(.MediaOp(.Guide(.Menu(menu))))
+    v.describe(0u8, key)
+}
+
+priv fn live_options(s: State, mut v: ui.View<Msg>) {
+    let g = s.hub.guide
+    if g.menu == .Closed { return }
+    let options: Vec<str> = match g.menu {
+        .Collection => ["All channels", "Favorites", "Recently watched"]
+        .Availability => ["All channels", "Hide geo-blocked", "Only geo-blocked"]
+        .Sort => ["Categories", "A–Z", "Z–A"]
+        .Group => ["All groups"]
+        .Subcategory => ["All subcategories"]
+        .Closed => []
+    }
+    if g.menu == .Group { for name in g.groups { options.push(name.clone()) } }
+    if g.menu == .Subcategory { for name in g.subcategories { options.push(name.clone()) } }
+    let current = live_choice(s.hub, g.menu)
+    let style = v.style(ui.Style { bg: .Some(panel()), radius: 14.0 })
+    v.col("menu", ui.Box { w: .Fixed(260.0), style, gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if g.menu == .Group || g.menu == .Subcategory {
+            v.field("find", if g.menu == .Group { "Search groups" } else { "Search subcategories" }, g.group_search, ui.FieldSpec {},
+                |move text| .MediaOp(.Guide(.Search(move text))))
+        }
+        let query = std.text.lower(g.group_search.trim())
+        let count: u64 = 0
+        for i in 0..options.len() {
+            let label = options[i]
+            if query != "" && !std.text.lower(label).contains(query) { continue }
+            count += 1
+            if count <= g.group_page || count > g.group_page + 20 { continue }
+            let row = v.style(ui.Style { radius: 8.0, bg: if label == current { .Some(white_overlay(0.12)) } else { .None },
+                hover_bg: .Some(white_overlay(0.18)) })
+            let text = type_style(mut v, 14.0, ink(), label == current)
+            v.row_ix(i, ui.Box { style: row, pad: ui.Insets.xy(8.0, 0.0), align: .Center, h: .Fixed(32.0) }) { mut v =>
+                v.text_box("option", label, .Fill, .Fixed(20.0), text)
+            }
+            v.on_click(.MediaOp(.Guide(.Select(i))))
+        }
+        if count == 0 { v.text("none", "No matching groups", type_style(mut v, 14.0, muted(), false)) }
+        media_pager(s, mut v, "pages", .Groups, g.group_page, count)
+        if g.menu == .Collection { action(s, mut v, "manage", "Playlists and guide", false, .MediaOp(.Guide(.Manage))) }
+    }
+}
+
+priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
+    let count = s.hub.channels.len()
+    let g = s.hub.guide
+    let heading = type_style(mut v, 20.0, ink(), true)
+    let soft = type_style(mut v, 14.0, muted(), false)
+    let name = if g.remote || s.prefs.playlist == "" || count == 0 { "Live TV" }
+        else { file_stem(media_name(s.prefs.playlist)) }
+    let note = if count == 0 { "Add a playlist to watch live channels." }
+        else if total == 1 { "1 channel" } else { "$total channels" }
+    if count > 0 && s.hub.filter.trim() != "" { note.push(" matching") }
+    if count > 0 && s.prefs.playlist == "" && !g.remote { note.push(" · Never refreshed") }
+    let header = v.style(ui.Style { bg: .Some(black()) })
+    v.col("header", ui.Box { style: header, gap: 16.0, pad: ui.Insets { top: 12.0, bottom: 17.0 } }) { mut v =>
+        v.row("channel-header", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            v.col("source", ui.Box { gap: 4.0 }) { mut v =>
+                v.text_box("name", name, .Fill, .Fixed(28.0), heading)
+                v.text_box("count", note, .Fill, .Fixed(20.0), soft)
+            }
+            v.on_click(.MediaOp(.Guide(.Manage)))
+            v.describe(0u8, "Playlists and guide")
+            if count > 0 {
+                let field = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x0a0a0c, 1.0)), border: .Some(ui.Color.from_rgb(0x222224, 1.0)),
+                    border_w: 1.0, radius: 20.0
+                })
+                let input = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+                let w = std.num.min<f32>(352.0, width * 0.48)
+                v.row("search", ui.Box { style: field, w: .Fixed(w), h: .Fixed(40.0), gap: 12.0,
+                    pad: ui.Insets.xy(17.0, 0.0), align: .Center }) { mut v =>
+                    glyph(s, mut v, "search-icon", "search", 16.0)
+                    v.field("query", "Search channels", s.hub.filter, ui.FieldSpec { style: input, w: .Fill },
+                        |move q| .MediaOp(.Filter(move q)))
+                    if s.hub.filter != "" {
+                        glyph(s, mut v, "clear", "x", 16.0)
+                        v.on_click(.MediaOp(.Filter("")))
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            let n: f32 = if g.subcategories.len() > 0 { 5.0 } else if g.groups.len() > 0 { 4.0 } else { 3.0 }
+            let w = std.num.min<f32>(144.0, (width + 8.0) / n - 8.0)
+            v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if g.groups.len() > 0 { live_picker(s, mut v, "Filter channel group", .Group, w) }
+                if g.subcategories.len() > 0 { live_picker(s, mut v, "Filter subcategory", .Subcategory, w) }
+                live_picker(s, mut v, "Show channels", .Collection, w)
+                live_picker(s, mut v, "Filter channel availability", .Availability, w)
+                live_picker(s, mut v, "Sort channels", .Sort, w)
+            }
+        }
+    }
+    live_options(s, mut v)
+}
+
+priv fn live_section(s: State, mut v: ui.View<Msg>, visible: Vec<u64>, start: u64, end: u64, width: f32, title: str, stars: Map<str,bool>) {
+    let cols = std.num.max<u64>(1, ((width + 12.0) / 252.0).to_u64())
+    let cell = (width + 12.0) / cols.to_f32() - 12.0
+    let label = type_style(mut v, 14.0, ink(), true)
+    v.col_ix(start, ui.Box { gap: 12.0 }) { mut v =>
+        if title != "" { v.text_box("section", title, .Fill, .Fixed(20.0), label) }
+        for row in start..end {
+            if (row - start) % cols != 0 { continue }
+            v.row_ix(row, ui.Box { gap: 12.0 }) { mut v =>
+                for pos in row..media_end(row, end, cols) {
+                    let i = visible[pos]
+                    channel_card(s, i, cell, stars.contains(s.hub.channels[i].name), mut v)
+                }
+            }
+        }
+    }
 }
 
 fn live_panel(s: State, mut v: ui.View<Msg>) {
@@ -85,71 +247,38 @@ fn live_panel(s: State, mut v: ui.View<Msg>) {
     let stars = Map.new<str, bool>()
     let visible = Vec.new<u64>()
     for name in s.prefs.channel_favorites { stars.insert(name.clone(), true) }
-    for i in 0..count {
+    for pos in 0..count {
+        let i = if s.hub.guide.order.len() == count { s.hub.guide.order[pos] } else { pos }
         if !channel_matches(s, query, i, stars.contains(s.hub.channels[i].name)) { continue }
         if total >= offset && total < offset + 20 { visible.push(i) }
         total += 1
     }
-    let field = v.style(ui.Style {
-        bg: .Some(panel()), border: .Some(white_overlay(0.12)), border_w: 1.0,
-        color: .Some(ink()), radius: 20.0, pad: ui.Insets.xy(16.0, 8.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
-    })
-    let heading = type_style(mut v, 20.0, ink(), true)
-    let soft = type_style(mut v, 14.0, muted(), false)
-    let name = if s.hub.guide.remote || s.prefs.playlist == "" || count == 0 { "Live TV" }
-        else { file_stem(media_name(s.prefs.playlist)) }
-    let note = if count == 0 { "Add a playlist to watch live channels." }
-        else if total == 1 { "1 channel" } else { "$total channels" }
-    v.row("channel-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.col("source", ui.Box { gap: 4.0 }) { mut v =>
-            v.text_box("name", name, .Fill, .Fixed(28.0), heading)
-            v.text_box("count", note, .Fill, .Fixed(20.0), soft)
-        }
-        if count > 0 {
-            v.field("query", "Search channels", s.hub.filter, ui.FieldSpec { style: field, w: .Fixed(256.0) },
-                |move q| .MediaOp(.Filter(move q)))
-            if s.hub.filter != "" { action(s, mut v, "clear", "Clear", false, .MediaOp(.Filter(""))) }
-        }
-    }
-    v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        if count > 0 {
-            if s.hub.guide.groups.len() > 0 {
-                let group = if s.hub.guide.group == "" { "All groups" } else { s.hub.guide.group.clone() }
-                action(s, mut v, "groups", group, s.hub.guide.choosing_group, .MediaOp(.Guide(.ChooseGroup)))
+    live_header(s, mut v, width, total)
+    v.col("content", ui.Box { gap: 24.0, pad: ui.Insets { top: 24.0 } }) { mut v =>
+        if count == 0 || s.hub.guide.showing {
+            v.row("sources", ui.Box { gap: 8.0 }) { mut v =>
+                action(s, mut v, "local", "Open playlist", true, .MediaOp(.Local))
+                action(s, mut v, "remote", "Load from HTTPS", false, .MediaOp(.Remote))
+                action(s, mut v, "direct", "Play stream URL", false, .MediaOp(.Direct))
+                if count > 0 { action(s, mut v, "done", "Done", false, .MediaOp(.Guide(.Manage))) }
             }
-            action(s, mut v, "collection", if s.hub.favorites { "All channels" } else { "Favorites" },
-                s.hub.favorites, .MediaOp(.Favorites))
-            let order = if s.hub.guide.sort == 1 { "Sort Z to A" } else { "Sort A to Z" }
-            action(s, mut v, "order", order, false, .MediaOp(.Guide(.Sort)))
-            v.space()
+            if count > 0 { schedule_controls(s, mut v) }
         }
-        action(s, mut v, "manage", if s.hub.guide.showing { "Done" } else { "Playlists and guide" },
-            s.hub.guide.showing, .MediaOp(.Guide(.Manage)))
-    }
-    if count == 0 || s.hub.guide.showing {
-        v.row("sources", ui.Box { gap: 8.0 }) { mut v =>
-            action(s, mut v, "local", "Open playlist", true, .MediaOp(.Local))
-            action(s, mut v, "remote", "Load from HTTPS", false, .MediaOp(.Remote))
-            action(s, mut v, "direct", "Play stream URL", false, .MediaOp(.Direct))
+        pending_feed(s, mut v)
+        guide_panel(s, mut v)
+        if count == 0 { return }
+        if total == 0 {
+            let soft = type_style(mut v, 14.0, muted(), false)
+            v.text("empty", "No channels match that search.", soft)
         }
-        if count > 0 { schedule_controls(s, mut v) }
-    }
-    pending_feed(s, mut v)
-    guide_panel(s, mut v)
-    if count == 0 { return }
-    if total == 0 { v.text("empty", "No channels match that search.", soft) }
-    let cols = std.num.max<u64>(1, ((width + 12.0) / 252.0).to_u64())
-    let cell = (width + 12.0) / cols.to_f32() - 12.0
-    v.col("grid", ui.Box { gap: 12.0 }) { mut v =>
-        for start in 0..visible.len() {
-            if start % cols != 0 { continue }
-            v.row_ix(start, ui.Box { gap: 12.0 }) { mut v =>
-                for pos in start..media_end(start, visible.len(), cols) {
-                    let i = visible[pos]
-                    channel_card(s, i, cell, stars.contains(s.hub.channels[i].name), mut v)
-                }
-            }
+        let start: u64 = 0
+        while start < visible.len() {
+            let title = if s.hub.guide.sort == 0 { channel_category(s.hub.channels[visible[start]].info) } else { "" }
+            let end = start + 1
+            while end < visible.len() && (title == "" || channel_category(s.hub.channels[visible[end]].info) == title) { end += 1 }
+            live_section(s, mut v, visible, start, end, width, title, stars)
+            start = end
         }
+        media_pager(s, mut v, "channels", .Channels, offset, total)
     }
-    media_pager(s, mut v, "channels", .Channels, offset, total)
 }

@@ -1,13 +1,13 @@
 namespace loom
 
 test "modern library columns and widths follow the desktop virtual grid" {
-    assert column_count(1066.88) == 5
-    assert poster_width(1066.88) > 194.1 && poster_width(1066.88) < 194.2
-    assert column_count(776.0) == 4
-    assert poster_width(776.0) == 176.0
-    assert column_count(1440.0) == 7
-    assert column_count(620.0) == 5
-    assert poster_width(620.0) > 112.7 && poster_width(620.0) < 112.9
+    assert poster_grid(1066.88, 1.0, 1.0).columns == 5
+    assert poster_grid(1066.88, 1.0, 1.0).cell > 194.1 && poster_grid(1066.88, 1.0, 1.0).cell < 194.2
+    assert poster_grid(776.0, 1.0, 1.0).columns == 4
+    assert poster_grid(776.0, 1.0, 1.0).cell == 176.0
+    assert poster_grid(1440.0, 1.0, 1.0).columns == 7
+    assert poster_grid(620.0, 1.0, 1.0).columns == 5
+    assert poster_grid(620.0, 1.0, 1.0).cell > 112.7 && poster_grid(620.0, 1.0, 1.0).cell < 112.9
 }
 
 test "home rail navigation keeps the current poster and landscape windows bounded" {
@@ -61,4 +61,25 @@ test "overflowing rails preserve the desktop card size and 16 point gap" {
         }
     }
     assert matches == 4
+}
+
+test "Library grid honors per-profile sizing and hidden shelves release their textures" {
+    let compact = poster_grid(1066.88, 0.8, 0.5)
+    let roomy = poster_grid(1066.88, 1.2, 1.5)
+    assert compact.columns == 7 && compact.gap == 12.0
+    assert roomy.columns == 4 && roomy.cell <= 240.0
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [Media { title: "Film", path: "/fixture/film.mkv", poster: "/fixture/film.jpg" }], results: [0] }
+    s.prefs.layout.hidden_rows = 17
+    s.browse.movies.push(0)
+    s.browse.continuing.push(0)
+    let paths = Vec.new<str>()
+    visible_rail_posters(s, mut paths)
+    assert paths.len() == 0 && visible_landscapes(s).len() == 0
+    s.profile_menu = true
+    check_layout(s, 920.0, 640.0)
+    assert profile_permits(s, .ManageProfiles)
+    s.prefs.child = true
+    assert profile_permits(s, .ProfileMenu) && !profile_permits(s, .ManageProfiles)
+    assert !profile_permits(s, .Settings(.QuickSync))
 }

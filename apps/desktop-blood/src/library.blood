@@ -10,6 +10,7 @@ pub struct Media {
     episode_title: str = "",
     poster: str = "",
     backdrop: str = "",
+    logo: str = "",
     kind: str = "Movie",
     description: str = "",
 }
@@ -260,6 +261,15 @@ fn poster_for(name: str, art: Map<str, str>) -> str {
     art.get("folder") ?? ""
 }
 
+fn logo_for(name: str, art: Map<str, str>) -> str {
+    if art.len() == 0 { return "" }
+    let stem = std.text.lower(file_stem(name))
+    for key in ["${stem}-clearlogo", "${stem}-logo", "clearlogo", "logo"] {
+        if art.lookup(key) is .Some(path) { return path.clone() }
+    }
+    ""
+}
+
 fn backdrop_for(name: str, art: Map<str, str>) -> str {
     if art.len() == 0 { return "" }
     let stem = std.text.lower(file_stem(name))
@@ -325,6 +335,7 @@ fn scan_batch(mut scan: Scan) needs { std.sys.Fs } {
                 let poster = poster_for(entry.name, art)
                 let item = describe_video(path, entry.name, if poster == "" { shared.clone() } else { move poster })
                 item.backdrop = backdrop_for(entry.name, art)
+                item.logo = logo_for(entry.name, art)
                 scan.found.push(move item)
             }
         }

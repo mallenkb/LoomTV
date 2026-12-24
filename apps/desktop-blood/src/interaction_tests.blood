@@ -1,0 +1,80 @@
+namespace loom
+
+// Feed events to the layout engine, never to a native window. Capture the
+// resulting commands without performing playback, file or network operations.
+struct DesktopProbe {
+    state: State
+    event: str = ""
+}
+
+priv fn probe_draw(probe: DesktopProbe, mut v: ui.View<Msg>) {
+    draw(probe.state, mut v)
+}
+
+priv fn probe_on(mut probe: DesktopProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    probe.event = match msg {
+        .Play(_) => "play"
+        .Go(page) => title_for(page)
+        .Bookmark(_) => "saved"
+        .Watched(_) => "watched"
+        .Detail(_) => "details"
+        .ProfileMenu => "profile"
+        .Back => "back"
+        .ToggleFilters => "filters"
+        .Commands(.Find) => "search"
+        .HeroMore => "more"
+        .Settings(.QuickSync) => "quick"
+        .Details(.Open) => "metadata"
+        _ => "other"
+    }
+    cmds
+}
+
+priv fn probe_click(mut scene: ui.Scene<Msg>, mut probe: DesktopProbe, x: f32, y: f32) -> str {
+    probe.event = ""
+    scene.input_with(mut probe, .Down { x, y }, probe_draw, probe_on)
+    scene.input_with(mut probe, .Up { x, y }, probe_draw, probe_on)
+    probe.event.clone()
+}
+
+test "Home overlays route clicks without covering the hero or sidebar" {
+    let probe = DesktopProbe { state: hero_fixture() }
+    filter_items(mut probe.state)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(probe, mut host, ui.OutlineText {}, probe_draw)
+    assert probe_click(mut scene, mut probe, 40.0, 862.0) == "profile"
+    assert probe_click(mut scene, mut probe, 1190.0, 48.0) == "filters"
+    assert probe_click(mut scene, mut probe, 202.0, 620.0) == "play"
+    assert probe_click(mut scene, mut probe, 314.0, 620.0) == "saved"
+    assert probe_click(mut scene, mut probe, 372.0, 620.0) == "watched"
+    assert probe_click(mut scene, mut probe, 430.0, 620.0) == "details"
+}
+
+test "Detail toolbar actions and resume accept clicks around the category pill" {
+    let probe = DesktopProbe { state: hero_fixture() }
+    filter_items(mut probe.state)
+    probe.state.detail = .Some(0)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(probe, mut host, ui.OutlineText {}, probe_draw)
+    assert probe_click(mut scene, mut probe, 190.0, 48.0) == "back"
+    assert probe_click(mut scene, mut probe, 1100.0, 48.0) == "metadata"
+    assert probe_click(mut scene, mut probe, 1190.0, 48.0) == "more"
+    assert probe_click(mut scene, mut probe, 1110.0, 528.0) == "play"
+}
+
+test "Profile menu intercepts background actions and dispatches settings" {
+    let probe = DesktopProbe { state: hero_fixture() }
+    filter_items(mut probe.state)
+    probe.state.profile_menu = true
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(probe, mut host, ui.OutlineText {}, probe_draw)
+    assert probe_click(mut scene, mut probe, 85.0, 810.0) == "Settings"
+    assert probe_click(mut scene, mut probe, 85.0, 690.0) == "quick"
+    assert probe_click(mut scene, mut probe, 1190.0, 48.0) == "profile"
+}

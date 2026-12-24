@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
@@ -235,9 +236,10 @@ uint64_t loom_heading(uint64_t rgb, LOOM_INPUT, LOOM_OUT) {
 }
 #include "../native/artwork.h"
 uint64_t loom_artwork(uint64_t mode, LOOM_INPUT, LOOM_OUT) {
-    static const size_t sizes[] = {320*480*4, 480*270*4, 1280*720*4};
-    if (mode > 2 || cap != sizes[mode] || rpc(2,mode,a,n,NULL,0,dst,cap) != (int64_t)cap) return 0;
-    if (mode == 2) loom_shade_backdrop(dst);
+    if (mode >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
+    if (cap != loom_art_sizes[mode].width * loom_art_sizes[mode].height * 4) return 0;
+    if (rpc(2,mode,a,n,NULL,0,dst,cap) != (int64_t)cap) return 0;
+    if (mode == 2 || mode == 4) loom_shade_backdrop(dst, mode == 4);
     return 1;
 }
 uint64_t loom_settings_prompt(uint64_t mode,LOOM_INPUT,LOOM_OUT){return safe(rpc(3,mode,a,n,NULL,0,dst,cap));}
@@ -247,6 +249,23 @@ int64_t loom_metadata_present(uint64_t mode,LOOM_INPUT,const uint8_t *b,size_t m
 int32_t loom_metadata_watch(LOOM_INPUT){return (int32_t)rpc(7,0,a,n,NULL,0,NULL,0);}
 int32_t loom_metadata_changed(void){return SIMPLE(8,0)==1;}
 void loom_metadata_stop(void){if(connected)SIMPLE(9,0);}
+uint64_t loom_media_clock(uint64_t seconds, LOOM_OUT) {
+    time_t instant = (time_t)seconds;
+    if (instant < 0 || (uint64_t)instant != seconds) return 0;
+    struct tm local;
+#ifdef _WIN32
+    if (localtime_s(&local, &instant)) return 0;
+    SYSTEMTIME time = { .wHour = (WORD)local.tm_hour, .wMinute = (WORD)local.tm_min };
+    WCHAR text[48];
+    int n = GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &time, NULL, text, 48);
+    if (n <= 1 || cap > INT_MAX) return 0;
+    return WideCharToMultiByte(CP_UTF8, 0, text, n - 1, (char *)dst, (int)cap, NULL, NULL);
+#else
+    if (!localtime_r(&instant, &local)) return 0;
+    return strftime((char *)dst, cap, "%H:%M", &local);
+#endif
+}
+
 uint64_t loom_media_input(uint64_t mode,LOOM_OUT){return safe(rpc(10,mode,NULL,0,NULL,0,dst,cap));}
 uint64_t loom_media_local(LOOM_INPUT,LOOM_OUT){return safe(rpc(11,0,a,n,NULL,0,dst,cap));}
 int64_t loom_media_start(LOOM_INPUT,uint64_t download){return rpc(12,download,a,n,NULL,0,NULL,0);}
@@ -278,3 +297,24 @@ int64_t loom_worker_take(uint64_t slot,LOOM_OUT){return rpc(34,(uint32_t)slot,NU
 void loom_worker_wait(uint64_t slot){if(connected)SIMPLE(38,(uint32_t)slot);}
 void loom_worker_cancel(uint64_t slot){if(connected)SIMPLE(35,(uint32_t)slot);}
 void loom_worker_open(LOOM_INPUT){rpc(36,0,a,n,NULL,0,NULL,0);}
+
+#ifndef _WIN32
+#include <time.h>
+#endif
+uint64_t loom_monotonic_ms(void) {
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+uint64_t loom_hero_time(void) {
+#ifdef _WIN32
+    BOOL motion = FALSE;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0) || !motion) return 0;
+#endif
+    return loom_monotonic_ms();
+}

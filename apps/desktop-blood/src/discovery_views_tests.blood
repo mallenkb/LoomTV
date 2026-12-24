@@ -53,3 +53,90 @@ test "Discover groups episodes, filters anime and loads only visible artwork" {
     s.prefs.child = true
     assert discover_posters(s).len() == 0
 }
+
+test "catalog posters stay opt-in and never accept local files or unknown domains" {
+    let s = addon_fixture()
+    s.page = .Discover
+    s.hub.heading = "Movies"
+    parse_catalog(mut s, "{\"metas\":[{\"id\":\"tt001\",\"name\":\"Orbit\",\"type\":\"movie\",\"poster\":\"https://images.metahub.space/poster/test.jpg\",\"year\":2024,\"imdbRating\":\"8.1\"},{\"id\":\"tt002\",\"name\":\"Day\",\"type\":\"series\",\"poster\":\"file:///tmp/fiction.jpg\"}]}", 3)
+    assert s.hub.catalog.len() == 2
+    assert s.hub.catalog[0].year == "2024" && s.hub.catalog[0].rating == "8.1"
+    assert s.hub.catalog[0].poster != "" && s.hub.catalog[1].poster == ""
+    assert !trusted_cover("http://images.metahub.space/image.jpg")
+    assert !trusted_cover("https://images.metahub.space.invalid/image.jpg")
+    assert !trusted_cover("https://images.metahub.space@private.invalid/image.jpg")
+    assert !trusted_cover("https://127.0.0.1/image.jpg")
+    assert s.hub.covers.len() == 0 && !s.hub.covers_loading
+    assert discover_posters(s).len() == 0
+    check_layout(s, 920.0, 640.0)
+    queue_catalog_covers(mut s)
+    assert s.hub.covers.len() == 2 && s.hub.covers_loading
+    assert s.hub.covers[0].slot == 0 && s.hub.covers[1].slot == 1
+    s.hub.covers[0].path = "/fake-cover.jpg"
+    s.hub.covers[0].slot = 1
+    s.hub.covers_loading = false
+    assert discover_posters(s)[0] == "/fake-cover.jpg"
+    check_layout(s, 1280.0, 900.0)
+    s.hub.provider.id = "tt001"
+    assert discover_posters(s).len() == 0
+}
+
+test "Discover filters use metadata and preserve provider poster and title indices" {
+    let s = addon_fixture()
+    s.page = .Discover
+    s.items.push(describe_video("/a.mkv", "Amber.2020.mkv", "/a.jpg"))
+    s.items.push(describe_video("/b.mkv", "Blue.2025.mkv", "/b.jpg"))
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Amber", year: "2020", genres: ["Drama"], rating: 71 })
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[1]), title: "Blue", year: "2025", genres: ["Adventure"], rating: 90 })
+    index_titles(mut s.titles)
+    assert discover_options(s, 2)[1] == "Adventure"
+    assert discover_options(s, 3)[1] == "2025"
+    for menu in 1..4 {
+        s.hub.discover_menu = menu
+        check_layout(s, 920.0, 640.0)
+    }
+    choose_discover_filter(mut s, 1, "Latest")
+    assert discover_items(s)[0] == 1
+    choose_discover_filter(mut s, 2, "Drama")
+    assert discover_items(s).len() == 1 && discover_posters(s)[0] == "/a.jpg"
+    choose_discover_filter(mut s, 3, "2025")
+    assert discover_items(s).len() == 0
+    reset_discover_filters(mut s)
+    assert discover_items(s).len() == 2 && discover_items(s)[0] == 0
+    s.hub.heading = "Movies"
+    s.hub.catalog.push(HubEntry { name: "Amber", year: "2020", genres: ["Drama"], rating: "7.1" })
+    s.hub.catalog.push(HubEntry { name: "Blue", year: "2025-2026", genres: ["Adventure"], rating: "9.0",
+        poster: "https://images.metahub.space/poster/test.jpg" })
+    choose_discover_filter(mut s, 1, "Top Rated")
+    assert remote_indices(s)[0] == 1 && discover_rating(s, 1, true) == 90
+    choose_discover_filter(mut s, 3, "2025")
+    assert remote_indices(s).len() == 1 && remote_indices(s)[0] == 1
+    queue_catalog_covers(mut s)
+    assert s.hub.covers.len() == 1 && s.hub.covers[0].source == s.hub.catalog[1].poster
+    assert s.hub.pending == 0
+}
+
+test "Discover control row and ranked poster rows match the 1280 by 900 desktop" {
+    let s = addon_fixture()
+    s.page = .Discover
+    for i in 0..10 {
+        s.items.push(describe_video("/$i.mkv", "Sample$i.2024.mkv", ""))
+    }
+    let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+    draw(s, mut v)
+    let laid = ui.engine.Laid.new(4096)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let filters: u64 = 0
+    let first = false
+    let last = false
+    for box in laid.target {
+        if box.w == 160.0 && box.h == 32.0 && box.y == 96.0 { filters += 1 }
+        if box.w > 193.0 && box.w < 195.0 && box.h > 290.0 && box.h < 292.0 {
+            if box.x > 146.0 && box.x < 148.0 && box.y == 148.0 { first = true }
+            if box.x > 1018.0 && box.x < 1021.0 && box.y > 531.0 && box.y < 533.0 { last = true }
+        }
+    }
+    assert filters == 3
+    assert first
+    assert last
+}

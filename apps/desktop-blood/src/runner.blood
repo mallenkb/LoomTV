@@ -27,10 +27,11 @@ fn poster_id(cache: Posters, path: str) -> ui.ImageId {
 }
 
 priv fn load_cover(mut window: ui.Window, path: str) -> ui.ImageId needs { Platform, ui.WindowHost } {
-    let mode: u64 = if path.starts_with("hero|") { 2 } else if path.starts_with("wide|") { 1 } else { 0 }
+    let mode: u64 = if path.starts_with("logo|") { 5 } else if path.starts_with("info|") { 4 } else if path.starts_with("cast|") { 3 }
+        else if path.starts_with("hero|") { 2 } else if path.starts_with("wide|") { 1 } else { 0 }
     let file = if mode == 0 { path.clone() } else { path[5..].clone() }
-    let width: u64 = if mode == 2 { 1280 } else if mode == 1 { 480 } else { 320 }
-    let height: u64 = if mode == 2 { 720 } else if mode == 1 { 270 } else { 480 }
+    let width: u64 = if mode == 5 { 672 } else if mode == 3 { 128 } else if mode == 2 || mode == 4 { 1200 } else if mode == 1 { 480 } else { 320 }
+    let height: u64 = if mode == 5 { 216 } else if mode == 3 { 128 } else if mode == 4 { 600 } else if mode == 2 { 684 } else if mode == 1 { 270 } else { 480 }
     provide { std.mem.Arena } {
         let pixels: [u8] = std.slice.new<u8>(width * height * 4, 0u8)
         if Platform.artwork(mode, file, mut pixels) == 0 { return ui.ImageId.none() }
@@ -123,6 +124,7 @@ fn run_desktop(move s: State) -> u8
         if runner.open_error_count() > 0 { return 2u8 }
         let unrestricted = !s.locked && !s.prefs.child
         if unrestricted && !s.organize.applying { monitor_library(mut s) }
+        poll_sync_schedule(mut s, Platform.monotonic_ms())
         let detection_changed = poll_detection(mut s)
         let server_changed = unrestricted && !s.organize.applying && server_poll(mut s)
         let media_changed = unrestricted && media_poll(mut s)
@@ -137,6 +139,11 @@ fn run_desktop(move s: State) -> u8
         let scanning = s.scan.active
         if scanning { advance_scan(mut s) }
         let refresh = scanning && !s.scan.active
+        let now: u64 = 0
+        if s.browse.heroes.len() > 1 && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
+            now = Platform.hero_time()
+        }
+        let rotated = advance_hero(mut s, now)
         let paths = visible_posters(s)
         let changed = false
         let _ = runner.with_window(ui.app.MAIN, |mut window| {
@@ -150,8 +157,8 @@ fn run_desktop(move s: State) -> u8
             if sync_heading(mut s.posters.heading, mut window, label, s.prefs.accent_rgb) { changed = true }
             if sync_preview(mut s.previews, mut s.posters.preview, mut window) { changed = true }
         })
-        if scanning || changed || server_changed || detection_changed || media_changed || jobs_changed { runner.invalidate(ui.app.MAIN) }
-        runner.set_idle_wait_ms(if scanning || changed { 12u64 } else if s.hub.pending != 0 || s.hub.downloading || jobs_running(s) { 150u64 } else { 1000u64 })
+        if rotated || scanning || changed || server_changed || detection_changed || media_changed || jobs_changed { runner.invalidate(ui.app.MAIN) }
+        runner.set_idle_wait_ms(if scanning || changed { 12u64 } else if s.hub.pending != 0 || s.hub.downloading || s.hub.covers_loading || jobs_running(s) { 150u64 } else { 1000u64 })
     }
     0u8
 }
@@ -168,13 +175,23 @@ fn backdrop_path(s: State, i: u64) -> str {
     poster_path(s, i)
 }
 
+fn logo_key(s: State, i: u64) -> str {
+    if s.locked || i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
+    if s.items[i].logo != "" { return "logo|${s.items[i].logo}" }
+    if title_for_item(s, i) is .Some(t) {
+        let image = s.titles.titles[t].logo
+        if is_local_media_path(image) { return "logo|$image" }
+    }
+    ""
+}
+
 fn hero_key(s: State) -> str {
     let target: Option<u64> = if s.detail is .Some(_) { s.detail }
         else if is_shelf_view(s) { s.browse.featured } else { .None }
     let .Some(i) = target else { return "" }
     let path = backdrop_path(s, i)
     if path == "" { return "" }
-    "hero|$path"
+    if s.detail is .Some(_) { "info|$path" } else { "hero|$path" }
 }
 
 fn hero_image(s: State) -> ui.ImageId {

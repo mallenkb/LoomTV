@@ -12,9 +12,17 @@ const names = value => [...new Set(list(value).map(v => clean(v?.name ?? v, 90))
 const rating = n => Number(n) > 0 && Number(n) <= 10 ? Math.round(Number(n) * 10) : 0;
 const year = item => String(item.year ?? item.releaseInfo ?? '').match(/^(?:18|19|20)\d\d/)?.[0] ?? '';
 const imdb = item => clean(item.imdb_id || item.id);
-const person = name => ({ name });
+function credits(meta) {
+  const people = new Map();
+  for (const person of list(meta.app_extras?.cast).length ? meta.app_extras.cast : list(meta.cast)) {
+    const name = clean(person?.name ?? person, 90);
+    if (name && !people.has(name)) people.set(name, person);
+    if (people.size === 16) break;
+  }
+  return people;
+}
 
-function shape(meta, kind, id) {
+function shape(meta, kind, id, people) {
   if (!meta || imdb(meta) !== id || !clean(meta.name) || (meta.type && meta.type !== kind)) {
     throw new Error('Unexpected title');
   }
@@ -38,12 +46,14 @@ function shape(meta, kind, id) {
       if (episodes.length === 1500) break;
     }
   }
-  const cast = names(meta.app_extras?.cast?.length ? meta.app_extras.cast : meta.cast);
+  const cast = Array.from(people, ([name, person]) => ({
+    name, role: clean(person.character || person.role || person.asCharacter, 90),
+  }));
   return {
     key: '', title: clean(meta.name), year: year(meta), kind: kind === 'series' ? 'Series' : 'Movie',
     summary: clean(meta.description, 1800), tagline: clean(meta.tagline), rating: rating(meta.imdbRating),
     content_rating: clean(meta.certification || meta.mpaaRating, 30), runtime: clean(meta.runtime, 30),
-    status: clean(meta.status, 60), genres, cast: cast.map(person),
+    status: clean(meta.status, 60), genres, cast,
     crew: names(meta.director).map(name => ({ name, role: 'Director' })),
     anime: genres.some(g => /^anime$/i.test(g)) || (genres.includes('Animation') && /\bJapan\b/i.test(clean(meta.country))),
     trailer: trailer ? 'https://www.youtube.com/watch?v=' + trailer.source : '',
@@ -51,9 +61,9 @@ function shape(meta, kind, id) {
   };
 }
 
-async function read(url, fetcher, signal, image = false) {
+async function read(url, fetcher, signal, imageLimit = 0) {
   const res = await fetcher(url, { redirect: 'error', signal });
-  const limit = image ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+  const limit = imageLimit || 4 * 1024 * 1024;
   if (!res.ok || Number(res.headers.get('content-length')) > limit) throw new Error('Unavailable');
   const parts = [];
   let size = 0;
@@ -63,22 +73,22 @@ async function read(url, fetcher, signal, image = false) {
     parts.push(chunk);
   }
   const data = Buffer.concat(parts);
-  return image ? data : JSON.parse(data.toString('utf8'));
+  return imageLimit ? data : JSON.parse(data.toString('utf8'));
 }
 
-async function poster(meta, folder, fetcher, signal) {
-  const url = new URL(meta.poster);
+async function artwork(source, folder, fetcher, signal, type) {
+  const url = new URL(source);
   if (url.protocol !== 'https:' || url.username || url.password || url.port ||
       !['images.metahub.space', 'image.tmdb.org', 'm.media-amazon.com', 'v3-cinemeta.strem.io'].includes(url.hostname) ||
       !isAbsolute(folder)) throw new Error('Unavailable artwork');
-  const data = await read(url, fetcher, signal, true);
+  const data = await read(url, fetcher, signal, (type === 'portrait' ? 2 : 8) * 1024 * 1024);
   const ext = data.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'jpg'
     : data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'png' : '';
   if (!ext) throw new Error('Unsupported artwork');
   await mkdir(folder, { recursive: true, mode: 0o700 });
   if (!(await lstat(folder)).isDirectory()) throw new Error('Invalid folder');
   const temp = await mkdtemp(join(folder, 'cinemeta-'));
-  const path = join(temp, 'poster.' + ext);
+  const path = join(temp, type + '.' + ext);
   try {
     await writeFile(path, data, { flag: 'wx', mode: 0o600 });
     return { path };
@@ -106,12 +116,32 @@ export async function details(request, fetcher = fetch) {
     }
     return { matches };
   }
-  if (!['metadata', 'poster'].includes(operation) || typeof id !== 'string' || !idPattern.test(id)) {
+  if (!['metadata', 'poster', 'backdrop'].includes(operation) || typeof id !== 'string' || !idPattern.test(id)) {
     throw new Error('Invalid selection');
   }
   const { meta } = await read(provider + '/meta/' + kind + '/' + id + '.json', fetcher, signal);
-  const result = shape(meta, kind, id);
-  return operation === 'poster' ? poster(meta, folder, fetcher, signal) : result;
+  const people = credits(meta ?? {});
+  const result = shape(meta, kind, id, people);
+  if (operation === 'poster' || operation === 'backdrop') {
+    const source = operation === 'backdrop' ? meta.background : meta.poster;
+    if (typeof source !== 'string' || !source.trim()) return { path: '' };
+    return artwork(source, folder, fetcher, signal, operation);
+  }
+  if (request.portraits === true && typeof folder === 'string' && isAbsolute(folder)) {
+    // Only trust images attached to the selected title's own credits.
+    const cast = result.cast.slice(0, 12);
+    for (let i = 0; i < cast.length && !signal.aborted; i += 3) {
+      await Promise.allSettled(cast.slice(i, i + 3).map(async actor => {
+        const person = people.get(actor.name);
+        const source = person.photo || person.image || person.profile || person.profile_path;
+        if (typeof source !== 'string') return;
+        const url = /^\/[a-zA-Z0-9_-]+\.(?:jpg|png)$/i.test(source)
+          ? 'https://image.tmdb.org/t/p/w185' + source : source;
+        actor.image = (await artwork(url, folder, fetcher, signal, 'portrait')).path;
+      }));
+    }
+  }
+  return result;
 }
 
 if (import.meta.main) {

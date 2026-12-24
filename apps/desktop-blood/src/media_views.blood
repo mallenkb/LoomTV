@@ -133,26 +133,18 @@ fn media_pager(s: State, mut v: ui.View<Msg>, key: str, section: HubPage, offset
     }
 }
 
-fn feed_rows(s: State, section: HubPage, entries: Vec<HubEntry>, offset: u64, mut v: ui.View<Msg>) {
+fn manifest_rows(s: State, entries: Vec<HubEntry>, offset: u64, mut v: ui.View<Msg>) {
     let count = entries.len()
     let end = media_end(offset, count, 20)
     for i in offset..end {
         let entry = entries[i]
         v.row_ix(i, ui.Box { gap: 9.0, align: .Center }) { mut v =>
             media_caption(mut v, entry.name, if entry.info == "" { entry.kind.clone() } else { entry.info.clone() })
-            if section == .Manifest {
-                if entry.search { action(s, mut v, "search", "Search", false, .MediaOp(.Addon(.Search(i)))) }
-                action(s, mut v, "browse", "Browse", false, .MediaOp(.Browse(i)))
-            } else {
-                if s.hub.endpoint == "" {
-                    action(s, mut v, "library", "Find in library", false, .MediaOp(.Select(i)))
-                }
-                let label = if entry.kind == "series" || entry.kind == "anime" { "Episodes" } else { "Providers" }
-                action(s, mut v, "details", label, false, .MediaOp(.Addon(.Details(i))))
-            }
+            if entry.search { action(s, mut v, "search", "Search", false, .MediaOp(.Addon(.Search(i)))) }
+            action(s, mut v, "browse", "Browse", false, .MediaOp(.Browse(i)))
         }
     }
-    media_pager(s, mut v, "pages", section, offset, count)
+    media_pager(s, mut v, "pages", .Manifest, offset, count)
 }
 
 fn discover_panel(s: State, mut v: ui.View<Msg>) {
@@ -162,10 +154,10 @@ fn discover_panel(s: State, mut v: ui.View<Msg>) {
     pending_feed(s, mut v)
     if s.hub.provider.id != "" { provider_details(s, mut v); return }
     installed_addons(s, mut v)
-    if s.hub.catalog.len() == 0 { discover_grid(s, mut v) }
-    if s.hub.catalog.len() > 0 {
-        v.col("results", ui.Box { gap: 12.0 }) { mut v =>
-            feed_rows(s, .Results, s.hub.catalog, s.hub.catalog_page, mut v)
+    v.col("catalog", ui.Box { gap: 20.0 }) { mut v =>
+        discover_filters(s, mut v)
+        if s.hub.catalog.len() != 0 || s.hub.heading == "" && !s.hub.provider.manager {
+            discover_grid(s, mut v)
         }
     }
     if s.hub.provider.can_skip && s.hub.pending == 0 {
@@ -177,7 +169,7 @@ fn discover_panel(s: State, mut v: ui.View<Msg>) {
     if s.hub.catalogs.len() > 0 {
         v.col("catalogs", ui.Box { gap: 12.0 }) { mut v =>
             media_header(mut v, "manifest", "Add-on catalogs", "")
-            feed_rows(s, .Manifest, s.hub.catalogs, s.hub.manifest_page, mut v)
+            manifest_rows(s, s.hub.catalogs, s.hub.manifest_page, mut v)
         }
     }
 }

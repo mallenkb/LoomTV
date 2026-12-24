@@ -11,7 +11,8 @@ pub extern service Player {
 
 pub struct PlayerState {
     embedded: bool = false,
-    section: u64 = 0,
+    section: u64 = PLAYER_BAR,
+    remaining_time: bool = false,
     muted: bool = false,
     eof: bool = false,
     chapter: u64 = 0,

@@ -10,6 +10,7 @@ struct Programme {
 struct Schedule {
     programs: Vec<Programme>
     aliases: Map<str, str>
+    local_times: Map<u64, str> = Map.new<u64, str>()
 }
 
 // XMLTV timestamps are UTC unless followed by a signed numeric offset.
@@ -142,6 +143,33 @@ fn current_program(schedule: Schedule, item: HubEntry, now: u64) -> str {
     move info
 }
 
+// Resolve each distinct timestamp once, with the time zone in effect at
+// that instant. XMLTV comparisons and progress calculations stay in UTC.
+fn localize_guide(mut schedule: Schedule) needs { MediaHost } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(96, 0u8)
+        for program in schedule.programs {
+            for seconds in [program.start, program.stop] {
+                if schedule.local_times.contains(seconds) { continue }
+                let n = MediaHost.clock(seconds, mut bytes)
+                let label = std.text.from_utf8_slice(bytes[..n]) ?? ""
+                schedule.local_times.insert(seconds, if label == "" { "${channel_clock(seconds)} UTC" } else { move label })
+            }
+        }
+    }
+}
+
+fn guide_time(guide: Guide, seconds: u64) -> str {
+    if guide.schedule is .Some(schedule) {
+        if schedule.local_times.get_cloned(seconds) is .Some(label) { return move label }
+    }
+    // Synthetic schedules skip the host. Give those a deterministic UTC clock.
+    let hour = seconds / 3600 % 24
+    let display = if hour % 12 == 0 { 12u64 } else { hour % 12 }
+    let period = if hour < 12 { "AM" } else { "PM" }
+    "${channel_clock(display * 3600 + seconds % 3600)} $period"
+}
+
 fn import_schedule(mut s: State, text: str) needs { MediaHost } {
     let schedule = try { parse_schedule(text)? } catch { _ => {
         s.status = "Could not read the XMLTV file."
@@ -154,6 +182,7 @@ fn import_schedule(mut s: State, text: str) needs { MediaHost } {
     let timestamp = MediaHost.poll(2)
     if timestamp <= 0 { s.status = "Could not read the system time."; return }
     s.hub.guide.now = timestamp.to_u64()
+    localize_guide(mut schedule)
     s.hub.guide.schedule = .Some(move schedule)
 }
 

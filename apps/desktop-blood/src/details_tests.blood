@@ -44,3 +44,157 @@ test "cinemeta records and episode panels accept missing optional fields" {
     details_panel(s, mut restricted)
     assert restricted.decl.len() == 0
 }
+
+test "cast artwork only queues local photos from the open adult title" {
+    let s = detail_fixture()
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\actor.jpg" } else { "/fixture/actor.jpg" }
+    let info = TitleInfo {
+        key: title_key(s.items[0]), kind: "Series", title: "Sample", cast: [
+            Person { name: "One", image: path.clone() },
+            Person { name: "Two", image: "https://example.invalid/photo.jpg" },
+            Person { name: "Three", image: "//example.invalid/photo.jpg" },
+            Person { name: "Four" }
+        ]
+    }
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    let paths = Vec.new<str>()
+    visible_cast_posters(s, mut paths)
+    assert paths.len() == 1 && paths[0] == "cast|${path}"
+    s.locked = true
+    visible_cast_posters(s, mut paths)
+    s.locked = false
+    s.prefs.child = true
+    visible_cast_posters(s, mut paths)
+    s.prefs.child = false
+    s.detail = .None
+    visible_cast_posters(s, mut paths)
+    assert paths.len() == 1
+}
+
+test "movie tab, summary and cast align with the Modern desktop below the hero" {
+    let s = detail_fixture()
+    s.items[0] = Media { path: "/fixture.mkv", title: "Sample" }
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[0]), title: "Sample", summary: "A short summary.",
+        cast: [Person { name: "One" }, Person { name: "Two" }], genres: ["One", "Two", "Three"],
+        status: "Released", tagline: "A fictional title."
+    })
+    index_titles(mut s.titles)
+    let v = ui.View.new<Msg>(512, 1280.0, 900.0)
+    let inset = frame_inset(mut v)
+    v.col("below", ui.Box { gap: 20.0, pad: ui.Insets { top: 628.0, left: 80.0 + inset, right: inset } }) { mut v =>
+        details_panel(s, mut v)
+    }
+    let laid = ui.engine.Laid.new(512)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let tab = false
+    let summary = false
+    let portraits: u64 = 0
+    for box in laid.target {
+        if box.w == 73.0 && box.h == 2.0 { tab = box.x > 146.0 && box.x < 148.0 && box.y == 668.0 }
+        if box.h == 26.0 && box.y == 734.0 { summary = true }
+        if box.w == 64.0 && box.h == 64.0 {
+            let left = 154.56 + 96.0 * portraits.to_f32()
+            assert box.x > left - 1.0 && box.x < left + 1.0 && box.y == 832.0
+            portraits += 1
+        }
+    }
+    assert tab && summary && portraits == 2
+}
+
+// Capture intent without invoking the metadata service or opening a window.
+priv fn metadata_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("loom", ui.Box { h: .Fill }) { mut v =>
+        v.stack("stage", ui.Box { h: .Fill }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Back)
+            v.button("behind", "Behind", .Back)
+            details_modal(s, mut v)
+        }
+    }
+}
+
+priv fn metadata_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Details(.Search) => s.status = "search"
+        .Details(.Cancel) => s.status = "cancel"
+        .Details(.Select(n, photos)) => s.status = if photos { "photos $n" } else { "details $n" }
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "metadata overlay traps input, routes Search and dismisses without navigating back" {
+    let s = detail_fixture()
+    s.details = Details { key: title_key(s.items[0]), query: "Sample" }
+    let w = ui.Scene.open<Msg>(512, 920.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
+    w.input_with(mut s, .Activate { id: ui.key("loom").child("stage").child("behind") }, metadata_test_draw, metadata_test_on)
+    assert s.status == ""
+    w.input_with(mut s, .Focus { id: details_query_id() }, metadata_test_draw, metadata_test_on)
+    assert w.eph.focus == details_query_id()
+    w.input_with(mut s, .Key { key: .Enter }, metadata_test_draw, metadata_test_on)
+    assert s.status == "search"
+    w.input_with(mut s, .Key { key: .Escape }, metadata_test_draw, metadata_test_on)
+    assert s.status == "cancel"
+    s.status = ""
+    w.input_with(mut s, .Down { x: 2.0, y: 2.0 }, metadata_test_draw, metadata_test_on)
+    w.input_with(mut s, .Up { x: 2.0, y: 2.0 }, metadata_test_draw, metadata_test_on)
+    assert s.status == "cancel"
+}
+
+test "metadata search restricts locked titles and keeps long results inside the dialog" {
+    let s = detail_fixture()
+    s.details = Details { key: title_key(s.items[0]), query: "Sample" }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Sample", locked: true })
+    index_titles(mut s.titles)
+    assert !details_modal_open(s)
+    s.titles.titles[0].locked = false
+    assert details_modal_open(s)
+    for n in 0..10 {
+        s.details.matches.push(DetailsMatch { title: "Sample $n", year: "2024", id: "tt000000$n" })
+    }
+    let w = ui.Scene.open<Msg>(512, 920.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
+    let dialog = ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog")
+    w.input_with(mut s, .Wheel { x: 460.0, y: 420.0, dy: 40.0 }, metadata_test_draw, metadata_test_on)
+    assert w.eph.scroll_of(dialog.child("matches")) == 40.0
+    let row = dialog.child("matches").index(2).child("result")
+    w.input_with(mut s, .Activate { id: row.child("select") }, metadata_test_draw, metadata_test_on)
+    assert s.status == "details 2"
+    w.input_with(mut s, .Activate { id: row.child("photos") }, metadata_test_draw, metadata_test_on)
+    assert s.status == "photos 2"
+    s.details.operation = "poster"
+    assert !details_modal_open(s)
+}
+
+test "backdrop download is independent of poster and respects new sidecars and title changes" {
+    let s = detail_fixture()
+    let key = title_key(s.items[0])
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\artwork" } else { "/fixture/artwork" }
+    let dir = std.path.join(folder, "cinemeta-abc")
+    let file = std.path.join(dir, "backdrop.jpg")
+    let info = TitleInfo { key: key.clone(), kind: "Series", imdb: "tt0000001", poster: "cover.jpg", locked: true }
+    let job = Details { key: key.clone(), operation: "backdrop", id: info.imdb.clone() }
+    assert details_slot(job.operation) == SLOT_DETAILS_ART
+    assert !missing_artwork(info, s.items[0], "poster")
+    assert missing_artwork(info, s.items[0], "backdrop")
+    s.items[0].backdrop = "sidecar.jpg"
+    assert !attach_artwork(mut info, s.items[0], job, folder, file)
+    s.items[0].backdrop = ""
+    info.imdb = "tt0000002"
+    assert !attach_artwork(mut info, s.items[0], job, folder, file)
+    info.imdb = "tt0000001"
+    assert !attach_artwork(mut info, s.items[0], job, folder, std.path.join(dir, "poster.jpg"))
+    assert !attach_artwork(mut info, s.items[0], job, folder, std.path.join(folder, "backdrop.jpg"))
+    assert attach_artwork(mut info, s.items[0], job, folder, file)
+    assert info.poster == "cover.jpg" && info.backdrop == file
+    assert !missing_artwork(info, s.items[0], "backdrop")
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    assert backdrop_path(s, 0) == file
+    s.items[0].backdrop = "sidecar.jpg"
+    assert backdrop_path(s, 0) == "sidecar.jpg"
+}

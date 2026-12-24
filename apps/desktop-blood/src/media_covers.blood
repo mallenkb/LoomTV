@@ -1,0 +1,84 @@
+namespace loom
+
+// No poster fetch runs until the user chooses Load posters for this page.
+// Empty paths fall back to the title. Never use a provider value as a file path.
+struct CatalogCover {
+    source: str
+    path: str = ""
+    slot: u64 = 0 // queued, 1 finished, 3..6 active MediaHost transfers
+}
+
+fn trusted_cover(url: str) -> bool {
+    if !media_https(url) { return false }
+    url.starts_with("https://images.metahub.space/") || url.starts_with("https://live.metahub.space/") ||
+        url.starts_with("https://images.strem.io/") || url.starts_with("https://image.tmdb.org/") ||
+        url.starts_with("https://media.kitsu.io/") || url.starts_with("https://s4.anilist.co/") ||
+        url.starts_with("https://cdn.myanimelist.net/")
+}
+
+fn clear_catalog_covers(mut s: State) needs { MediaHost } {
+    if s.hub.covers.len() != 0 { MediaHost.cancel(7) }
+    s.hub.covers.clear()
+    s.hub.covers_loading = false
+}
+
+fn toggle_catalog_covers(mut s: State) needs { MediaHost } {
+    if s.hub.covers.len() != 0 { clear_catalog_covers(mut s); return }
+    queue_catalog_covers(mut s)
+}
+
+fn queue_catalog_covers(mut s: State) {
+    let offset = s.hub.catalog_page
+    let indices = remote_indices(s)
+    for i in offset..media_end(offset, indices.len(), 20) {
+        let source = s.hub.catalog[indices[i]].poster
+        s.hub.covers.push(CatalogCover { source: source.clone(), slot: if trusted_cover(source) { 0 } else { 1 } })
+    }
+    s.hub.covers_loading = s.hub.covers.len() > 0
+}
+
+fn poll_catalog_covers(mut s: State) -> bool needs { MediaHost } {
+    if s.hub.covers.len() == 0 { return false }
+    if s.hub.catalog.len() == 0 || s.page != .Discover || s.hub.archive.open {
+        clear_catalog_covers(mut s)
+        return true
+    }
+    if !s.hub.covers_loading || s.hub.provider.id != "" { return false }
+    let changed = false
+    s.hub.covers_loading = false
+    for slot in 3u64..7 {
+        let busy = false
+        for i in 0..s.hub.covers.len() {
+            if s.hub.covers[i].slot != slot { continue }
+            let code = MediaHost.poll(slot)
+            if code == 1 || code < 0 {
+                if code == 1 { s.hub.covers[i].path = media_text(slot, "") }
+                else { MediaHost.cancel(slot) }
+                s.hub.covers[i].slot = 1
+                changed = true
+            } else { busy = true }
+            break
+        }
+        if !busy {
+            for i in 0..s.hub.covers.len() {
+                if s.hub.covers[i].slot != 0 { continue }
+                if MediaHost.start(s.hub.covers[i].source, slot) == 1 {
+                    s.hub.covers[i].slot = slot
+                    busy = true
+                    break
+                }
+                s.hub.covers[i].slot = 1
+            }
+        }
+        if busy { s.hub.covers_loading = true }
+    }
+    if !s.hub.covers_loading {
+        for item in s.hub.covers {
+            if item.path != "" { return true }
+        }
+        clear_catalog_covers(mut s)
+        s.status = "Couldn’t load posters for this page."
+        return true
+    }
+    changed
+}

@@ -68,3 +68,79 @@ test('poster files use unique names beneath the chosen cache, even for repeated 
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('cast photos require opt-in, use trusted artwork hosts and preserve credits on failure', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'loom-cast-test-'));
+  try {
+    const cast = [
+      { name: 'One', character: 'Lead', profile_path: '/actor.jpg' },
+      { name: 'Two', photo: 'https://image.tmdb.org.example.invalid/photo.jpg' },
+      { name: 'Three', image: 'https://m.media-amazon.com/photo.jpg' },
+      ...Array.from({ length: 9 }, (_, i) => 'Extra ' + i),
+      { name: 'Last', profile_path: '/last.jpg' },
+    ];
+    const bytes = Buffer.from([255, 216, 255, 224, 255, 217]);
+    const calls = [];
+    const fetcher = async (url, options) => {
+      if (typeof url === 'string') return Response.json({ meta: { ...meta, app_extras: { cast } } });
+      calls.push([String(url), options.redirect]);
+      return url.hostname === 'image.tmdb.org' ? new Response(bytes) : new Response('bad image');
+    };
+    const plain = await details({ ...request, folder }, fetcher);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(plain.cast[0], { name: 'One', role: 'Lead' });
+    const info = await details({ ...request, folder, portraits: true }, fetcher);
+    assert.deepEqual(calls, [
+      ['https://image.tmdb.org/t/p/w185/actor.jpg', 'error'],
+      ['https://m.media-amazon.com/photo.jpg', 'error'],
+    ]);
+    assert.deepEqual(await readFile(info.cast[0].image), bytes);
+    assert.ok(info.cast[0].image.startsWith(join(folder, 'cinemeta-')));
+    assert.deepEqual(info.cast.slice(1), plain.cast.slice(1));
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('backdrops download only on request and never substitute a poster', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'loom-backdrop-test-'));
+  try {
+    const art = { ...request, operation: 'backdrop', folder };
+    const background = 'https://images.metahub.space/background/test.jpg';
+    const bytes = Buffer.from([255, 216, 255, 224, 255, 217]);
+    const images = [];
+    const fetcher = async (url, options) => {
+      if (typeof url === 'string') return Response.json({ meta: { ...meta, background } });
+      images.push([String(url), options.redirect]);
+      return new Response(bytes);
+    };
+    const plain = await details(request, fetcher);
+    assert.equal(plain.backdrop, undefined);
+    assert.equal(images.length, 0);
+    const missing = await details(art, async url => {
+      assert.equal(typeof url, 'string');
+      return Response.json({ meta });
+    });
+    assert.deepEqual(missing, { path: '' });
+    const { path } = await details(art, fetcher);
+    assert.deepEqual(images, [[background, 'error']]);
+    assert.ok(path.startsWith(join(folder, 'cinemeta-')));
+    assert.ok(path.endsWith('backdrop.jpg'));
+    assert.deepEqual(await readFile(path), bytes);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('backdrops reject untrusted providers and oversized images', async () => {
+  const art = { ...request, operation: 'backdrop', folder: tmpdir() };
+  const calls = [];
+  for (const background of ['https://elsewhere.invalid/a.jpg', 'https://image.tmdb.org/test.jpg']) {
+    await assert.rejects(details(art, async url => {
+      if (typeof url === 'string') return Response.json({ meta: { ...meta, background } });
+      calls.push(String(url));
+      return new Response(Buffer.from([255, 216, 255]), { headers: { 'content-length': String(8 * 1024 * 1024 + 1) } });
+    }));
+  }
+  assert.deepEqual(calls, ['https://image.tmdb.org/test.jpg']);
+});

@@ -9,10 +9,119 @@ struct Guide {
     showing: bool = false
     remote: bool = false
     sort: u64 = 0
-    choosing_group: bool = false
+    order: Vec<u64> = []
+    menu: GuideMenu = .Closed
+    recent_only: bool = false
+    geo: u64 = 0
+    subcategory: str = ""
+    subcategories: Vec<str> = []
+    group_search: str = ""
 }
 
-enum GuideOp { ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage, ChooseGroup, Groups(u64), Group(u64), All, Sort }
+@derive(Eq, Copy)
+enum GuideMenu { Closed, Group, Subcategory, Collection, Availability, Sort }
+
+enum GuideOp {
+    ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage,
+    Menu(GuideMenu), Groups(u64), Search(str), Select(u64)
+}
+
+fn channel_blocked(line: str, name: str) -> bool {
+    let title = std.text.lower(name).replace(" ", "")
+    if title.contains("[geo-blocked]") || title.contains("[geoblocked]") { return true }
+    for field in ["geo-blocked", "geoblocked", "label"] {
+        let flag = std.text.lower(guide_attribute(line, field).trim())
+        if flag != "" { return flag == "1" || flag == "true" || flag == "yes" || flag == "geo-blocked" || flag == "geo blocked" }
+    }
+    false
+}
+
+const CHANNEL_HISTORY_LIMIT: u64 = 100
+
+// Use public station identity, never the playback URL or playlist path. A TVG
+// identifier survives renames and rotating stream tokens. Some feeds omit it.
+fn channel_key(entry: HubEntry) -> u64 {
+    if entry.id != "" { return std.hash.wyhash(entry.id, 1) }
+    std.hash.wyhash(std.text.lower(entry.name.trim()), 2)
+}
+
+fn record_channel(mut s: State, i: u64) {
+    if !s.prefs.track_history || s.locked || s.prefs.child || i >= s.hub.channels.len() { return }
+    let key = channel_key(s.hub.channels[i])
+    s.prefs.recent_channels.retain(|item: u64| -> bool { item != key })
+    s.prefs.recent_channels.insert(0, key) ?? ()
+    if s.prefs.recent_channels.len() > CHANNEL_HISTORY_LIMIT { s.prefs.recent_channels.truncate(CHANNEL_HISTORY_LIMIT) }
+}
+
+fn channel_category(info: str) -> str {
+    let end = info.find(";") ?? info.len()
+    let first = info[..end].trim()
+    if first == "" { "Other" } else { first.clone() }
+}
+
+fn channel_in_group(info: str, target: str) -> bool {
+    if target == "" || info == target { return true }
+    for part in std.text.split(info, ";") {
+        if part.trim() == target { return true }
+    }
+    false
+}
+
+// Keep channel indices stable for playback, recents and favorites when sorting.
+fn order_channels(mut hub: MediaHub) {
+    let order = hub.guide.sort
+    let channels = hub.channels
+    hub.guide.order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let left = channels[a]
+        let right = channels[b]
+        if order == 0 {
+            return left.info.cmp(right.info).then(left.name.cmp(right.name))
+        }
+        if order == 1 { left.name.cmp(right.name) } else { right.name.cmp(left.name) }
+    })
+}
+
+fn channel_groups(channels: Vec<HubEntry>, target: str) -> Vec<str> {
+    let groups = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    for item in channels {
+        if !channel_in_group(item.info, target) { continue }
+        for part in std.text.split(item.info, ";") {
+            let tag = part.trim()
+            if tag != "" && tag != target && !seen.contains(tag) {
+                seen.insert(tag.clone(), true)
+                groups.push(tag.clone())
+            }
+        }
+    }
+    groups.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    move groups
+}
+
+fn index_channels(mut hub: MediaHub) {
+    hub.guide.groups = channel_groups(hub.channels, "")
+    for i in 0..hub.channels.len() { hub.guide.order.push(i) }
+    order_channels(mut hub)
+}
+
+fn choose_channel_option(mut hub: MediaHub, option: u64) {
+    match hub.guide.menu {
+        .Closed => return
+        .Collection => { hub.favorites = option == 1; hub.guide.recent_only = option == 2 }
+        .Availability => hub.guide.geo = option
+        .Sort => { hub.guide.sort = option; order_channels(mut hub) }
+        .Group => {
+            hub.guide.group = if option == 0 || option > hub.guide.groups.len() { "" } else { hub.guide.groups[option - 1].clone() }
+            hub.guide.subcategory = ""
+            hub.guide.subcategories = if hub.guide.group == "" { [] } else { channel_groups(hub.channels, hub.guide.group) }
+        }
+        .Subcategory => {
+            hub.guide.subcategory = if option == 0 || option > hub.guide.subcategories.len() { "" } else { hub.guide.subcategories[option - 1].clone() }
+        }
+    }
+    hub.guide.menu = .Closed
+    hub.channel_page = 0
+}
 
 fn guide_attribute(line: str, field: str) -> str {
     let parts = std.text.split(line, "$field=\"")
@@ -53,12 +162,17 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
         }
         .Manage => {
             s.hub.guide.showing = !s.hub.guide.showing
-            s.hub.guide.choosing_group = false
+            s.hub.guide.menu = .Closed
         }
-        .ChooseGroup => {
-            s.hub.guide.choosing_group = !s.hub.guide.choosing_group
+        .Menu(menu) => {
+            s.hub.guide.menu = if s.hub.guide.menu == menu { .Closed } else { menu }
             s.hub.guide.showing = false
+            s.hub.guide.group_page = 0
+            s.hub.guide.group_search = ""
         }
+        .Search(query) => { s.hub.guide.group_search = move query; s.hub.guide.group_page = 0 }
+        .Select(i) => choose_channel_option(mut s.hub, i)
+        .Groups(n) => s.hub.guide.group_page = n
         .Open(i) => if i < s.prefs.playlists.len() {
             if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
             let path = s.prefs.playlists[i].clone()
@@ -75,21 +189,7 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
             let _ = s.prefs.playlists.try_remove(i)
             persist(mut s)
         }
-        .Group(i) => if i < s.hub.guide.groups.len() {
-            s.hub.guide.group = s.hub.guide.groups[i].clone()
-            s.hub.channel_page = 0
-            s.hub.guide.choosing_group = false
-        }
-        .Groups(n) => s.hub.guide.group_page = n
-        .All => { s.hub.guide.group = ""; s.hub.channel_page = 0; s.hub.guide.choosing_group = false }
-        .Sort => {
-            let order = if s.hub.guide.sort == 1 { 2u64 } else { 1u64 }
-            s.hub.guide.sort = order
-            s.hub.channels.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering {
-                if order == 1 { a.name.cmp(b.name) } else { b.name.cmp(a.name) }
-            })
-            s.hub.channel_page = 0
-        }
+
     }
 }
 
@@ -108,23 +208,5 @@ fn guide_panel(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-    }
-    if !s.hub.guide.choosing_group { return }
-    let groups = s.hub.guide.groups.len()
-    if groups == 0 { return }
-    let start = s.hub.guide.group_page
-    let end = media_end(start, groups, 20)
-    v.col("groups", ui.Box { gap: 8.0 }) { mut v =>
-        v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("title", "$groups channel groups", soft)
-            action(s, mut v, "clear", "All groups", false, .MediaOp(.Guide(.All)))
-        }
-        for i in start..end {
-            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text_box("group", s.hub.guide.groups[i], .Fill, .Fixed(20.0), soft)
-                action(s, mut v, "choose", "Show channels", false, .MediaOp(.Guide(.Group(i))))
-            }
-        }
-        media_pager(s, mut v, "pages", .Groups, start, groups)
     }
 }

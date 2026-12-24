@@ -1,0 +1,65 @@
+namespace loom
+
+// The interval belongs to the active library. The monotonic timer is local
+// to this session and must never be restored from a preferences file.
+struct SyncSchedule {
+    started_ms: u64 = 0
+    hours: u64 = 0
+    generation: u64 = 0
+}
+
+const SYNC_OPTIONS: u64 = 10
+
+fn sync_interval_label(hours: u64) -> str {
+    match hours {
+        0 => "Off"
+        6 => "Every 6 hours"
+        12 => "Every 12 hours"
+        24 => "Every 24 hours"
+        72 => "Every 3 days"
+        168 => "Every 1 week"
+        _ => ""
+    }
+}
+
+fn valid_sync_interval(hours: u64) -> bool {
+    hours == 0 || hours == 6 || hours == 12 || hours == 24 || hours == 72 || hours == 168
+}
+
+priv fn sync_busy(s: State) -> bool {
+    s.scan.active || s.playing != "" || jobs_running(s) || s.organize.applying
+}
+
+// A folder notification or manual scan satisfies an outstanding timer too.
+// If playback or a worker is busy, run once when idle instead of catching up
+// every missed interval. Never carry a pending sync across a profile switch.
+fn sync_due(mut s: State, now: u64) -> bool {
+    let hours = s.prefs.sync_hours
+    if now == 0 || s.locked || s.prefs.child || s.prefs.roots.len() == 0 ||
+        hours == 0 || !valid_sync_interval(hours) || s.scan.active {
+        s.sync_schedule = SyncSchedule {}
+        return false
+    }
+    if s.sync_schedule.started_ms == 0 || now < s.sync_schedule.started_ms ||
+        hours != s.sync_schedule.hours || s.sync_schedule.generation != s.profile_generation {
+        s.sync_schedule = SyncSchedule { started_ms: now, hours, generation: s.profile_generation }
+        return false
+    }
+    if now - s.sync_schedule.started_ms < hours * 3600000 || sync_busy(s) { return false }
+    s.sync_schedule.started_ms = now
+    true
+}
+
+fn poll_sync_schedule(mut s: State, now: u64) needs { std.sys.Fs } {
+    // Use the folder monitor's bounded local scan. Provider and artwork
+    // refreshes remain separate, explicit actions.
+    if sync_due(mut s, now) { reload(mut s) }
+}
+
+fn quick_sync(mut s: State) needs { std.sys.Fs } {
+    if s.locked || s.prefs.child { return }
+    if s.prefs.roots.len() == 0 { s.status = "Add a library folder before syncing."; return }
+    if s.playing != "" { s.status = "Stop playback before syncing."; return }
+    if sync_busy(s) { s.status = "Wait for the current library task to finish."; return }
+    reload(mut s)
+}

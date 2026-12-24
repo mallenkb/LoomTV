@@ -1,7 +1,11 @@
 namespace loom
 
+// Sections 0–3 select playback options and 4–6 edit the three marker types.
+const PLAYER_BAR: u64 = 7
+
 enum TransportAction {
-    Marker(MarkerAction), Detection, Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
+    TimeDisplay
+    Marker(MarkerAction), Detection, Frame(bool), Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
 }
 
 priv fn apply_speed(mut p: PlayerState, percent: u64) -> bool needs { Player } {
@@ -40,7 +44,25 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, Platfor
             s.detection.enabled = s.prefs.detect_skips
             persist(mut s)
         }
-        .Section(page) => s.player.section = page
+        .TimeDisplay => s.player.remaining_time = !s.player.remaining_time
+        .Section(page) => {
+            if page > PLAYER_BAR { return }
+            if page >= 4 && page < PLAYER_BAR && (s.prefs.child || !is_local_media_path(s.playing)) { return }
+            if s.player.embedded && (s.player.section == PLAYER_BAR) != (page == PLAYER_BAR) {
+                let expanded = if page == PLAYER_BAR { 0u64 } else { 1u64 }
+                if Player.write("{\"command\":[\"loom-controls\",$expanded]}\n") != 1 {
+                    s.status = "Could not resize the playback controls."
+                    return
+                }
+            }
+            s.player.section = page
+        }
+        .Frame(forward) => {
+            let step = if forward { "frame-step" } else { "frame-back-step" }
+            if Player.write("{\"command\":[\"set_property\",\"pause\",true]}\n{\"command\":[\"${step}\"]}\n") != 1 {
+                s.status = "Could not step through frames."
+            }
+        }
         .Chapter(index) => {
             if index < s.player.chapter_titles.len() {
                 let _ = Player.write("{\"command\":[\"set_property\",\"chapter\",${index}]}\n")
@@ -79,7 +101,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, Platfor
     }
 }
 
-priv fn transport_options(s: State, mut v: ui.View<Msg>) {
+fn transport_options(s: State, mut v: ui.View<Msg>) {
     let subtitle = type_style(mut v, 13.0, ink(), false)
     let p = s.player
     v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -129,64 +151,31 @@ priv fn transport_options(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn transport_strip(s: State, mut v: ui.View<Msg>) {
-    let title = type_style(mut v, 15.0, ink(), true)
-    let soft = type_style(mut v, 13.0, muted(), false)
-    let pause = if player_paused(s.player) { "Resume" } else { "Pause" }
-    let position = clock_text(player_position(s.player))
-    let duration = clock_text(player_duration(s.player))
-    let vol = s.prefs.volume
-    let section = s.player.section
-    if preview_open(s) { previews_panel(s, mut v); return }
-    let seek_width = v.width() - (if player_embedded(s.player) { 48.0 } else { 104.0 })
-    let strip = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(22.0, 14.0) })
-    v.col("controls", ui.Box { gap: 10.0, h: .Fixed(204.0), style: strip }) { mut v =>
-        v.row("info", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.text_box("title", s.playing_title, .Fill, .Fixed(22.0), title)
-            action(s, mut v, "speed", "Speed", section == 0, .Transport(.Section(0)))
-            action(s, mut v, "audio", "Audio", section == 1, .Transport(.Section(1)))
-            action(s, mut v, "subtitles", "Subtitles", section == 2, .Transport(.Section(2)))
-            action(s, mut v, "chapters", "Chapters", section == 3, .Transport(.Section(3)))
-            if is_local_media_path(s.playing) && s.player.duration > 0 && !s.locked && !s.prefs.child {
-                action(s, mut v, "preview", "Preview", false, .Previews(.Open))
-                action(s, mut v, "markers", "Markers", section >= 4, .Transport(.Section(4)))
-            }
-            action(s, mut v, "fullscreen", "Full screen", false, .Fullscreen)
-        }
-        if player_duration(s.player) > 0 {
-            ui.kit.slider(mut v, "position", "Playback position", player_position(s.player).to_f32(),
-                ui.kit.SliderSpec { max: player_duration(s.player).to_f32(), width: seek_width, step: 1.0 },
-                .Dark, |value| .SeekTo(value.to_u64()))
-        }
-        v.row("transport", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            action(s, mut v, "back", "Back 10s", false, .Seek(-10))
-            action(s, mut v, "pause", pause, true, .Pause)
-            action(s, mut v, "forward", "Skip 10s", false, .Seek(10))
-            action(s, mut v, "stop", "Stop", false, .Stop)
-            v.text("timer", "$position / $duration", soft)
-            v.space()
-            skip_action(s, mut v)
-            action(s, mut v, "mute", if s.player.muted { "Unmute" } else { "Mute" }, false, .Mute)
-            action(s, mut v, "lower", "−", false, .Volume(if vol > 5 { vol - 5 } else { 0 }))
-            v.text("volume", "$vol%", soft)
-            action(s, mut v, "raise", "+", false, .Volume(if vol < 95 { vol + 5 } else { 100 }))
-        }
-        transport_options(s, mut v)
-    }
-}
-
 fn player_controls(s: State, mut v: ui.View<Msg>) {
     if !player_embedded(s.player) { transport_strip(s, mut v); return }
     let bg = v.style(ui.Style { bg: .Some(black()) })
     v.col("movie", ui.Box { h: .Fill, w: .Fill, style: bg }) { mut v =>
         v.key(.Space, ui.Mods {}, .Pause)
-        v.key(.Escape, ui.Mods {}, .Stop)
+        if preview_open(s) { v.key(.Escape, ui.Mods {}, .Previews(.Cancel)) }
+        else if s.player.section != PLAYER_BAR { v.key(.Escape, ui.Mods {}, .Transport(.Section(PLAYER_BAR))) }
+        else { v.key(.Escape, ui.Mods {}, .Stop) }
+        let vol = s.prefs.volume
+        v.key(.Down, ui.Mods {}, .Volume(if vol > 5 { vol - 5 } else { 0 }))
+        v.key(.Up, ui.Mods {}, .Volume(if vol < 95 { vol + 5 } else { 100 }))
         v.key(.Left, ui.Mods {}, .Seek(-10))
         v.key(.Right, ui.Mods {}, .Seek(10))
-        v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
+        let keys = if valid_player_keys(s.prefs.layout.keys) { s.prefs.layout.keys } else { DEFAULT_PLAYER_KEYS }
+        v.key(.Char { ch: keys.byte(0).to_u32() }, ui.Mods {}, .Pause)
+        v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods {}, .Seek(-10))
+        v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods {}, .Seek(10))
+        v.key(.Char { ch: keys.byte(3).to_u32() }, ui.Mods {}, .Fullscreen)
+        v.key(.Char { ch: keys.byte(4).to_u32() }, ui.Mods {}, .Transport(.Speed(100)))
+        v.key(.Char { ch: keys.byte(5).to_u32() }, ui.Mods {}, .Transport(.Frame(false)))
+        v.key(.Char { ch: keys.byte(6).to_u32() }, ui.Mods {}, .Transport(.Frame(true)))
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitles)
         v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
+        player_header(s, mut v)
         v.button_box("movie-toggle", "Play or pause", .Fill, .Fill, bg, .Pause)
         transport_strip(s, mut v)
     }

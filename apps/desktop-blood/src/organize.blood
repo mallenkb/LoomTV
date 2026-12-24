@@ -118,6 +118,7 @@ fn update_move_paths(mut s: State, files: Vec<FileMove>) -> bool {
         if item.path == old { item.path = next.clone() }
         let _ = move_art(mut item.poster, files)
         let _ = move_art(mut item.backdrop, files)
+        let _ = move_art(mut item.logo, files)
     }
     for entry in mut s.metadata.saved.entries {
         if entry.path == old { entry.path = next.clone() }

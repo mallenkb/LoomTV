@@ -4,6 +4,7 @@ pub extern service MediaHost {
     fn input(kind: u64, mut bytes: [u8]) -> u64 = "loom_media_input"
     fn local(path: [u8], mut data: [u8]) -> u64 = "loom_media_local"
     fn start(url: [u8], download: u64) -> i64 = "loom_media_start"
+    fn clock(seconds: u64, mut bytes: [u8]) -> u64 = "loom_media_clock"
     fn poll(download: u64) -> i64 = "loom_media_poll"
     fn take(download: u64, mut bytes: [u8]) -> u64 = "loom_media_take"
     fn show(path: [u8], reveal: u64) = "loom_media_show"
@@ -12,6 +13,11 @@ pub extern service MediaHost {
 }
 
 struct HubEntry {
+    geo_blocked: bool = false
+    genres: Vec<str> = []
+    poster: str = ""
+    year: str = ""
+    rating: str = ""
     order: u64 = 0
     search: bool = false
     skip: bool = false
@@ -27,6 +33,10 @@ struct MediaHub {
     discover_search: bool = false
     discover_query: str = ""
     discover_page: u64 = 0
+    discover_sort: str = "Popular"
+    discover_genre: str = ""
+    discover_year: str = ""
+    discover_menu: u64 = 0
     archive: ArchiveSession = ArchiveSession {}
     provider: ProviderSession = ProviderSession {}
     guide: Guide = Guide {}
@@ -39,6 +49,8 @@ struct MediaHub {
     stream_page: u64 = 0
     favorites: bool = false
     filter: str = ""
+    covers: Vec<CatalogCover> = []
+    covers_loading: bool = false
     catalog: Vec<HubEntry> = []
     catalogs: Vec<HubEntry> = []
     catalog_page: u64 = 0
@@ -51,7 +63,8 @@ struct MediaHub {
 }
 
 enum MediaOp {
-    Discovery(str), DiscoverSearch, DiscoverQuery(str), DiscoverPage(u64)
+    DiscoverMenu(u64), DiscoverFilter(u64, str)
+    Covers, Discovery(str), DiscoverSearch, DiscoverQuery(str), DiscoverPage(u64)
     Archive(ArchiveAction)
     Addon(ProviderOp), Guide(GuideOp)
     Photos, ClearPhotos, Show(u64), PhotoPage(u64)
@@ -70,7 +83,7 @@ fn media_input(kind: u64) -> str needs { MediaHost } {
 }
 
 fn media_text(mode: u64, path: str) -> str needs { MediaHost } {
-    let data = std.bytes.Bytes.zeroed(if mode == 1 { 8192u64 } else { 4194304u64 })
+    let data = std.bytes.Bytes.zeroed(if mode == 1 || mode >= 3 { 8192u64 } else { 4194304u64 })
     let buf = data.slice_mut(0, data.len())
     let n = if mode == 2 { MediaHost.local(path, mut buf) } else { MediaHost.take(mode, mut buf) }
     data.to_str_range(0, n) ?? ""
@@ -96,6 +109,7 @@ fn import_channels(mut s: State, text: str) {
     let name = ""
     let group = ""
     let channel_id = ""
+    let blocked = false
     for row in std.text.lines(text) {
         let line = row.trim()
         if line.starts_with("#EXTINF:") {
@@ -105,6 +119,7 @@ fn import_channels(mut s: State, text: str) {
             let at = std.text.rfind(line, ",") ?? line.len()
             if at < line.len() { name = line[at+1..].trim().clone() }
             if name == "" { name = guide_attribute(line, "tvg-name") }
+            blocked = channel_blocked(line, name)
             let groups = std.text.split(line, "group-title=\"")
             if groups.len() > 1 {
                 let end = groups[1].find("\"") ?? 0
@@ -114,23 +129,17 @@ fn import_channels(mut s: State, text: str) {
             group = line[8..].trim().clone()
         } else if media_https(line) {
             if name == "" { name = "Channel ${channels.len()+1}" }
-            channels.push(HubEntry { name: name.clone(), info: group.clone(), url: line.clone(), id: channel_id.clone() })
+            channels.push(HubEntry { geo_blocked: blocked, name: name.clone(), info: group.clone(), url: line.clone(), id: channel_id.clone() })
             channel_id = ""
+            blocked = false
             name = ""
             group = ""
-        } else if line != "" && !line.starts_with("#") { name = ""; group = ""; channel_id = "" }
+        } else if line != "" && !line.starts_with("#") { name = ""; group = ""; channel_id = ""; blocked = false }
     }
     if channels.len() == 0 { s.status = "No HTTPS channels found in the playlist."; return }
     s.hub.guide = Guide {}
-    let seen = Map.new<str, bool>()
-    for item in channels {
-        if item.info != "" && !seen.contains(item.info) {
-            seen.insert(item.info.clone(), true)
-            s.hub.guide.groups.push(item.info.clone())
-        }
-    }
-    s.hub.guide.groups.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
     s.hub.channels = move channels
+    index_channels(mut s.hub)
     s.hub.filter = ""
     s.hub.channel_page = 0
     s.hub.favorites = false
@@ -153,6 +162,10 @@ fn reset_hub(mut s: State) needs { std.sys.Fs, MediaHost } {
 
 fn request_feed(mut s: State, url: str, purpose: u64) needs { MediaHost } {
     if !media_https(url) || MediaHost.start(url, 0) != 1 { s.status = "Enter a valid HTTPS address."; return }
+    if purpose == 2 || purpose == 3 {
+        clear_catalog_covers(mut s)
+        if purpose == 2 || s.hub.provider.catalog_offset == 0 { reset_discover_filters(mut s) }
+    }
     s.hub.pending = purpose
     s.status = ""
 }
@@ -214,7 +227,16 @@ fn parse_catalog(mut s: State, text: str, purpose: u64) {
             entries.push(HubEntry { name: if name == "" { "Stream ${i+1}" } else { name.clone() },
                 info: move detail, url: move url })
         } else if catalog_part(id) && catalog_part(kind) {
-            entries.push(HubEntry { name: if name == "" { id.clone() } else { name.clone() },
+            let date = hub_field(obj, "releaseInfo")
+            let year = episode_number_field(obj, "year")
+            if year == 0 { year = std.num.parse_u64(hub_field(obj, "year")) ?? 0 }
+            let image = hub_field(obj, "poster")
+            entries.push(HubEntry {
+                genres: discover_genres(obj),
+                poster: if purpose == 3 && trusted_cover(image) { image.clone() } else { "" },
+                year: if date != "" && date.len() <= 16 { date.clone() } else if year >= 1800 && year <= 3000 { "$year" } else { "" },
+                rating: hub_field(obj, "imdbRating"),
+                name: if name == "" { id.clone() } else { name.clone() },
                 info: hub_field(obj, "description"), kind: move kind, id: move id,
                 search: has_resource(obj, "extra", "search") || has_resource(obj, "extraSupported", "search"),
                 skip: has_resource(obj, "extra", "skip") || has_resource(obj, "extraSupported", "skip") })
@@ -235,7 +257,7 @@ fn parse_catalog(mut s: State, text: str, purpose: u64) {
 
 fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs } {
     if s.prefs.child || s.locked { return false }
-    let changed = false
+    let changed = poll_catalog_covers(mut s)
     if s.page == .Live && s.hub.guide.schedule is .Some(_) {
         let timestamp = MediaHost.poll(2)
         if timestamp > 0 && timestamp.to_u64() / 60 != s.hub.guide.now / 60 {
@@ -318,6 +340,8 @@ fn cinemeta(mut s: State, kind: str, query: str) needs { MediaHost } {
 }
 
 fn reset_discover_source(mut s: State) needs { MediaHost } {
+    clear_catalog_covers(mut s)
+    reset_discover_filters(mut s)
     // Playlists and the TV guide can finish loading while browsing Discover.
     if s.hub.pending != 0 && s.hub.pending != 1 && s.hub.pending != 6 {
         MediaHost.cancel(0)
@@ -337,7 +361,13 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
     needs { Player, Platform, MediaHost, std.sys.Fs, std.sys.Env } {
     if s.prefs.child || s.locked { return }
     s.status = ""
+    if !(op is .DiscoverMenu(_)) { s.hub.discover_menu = 0 }
     match move op {
+        .DiscoverMenu(menu) => s.hub.discover_menu = if s.hub.discover_menu == menu { 0 } else { menu }
+        .DiscoverFilter(menu, value) => {
+            clear_catalog_covers(mut s)
+            choose_discover_filter(mut s, menu, value)
+        }
         .Discovery(kind) => {
             if kind != "movie" && kind != "series" && kind != "anime" { return }
             reset_discover_source(mut s)
@@ -386,6 +416,10 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             let channel = s.hub.channels[i].url.clone()
             let label = s.hub.channels[i].name.clone()
             launch_stream(mut s, channel, label, mut cmds)
+            if s.status == "" && s.prefs.track_history {
+                record_channel(mut s, i)
+                persist(mut s)
+            }
         }
         .Star(i) => if i < s.hub.channels.len() {
             let name = s.hub.channels[i].name.clone()
@@ -408,7 +442,8 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             open_manifest(mut s, url)
         }
         .Browse(i) => provider_catalog(mut s, i, "")
-        .Results(n) => s.hub.catalog_page = n
+        .Covers => toggle_catalog_covers(mut s)
+        .Results(n) => { clear_catalog_covers(mut s); s.hub.catalog_page = n }
         .Select(i) => if i < s.hub.catalog.len() {
             if s.hub.endpoint == "" {
                 s.page = .Home

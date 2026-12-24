@@ -1,0 +1,76 @@
+namespace loom
+
+test "player timing, adjacent episodes and live channels use synthetic state only" {
+    let s = addon_fixture()
+    s.items.push(describe_video("/a.mkv", "Test.2024.S01E01.mkv", ""))
+    s.items.push(describe_video("/b.mkv", "Test.2024.S01E02.mkv", ""))
+    assert nearby_episode(s, 0, true) == .Some(1)
+    assert nearby_episode(s, 1, false) == .Some(0)
+    assert nearby_episode(s, 1, true) is .None
+    s.player.seconds = 15
+    s.player.duration = 120
+    assert player_time(s.player) == "0:15"
+    s.player.remaining_time = true
+    assert player_time(s.player) == "-1:45"
+    s.player.seconds = 122
+    assert player_time(s.player) == "-0:00"
+    s.page = .Live
+    s.playing = "stream"
+    s.playing_title = "City"
+    assert !live_playback(s)
+    s.player.duration = 0
+    assert live_playback(s)
+    s.hub.channels.push(HubEntry { name: "Radio" })
+    s.hub.channels.push(HubEntry { name: "City" })
+    assert current_player_channel(s) == .Some(1)
+    s.hub.channels.push(HubEntry { name: "City" })
+    assert current_player_channel(s) is .None
+}
+
+test "compact playback, settings and live controls fit synthetic windows" {
+    let s = addon_fixture()
+    s.playing = "/fixture/film.mp4"
+    s.playing_title = "Sample"
+    s.player.running = true
+    s.player.duration = 270
+    s.player.embedded = true
+    check_layout(s, 1280.0, 900.0)
+    s.player.paused = true
+    for section in 0..8 {
+        s.player.section = section
+        check_layout(s, 920.0, 640.0)
+    }
+    s.player.duration = 0
+    s.page = .Live
+    s.playing = "stream"
+    check_layout(s, 920.0, 640.0)
+    s.player.embedded = false
+    check_layout(s, 920.0, 640.0)
+}
+
+test "native video and Blood controls share the same vertical bounds" {
+    let s = addon_fixture()
+    s.playing = "/fixture/film.mp4"
+    s.playing_title = "Sample"
+    s.player.running = true
+    s.player.duration = 270
+    s.player.embedded = true
+    for section in 0..8 {
+        s.player.section = section
+        let v = ui.View.new<Msg>(4096, 920.0, 640.0)
+        draw(s, mut v)
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, 920.0, 640.0, ui.TestText.default_fractional(), mut laid)
+        let height: f32 = if section == PLAYER_BAR { 94.0 } else { 204.0 }
+        let video = false
+        let header = false
+        let bar = false
+        for box in laid.target {
+            if box.w == 920.0 && box.y == 60.0 && box.h == 580.0 - height { video = true }
+            if box.w == 920.0 && box.y == 0.0 && box.h == 60.0 { header = true }
+            if box.w == 920.0 && box.y == 640.0 - height && box.h == height { bar = true }
+            assert box.x + box.w <= 920.5 && box.y + box.h <= 640.5
+        }
+        assert video && header && bar
+    }
+}

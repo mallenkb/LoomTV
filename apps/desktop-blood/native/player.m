@@ -175,6 +175,16 @@ static NSWindow *loomWindow(void) {
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 @end
 
+// Blood reserves a header and a compact control bar above and below the
+// NSView. Expanding settings also reserves space for subtitle and preview tools.
+static NSRect videoRect(NSView *root, BOOL expanded) {
+    NSRect rect = root.bounds;
+    CGFloat top = 60, bottom = expanded ? 204 : 94;
+    rect.size.height = MAX(1, rect.size.height - top - bottom);
+    rect.origin.y += root.isFlipped ? top : bottom;
+    return rect;
+}
+
 static BOOL attachVideo(BOOL network) {
     NSView *root = loomWindow().contentView;
     if (!root || !NSThread.isMainThread) return NO;
@@ -203,11 +213,7 @@ static BOOL attachVideo(BOOL network) {
     } else {
         core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
     }
-    // The lower 204 points are occupied by the Blood transport, even in full screen.
-    NSRect rect = root.bounds;
-    rect.size.height = MAX(1, rect.size.height - 204);
-    if (!root.isFlipped) rect.origin.y += 204;
-    surface = [[LoomMovieSurface alloc] initWithFrame:rect];
+    surface = [[LoomMovieSurface alloc] initWithFrame:videoRect(root, NO)];
     surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:surface positioned:NSWindowAbove relativeTo:nil];
     if (loom_mpv_attach(embedded, (__bridge void *)surface, reason, sizeof reason) < 0) {
@@ -267,6 +273,12 @@ static BOOL embeddedCommand(NSDictionary *message) {
     LMEngine *core = (__bridge LMEngine *)embedded;
     NSArray *args = message[@"command"];
     if (![args isKindOfClass:NSArray.class] || !args.count) return NO;
+    if ([args[0] isEqual:@"loom-controls"] && args.count == 2) {
+        NSView *root = surface.superview;
+        if (!root || !NSThread.isMainThread || ![args[1] isKindOfClass:NSNumber.class]) return NO;
+        surface.frame = videoRect(root, [args[1] boolValue]);
+        return YES;
+    }
     if ([args[0] isEqual:@"observe_property"] && args.count == 3) {
         NSString *name = args[2];
         // The shared renderer already observes these properties.

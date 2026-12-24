@@ -1,0 +1,112 @@
+namespace loom
+
+test "live channel filters combine group, availability and recent selections" {
+    let s = addon_fixture()
+    s.page = .Live
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1 group-title=\"News;World\" geo-blocked=\"true\",Zulu\nhttps://sample.invalid/1\n#EXTINF:-1 group-title=\"News;Local\",Alpha\nhttps://sample.invalid/2")
+    assert s.hub.channels.len() == 2 && s.hub.guide.groups.len() == 3
+    assert channel_blocked("", "Station [Geo-blocked]")
+    assert !channel_blocked("geo-blocked=\"no\"", "Station")
+    record_channel(mut s, 0)
+    record_channel(mut s, 0)
+    assert s.prefs.recent_channels.len() == 1
+    s.hub.guide.menu = .Group
+    check_layout(s, 920.0, 640.0)
+    choose_channel_option(mut s.hub, 2)
+    assert s.hub.guide.group == "News" && s.hub.guide.subcategories.len() == 2
+    s.hub.guide.menu = .Subcategory
+    choose_channel_option(mut s.hub, 2)
+    assert channel_matches(s, "", 0, false) && !channel_matches(s, "", 1, false)
+    s.hub.guide.menu = .Availability
+    choose_channel_option(mut s.hub, 1)
+    assert !channel_matches(s, "", 0, false)
+    s.hub.guide.menu = .Availability
+    choose_channel_option(mut s.hub, 2)
+    assert channel_matches(s, "", 0, false)
+    s.hub.guide.menu = .Group
+    choose_channel_option(mut s.hub, 0)
+    assert s.hub.guide.subcategory == "" && s.hub.guide.subcategories.len() == 0
+    s.hub.guide.menu = .Availability
+    choose_channel_option(mut s.hub, 0)
+    s.hub.guide.menu = .Collection
+    check_layout(s, 1280.0, 900.0)
+    choose_channel_option(mut s.hub, 2)
+    assert channel_matches(s, "", 0, false) && !channel_matches(s, "", 1, false)
+    s.hub.guide.menu = .Sort
+    choose_channel_option(mut s.hub, 1)
+    assert s.hub.guide.order[0] == 1 && s.hub.channels[0].name == "Zulu"
+    s.hub.guide.menu = .Sort
+    choose_channel_option(mut s.hub, 2)
+    assert s.hub.guide.order[0] == 0
+    check_layout(s, 920.0, 640.0)
+}
+
+test "live TV search, filters and card rows align with the 1280 by 900 desktop" {
+    let s = addon_fixture()
+    s.page = .Live
+    let grid = Schedule { programs: [], aliases: Map.new<str, str>() }
+    for i in 0..8 {
+        s.hub.channels.push(HubEntry { name: "News $i", id: "ch$i" })
+        grid.programs.push(Programme { channel: "ch$i", title: "Bulletin", start: 900, stop: 2000 })
+    }
+    s.hub.guide.schedule = .Some(move grid)
+    s.hub.guide.now = 1400
+    let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+    draw(s, mut v)
+    let laid = ui.engine.Laid.new(4096)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let search = false
+    let filters: u64 = 0
+    let cards: u64 = 0
+    for box in laid.target {
+        if box.w == 352.0 && box.h == 40.0 && box.y == 42.0 { search = true }
+        if box.w == 144.0 && box.h == 32.0 && box.y == 104.0 { filters += 1 }
+        if box.w > 256.0 && box.w < 258.0 && box.h == 131.0 && (box.y == 209.0 || box.y == 352.0) { cards += 1 }
+    }
+    assert search
+    assert filters == 3
+    assert cards == 8
+}
+
+test "channel recents survive a playlist reload and never store stream addresses" {
+    let s = addon_fixture()
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1 tvg-id=\"sample-news\",Morning news\nhttps://example.invalid/live?token=fixture\n#EXTINF:-1,Sports\nhttps://example.invalid/sports")
+    record_channel(mut s, 0)
+    record_channel(mut s, 1)
+    record_channel(mut s, 0)
+    assert s.prefs.recent_channels.len() == 2
+    let encoded = std.json.encode(s.prefs)
+    assert !encoded.contains("example.invalid") && !encoded.contains("fixture") && !encoded.contains("sample-news")
+    s.prefs = std.json.decode<Preferences>(encoded)?
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1,Movies\nhttps://example.invalid/films\n#EXTINF:-1 tvg-id=\"sample-news\",Evening news\nhttps://example.invalid/news")
+    s.hub.guide.recent_only = true
+    assert !channel_matches(s, "", 0, false)
+    assert channel_matches(s, "", 1, false)
+    activate_profile(mut s.prefs, LocalProfile { profile: "Second" })
+    assert !channel_matches(s, "", 1, false)
+    assert s.prefs.others[0].recent_channels.len() == 2
+    s.prefs.track_history = false
+    record_channel(mut s, 0)
+    assert s.prefs.recent_channels.len() == 0
+    s.prefs.track_history = true
+    record_channel(mut s, 0)
+    assert s.prefs.recent_channels.len() == 1
+    assert !channel_matches(s, "", 1, false)
+    let restored = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert restored.others[0].recent_channels.len() == 2 && restored.recent_channels.len() == 1
+}
+
+test "guide labels use host times without changing absolute programme progress" {
+    let guide = Guide {}
+    assert guide_time(guide, 900) == "12:15 AM"
+    assert guide_time(guide, 43200) == "12:00 PM"
+    assert guide_time(guide, 83700) == "11:15 PM"
+    let grid = Schedule { programs: [], aliases: Map.new<str, str>() }
+    grid.local_times.insert(900, "05:45")
+    grid.local_times.insert(2000, "06:03")
+    guide.schedule = .Some(move grid)
+    assert guide_time(guide, 900) == "05:45"
+    assert guide_time(guide, 2000) == "06:03"
+    let airing = Airing { start: 900, stop: 2000 }
+    assert channel_progress(airing, 1450) == 0.5
+}

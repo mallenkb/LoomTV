@@ -21,6 +21,7 @@ pub struct LocalProfile {
     favorites: Vec<str> = [],
     history: Vec<Watch> = [],
     volume: u64 = 80,
+    sync_hours: u64 = 72,
     lists: Vec<MediaList> = [],
     selected_list: u64 = 0,
     resume: bool = true,
@@ -30,11 +31,15 @@ pub struct LocalProfile {
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
     accent_rgb: u32 = 0xfc9c03,
+    featured_mode: bool = false,
+    bookmarks: Vec<str> = [],
+    layout: DesktopLayout = DesktopLayout {},
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
     playlist: str = "",
     channel_favorites: Vec<str> = [],
+    recent_channels: Vec<u64> = [],
     playlists: Vec<str> = [],
     addons: Vec<Addon> = [],
     pin_required: bool = false,
@@ -51,6 +56,7 @@ pub struct Preferences {
     favorites: Vec<str>,
     history: Vec<Watch>,
     volume: u64,
+    sync_hours: u64 = 72,
     profile: str = "Default",
     lists: Vec<MediaList> = [],
     selected_list: u64 = 0,
@@ -61,11 +67,15 @@ pub struct Preferences {
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
     accent_rgb: u32 = 0xfc9c03,
+    featured_mode: bool = false,
+    bookmarks: Vec<str> = [],
+    layout: DesktopLayout = DesktopLayout {},
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
     playlist: str = "",
     channel_favorites: Vec<str> = [],
+    recent_channels: Vec<u64> = [],
     playlists: Vec<str> = [],
     addons: Vec<Addon> = [],
     pin_required: bool = false,
@@ -91,8 +101,16 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         if !std.sys.Fs.exists(file)? { return initial_preferences(1) }
         let data = std.sys.Fs.read_text(file)?
         let p = std.json.decode<Preferences>(data)?
+        migrate_layout(mut p.layout)
+        for other in mut p.others { migrate_layout(mut other.layout) }
         if p.version != 1 { return initial_preferences(0) }
+        if !valid_desktop_layout(p.layout) { p.layout = DesktopLayout {} }
         if p.volume > 100 { p.volume = 100 }
+        if !valid_sync_interval(p.sync_hours) { p.sync_hours = 0 }
+        for other in mut p.others {
+            if !valid_desktop_layout(other.layout) { other.layout = DesktopLayout {} }
+            if !valid_sync_interval(other.sync_hours) { other.sync_hours = 0 }
+        }
         if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
         move p
     } catch { _ => initial_preferences(0) }
@@ -206,6 +224,8 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         profile: std.mem.replace(mut p.profile, move next.profile),
         roots: std.mem.replace(mut p.roots, move next.roots),
         favorites: std.mem.replace(mut p.favorites, move next.favorites),
+        bookmarks: std.mem.replace(mut p.bookmarks, move next.bookmarks),
+        featured_mode: std.mem.replace(mut p.featured_mode, next.featured_mode),
         history: std.mem.replace(mut p.history, move next.history),
         lists: std.mem.replace(mut p.lists, move next.lists),
         photo_root: std.mem.replace(mut p.photo_root, move next.photo_root),
@@ -213,6 +233,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         recent_files: std.mem.replace(mut p.recent_files, move next.recent_files),
         playlist: std.mem.replace(mut p.playlist, move next.playlist),
         channel_favorites: std.mem.replace(mut p.channel_favorites, move next.channel_favorites),
+        recent_channels: std.mem.replace(mut p.recent_channels, move next.recent_channels),
         playlists: std.mem.replace(mut p.playlists, move next.playlists),
         addons: std.mem.replace(mut p.addons, move next.addons),
         allowed_paths: std.mem.replace(mut p.allowed_paths, move next.allowed_paths),
@@ -220,6 +241,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         pin_required: p.pin_required,
         selected_list: p.selected_list,
         volume: p.volume,
+        sync_hours: p.sync_hours,
         resume: p.resume,
         track_history: p.track_history,
         autoplay: p.autoplay,
@@ -227,11 +249,13 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         playback_speed: p.playback_speed,
         subtitle_scale: p.subtitle_scale,
         accent_rgb: p.accent_rgb,
+        layout: std.mem.replace(mut p.layout, move next.layout),
     }
     p.child = next.child
     p.pin_required = next.pin_required
     p.selected_list = next.selected_list
     p.volume = next.volume
+    p.sync_hours = next.sync_hours
     p.resume = next.resume
     p.track_history = next.track_history
     p.autoplay = next.autoplay
@@ -274,15 +298,26 @@ fn update_profile_paths(mut favorites: Vec<str>, mut lists: Vec<MediaList>, mut 
     }
 }
 
+priv fn move_pin(mut layout: DesktopLayout, before: str, after: str) {
+    if before == after || !is_pinned(layout, before) { return }
+    // A previous file at the destination may already have been pinned.
+    layout.pins.retain(|entry: str| -> bool { entry != after })
+    replace_path(mut layout.pins, before, after)
+}
+
 fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
+    move_pin(mut p.layout, old_path, new_path)
     replace_path(mut p.allowed_paths, old_path, new_path)
     replace_path(mut p.downloads, old_path, new_path)
     replace_path(mut p.recent_files, old_path, new_path)
+    replace_path(mut p.bookmarks, old_path, new_path)
     update_profile_paths(mut p.favorites, mut p.lists, mut p.history, old_path, new_path)
     for i in 0..p.others.len() {
+        move_pin(mut p.others[i].layout, old_path, new_path)
         replace_path(mut p.others[i].allowed_paths, old_path, new_path)
         replace_path(mut p.others[i].downloads, old_path, new_path)
         replace_path(mut p.others[i].recent_files, old_path, new_path)
+        replace_path(mut p.others[i].bookmarks, old_path, new_path)
         update_profile_paths(mut p.others[i].favorites, mut p.others[i].lists, mut p.others[i].history, old_path, new_path)
     }
 }
@@ -388,8 +423,11 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         if info.kind != .File || info.len > 33554432 { return .None }
         let data = std.sys.Fs.read_text(path)?
         let p = std.json.decode<Preferences>(data)?
-        if !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
-        if !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
+        migrate_layout(mut p.layout)
+        for other in mut p.others { migrate_layout(mut other.layout) }
+        if !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
+        if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
+        for path in p.bookmarks { if !local_path(path) { return .None } }
         if p.version != 1 || !valid_accent(p.accent_rgb) || !valid_profile(p.profile, p.roots, p.lists, p.favorites, p.history,
             p.selected_list, p.volume, p.photo_root, p.downloads, p.playlist, p.recent_files) { return .None }
         let names = Map.new<str, bool>()
@@ -397,8 +435,9 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         names.insert(p.profile.clone(), true)
         for other in p.others {
             if !other.child { adult_present = true }
-            if !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
-            if !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
+            if !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
+            if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
+            for path in other.bookmarks { if !local_path(path) { return .None } }
             if !valid_accent(other.accent_rgb) || names.contains(other.profile) { return .None }
             names.insert(other.profile.clone(), true)
             if !valid_profile(other.profile, other.roots, other.lists, other.favorites, other.history,
@@ -407,4 +446,23 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         if !adult_present { return .None }
         Option.Some(move p)
     } catch { _ => .None }
+}
+
+// My List combines bookmarks and favorites. Keep old imported watchlists
+// accessible without reclassifying the user's custom lists or rewriting them.
+fn saved_in_library(p: Preferences, path: str) -> bool {
+    if approved(p.bookmarks, path) || is_favorite(p, path) { return true }
+    for list in p.lists {
+        if list.name == "Electron watchlist" && list_has(list, path) { return true }
+    }
+    false
+}
+
+fn toggle_bookmark(mut p: Preferences, path: str) {
+    if !saved_in_library(p, path) { p.bookmarks.push(path.clone()); return }
+    p.bookmarks.retain(|entry: str| -> bool { entry != path })
+    if is_favorite(p, path) { toggle_favorite(mut p, path) }
+    for list in mut p.lists {
+        if list.name == "Electron watchlist" && list_has(list, path) { toggle_membership(mut list, path) }
+    }
 }

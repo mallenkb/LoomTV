@@ -57,6 +57,10 @@ test "Title backdrops take priority over folder art without replacing the poster
     assert backdrop_for("Orbit.mkv", images) == "skyline.png"
     assert backdrop_for("First.mkv", images) == "shared.jpg"
     assert poster_for("Orbit.mkv", images) == "cover.webp"
+    images.insert("logo", "shared.png")
+    images.insert("orbit-clearlogo", "orbit.png")
+    assert logo_for("Orbit.mkv", images) == "orbit.png"
+    assert logo_for("First.mkv", images) == "shared.png"
     images.insert("orbit-backdrop", "hero.jpg")
     assert backdrop_for("ORBIT.mkv", images) == "hero.jpg"
 }
@@ -65,9 +69,9 @@ test "The banner and cards respect profile access even with stale selection" {
     let s = hero_fixture()
     s.items[0].poster = "cover.jpg"
     s.detail = .Some(0)
-    assert hero_key(s) == "hero|cover.jpg"
+    assert hero_key(s) == "info|cover.jpg"
     s.items[0].backdrop = "wide.jpg"
-    assert hero_key(s) == "hero|wide.jpg"
+    assert hero_key(s) == "info|wide.jpg"
     s.prefs.child = true
     assert hero_key(s) == "" && visible_posters(s).len() == 0
     s.prefs.child = false
@@ -105,4 +109,58 @@ test "The display heading splits a subtitle and clears on details or lock" {
     s.detail = .None
     s.locked = true
     assert current_heading(s) == ""
+}
+
+test "Featured Home rotates every eight seconds and pauses for search, focus and detail" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert !advance_hero(mut s, 100)
+    assert !advance_hero(mut s, 8099)
+    assert advance_hero(mut s, 8100)
+    assert s.browse.featured == .Some(2u64)
+    s.searching = true
+    assert !advance_hero(mut s, 16100)
+    s.searching = false
+    assert !advance_hero(mut s, 16200)
+    assert !advance_hero(mut s, 0)
+    assert !advance_hero(mut s, 24300)
+    assert advance_hero(mut s, 32300)
+    assert s.browse.featured == .Some(1u64)
+    s.detail = .Some(1)
+    assert !advance_hero(mut s, 41000)
+}
+
+test "Home filters separate bookmarks, favorites and missing metadata from missing artwork" {
+    let s = hero_fixture()
+    toggle_bookmark(mut s.prefs, s.items[1].path)
+    toggle_favorite(mut s.prefs, s.items[0].path)
+    s.items[0].poster = "/fixture/cover.jpg"
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[2]), kind: "Series", title: "Transit", rating: 75 })
+    index_titles(mut s.titles)
+    s.watch_filter = 4
+    filter_items(mut s)
+    assert s.results == [0u64,1u64] && s.browse.saved == [0u64,1u64]
+    s.watch_filter = 5
+    filter_items(mut s)
+    assert s.results == [0u64] && s.browse.heroes == [0u64]
+    s.watch_filter = 6
+    filter_items(mut s)
+    assert s.results == [0u64,1u64]
+    s.watch_filter = 7
+    filter_items(mut s)
+    assert s.results == [1u64,2u64] && s.browse.movies.len() == 0
+    toggle_bookmark(mut s.prefs, s.items[1].path)
+    assert !saved_in_library(s.prefs, s.items[1].path)
+    assert is_favorite(s.prefs, s.items[0].path)
+}
+
+test "The Home banner can feature shows while keeping the resume rail" {
+    let s = hero_fixture()
+    record_watch(mut s.prefs, s.items[0].path, 120, 1500)
+    filter_items(mut s)
+    assert s.browse.heroes == [0u64]
+    s.prefs.featured_mode = true
+    filter_items(mut s)
+    assert s.browse.heroes == [1u64,2u64] && s.browse.continuing == [0u64]
+    assert hero_runtime(60) == "1h" && hero_runtime(108) == "1h 48m"
 }

@@ -24,7 +24,7 @@ def choose(mode):
 
 
 def poster(path, mode=0):
-    size = ((320, 480), (480, 270), (1280, 720))[mode]
+    size = ((320, 480), (480, 270), (1200, 684), (128, 128), (1200, 600), (672, 216))[mode]
     from PIL import Image, ImageOps
     if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
         return 0
@@ -32,6 +32,11 @@ def poster(path, mode=0):
         if image.width * image.height > 32_000_000:
             return 0
         image.draft("RGB", size)
+        if mode == 5:
+            thumb = ImageOps.contain(ImageOps.exif_transpose(image), size)
+            canvas = Image.new("RGBA", size)
+            canvas.paste(thumb.convert("RGBA"), (0, size[1] - thumb.height))
+            return canvas.tobytes()
         thumb = ImageOps.fit(ImageOps.exif_transpose(image), size)
         return thumb.convert("RGBA").tobytes()
 

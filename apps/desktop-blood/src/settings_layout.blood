@@ -1,0 +1,231 @@
+namespace loom
+
+// Stored IDs remain stable when shelves move. Pinned precedes the original five.
+const HOME_ROWS: u64 = 6
+const DEFAULT_PLAYER_KEYS: str = "kjlfr,."
+const PLAYER_LETTERS: str = "abcdefghijklmnopqrstuvwxyz,."
+
+@derive(std.Json)
+struct DesktopLayout {
+    home_order: Vec<u64> = [5, 0, 1, 2, 3, 4]
+    pins: Vec<str> = []
+    hidden_rows: u64 = 0
+    poster_scale: u64 = 100
+    grid_spacing: u64 = 100
+    keys: str = "kjlfr,."
+}
+
+priv fn valid_home_order(order: Vec<u64>) -> bool {
+    if order.len() != HOME_ROWS { return false }
+    let seen: u64 = 0
+    for id in order {
+        if id >= HOME_ROWS || (seen & (1u64 << id)) != 0 { return false }
+        seen = seen | (1u64 << id)
+    }
+    true
+}
+
+fn migrate_layout(mut layout: DesktopLayout) {
+    if layout.home_order.len() != 5 || layout.hidden_rows >= 32 { return }
+    let order: Vec<u64> = [5]
+    for id in layout.home_order { order.push(id) }
+    if valid_home_order(order) { layout.home_order = move order }
+}
+
+fn is_pinned(layout: DesktopLayout, path: str) -> bool {
+    for pin in layout.pins { if pin == path { return true } }
+    false
+}
+
+fn toggle_pin(mut s: State, i: u64) -> bool {
+    if s.locked || !child_item(s, i) || !local_path(s.items[i].path) { return false }
+    let path = s.items[i].path
+    if is_pinned(s.prefs.layout, path) {
+        s.prefs.layout.pins.retain(|entry: str| -> bool { entry != path })
+    } else {
+        s.prefs.layout.pins.insert(0, path.clone()) ?? ()
+    }
+    s.rail = RailState {}
+    true
+}
+
+fn home_order(layout: DesktopLayout) -> Vec<u64> {
+    if valid_home_order(layout.home_order) { layout.home_order.clone() } else { [5, 0, 1, 2, 3, 4] }
+}
+
+fn home_row_visible(layout: DesktopLayout, id: u64) -> bool {
+    id < HOME_ROWS && (layout.hidden_rows & (1u64 << id)) == 0
+}
+
+priv fn valid_poster_scale(n: u64) -> bool { n == 80 || n == 100 || n == 120 }
+priv fn valid_grid_spacing(n: u64) -> bool { n == 50 || n == 100 || n == 150 }
+
+fn poster_scale(s: State) -> f32 {
+    let n = s.prefs.layout.poster_scale
+    if valid_poster_scale(n) { n.to_f32() / 100.0 } else { 1.0 }
+}
+
+fn grid_spacing(s: State) -> f32 {
+    let n = s.prefs.layout.grid_spacing
+    if valid_grid_spacing(n) { n.to_f32() / 100.0 } else { 1.0 }
+}
+
+fn valid_player_keys(keys: str) -> bool {
+    if keys.len() != DEFAULT_PLAYER_KEYS.len() { return false }
+    for i in 0..keys.len() {
+        let ch = keys.byte(i)
+        if (ch < 'a' || ch > 'z') && ch != ',' && ch != '.' { return false }
+        // Mute, subtitles and audio remain bound independently.
+        if ch == 'm' || ch == 's' || ch == 'a' { return false }
+        for j in 0..i { if keys.byte(j) == ch { return false } }
+    }
+    true
+}
+
+fn valid_desktop_layout(layout: DesktopLayout) -> bool {
+    let paths = Map.new<str, bool>()
+    for path in layout.pins {
+        if !local_path(path) || paths.contains(path) { return false }
+        paths.insert(path.clone(), true)
+    }
+    valid_home_order(layout.home_order) && layout.hidden_rows < (1u64 << HOME_ROWS) &&
+        valid_poster_scale(layout.poster_scale) && valid_grid_spacing(layout.grid_spacing) &&
+        valid_player_keys(layout.keys)
+}
+
+enum LayoutAction {
+    Scale(u64), Spacing(u64), Toggle(u64), Move(u64, bool), Reset
+    Listen(u64), Assign(u64), ResetKeys
+}
+
+// Return true only when a persisted preference changed.
+fn edit_layout(mut s: State, move change: LayoutAction) -> bool {
+    if s.locked || s.prefs.child { return false }
+    let binding = s.settings.binding
+    s.settings.binding = 0
+    match move change {
+        .Scale(n) => {
+            if !valid_poster_scale(n) { return false }
+            s.prefs.layout.poster_scale = n
+        }
+        .Spacing(n) => {
+            if !valid_grid_spacing(n) { return false }
+            s.prefs.layout.grid_spacing = n
+        }
+        .Toggle(id) => {
+            if id >= HOME_ROWS { return false }
+            s.prefs.layout.hidden_rows = s.prefs.layout.hidden_rows ^ (1u64 << id)
+        }
+        .Move(i, down) => {
+            if i >= HOME_ROWS || (down && i == HOME_ROWS - 1) || (!down && i == 0) { return false }
+            let j = if down { i + 1 } else { i - 1 }
+            let order = home_order(s.prefs.layout)
+            let row = order[i]
+            order[i] = order[j]
+            order[j] = row
+            s.prefs.layout.home_order = move order
+        }
+        .Reset => {
+            s.prefs.layout.home_order = [5, 0, 1, 2, 3, 4]
+            s.prefs.layout.hidden_rows = 0
+            s.prefs.layout.poster_scale = 100
+            s.prefs.layout.grid_spacing = 100
+        }
+        .Listen(index) => {
+            if index <= DEFAULT_PLAYER_KEYS.len() && index != binding { s.settings.binding = index }
+            return false
+        }
+        .Assign(index) => {
+            if binding == 0 || binding > DEFAULT_PLAYER_KEYS.len() || index >= PLAYER_LETTERS.len() { return false }
+            let keys = s.prefs.layout.keys
+            let next = "${keys[..binding - 1]}${PLAYER_LETTERS[index..index + 1]}${keys[binding..]}"
+            if !valid_player_keys(next) {
+                s.settings.binding = binding
+                s.status = "That key is in use. Choose another."
+                return false
+            }
+            s.prefs.layout.keys = move next
+        }
+        .ResetKeys => s.prefs.layout.keys = DEFAULT_PLAYER_KEYS
+    }
+    s.rail = RailState {}
+    true
+}
+
+priv fn shelf_name(id: u64) -> str {
+    match id {
+        0 => "Continue Watching"
+        1 => "My List"
+        2 => "Anime"
+        3 => "TV Shows"
+        4 => "Movies"
+        _ => "Pinned"
+    }
+}
+
+fn settings_home_layout(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 14.0, ink(), true)
+    let text = type_style(mut v, 14.0, ink(), false)
+    let note = type_style(mut v, 13.0, muted(), false)
+    let layout = s.prefs.layout
+    let inset = settings_card(mut v, 16.0)
+    v.col("home", ui.Box { style: inset, gap: 12.0 }) { mut v =>
+        v.text("heading", "Home and library", heading)
+        v.row("scale", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", "Poster size", text)
+            v.space()
+            action(s, mut v, "small", "Small", layout.poster_scale == 80, .Settings(.Layout(.Scale(80))))
+            action(s, mut v, "standard", "Standard", layout.poster_scale == 100, .Settings(.Layout(.Scale(100))))
+            action(s, mut v, "large", "Large", layout.poster_scale == 120, .Settings(.Layout(.Scale(120))))
+        }
+        v.row("spacing", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", "Grid spacing", text)
+            v.space()
+            action(s, mut v, "compact", "Compact", layout.grid_spacing == 50, .Settings(.Layout(.Spacing(50))))
+            action(s, mut v, "standard", "Standard", layout.grid_spacing == 100, .Settings(.Layout(.Spacing(100))))
+            action(s, mut v, "roomy", "Roomy", layout.grid_spacing == 150, .Settings(.Layout(.Spacing(150))))
+        }
+        v.row("rows", ui.Box { align: .Center }) { mut v =>
+            v.text("label", "Home rows", heading)
+            v.space()
+            action(s, mut v, "reset", "Reset layout", false, .Settings(.Layout(.Reset)))
+        }
+        let order = home_order(layout)
+        for i in 0..order.len() {
+            let id = order[i]
+            let visible = home_row_visible(layout, id)
+            v.row_ix(id, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", shelf_name(id), if visible { text } else { note })
+                v.space()
+                action(s, mut v, "hide", if visible { "Hide" } else { "Show" }, false, .Settings(.Layout(.Toggle(id))))
+                if i > 0 { action(s, mut v, "up", "Move up", false, .Settings(.Layout(.Move(i, false)))) }
+                if i + 1 < order.len() { action(s, mut v, "down", "Move down", false, .Settings(.Layout(.Move(i, true)))) }
+            }
+        }
+        v.row("keys", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", "Player shortcuts", heading)
+            v.space()
+            action(s, mut v, "commands", "All commands", false, .Commands(.Open))
+            action(s, mut v, "reset", "Reset shortcuts", false, .Settings(.Layout(.ResetKeys)))
+        }
+        v.text("hint", "Select a key, then press a letter, comma or period. Escape cancels the change.", note)
+        let names = ["Play or pause", "Rewind", "Forward", "Fullscreen", "Normal speed", "Previous frame", "Next frame"]
+        let keys = layout.keys
+        v.col("bindings", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..names.len() {
+                let active = s.settings.binding == i + 1
+                v.row_ix(i, ui.Box { align: .Center }) { mut v =>
+                    v.text("label", names[i], text)
+                    v.space()
+                    action(s, mut v, "key", if active { "Press a key" } else { keys[i..i+1] }, active, .Settings(.Layout(.Listen(i + 1))))
+                }
+            }
+        }
+        if s.settings.binding != 0 {
+            v.key(.Escape, ui.Mods {}, .Settings(.Layout(.Listen(0))))
+            for i in 0..PLAYER_LETTERS.len() {
+                v.key(.Char { ch: PLAYER_LETTERS.byte(i).to_u32() }, ui.Mods {}, .Settings(.Layout(.Assign(i))))
+            }
+        }
+    }
+}

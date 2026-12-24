@@ -13,6 +13,8 @@ TEXT_LIMIT = 8192
 VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi", ".ts"}
 PHOTO = {".jpg", ".jpeg", ".heic", ".webp", ".tif", ".tiff", ".png", ".gif"}
 _jobs = {}
+_COVER_SLOTS = range(3, 7)
+_cover_files = []
 
 
 def _secure(address):
@@ -29,8 +31,11 @@ def _secure(address):
 
 
 class _Redirect(HTTPRedirectHandler):
+    def __init__(self, poster=False):
+        self.poster = poster
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _secure(newurl):
+        if self.poster or not _secure(newurl):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -63,7 +68,8 @@ def _prompt(mode):
 
 
 class _Transfer:
-    def __init__(self, address, target):
+    def __init__(self, address, target, poster=False):
+        self.poster = poster
         self.address = address
         self.target = target
         self.status = 0
@@ -126,7 +132,7 @@ class _Transfer:
 
     def run(self):
         try:
-            opener = build_opener(ProxyHandler({}), _Redirect())
+            opener = build_opener(ProxyHandler({}), _Redirect(self.poster))
             req = Request(self.address, headers={"Accept-Encoding": "identity"})
             with opener.open(req, timeout=30) as response:
                 if self._cancelled.is_set():
@@ -135,7 +141,10 @@ class _Transfer:
                     self.status = -1
                     return
                 total = int(response.headers.get("Content-Length", "0"))
-                if self.target:
+                if self.poster and response.headers.get_content_type() not in (
+                        "image/jpeg", "image/png", "image/webp", "image/avif"):
+                    self.status = -1
+                elif self.target:
                     self._save(response, total)
                 elif total > FEED_LIMIT:
                     self.status = -2
@@ -154,6 +163,15 @@ class _Transfer:
 
 
 def _cancel(mode):
+    if mode == 7:
+        for slot in _COVER_SLOTS:
+            _cancel(slot)
+        while _cover_files:
+            try:
+                os.unlink(_cover_files.pop())
+            except OSError:
+                pass
+        return
     job = _jobs.pop(mode, None)
     if job:
         job.cancel()
@@ -162,13 +180,14 @@ def _cancel(mode):
 def shutdown():
     _cancel(0)
     _cancel(1)
+    _cancel(7)
 
 
 def _start(address, mode):
-    if not _secure(address) or mode not in (0, 1):
+    if not _secure(address) or (mode not in (0, 1) and mode not in _COVER_SLOTS):
         return -1
     target = None
-    if mode:
+    if mode == 1:
         if 1 in _jobs:
             return -2
         from tkinter import filedialog
@@ -185,7 +204,7 @@ def _start(address, mode):
                 or len(chosen.encode("utf-8")) > TEXT_LIMIT or os.path.lexists(target)):
             return -3
     _cancel(mode)
-    job = _Transfer(address, target)
+    job = _Transfer(address, target, poster=mode in _COVER_SLOTS)
     _jobs[mode] = job
     threading.Thread(target=job.run, daemon=True, name="LoomTV media transfer").start()
     return 1
@@ -227,7 +246,14 @@ def handle(op, mode, a, b):
         return job.status if job else -1
     if op == 14:
         job = _jobs.pop(mode, None)
-        return job.payload if job and job.status == 1 else b""
+        if not job or job.status != 1:
+            return b""
+        if mode in _COVER_SLOTS:
+            with tempfile.NamedTemporaryFile(prefix="loom-cover-", delete=False) as image:
+                _cover_files.append(image.name)
+                image.write(job.payload)
+                return image.name.encode("utf-8")
+        return job.payload
     if op == 15:
         _cancel(mode)
     elif op == 16:

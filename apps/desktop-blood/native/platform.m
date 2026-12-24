@@ -36,13 +36,21 @@ uint64_t loom_choose_path(uint64_t mode, uint8_t *output, size_t size) {
 
 #include "artwork.h"
 
+// Core Graphics draws premultiplied pixels. Blood uploads straight RGBA.
+static void straightAlpha(uint8_t *out, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += 4) {
+        unsigned alpha = out[i+3];
+        if (alpha && alpha < 255)
+            for (size_t c = 0; c < 3; ++c) out[i+c] = (out[i+c] * 255u + alpha/2) / alpha;
+    }
+}
+
 // Decode only the pixels required by the card, rail or hero.
 // Blood owns the destination bytes and the window's GPU image handles.
 uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t *out, size_t capacity) {
     @autoreleasepool {
-        if (mode > 2) return 0;
-        const size_t width = mode == 2 ? 1280 : mode == 1 ? 480 : 320;
-        const size_t height = mode == 2 ? 720 : mode == 1 ? 270 : 480;
+        if (mode >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
+        const size_t width = loom_art_sizes[mode].width, height = loom_art_sizes[mode].height;
         if (!length || capacity != width * height * 4) return 0;
         NSString *file = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
         if (!file.absolutePath) return 0;
@@ -63,14 +71,21 @@ uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t
         CGColorSpaceRelease(rgb);
         if (!ctx) { CGImageRelease(image); return 0; }
         CGFloat w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-        CGFloat scale = MAX(width / w, height / h);
-        CGContextSetRGBFillColor(ctx, 0.08, 0.09, 0.11, 1);
-        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-        CGContextDrawImage(ctx, CGRectMake((width - w * scale) / 2, (height - h * scale) / 2,
-                                          w * scale, h * scale), image);
+        if (mode == 5) {
+            CGFloat scale = MIN(width / w, height / h);
+            CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w * scale, h * scale), image);
+        } else {
+            CGFloat scale = MAX(width / w, height / h);
+            CGContextSetRGBFillColor(ctx, 0.08, 0.09, 0.11, 1);
+            CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
+            CGContextDrawImage(ctx, CGRectMake((width - w * scale) / 2, (height - h * scale) / 2,
+                                              w * scale, h * scale), image);
+        }
         CGContextRelease(ctx);
         CGImageRelease(image);
-        if (mode == 2) loom_shade_backdrop(out);
+        if (mode == 5) straightAlpha(out, capacity);
+        if (mode == 2 || mode == 4) loom_shade_backdrop(out, mode == 4);
         return 1;
     }
 }
@@ -84,7 +99,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         if (!text.length || [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return 0;
         NSColor *accent = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
                                               green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
-        NSFont *font = [NSFont systemFontOfSize:120 weight:NSFontWeightBold];
+        NSFont *font = [NSFont systemFontOfSize:120 weight:NSFontWeightRegular];
         NSMutableDictionary *style = [@{NSFontAttributeName:font, NSKernAttributeName:@(-5.4),
                                        NSForegroundColorAttributeName:accent} mutableCopy];
         NSSize size = [text sizeWithAttributes:style];
@@ -98,7 +113,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
         CGContextConcatCTM(ctx, CGAffineTransformMake(1, 0, 0.122785, 1, 0, 0));
-        NSPoint origin = NSMakePoint(3, (144 - size.height) / 2);
+        NSPoint origin = NSMakePoint(3, (144 - size.height) / 2 - 9);
         style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.42];
         [text drawAtPoint:NSMakePoint(4, origin.y - 8) withAttributes:style];
         [text drawAtPoint:NSMakePoint(10, origin.y - 8) withAttributes:style];
@@ -110,12 +125,27 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         [text drawAtPoint:origin withAttributes:style];
         [NSGraphicsContext restoreGraphicsState];
         CGContextRelease(ctx);
-        // Blood expects straight alpha.
-        for (size_t i = 0; i < width * 144 * 4; i += 4) {
-            unsigned alpha = out[i+3];
-            if (alpha && alpha < 255)
-                for (size_t c = 0; c < 3; ++c) out[i+c] = (out[i+c] * 255u + alpha/2) / alpha;
-        }
+        straightAlpha(out, width * 144 * 4);
         return width;
+    }
+}
+
+uint64_t loom_monotonic_ms(void) {
+    return (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
+}
+
+// The carousel's clock stops during interaction and while the window is hidden.
+uint64_t loom_hero_time(void) {
+    @autoreleasepool {
+        NSWindow *window = NSApp.keyWindow;
+        if (!window || !(window.occlusionState & NSWindowOcclusionStateVisible) ||
+            NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return 0;
+        NSView *view = window.contentView;
+        NSPoint p = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+        CGFloat y = view.isFlipped ? p.y : NSHeight(view.bounds) - p.y;
+        CGFloat hero = MAX(608, MIN(691.2, NSHeight(view.bounds) * .76));
+        if (NSPointInRect(p, view.bounds) && p.x >= 80 && y < hero) return 0;
+        if (NSApp.currentEvent.type == NSEventTypeKeyDown) return 0;
+        return loom_monotonic_ms();
     }
 }
