@@ -113,13 +113,18 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
         CGContextConcatCTM(ctx, CGAffineTransformMake(1, 0, 0.122785, 1, 0, 0));
-        NSPoint origin = NSMakePoint(3, (144 - size.height) / 2 - 9);
-        style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.42];
-        [text drawAtPoint:NSMakePoint(4, origin.y - 8) withAttributes:style];
-        [text drawAtPoint:NSMakePoint(10, origin.y - 8) withAttributes:style];
+        NSPoint origin = NSMakePoint(3, (144 - size.height) / 2 - 12);
+        // A single soft drop shadow follows the glyphs at the texture's 2x scale.
+        NSShadow *shadow = [NSShadow new];
+        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.80];
+        shadow.shadowOffset = NSMakeSize(0, -6);
+        shadow.shadowBlurRadius = 8;
+        style[NSShadowAttributeName] = shadow;
+        style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.6];
         style[NSStrokeWidthAttributeName] = @3.33;
         style[NSStrokeColorAttributeName] = [NSColor colorWithSRGBRed:0 green:0.09 blue:0.18 alpha:0.95];
         [text drawAtPoint:origin withAttributes:style];
+        [style removeObjectForKey:NSShadowAttributeName];
         [style removeObjectForKey:NSStrokeWidthAttributeName];
         style[NSForegroundColorAttributeName] = accent;
         [text drawAtPoint:origin withAttributes:style];

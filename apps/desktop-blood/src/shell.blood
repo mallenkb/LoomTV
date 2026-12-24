@@ -223,9 +223,9 @@ fn frame_inset(mut v: ui.View<Msg>) -> f32 {
 fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
     v.style(ui.Style {
         overlay: true, blocks_input: false, frost: 1.0,
-        bg: .Some(ui.Color.from_rgb(0x0c0c0e, 0.71)), radius
+        bg: .Some(ui.Color.from_rgb(0x0c0c0e, 0.65)), radius
         shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.28
-        border_w: 1.0, border: .Some(white_overlay(0.14))
+        border_w: 0.5, border: .Some(white_overlay(0.10))
     })
 }
 
@@ -272,12 +272,16 @@ fn library_header(s: State, mut v: ui.View<Msg>) {
     }
     v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
         v.space()
-        v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
-            category_link(s, mut v, .Home)
-            if visible_category(s, .Anime) { category_link(s, mut v, .Anime) }
-            if visible_category(s, .Series) { category_link(s, mut v, .Series) }
-            if visible_category(s, .Movies) { category_link(s, mut v, .Movies) }
-            category_link(s, mut v, .Favorites)
+        // Frost and its cast shadow need separate layers on the Metal renderer.
+        let cast = v.style(ui.Style { radius: 24.0, shadow_blur: 20.0, shadow_dy: 16.0, shadow_alpha: 0.30 })
+        v.row("nav-shadow", ui.Box { style: cast, w: .Hug, h: .Fixed(48.0) }) { mut v =>
+            v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
+                category_link(s, mut v, .Home)
+                if visible_category(s, .Anime) { category_link(s, mut v, .Anime) }
+                if visible_category(s, .Series) { category_link(s, mut v, .Series) }
+                if visible_category(s, .Movies) { category_link(s, mut v, .Movies) }
+                category_link(s, mut v, .Favorites)
+            }
         }
         v.rect("spacing", ui.Box { w: .Fixed(12.0) })
         header_button(s, mut v, "Search library", "search", .Commands(.Find))
