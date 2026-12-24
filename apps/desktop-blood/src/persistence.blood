@@ -29,7 +29,7 @@ pub struct LocalProfile {
     detect_skips: bool = true,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
-    accent_rgb: u32 = 0xffac38,
+    accent_rgb: u32 = 0xfc9c03,
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
@@ -60,7 +60,7 @@ pub struct Preferences {
     detect_skips: bool = true,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
-    accent_rgb: u32 = 0xffac38,
+    accent_rgb: u32 = 0xfc9c03,
     photo_root: str = "",
     downloads: Vec<str> = [],
     recent_files: Vec<str> = [],
@@ -340,7 +340,8 @@ fn valid_playback(speed: u64, scale: u64) -> bool {
 }
 
 fn valid_accent(rgb: u32) -> bool {
-    rgb == 0xffac38 || rgb == 0x85baff || rgb == 0x76deb8 || rgb == 0xc3a4ff || rgb == 0xff96ac
+    rgb == 0xfc9c03 || rgb == 0xe20c17 || rgb == 0x0367fc || rgb == 0x05d3eb || rgb == 0x9449fc ||
+        rgb == 0xffac38 || rgb == 0x85baff || rgb == 0x76deb8 || rgb == 0xc3a4ff || rgb == 0xff96ac
 }
 
 fn valid_sources(addons: Vec<Addon>, playlists: Vec<str>, allowed: Vec<str>) -> bool {

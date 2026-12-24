@@ -99,7 +99,14 @@ fn parse_schedule(text: str) -> Schedule fails { xml.Error } {
     Schedule { programs: move programs, aliases: move aliases }
 }
 
-fn current_program(schedule: Schedule, item: HubEntry, now: u64) -> str {
+struct Airing {
+    title: str = ""
+    following: str = ""
+    start: u64 = 0
+    stop: u64 = 0
+}
+
+fn current_airing(schedule: Schedule, item: HubEntry, now: u64) -> Airing {
     let channel = if item.id != "" { item.id.clone() }
         else { match schedule.aliases.get_cloned(std.text.lower(item.name)) { .Some(value) => value.clone(), .None => item.name.clone() } }
     let low: u64 = 0
@@ -110,14 +117,27 @@ fn current_program(schedule: Schedule, item: HubEntry, now: u64) -> str {
         if p.channel < channel || (p.channel == channel && p.start <= now) { low = mid + 1 }
         else { high = mid }
     }
-    let info: str = ""
+    let airing = Airing {}
     if low > 0 {
         let p = schedule.programs[low - 1]
-        if p.channel == channel && p.stop > now { info = "Now  ${p.title}" }
+        if p.channel == channel && p.stop > now {
+            airing.title = p.title.clone()
+            airing.start = p.start
+            airing.stop = p.stop
+        }
     }
     if low < schedule.programs.len() && schedule.programs[low].channel == channel {
+        airing.following = schedule.programs[low].title.clone()
+    }
+    move airing
+}
+
+fn current_program(schedule: Schedule, item: HubEntry, now: u64) -> str {
+    let airing = current_airing(schedule, item, now)
+    let info = if airing.title == "" { "" } else { "Now  ${airing.title}" }
+    if airing.following != "" {
         if info != "" { info.push("     ") }
-        info.push("Next  ${schedule.programs[low].title}")
+        info.push("Next  ${airing.following}")
     }
     move info
 }

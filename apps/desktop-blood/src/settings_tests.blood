@@ -1,0 +1,50 @@
+namespace loom
+
+test "library settings distinguish nested folders, movies, series and mixed folders" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Settings,
+        items: [describe_video("/sample/film/a.mkv", "Orbit.2025.mkv", ""),
+                describe_video("/sample/films/one.mkv", "Signal.S01E01.mkv", ""),
+                describe_video("/sample/films/two.mkv", "Signal.S01E02.mkv", "")],
+        results: []
+    }
+    s.prefs.roots = ["/sample/film", "/sample/films", "/sample/other"]
+    let groups = summarize_libraries(s)
+    assert groups[0].count == 1 && groups[0].folders.len() == 1 && groups[0].folders[0] == 0
+    assert groups[1].count == 1 && groups[1].folders.len() == 1 && groups[1].folders[0] == 1
+    assert groups[2].count == 0 && groups[2].folders.len() == 0
+    assert groups[3].folders.len() == 1 && groups[3].folders[0] == 2
+}
+
+test "settings search finds controls and remains unavailable in child profiles" {
+    assert settings_matches(0, "Electron import")
+    assert settings_matches(1, "subtitle")
+    assert settings_matches(6, "Server")
+    assert !settings_matches(0, "Channels")
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    s.prefs.child = true
+    assert !profile_permits(s, .Settings(.OpenSearch))
+    assert !profile_permits(s, .Settings(.Tab(1)))
+}
+
+test "modern settings tabs and search render at supported sizes" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    for width in [920.0f32, 1280.0, 1920.0] {
+        let v = ui.View.new<Msg>(4096, width, 900.0)
+        v.row("desktop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("rail", .Fixed(80.0), .Fill)
+            settings_panel(s, mut v)
+        }
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, width, 900.0, ui.TestText.default_fractional(), mut laid)
+        for box in laid.target {
+            if box.y >= 24.0 && box.y < 70.0 { assert box.x + box.w <= width + 0.5 }
+        }
+    }
+    for i in 0..9 {
+        s.settings.tab = i
+        check_layout(s, 920.0, 640.0)
+    }
+    s.settings.searching = true
+    check_layout(s, 920.0, 640.0)
+}

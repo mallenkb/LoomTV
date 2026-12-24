@@ -228,7 +228,18 @@ static uint64_t safe(int64_t n){return n>0 ? (uint64_t)n:0;}
 #define LOOM_OUT uint8_t *dst,size_t cap
 #define SIMPLE(op,mode) rpc(op,mode,NULL,0,NULL,0,NULL,0)
 uint64_t loom_choose_path(uint64_t mode,LOOM_OUT){return safe(rpc(1,mode,NULL,0,NULL,0,dst,cap));}
-uint64_t loom_poster(LOOM_INPUT,LOOM_OUT){return cap==320*480*4 && rpc(2,0,a,n,NULL,0,dst,cap)==(int64_t)cap;}
+// Use the Blood text renderer on hosts without the macOS display face.
+uint64_t loom_heading(uint64_t rgb, LOOM_INPUT, LOOM_OUT) {
+    (void)rgb; (void)a; (void)n; (void)dst; (void)cap;
+    return 0;
+}
+#include "../native/artwork.h"
+uint64_t loom_artwork(uint64_t mode, LOOM_INPUT, LOOM_OUT) {
+    static const size_t sizes[] = {320*480*4, 480*270*4, 1280*720*4};
+    if (mode > 2 || cap != sizes[mode] || rpc(2,mode,a,n,NULL,0,dst,cap) != (int64_t)cap) return 0;
+    if (mode == 2) loom_shade_backdrop(dst);
+    return 1;
+}
 uint64_t loom_settings_prompt(uint64_t mode,LOOM_INPUT,LOOM_OUT){return safe(rpc(3,mode,a,n,NULL,0,dst,cap));}
 uint64_t loom_settings_confirm(LOOM_INPUT,const uint8_t *b,size_t m){return rpc(4,0,a,n,b,m,NULL,0)==1;}
 uint64_t loom_settings_pin(uint64_t mode){return SIMPLE(5,mode)==1;}

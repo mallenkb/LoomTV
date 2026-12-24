@@ -1,0 +1,53 @@
+namespace loom
+
+// Decode each two-times scale alpha mask into straight-alpha RGBA once per window.
+// The encoded run ranges are shared with scripts/icons.mjs.
+fn glyph_pixels(mask: str, dark: bool, mut pixels: [u8]) -> bool {
+    let offset: u64 = 0
+    for i in 0..mask.len() {
+        let code = mask.byte(i)
+        if code < 40 || code > 115 { return false }
+        let count: u64 = if code <= 70 { (code - 39).to_u64() }
+            else if code <= 101 { (code - 70).to_u64() } else { 1u64 }
+        let alpha: u8 = if code <= 70 { 0u8 } else if code <= 101 { 255u8 } else { (code - 101) * 17 }
+        let color = if dark { 0u8 } else { 255u8 }
+        if offset + count * 4 > pixels.len() { return false }
+        for _ in 0..count {
+            pixels[offset] = color
+            pixels[offset + 1] = color
+            pixels[offset + 2] = color
+            pixels[offset + 3] = alpha
+            offset += 4
+        }
+    }
+    offset == pixels.len()
+}
+
+fn sync_icons(mut icons: Vec<ui.ImageId>, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    if icons.len() == ICON_COUNT { return false }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        for i in icons.len()..ICON_COUNT {
+            let dark = i == glyph_index("clapperboard-black") || i == glyph_index("play-black") ||
+                i == glyph_index("bookmark-fill-black")
+            let valid = glyph_pixels(glyph_mask(i), dark, mut pixels)
+            let id = if valid { window.upload_image(pixels, 48, 48) } else { ui.ImageId.none() }
+            icons.push(id)
+        }
+    }
+    true
+}
+
+fn icon(s: State, name: str) -> ui.ImageId {
+    let i = glyph_index(name)
+    if i < s.posters.icons.len() { s.posters.icons[i] } else { ui.ImageId.none() }
+}
+
+fn glyph(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32) {
+    let image = icon(s, name)
+    if image.is_none() {
+        v.spacer(key, .Fixed(size), .Fixed(size))
+    } else {
+        v.image(key, ui.Size { w: size, h: size }, image)
+    }
+}

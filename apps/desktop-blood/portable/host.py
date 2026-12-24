@@ -23,15 +23,16 @@ def choose(mode):
             ("All files", "*")])
 
 
-def poster(path):
+def poster(path, mode=0):
+    size = ((320, 480), (480, 270), (1280, 720))[mode]
     from PIL import Image, ImageOps
     if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
         return 0
     with Image.open(path) as image:
         if image.width * image.height > 32_000_000:
             return 0
-        image.draft("RGB", (320, 480))
-        thumb = ImageOps.fit(ImageOps.exif_transpose(image), (320, 480))
+        image.draft("RGB", size)
+        thumb = ImageOps.fit(ImageOps.exif_transpose(image), size)
         return thumb.convert("RGBA").tobytes()
 
 
@@ -62,7 +63,7 @@ def handle(op, mode, a, b):
     if op == 1:
         return (choose(mode) or "").encode()
     if op == 2:
-        return poster(Path(a.decode()))
+        return poster(Path(a.decode()), mode)
     if op == 3:
         return (settings(mode, a.decode()) or "").encode()
     if op == 4:

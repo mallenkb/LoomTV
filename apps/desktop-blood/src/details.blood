@@ -217,17 +217,48 @@ priv fn detail_list(values: Vec<str>) -> str {
     move line
 }
 
+priv fn cast_rail(people: Vec<Person>, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 18.0, ink(), true)
+    let label = v.style(ui.Style { color: .Some(ink()), text_align: .Some(.Center), font: ui.Font.sized(12.0, ui.FACE_REGULAR), clip_children: true })
+    let role = v.style(ui.Style { color: .Some(muted()), text_align: .Some(.Center), font: ui.Font.sized(12.0, ui.FACE_REGULAR), clip_children: true })
+    let portrait = v.style(ui.Style { radius: 32.0, bg: .Some(ui.Color.from_rgb(0x202022, 1.0)) })
+    let available = v.width() - 80.0 - 2.0 * frame_inset(mut v)
+    let cols = std.num.clamp<u64>(((available + 16.0)/96.0).to_u64(), 1, 12)
+    v.text("cast", "Cast", heading)
+    for row in 0..((std.num.min<u64>(12, people.len()) + cols - 1) / cols) {
+        v.row_ix(row, ui.Box { gap: 16.0 }) { mut v =>
+            for n in 0..cols {
+                let i = row * cols + n
+                if i >= people.len() || i >= 12 { break }
+                let person = people[i]
+                if person.name == "" { continue }
+                let end: u64 = 1
+                while end < person.name.len() && person.name.byte(end) >= 128 && person.name.byte(end) < 192 { end += 1 }
+                v.col_ix(i, ui.Box { w: .Fixed(80.0), align: .Center }) { mut v =>
+                    v.row("portrait", ui.Box { w: .Fixed(64.0), h: .Fixed(64.0), style: portrait, align: .Center, justify: .Center }) { mut v =>
+                        v.text("initial", person.name[..end], label)
+                    }
+                    v.spacer("gap", .Fill, .Fixed(8.0))
+                    v.text_box("actor", person.name, .Fill, .Fixed(16.0), label)
+                    if person.role != "" { v.text_box("role", person.role, .Fill, .Fixed(16.0), role) }
+                }
+            }
+        }
+    }
+}
+
 priv fn describe_match(s: State, i: u64, info: TitleInfo, mut v: ui.View<Msg>) {
-    let heading = type_style(mut v, 17.0, ink(), true)
-    let normal = type_style(mut v, 14.0, ink(), false)
-    let soft = type_style(mut v, 13.0, muted(), false)
-    let facts = "${info.title}  ${info.year}"
-    if info.rating > 0 { facts.push("    ★ ${rating_text(info.rating)}") }
-    if info.runtime != "" { facts.push("    ${info.runtime}") }
-    if info.content_rating != "" { facts.push("    ${info.content_rating}") }
-    if info.status != "" { facts.push("    ${info.status}") }
-    v.text("title", facts, heading)
-    if info.genres.len() > 0 { v.text("genres", detail_list(info.genres), soft) }
+    let heading = type_style(mut v, 18.0, ink(), true)
+    let normal = type_style(mut v, 16.0, muted(), false)
+    let soft = type_style(mut v, 14.0, muted(), false)
+    if info.summary != "" {
+        v.col("summary", ui.Box { gap: 12.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
+            v.text("heading", "Summary", heading)
+            v.text_box("body", info.summary, .Fill, .Hug, normal)
+        }
+    }
+    if info.status != "" { v.text("status", info.status, soft) }
+    if info.genres.len() > 2 { v.text("genres", detail_list(info.genres), soft) }
     if info.scores.len() > 0 {
         let scores = Vec.new<str>()
         for score in info.scores { scores.push("${score.source}  ${score.value}") }
@@ -243,8 +274,7 @@ priv fn describe_match(s: State, i: u64, info: TitleInfo, mut v: ui.View<Msg>) {
             break
         }
     }
-    if info.summary != "" { v.text("summary", info.summary, normal) }
-    if info.cast.len() > 0 { v.text("cast", "Cast    ${detail_names(info.cast)}", soft) }
+    if info.cast.len() > 0 { cast_rail(info.cast, mut v) }
     if info.crew.len() > 0 { v.text("crew", "Crew    ${detail_names(info.crew)}", soft) }
     if info.studios.len() > 0 { v.text("studios", "Studios    ${detail_list(info.studios)}", soft) }
     if info.providers.len() > 0 { v.text("providers", "Where to watch    ${detail_list(info.providers)}", soft) }

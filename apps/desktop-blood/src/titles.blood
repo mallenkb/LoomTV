@@ -173,7 +173,7 @@ fn is_anime(s: State, i: u64) -> bool {
 fn rating_text(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
 
 fn poster_path(s: State, i: u64) -> str {
-    if i >= s.items.len() || s.locked { return "" }
+    if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return "" }
     if s.items[i].poster != "" { return s.items[i].poster.clone() }
     if title_for_item(s, i) is .Some(t) {
         let path = s.titles.titles[t].poster

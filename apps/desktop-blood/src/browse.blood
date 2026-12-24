@@ -3,13 +3,19 @@ namespace loom
 // Keep the home shelves and watch lookup out of the frame loop. Indices refer
 // to the current scan only, while preferences continue to use full paths.
 struct Browse {
+    has_anime: bool = false
+    has_movies: bool = false
+    has_series: bool = false
     movies: Vec<u64> = []
     series: Vec<u64> = []
+    anime: Vec<u64> = []
     saved: Vec<u64> = []
     continuing: Vec<u64> = []
+    season_counts: Map<str, u64> = Map.new<str, u64>()
     episodes: u64 = 0
     completed: u64 = 0
     in_progress: u64 = 0
+    heroes: Vec<u64> = []
     featured: Option<u64> = .None
 }
 
@@ -61,6 +67,7 @@ fn filter_items(mut s: State) {
     let favorites = Map.new<str, bool>()
     let timeline = Vec.new<Option<u64>>()
     let first = Map.new<str, u64>()
+    let seen_seasons = Map.new<str, bool>()
     for n in 0..s.prefs.history.len() {
         history.insert(s.prefs.history[n].path.clone(), n)
         timeline.push(.None)
@@ -70,6 +77,11 @@ fn filter_items(mut s: State) {
     let group = (s.page == .Series || s.page == .Anime) && s.query == ""
     for i in 0..s.items.len() {
         let item = s.items[i]
+        if s.prefs.child && !child_item(s, i) { continue }
+        // Keep navigation stable when filtering, changing pages or opening details.
+        if !shelves.has_anime && !s.prefs.child && s.titles.titles.len() > 0 && is_anime(s, i) { shelves.has_anime = true }
+        if item.kind == "Series" { shelves.has_series = true }
+        if item.kind == "Movie" { shelves.has_movies = true }
         let favorite = favorites.contains(item.path)
         let progress: u64 = 1
         if history.get_cloned(item.path) is .Some(n) {
@@ -84,11 +96,13 @@ fn filter_items(mut s: State) {
                 progress = 2
             }
         }
-        if item.kind == "Series" { shelves.episodes += 1 }
+        if item.kind == "Series" {
+            shelves.episodes += 1
+            record_season(mut shelves.season_counts, mut seen_seasons, item)
+        }
         if landing {
-            if favorite && shelves.saved.len() < 8 { shelves.saved.push(i) }
-            if item.kind == "Movie" && shelves.movies.len() < 8 { shelves.movies.push(i) }
-            if progress == 1 && shelves.featured is .None && poster_path(s, i) != "" { shelves.featured = .Some(i) }
+            if favorite && shelves.saved.len() < 24 { shelves.saved.push(i) }
+            if item.kind == "Movie" && shelves.movies.len() < 24 { shelves.movies.push(i) }
         }
         let include = match s.page {
             .Home => true
@@ -125,21 +139,21 @@ fn filter_items(mut s: State) {
     for entry in timeline {
         if entry is .Some(i) {
             if s.page == .History { indices.push(i) }
-            if landing && shelves.continuing.len() < 8 && resume_seconds(s.prefs, s.items[i].path) > 0 {
+            if landing && shelves.continuing.len() < 24 && resume_seconds(s.prefs, s.items[i].path) > 0 {
                 shelves.continuing.push(i)
             }
         }
     }
     if landing {
         for i in indices {
-            if s.items[i].kind == "Series" && shelves.series.len() < 8 { shelves.series.push(i) }
+            if shelves.anime.len() < 24 && is_anime(s, i) { shelves.anime.push(i) }
+            if s.items[i].kind == "Series" && shelves.series.len() < 24 { shelves.series.push(i) }
         }
-        if shelves.continuing.len() > 0 { shelves.featured = .Some(shelves.continuing[0]) }
-        if shelves.featured is .None && indices.len() > 0 { shelves.featured = .Some(indices[0]) }
     }
     sort_results(s, mut indices)
     s.results = move indices
     s.browse = move shelves
+    if landing { select_heroes(mut s) }
     if s.offset >= s.results.len() { s.offset = 0 }
 }
 
@@ -153,61 +167,24 @@ fn add_poster(mut paths: Vec<str>, s: State, i: u64) {
 }
 
 fn visible_posters(s: State) -> Vec<str> {
-    if s.page == .Photos { return photo_paths(s) }
+    if s.locked { return [] }
+    if s.page == .Discover && s.detail is .None { return discover_posters(s) }
+    if s.page == .Photos && s.detail is .None { return photo_paths(s) }
     let posters = Vec.new<str>()
+    let hero = hero_key(s)
+    if hero != "" { posters.push(move hero) }
     if s.detail is .Some(i) {
         add_poster(mut posters, s, i)
     } else if is_shelf_view(s) {
-        if s.browse.featured is .Some(i) { add_poster(mut posters, s, i) }
-        for i in s.browse.continuing { add_poster(mut posters, s, i) }
-        for i in s.browse.movies { add_poster(mut posters, s, i) }
-        for i in s.browse.series { add_poster(mut posters, s, i) }
-        for i in s.browse.saved { add_poster(mut posters, s, i) }
+        for i in visible_landscapes(s) {
+            let path = backdrop_path(s, i)
+            if path != "" { posters.push("wide|$path") }
+        }
+        visible_rail_posters(s, mut posters)
     } else {
         for pos in s.offset..page_end(s) { add_poster(mut posters, s, s.results[pos]) }
     }
     move posters
-}
-
-fn catalog_width(mut v: ui.View<Msg>) -> f32 {
-    let available = v.width() - sidebar_width(mut v) - 66.0
-    if available < 200.0 { 200.0 } else { available }
-}
-
-fn column_count(w: f32) -> u64 {
-    if w >= 1440.0 { 8 } else if w >= 1220.0 { 7 } else if w >= 1020.0 { 6 }
-    else if w >= 835.0 { 5 } else if w >= 640.0 { 4 }
-    else if w >= 486.0 { 3 } else if w >= 322.0 { 2 } else { 1 }
-}
-
-fn shelf(s: State, title: str, items: Vec<u64>, destination: Page, skip: u64, mut v: ui.View<Msg>) {
-    if items.len() <= skip { return }
-    let w = catalog_width(mut v)
-    let cols = column_count(w)
-    let width = (w - (cols - 1).to_f32() * 10.0) / cols.to_f32()
-    let heading = type_style(mut v, 19.0, ink(), true)
-    v.col(title, ui.Box { gap: 8.0 }) { mut v =>
-        v.row("head", ui.Box { align: .Center }) { mut v =>
-            v.text("title", title, heading)
-            v.space()
-            action(s, mut v, "all", "See all", false, .Go(destination))
-        }
-        v.row("titles", ui.Box { gap: 10.0 }) { mut v =>
-            for n in 0..cols {
-                if n + skip >= items.len() { break }
-                tile(s, items[n + skip], width, mut v)
-            }
-        }
-    }
-}
-
-fn home_shelves(s: State, mut v: ui.View<Msg>) {
-    if s.results.len() == 0 { empty_library(s, mut v); return }
-    if s.browse.featured is .Some(i) { feature(s, i, false, mut v) }
-    shelf(s, "Continue watching", s.browse.continuing, .History, 1, mut v)
-    shelf(s, "My list", s.browse.saved, .Favorites, 0, mut v)
-    shelf(s, "Movies", s.browse.movies, .Movies, 0, mut v)
-    shelf(s, "Series", s.browse.series, .Series, 0, mut v)
 }
 
 fn library_stats(s: State, mut v: ui.View<Msg>) {

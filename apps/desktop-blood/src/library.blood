@@ -9,6 +9,7 @@ pub struct Media {
     episode_order: u64 = 0,
     episode_title: str = "",
     poster: str = "",
+    backdrop: str = "",
     kind: str = "Movie",
     description: str = "",
 }
@@ -259,6 +260,18 @@ fn poster_for(name: str, art: Map<str, str>) -> str {
     art.get("folder") ?? ""
 }
 
+fn backdrop_for(name: str, art: Map<str, str>) -> str {
+    if art.len() == 0 { return "" }
+    let stem = std.text.lower(file_stem(name))
+    for suffix in ["backdrop", "fanart", "background"] {
+        if art.lookup("${stem}-$suffix") is .Some(path) { return path.clone() }
+    }
+    for key in ["backdrop", "fanart", "background"] {
+        if art.lookup(key) is .Some(path) { return path.clone() }
+    }
+    ""
+}
+
 pub fn media_for_file(path: str) -> Media needs { std.sys.Fs } {
     let full = std.sys.Fs.resolve(path) ?? path.clone()
     let name = std.path.file_name_in(std.path.host_flavor(), full) ?? full.clone()
@@ -310,7 +323,9 @@ fn scan_batch(mut scan: Scan) needs { std.sys.Fs } {
             } else if entry.kind == .File && video_file(entry.name) {
                 let path = std.path.join_in(std.path.host_flavor(), dir, entry.name)
                 let poster = poster_for(entry.name, art)
-                scan.found.push(describe_video(path, entry.name, if poster == "" { shared.clone() } else { move poster }))
+                let item = describe_video(path, entry.name, if poster == "" { shared.clone() } else { move poster })
+                item.backdrop = backdrop_for(entry.name, art)
+                scan.found.push(move item)
             }
         }
     }

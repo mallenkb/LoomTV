@@ -1,0 +1,321 @@
+namespace loom
+
+// ModernHome's rows each remember their own horizontal position.
+struct RailState {
+    watching: u64 = 0
+    saved: u64 = 0
+    anime: u64 = 0
+    series: u64 = 0
+    movies: u64 = 0
+}
+
+fn move_rail(mut s: State, page: Page, offset: u64) {
+    if !is_shelf_view(s) || s.detail is .Some(_) { return }
+    match page {
+        .History => if offset < s.browse.continuing.len() { s.rail.watching = offset }
+        .Favorites => if offset < s.browse.saved.len() { s.rail.saved = offset }
+        .Anime => if offset < s.browse.anime.len() { s.rail.anime = offset }
+        .Series => if offset < s.browse.series.len() { s.rail.series = offset }
+        .Movies => if offset < s.browse.movies.len() { s.rail.movies = offset }
+        _ => {}
+    }
+}
+
+priv fn rail_start(rails: RailState, page: Page, count: u64) -> u64 {
+    let offset = match page {
+        .History => rails.watching
+        .Favorites => rails.saved
+        .Anime => rails.anime
+        .Series => rails.series
+        .Movies => rails.movies
+        _ => 0u64
+    }
+    if offset < count { offset } else { 0u64 }
+}
+
+// The 1,440 pt frame can contain at most seven 200 pt posters or five
+// 280 pt landscapes (including a partially visible card at the right edge).
+priv fn rail_covers(mut paths: Vec<str>, s: State, items: Vec<u64>, page: Page) {
+    let first = rail_start(s.rail, page, items.len())
+    for n in first..items.len() {
+        if n - first >= 7 { break }
+        add_poster(mut paths, s, items[n])
+    }
+}
+
+fn visible_rail_posters(s: State, mut paths: Vec<str>) {
+    rail_covers(mut paths, s, s.browse.saved, .Favorites)
+    rail_covers(mut paths, s, s.browse.anime, .Anime)
+    rail_covers(mut paths, s, s.browse.series, .Series)
+    rail_covers(mut paths, s, s.browse.movies, .Movies)
+}
+
+fn visible_landscapes(s: State) -> Vec<u64> {
+    let items = Vec.new<u64>()
+    if s.locked || !is_shelf_view(s) || s.detail is .Some(_) { return move items }
+    let first = rail_start(s.rail, .History, s.browse.continuing.len())
+    for n in first..s.browse.continuing.len() {
+        if n - first >= 5 { break }
+        items.push(s.browse.continuing[n])
+    }
+    move items
+}
+
+fn record_season(mut counts: Map<str, u64>, mut seen: Map<str, bool>, item: Media) {
+    let series = title_key(item)
+    let key = "$series|${item.episode_order / 1000}"
+    if seen.contains(key) { return }
+    seen.insert(move key, true)
+    let count = counts.get_cloned(series) ?? 0u64
+    counts.insert(move series, count + 1)
+}
+
+fn catalog_width(mut v: ui.View<Msg>) -> f32 {
+    let w = v.width() - sidebar_width(mut v) - 2.0 * frame_inset(mut v)
+    if w < 104.0 { 104.0 } else { w }
+}
+
+// Match the default VirtualPosterGrid breakpoints, maximum width and row pitch.
+fn column_count(w: f32) -> u64 {
+    let n = if w < 640.0 { ((w + 14.0) / 118.0).to_u64() } else { ((w + 24.0) / 200.0).to_u64() }
+    if n > 0 { n } else { 1 }
+}
+
+fn poster_width(w: f32) -> f32 {
+    let cols = column_count(w)
+    let gap: f32 = if w < 640.0 { 14.0 } else { 24.0 }
+    let max_width: f32 = if w < 640.0 { 150.0 } else { 200.0 }
+    let cell = (w - (cols - 1).to_f32() * gap) / cols.to_f32()
+    if cell > max_width { max_width } else { cell }
+}
+
+priv fn poster_meta(s: State, i: u64) -> str {
+    let item = s.items[i]
+    let year = if item.year != "" { item.year.clone() }
+        else if title_for_item(s, i) is .Some(t) { s.titles.titles[t].year.clone() } else { "" }
+    if item.kind == "Series" {
+        let seasons = s.browse.season_counts.get_cloned(title_key(item)) ?? 0u64
+        if seasons > 0 {
+            let label = if seasons == 1 { "1 Season" } else { "$seasons Seasons" }
+            if year == "" { return move label }
+            return "$year · $label"
+        }
+    }
+    move year
+}
+
+priv fn poster_fallback(s: State, i: u64, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style {
+        color: .Some(muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center)
+    })
+    v.col("fallback", ui.Box { h: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, justify: .Center, align: .Center }) { mut v =>
+        glyph(s, mut v, "movie", "film", 24.0)
+        v.text_box("name", s.items[i].title, .Fill, .Hug, label)
+    }
+}
+
+fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let h = w * 1.5
+    let image = poster_id(s.posters, poster_path(s, i))
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
+    })
+    v.col("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame }) { mut v =>
+        if image.is_none() { poster_fallback(s, i, mut v) }
+        else { v.image("poster", ui.Size { w, h }, image) }
+    }
+}
+
+priv fn card_badges(s: State, i: u64, show_toggle: bool, mut v: ui.View<Msg>) {
+    let rating = if title_for_item(s, i) is .Some(t) { s.titles.titles[t].rating } else { 0u64 }
+    let marked = watched(s.prefs, s.items[i].path)
+    if !show_toggle && rating == 0 { return }
+    let mark = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x050608, 0.72)), radius: 14.0,
+        border: .Some(white_overlay(0.14)), border_w: 1.0
+    })
+    v.row("badges", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+        if show_toggle {
+            v.row("watched", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: mark }) { mut v =>
+                glyph(s, mut v, "check", if marked { "check" } else { "eye" }, 16.0)
+            }
+            v.on_click(.Watched(i))
+        }
+        v.space()
+        if rating > 0 {
+            let text = type_style(mut v, 11.0, ink(), true)
+            v.row("rating", ui.Box { w: .Hug, h: .Fixed(28.0), style: mark, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+                glyph(s, mut v, "star", "star", 12.0)
+                v.text("score", rating_text(rating), text)
+            }
+        }
+    }
+}
+
+priv fn play_overlay(s: State, i: u64, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.40)), radius: 16.0 })
+    let play = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 18.0
+    })
+    v.col("overlay", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        let label = type_style(mut v, 14.0, black(), true)
+        v.row("play", ui.Box { w: .Fixed(85.0), h: .Fixed(36.0), gap: 6.0, style: play, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", "play-black", 16.0)
+            v.text("label", "Play", label)
+        }
+        v.on_click(.Play(i))
+    }
+}
+
+fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let title = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 12.0, muted(), false)
+    let meta = poster_meta(s, i)
+    let content = if title_for_item(s, i) is .Some(t) { s.titles.titles[t].content_rating.clone() } else { "" }
+    v.col_ix(i, ui.Box { w: .Fixed(width), gap: 8.0 }) { mut v =>
+        let scope = v.scope_id()
+        let hover = v.hover_within(scope)
+        v.stack("frame", ui.Box { w: .Fixed(width), h: .Fixed(width * 1.5) }) { mut v =>
+            artwork(s, i, width, mut v)
+            if hover { play_overlay(s, i, mut v) }
+            card_badges(s, i, true, mut v)
+        }
+        v.col("caption", ui.Box { gap: 6.0 }) { mut v =>
+            v.text_box("title", item.title, .Fill, .Fixed(18.0), title)
+            if meta != "" || content != "" {
+                v.row("line", ui.Box { gap: 6.0, align: .Center, h: .Fixed(18.0) }) { mut v =>
+                    if meta != "" { v.text("meta", meta, soft) }
+                    if content != "" {
+                        let badge = v.style(ui.Style {
+                            bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 6.0,
+                            border: .Some(muted()), border_w: 1.0, pad: ui.Insets.xy(4.0, 0.0)
+                        })
+                        let code = type_style(mut v, 11.0, ink(), false)
+                        v.row("badge", ui.Box { w: .Hug, h: .Fixed(18.0), style: badge, align: .Center }) { mut v =>
+                            v.text("rating", content, code)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(.Detail(i))
+}
+
+priv fn watching_card(s: State, i: u64, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
+    })
+    let shade = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000, 0.0), to: ui.Color.from_rgb(0x000000, 0.84), vertical: true })
+    })
+    let text = type_style(mut v, 14.0, ink(), true)
+    let image = landscape_id(s, i)
+    v.stack_ix(i, ui.Box { w: .Fixed(280.0), h: .Fixed(157.5), style: frame }) { mut v =>
+        let id = v.scope_id()
+        let hover = v.hover_within(id)
+        if !image.is_none() { v.image("backdrop", ui.Size { w: 280.0, h: 157.5 }, image) }
+        v.col("caption", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.col("fade", ui.Box { h: .Fixed(79.0), style: shade, justify: .End, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+                v.text_box("title", s.items[i].title, .Fill, .Fixed(20.0), text)
+            }
+            progress_bar(s, s.items[i].path, 280.0, mut v)
+        }
+        if hover { play_overlay(s, i, mut v) }
+        card_badges(s, i, false, mut v)
+    }
+    v.on_click(.Detail(i))
+}
+
+priv fn rail_arrow(s: State, page: Page, right: bool, enabled: bool, offset: u64, mut v: ui.View<Msg>) {
+    let name = if right { "chevron-right" } else { "chevron-left" }
+    let button = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffff, if enabled { 0.10 } else { 0.04 })),
+        radius: 18.0, hover_bg: .Some(ui.Color.from_rgb(0xffffff, if enabled { 0.18 } else { 0.04 }))
+    })
+    v.stack(name, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: button }) { mut v =>
+        v.row("arrow", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", name, 20.0)
+        }
+        if !enabled {
+            let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050608, 0.68)), radius: 18.0 })
+            v.rect("dim", ui.Box { h: .Fill, style: dim })
+        }
+    }
+    if enabled { v.on_click(.Rail(page, offset)) }
+}
+
+fn shelf(s: State, title: str, items: Vec<u64>, destination: Page, skip: u64, mut v: ui.View<Msg>) {
+    if items.len() <= skip { return }
+    let w = catalog_width(mut v)
+    let card: f32 = if destination == .History { 280.0 } else { 200.0 }
+    let count = items.len() - skip
+    let step = ((w + 16.0) / (card + 16.0)).to_u64()
+    let per_page = if step == 0 { 1u64 } else { step }
+    let first = rail_start(s.rail, destination, count)
+    let next = if first + per_page < count { first + per_page } else { first }
+    let heading = type_style(mut v, 20.0, ink(), true)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(title, ui.Box { gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 4.0, min_h: 28.0 }) { mut v =>
+            v.text("title", title, heading)
+            v.on_click(.Go(destination))
+            v.space()
+            if count > per_page || first > 0 {
+                let prev = if first > per_page { first - per_page } else { 0u64 }
+                rail_arrow(s, destination, false, first > 0, prev, mut v)
+                rail_arrow(s, destination, true, next > first, next, mut v)
+            }
+        }
+        v.row("titles", ui.Box { w: .Fixed(w), gap: 16.0, style: clip }) { mut v =>
+            for n in first..count {
+                if n - first > per_page { break }
+                if destination == .History { watching_card(s, items[n+skip], mut v) }
+                else { tile(s, items[n+skip], card, mut v) }
+            }
+        }
+    }
+}
+
+fn home_shelves(s: State, mut v: ui.View<Msg>) {
+    if s.results.len() == 0 { empty_library(s, mut v); return }
+    if s.browse.featured is .Some(i) { feature(s, i, false, mut v) }
+    let inset = frame_inset(mut v)
+    v.col("rails", ui.Box { gap: 40.0, pad: ui.Insets { top: 28.0, left: inset, right: inset, bottom: 40.0 } }) { mut v =>
+        shelf(s, "Continue Watching", s.browse.continuing, .History, 0, mut v)
+        shelf(s, "My List", s.browse.saved, .Favorites, 0, mut v)
+        shelf(s, "Anime", s.browse.anime, .Anime, 0, mut v)
+        shelf(s, "TV Shows", s.browse.series, .Series, 0, mut v)
+        shelf(s, "Movies", s.browse.movies, .Movies, 0, mut v)
+    }
+}
+
+fn library_grid(s: State, mut v: ui.View<Msg>) {
+    if s.results.len() == 0 { empty_library(s, mut v); return }
+    let w = catalog_width(mut v)
+    let cols = column_count(w)
+    let width = poster_width(w)
+    let gap: f32 = if w < 640.0 { 14.0 } else { 24.0 }
+    let height: f32 = if w < 640.0 { 236.0 } else { 360.0 }
+    let end = page_end(s)
+    v.col("grid", ui.Box { gap }) { mut v =>
+        for start in s.offset..end {
+            if (start - s.offset) % cols != 0 { continue }
+            v.row_ix(start, ui.Box { gap, h: .Fixed(height) }) { mut v =>
+                for j in 0..cols {
+                    if start + j >= end { break }
+                    tile(s, s.results[start + j], width, mut v)
+                }
+            }
+        }
+    }
+    if s.results.len() > PAGE_SIZE {
+        let soft = type_style(mut v, 13.0, muted(), false)
+        v.row("pages", ui.Box { gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            if s.offset > 0 { action(s, mut v, "previous", "Previous", false, .Previous) }
+            v.text("count", "${s.offset + 1} to $end of ${s.results.len()}", soft)
+            if end < s.results.len() { action(s, mut v, "next", "Next", false, .Next) }
+        }
+    }
+}

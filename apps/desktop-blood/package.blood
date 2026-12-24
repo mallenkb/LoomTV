@@ -9,7 +9,7 @@ Package {
         Dep { name: "xml", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["loom_choose_path", "loom_poster", "loom_player_*", "loom_open_server", "loom_server_*", "loom_metadata_*", "loom_settings_*", "loom_media_*", "loom_detection_*", "loom_worker_*"]
+        symbols: ["loom_choose_path", "loom_artwork", "loom_heading", "loom_player_*", "loom_open_server", "loom_server_*", "loom_metadata_*", "loom_settings_*", "loom_media_*", "loom_detection_*", "loom_worker_*"]
         linux: Link {
             c_sources: ["portable/host.c", "portable/player.c"]
             c_flags: ["-std=c23"]

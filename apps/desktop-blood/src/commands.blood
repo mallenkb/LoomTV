@@ -123,9 +123,17 @@ fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) 
         }
         .Find => {
             reset_commands(mut s)
-            if !has_catalog(s.page) { cmds.send(.Go(.Home)) }
-            else if s.detail is .Some(_) { cmds.send(.Back) }
-            cmds.focus(ui.key("loom").child("desktop").child("body").child("tools").child("search"))
+            if !has_catalog(s.page) {
+                s.page = .Home
+                s.offset = 0
+                s.watch_filter = 0
+                s.sort_order = 0
+                s.query = ""
+                filter_items(mut s)
+            }
+            s.detail = .None
+            s.searching = true
+            cmds.focus(ui.key("loom").child("desktop").child("body").child("surface").child("tools").child("search"))
         }
         .Change(value) => {
             if !s.commands.active { return }
@@ -141,10 +149,11 @@ fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) 
     }
 }
 
-fn desktop_shortcuts(mut v: ui.View<Msg>) {
+fn desktop_shortcuts(s: State, mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     v.key(.Char { ch: 'k' }, cmd, .Commands(.Open))
-    v.key(.Char { ch: 'f' }, cmd, .Commands(.Find))
+    if s.page == .Settings { v.key(.Char { ch: 'f' }, cmd, .Settings(.OpenSearch)) }
+    else { v.key(.Char { ch: 'f' }, cmd, .Commands(.Find)) }
     v.key(.Char { ch: 'o' }, cmd, .OpenFile)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .AddFolder)
     v.key(.Char { ch: 'r' }, cmd, .Refresh)

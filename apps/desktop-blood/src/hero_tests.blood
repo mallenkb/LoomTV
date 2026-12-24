@@ -1,0 +1,108 @@
+namespace loom
+
+priv fn hero_fixture() -> State {
+    State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video("/fixture/first.mkv", "First.2024.mkv", ""),
+                describe_video("/fixture/second.mkv", "Orbit.S01E01.mkv", ""),
+                describe_video("/fixture/third.mkv", "Transit.S02E06.mkv", "")],
+        results: [0,1,2]
+    }
+}
+
+test "Modern featured titles choose one category and prioritize continue watching" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert s.browse.heroes == [1u64, 2u64]
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", anime: true
+    })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    assert s.browse.heroes == [2u64]
+    s.browse.continuing.push(0)
+    select_heroes(mut s)
+    assert s.browse.heroes == [0u64]
+    s.locked = true
+    select_heroes(mut s)
+    assert s.browse.heroes.len() == 0
+}
+
+test "Modern banner controls and long copy lay out at desktop widths" {
+    let s = hero_fixture()
+    s.items[2].title = "Transit: Across the Northern Line"
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", rating: 81,
+        content_rating: "PG", genres: ["Drama", "Adventure"],
+        summary: "A mapmaker takes the night train north, hoping to find a station that stopped appearing on maps twenty years ago."
+    })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    hero_select(mut s, 2)
+    if s.browse.featured is .Some(chosen) { assert chosen == 2 } else { assert false }
+    hero_select(mut s, 0)
+    if s.browse.featured is .Some(chosen) { assert chosen == 2 } else { assert false }
+    check_layout(s, 920.0, 640.0)
+    check_layout(s, 1280.0, 900.0)
+    s.detail = .Some(2)
+    s.hero_more = true
+    check_layout(s, 920.0, 640.0)
+}
+
+test "Title backdrops take priority over folder art without replacing the poster" {
+    let images: Map<str, str> = Map.new()
+    images.insert("backdrop", "shared.jpg")
+    images.insert("orbit-fanart", "skyline.png")
+    images.insert("orbit-poster", "cover.webp")
+    assert backdrop_for("Orbit.mkv", images) == "skyline.png"
+    assert backdrop_for("First.mkv", images) == "shared.jpg"
+    assert poster_for("Orbit.mkv", images) == "cover.webp"
+    images.insert("orbit-backdrop", "hero.jpg")
+    assert backdrop_for("ORBIT.mkv", images) == "hero.jpg"
+}
+
+test "The banner and cards respect profile access even with stale selection" {
+    let s = hero_fixture()
+    s.items[0].poster = "cover.jpg"
+    s.detail = .Some(0)
+    assert hero_key(s) == "hero|cover.jpg"
+    s.items[0].backdrop = "wide.jpg"
+    assert hero_key(s) == "hero|wide.jpg"
+    s.prefs.child = true
+    assert hero_key(s) == "" && visible_posters(s).len() == 0
+    s.prefs.child = false
+    s.locked = true
+    assert hero_key(s) == "" && visible_posters(s).len() == 0
+}
+
+test "Both navigation bars keep available categories when the results change" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert visible_category(s, .Movies) && visible_category(s, .Series)
+    assert !visible_category(s, .Anime)
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", anime: true
+    })
+    index_titles(mut s.titles)
+    s.page = .Movies
+    s.query = "unmatched"
+    filter_items(mut s)
+    assert s.results.len() == 0 && visible_category(s, .Anime) && visible_category(s, .Series)
+    s.prefs.child = true
+    s.page = .Home
+    s.query = ""
+    filter_items(mut s)
+    assert s.results.len() == 0 && !visible_category(s, .Anime) && !visible_category(s, .Series)
+}
+
+test "The display heading splits a subtitle and clears on details or lock" {
+    let s = hero_fixture()
+    s.items[1].title = "Orbit: Homeward"
+    filter_items(mut s)
+    assert current_heading(s) == "Orbit"
+    s.detail = .Some(1)
+    assert current_heading(s) == ""
+    s.detail = .None
+    s.locked = true
+    assert current_heading(s) == ""
+}

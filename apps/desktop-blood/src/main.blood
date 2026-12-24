@@ -5,6 +5,7 @@ enum Page { Home, Movies, Series, Favorites, History, Folders, Lists, Settings, 
 
 enum Msg {
     Commands(CommandAction), PlayPath(str), RevealPath(str)
+    Hero(u64), HeroMore, Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
     Favorite(u64), Watched(u64), Play(u64), Restart(u64)
@@ -23,6 +24,11 @@ struct State {
     detection: Detection = Detection {}
     server_catalog: ServerCatalog = ServerCatalog {}
     commands: Commands = Commands {}
+    settings: SettingsView = SettingsView {}
+    rail: RailState = RailState {}
+    hero_more: bool = false
+    searching: bool = false
+    filters: bool = false
     markers: Markers = Markers {}
     sort_order: u64 = 0
     watch_filter: u64 = 0
@@ -192,6 +198,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if !profile_permits(s, msg) { return }
     // Keep profile and path references stable until a confirmed file move finishes.
     if s.organize.applying && !(msg is .Tick(_)) { return }
+    if msg is .Go(_) | .Detail(_) | .Back | .Settings(_) | .Commands(_) {
+        s.hero_more = false
+        s.filters = false
+        s.searching = false
+    }
     match move msg {
         .Commands(a) => command_action(mut s, move a, mut cmds)
         .RevealPath(path) => MediaHost.show(path, 1)
@@ -202,7 +213,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Settings(a) => {
             let profile_generation = s.profile_generation
             let was_locked = s.locked
+            let focus_settings = a is .OpenSearch
             settings_action(mut s, move a)
+            if focus_settings {
+                cmds.focus(ui.key("loom").child("desktop").child("body").child("settings").child("tabs").child("query"))
+            }
             if was_locked != s.locked || s.profile_generation != profile_generation {
                 server_detach(mut s)
                 DetectionHost.cancel()
@@ -211,6 +226,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.metadata = MetadataBook {}
                 s.markers = Markers {}
                 s.hub = MediaHub {}
+                s.rail = RailState {}
+                s.settings = SettingsView {}
                 MediaHost.shutdown()
                 worker_shutdown()
                 s.titles = TitleBook {}
@@ -247,7 +264,24 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Previews(a) => previews_action(mut s, move a)
         .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
+        .Hero(i) => hero_select(mut s, i)
+        .HeroMore => s.hero_more = !s.hero_more
+        .Rail(page, offset) => move_rail(mut s, page, offset)
+        .ToggleFilters => s.filters = !s.filters
+        .WatchMode(mode) => if mode < 4 {
+            s.watch_filter = mode
+            s.filters = false
+            s.offset = 0
+            filter_items(mut s)
+        }
+        .OrderBy(mode) => if mode < 4 {
+            s.sort_order = mode
+            s.filters = false
+            s.offset = 0
+            filter_items(mut s)
+        }
         .Go(page) => {
+            s.rail = RailState {}
             s.sort_order = 0
             s.watch_filter = 0
             s.page = page
@@ -262,7 +296,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.detail = .None
             filter_items(mut s)
         }
-        .Clear => { s.query = ""; s.offset = 0; filter_items(mut s) }
+        .Clear => { s.searching = false; s.query = ""; s.offset = 0; filter_items(mut s) }
         .Next => if s.offset + PAGE_SIZE < s.results.len() { s.offset += PAGE_SIZE }
         .Previous => if s.offset >= PAGE_SIZE { s.offset -= PAGE_SIZE }
         .Detail(i) => if i < s.items.len() { s.detail = .Some(i) }

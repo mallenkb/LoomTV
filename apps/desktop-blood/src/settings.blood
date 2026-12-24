@@ -7,8 +7,17 @@ pub extern service SettingsHost {
     fn confirm(title: [u8], message: [u8]) -> u64 = "loom_settings_confirm"
 }
 
-@derive(Copy)
+struct SettingsView {
+    tab: u64 = 0
+    expanded: u64 = 0
+    hide_empty: bool = false
+    advanced: bool = false
+    searching: bool = false
+    query: str = ""
+}
+
 enum SettingsAction {
+    Tab(u64), OpenSearch, CloseSearch, Search(str), Expand(u64), HideEmpty, Advanced
     CheckUpdates
     LockNow, Unlock, ToggleLock, ChangePin, RecoverPin, CreateChild, Approve(u64, u64), ClearApproved(u64)
     CreateProfile, RenameProfile, SwitchProfile(u64), RemoveProfile(u64)
@@ -36,6 +45,8 @@ fn profile_permits(s: State, msg: Msg) -> bool {
     match msg {
         .Go(page) => page is .Home | .Movies | .Series | .Favorites | .History | .Settings
         .Settings(.SwitchProfile(_)) => true
+        .Hero(i) => child_item(s, i)
+        .Rail(_, _) | .ToggleFilters | .WatchMode(_) | .OrderBy(_) | .Commands(.Find) => true
         .Play(i) => child_item(s, i)
         .Restart(i) => child_item(s, i)
         .Detail(i) => child_item(s, i)
@@ -139,7 +150,24 @@ fn import_backup(mut s: State) needs { std.sys.Fs, std.sys.Env, Player, Settings
 fn settings_action(mut s: State, move choice: SettingsAction)
     needs { std.sys.Fs, std.sys.Env, Platform, Player, SettingsHost } {
     s.status = ""
-    match choice {
+    match move choice {
+        .Tab(i) => {
+            if i < 9 { s.settings.tab = i }
+            if i == 0 && s.settings.searching && s.settings.query.trim() != "" {
+                let term = std.text.lower(s.settings.query.trim())
+                if "backups electron import restore".contains(term) || term.contains("backup") ||
+                        term.contains("import") || term.contains("electron") { s.settings.advanced = true }
+            }
+            s.settings.searching = false
+            s.settings.query = ""
+            return
+        }
+        .OpenSearch => { s.settings.searching = true; return }
+        .CloseSearch => { s.settings.searching = false; s.settings.query = ""; return }
+        .Search(text) => { s.settings.query = move text; return }
+        .Expand(i) => { s.settings.expanded = if s.settings.expanded == i { 0u64 } else { i }; return }
+        .HideEmpty => { s.settings.hide_empty = !s.settings.hide_empty; return }
+        .Advanced => { s.settings.advanced = !s.settings.advanced; return }
         .RecoverPin => {
             if SettingsHost.pin(5) != 1 { return }
             if SettingsHost.confirm("Reset guardian PIN?", "Authenticate with macOS to set a new PIN. Locked profiles will stay locked.") != 1 { return }
@@ -337,11 +365,11 @@ fn locked_panel(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn settings_panel(s: State, mut v: ui.View<Msg>) {
-    let heading = type_style(mut v, 21.0, ink(), true)
-    let label = type_style(mut v, 15.0, ink(), true)
-    let soft = type_style(mut v, 14.0, muted(), false)
-    let card = v.style(ui.Style { radius: 14.0, bg: .Some(panel()), pad: ui.Insets.all(18.0) })
+fn settings_profiles(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let label = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
     if s.prefs.child {
         v.col("switch", ui.Box { style: card, gap: 14.0 }) { mut v =>
             v.text("heading", "Switch profile", heading)
@@ -385,14 +413,26 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+fn settings_appearance(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 14.0, ink(), true)
+    let card = settings_card(mut v, 16.0)
     v.row("theme", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
         v.text_box("label", "Accent color", .Fill, .Fixed(24.0), label)
-        accent_choice(mut v, "Amber", 0xffac38, s.prefs.accent_rgb)
+        accent_choice(mut v, "Amber", 0xfc9c03, s.prefs.accent_rgb)
         accent_choice(mut v, "Sky", 0x85baff, s.prefs.accent_rgb)
         accent_choice(mut v, "Mint", 0x76deb8, s.prefs.accent_rgb)
         accent_choice(mut v, "Lilac", 0xc3a4ff, s.prefs.accent_rgb)
         accent_choice(mut v, "Rose", 0xff96ac, s.prefs.accent_rgb)
     }
+}
+
+fn settings_playback(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let label = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
     v.col("playback", ui.Box { style: card, gap: 14.0 }) { mut v =>
         v.text("heading", "Playback", heading)
         v.row("volume", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -444,6 +484,12 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+fn settings_backup(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
     import_panel(s, mut v)
     v.col("backups", ui.Box { style: card, gap: 14.0 }) { mut v =>
         v.text("heading", "Profile backups", heading)
@@ -454,6 +500,11 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
             action(s, mut v, "restore", "Restore backup", false, .Settings(.Import))
         }
     }
+}
+
+fn settings_about(s: State, mut v: ui.View<Msg>) {
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
     v.row("updates", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
         v.text_box("hint", "View LoomTV releases on GitHub in your browser.", .Fill, .Fixed(24.0), soft)
         action(s, mut v, "releases", "Check for updates", false, .Settings(.CheckUpdates))

@@ -1,0 +1,17 @@
+namespace loom
+
+test "every desktop icon mask fills one 48 by 48 image" {
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        for i in 0..ICON_COUNT {
+            assert glyph_pixels(glyph_mask(i), false, mut pixels)
+            let visible = false
+            for pos in 0..2304 {
+                if pixels[pos * 4 + 3] > 0 { visible = true }
+            }
+            assert visible
+        }
+        assert !glyph_pixels("", true, mut pixels)
+        assert !glyph_pixels("~~~~", true, mut pixels)
+    }
+}

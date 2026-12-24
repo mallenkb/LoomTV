@@ -23,6 +23,10 @@ struct HubEntry {
 }
 
 struct MediaHub {
+    discover_kind: str = "movie"
+    discover_search: bool = false
+    discover_query: str = ""
+    discover_page: u64 = 0
     archive: ArchiveSession = ArchiveSession {}
     provider: ProviderSession = ProviderSession {}
     guide: Guide = Guide {}
@@ -47,6 +51,7 @@ struct MediaHub {
 }
 
 enum MediaOp {
+    Discovery(str), DiscoverSearch, DiscoverQuery(str), DiscoverPage(u64)
     Archive(ArchiveAction)
     Addon(ProviderOp), Guide(GuideOp)
     Photos, ClearPhotos, Show(u64), PhotoPage(u64)
@@ -249,7 +254,10 @@ fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs }
                 s.status = if code == -2 { "The response exceeded 4 MB." } else if purpose == 6 { "Could not load the XMLTV guide." } else { "Could not load the requested catalog or playlist." }
             } else {
                 let text = media_text(0, "")
-                if purpose == 1 { import_channels(mut s, text) }
+                if purpose == 1 {
+                    import_channels(mut s, text)
+                    if s.status == "" { s.hub.guide.remote = true }
+                }
                 else if purpose == 6 { import_schedule(mut s, text) }
                 else if purpose == 7 || purpose == 8 { archive_response(mut s, text, purpose) }
                 else { parse_catalog(mut s, text, purpose) }
@@ -296,6 +304,9 @@ fn launch_stream(mut s: State, url: str, label: str, mut cmds: ui.Cmds<Msg>)
 }
 
 fn cinemeta(mut s: State, kind: str, query: str) needs { MediaHost } {
+    s.hub.discover_kind = kind.clone()
+    s.hub.discover_query = ""
+    s.hub.discover_search = false
     s.hub.provider = ProviderSession { can_skip: query == "", catalog_base: "https://v3-cinemeta.strem.io/catalog/$kind/top" }
     let extra = if query == "" { "" } else { "/search=$query" }
     s.hub.endpoint = ""
@@ -306,11 +317,39 @@ fn cinemeta(mut s: State, kind: str, query: str) needs { MediaHost } {
     request_feed(mut s, "https://v3-cinemeta.strem.io/catalog/$kind/top${extra}.json", 3)
 }
 
+fn reset_discover_source(mut s: State) needs { MediaHost } {
+    // Playlists and the TV guide can finish loading while browsing Discover.
+    if s.hub.pending != 0 && s.hub.pending != 1 && s.hub.pending != 6 {
+        MediaHost.cancel(0)
+        s.hub.pending = 0
+    }
+    s.hub.provider = ProviderSession {}
+    s.hub.endpoint = ""
+    s.hub.heading = ""
+    s.hub.catalog.clear()
+    s.hub.catalogs.clear()
+    s.hub.streams.clear()
+    s.hub.discover_query = ""
+    s.hub.discover_page = 0
+}
+
 fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
     needs { Player, Platform, MediaHost, std.sys.Fs, std.sys.Env } {
     if s.prefs.child || s.locked { return }
     s.status = ""
     match move op {
+        .Discovery(kind) => {
+            if kind != "movie" && kind != "series" && kind != "anime" { return }
+            reset_discover_source(mut s)
+            s.hub.discover_kind = move kind
+            s.hub.discover_search = false
+        }
+        .DiscoverSearch => {
+            reset_discover_source(mut s)
+            s.hub.discover_search = !s.hub.discover_search
+        }
+        .DiscoverQuery(q) => { s.hub.discover_query = move q; s.hub.discover_page = 0 }
+        .DiscoverPage(page) => s.hub.discover_page = page
         .Archive(a) => archive_action(mut s, move a, mut cmds)
         .Addon(a) => provider_action(mut s, move a)
         .Guide(a) => guide_action(mut s, move a)

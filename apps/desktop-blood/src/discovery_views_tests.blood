@@ -1,0 +1,55 @@
+namespace loom
+
+test "channel cards filter against both the group and favorite set" {
+    let s = addon_fixture()
+    import_channels(mut s, "#EXTM3U\n#EXTINF:-1 group-title=\"World\",Atlas\nhttps://sample.invalid/1\n#EXTINF:-1 group-title=\"Movies\",Film\nhttps://sample.invalid/2")
+    assert channel_matches(s, "world", 0, false)
+    s.hub.guide.group = "World"
+    s.hub.favorites = true
+    assert !channel_matches(s, "atlas", 0, false)
+    assert !channel_matches(s, "", 1, true)
+    assert channel_matches(s, "atlas", 0, true)
+    s.page = .Live
+    check_layout(s, 920.0, 640.0)
+    s.hub.guide.showing = true
+    check_layout(s, 1280.0, 900.0)
+}
+
+test "channel progress is bounded and shows the next scheduled title" {
+    let grid = Schedule {
+        aliases: Map.new<str, str>(),
+        programs: [Programme { channel: "a", title: "Day", start: 1000, stop: 1200 },
+                   Programme { channel: "a", title: "Night", start: 1200, stop: 2000 }]
+    }
+    let now = current_airing(grid, HubEntry { name: "Station", id: "a" }, 1100)
+    assert now.title == "Day" && now.following == "Night"
+    assert channel_progress(now, 900) == 0.0
+    assert channel_progress(now, 1100) == 0.5
+    assert channel_progress(now, 1200) == 1.0
+    assert channel_clock(37800) == "10:30"
+}
+
+test "Discover groups episodes, filters anime and loads only visible artwork" {
+    let s = addon_fixture()
+    s.items.push(describe_video("/a.mkv", "Orbit.2024.S01E01.mkv", "/a.png"))
+    s.items.push(describe_video("/b.mkv", "Orbit.2024.S01E02.mkv", "/b.png"))
+    s.items.push(describe_video("/c.mkv", "Signal.2023.mkv", "/c.png"))
+    s.page = .Discover
+    assert discover_items(s).len() == 1
+    assert discover_posters(s)[0] == "/c.png"
+    s.hub.discover_kind = "series"
+    assert discover_items(s).len() == 1
+    s.hub.discover_kind = "anime"
+    assert discover_items(s).len() == 0
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", title: "Orbit", anime: true })
+    index_titles(mut s.titles)
+    assert discover_items(s).len() == 1
+    s.hub.discover_search = true
+    check_layout(s, 920.0, 640.0)
+    s.hub.discover_query = "Not found"
+    assert discover_items(s).len() == 0
+    s.detail = .Some(1)
+    assert discover_posters(s)[0] == "/b.png"
+    s.prefs.child = true
+    assert discover_posters(s).len() == 0
+}

@@ -2,10 +2,18 @@ namespace loom
 
 // Match the dark desktop palette and the warm default profile accent.
 fn accent(s: State) -> ui.Color { ui.Color.from_rgb(s.prefs.accent_rgb, 1.0) }
-fn ink() -> ui.Color { ui.Color.from_rgb(0xfafaf9, 1.0) }
-fn muted() -> ui.Color { ui.Color.from_rgb(0xaaaab2, 1.0) }
+fn ink() -> ui.Color { ui.Color.from_rgb(0xffffff, 1.0) }
+fn muted() -> ui.Color { ui.Color.from_rgb(0xa3a3a3, 1.0) }
 fn black() -> ui.Color { ui.Color.from_rgb(0x050608, 1.0) }
-fn panel() -> ui.Color { ui.Color.from_rgb(0x151518, 1.0) }
+fn panel() -> ui.Color { ui.Color.from_rgb(0x111111, 1.0) }
+
+// CSS blends the white overlay in sRGB. Blood blends in linear light.
+// Match the desktop canvas at each opacity while keeping artwork visible.
+fn white_overlay(opacity: f32) -> ui.Color {
+    let canvas = black()
+    let target = canvas.mix_srgb(ink(), opacity)
+    ink().with_alpha((target.g - canvas.g) / (1.0 - canvas.g))
+}
 
 fn type_style(mut v: ui.View<Msg>, size: f32, color: ui.Color, strong: bool) -> ui.StyleId {
     let face = if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
@@ -14,7 +22,7 @@ fn type_style(mut v: ui.View<Msg>, size: f32, color: ui.Color, strong: bool) -> 
 
 fn action(s: State, mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
     let st = v.style(ui.Style {
-        pad: ui.Insets.xy(13.0, 8.0), radius: 9.0
+        pad: ui.Insets.xy(13.0, 8.0), radius: 20.0
         bg: .Some(if primary { accent(s) } else { ui.Color.from_rgb(0x242428, 1.0) })
         hover_bg: .Some(if primary { accent(s).mix_srgb(ink(), 0.2) } else { ui.Color.from_rgb(0x39393d, 1.0) })
         pressed_bg: .Some(if primary { accent(s).mix_srgb(black(), 0.12) } else { ui.Color.from_rgb(0x48484e, 1.0) })
@@ -28,8 +36,8 @@ fn title_for(page: Page) -> str {
     match page {
         .Home => "Home"
         .Movies => "Movies"
-        .Series => "Series"
-        .Favorites => "My list"
+        .Series => "TV Shows"
+        .Favorites => "My List"
         .History => "History"
         .Folders => "Folders"
         .Photos => "Photos"
@@ -60,130 +68,14 @@ fn metadata(item: Media) -> str {
     move text
 }
 
-fn sidebar_width(mut v: ui.View<Msg>) -> f32 {
-    if v.width() < 1050.0 { 154.0 } else { 190.0 }
-}
-
-fn nav_link(s: State, page: Page, mut v: ui.View<Msg>) {
-    let label = title_for(page)
-    let active = s.page == page
-    let fill = if active { ui.Color.from_rgb(s.prefs.accent_rgb, 0.12) } else { ui.Color.from_rgb(0x0e0e10, 1.0) }
-    let st = v.style(ui.Style {
-        bg: .Some(fill), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
-        hover_bg: .Some(ui.Color.from_rgb(0xffffff, 0.09))
-        pressed_bg: .Some(ui.Color.from_rgb(s.prefs.accent_rgb, 0.18))
-    })
-    let text = type_style(mut v, 14.0, if active { accent(s) } else { ink() }, active)
-    let line = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
-    v.row(label, ui.Box { h: .Fixed(35.0), style: st, align: .Center }) { mut v =>
-        v.text("name", label, text)
-        if active {
-            v.space()
-            v.rect("active", ui.Box { w: .Fixed(3.0), h: .Fixed(15.0), style: line })
-        }
-    }
-    v.on_click(.Go(page))
-}
-
-fn navigate(s: State, mut v: ui.View<Msg>) {
-    let width = sidebar_width(mut v)
-    let mark = type_style(mut v, 24.0, accent(s), true)
-    let soft = type_style(mut v, 12.0, muted(), true)
-    let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0e0e10, 1.0)), pad: ui.Insets.xy(13.0, 18.0) })
-    let top_pages: [Page; 4] = [.Home, .Discover, .Live, .Server]
-    let library: [Page; 6] = [.Movies, .Series, .Anime, .Photos, .Downloads, .Folders]
-    let personal: [Page; 3] = [.Favorites, .Lists, .History]
-    v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, gap: 14.0, style: frame }) { mut v =>
-        v.row("brand", ui.Box { pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
-            v.text("name", "LoomTV", mark)
-        }
-        v.on_click(.Go(.Home))
-        v.scroll("pages", ui.Box { gap: 3.0, h: .Fill }) { mut v =>
-            for page in top_pages { if !s.prefs.child || page == .Home { nav_link(s, page, mut v) } }
-            v.spacer("before-library", .Fill, .Fixed(12.0))
-            v.text("library", "   LIBRARY", soft)
-            for page in library { if !s.prefs.child || page == .Movies || page == .Series { nav_link(s, page, mut v) } }
-            v.spacer("before-profile", .Fill, .Fixed(12.0))
-            v.text_box("profile", "   ${s.prefs.profile}", .Fill, .Fixed(18.0), soft)
-            for page in personal { if !s.prefs.child || page != .Lists { nav_link(s, page, mut v) } }
-        }
-        nav_link(s, .Settings, mut v)
-    }
-}
-
-fn toolbar(s: State, mut v: ui.View<Msg>) {
-    let heading = type_style(mut v, 24.0, ink(), true)
-    let soft = type_style(mut v, 13.0, muted(), false)
-    v.row("top", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        if s.detail is .Some(_) {
-            action(s, mut v, "back", "Back to ${title_for(s.page)}", false, .Back)
-        } else {
-            v.text("page", title_for(s.page), heading)
-        }
-        v.space()
-        if !s.prefs.child {
-            action(s, mut v, "commands", "Commands  ${command_modifier()}K", false, .Commands(.Open))
-            if s.scan.active {
-                v.text("scan", "Scanning… ${s.scan.found.len()}", soft)
-            } else {
-                action(s, mut v, "refresh", "Refresh", false, .Refresh)
-            }
-            action(s, mut v, "open", "Open file", false, .OpenFile)
-            action(s, mut v, "folder", "Add folder", true, .AddFolder)
-        }
-    }
-}
-
-fn search(s: State, mut v: ui.View<Msg>) {
-    let soft = type_style(mut v, 13.0, muted(), false)
-    let field = v.style(ui.Style {
-        bg: .Some(panel()), color: .Some(ink()), radius: 10.0, border_w: 1.0
-        border: .Some(ui.Color.from_rgb(0x37373c, 1.0)), pad: ui.Insets.xy(12.0, 6.0)
-    })
-    v.row("tools", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        v.text("label", "Search", soft)
-        v.field("search", "Search titles, years or episodes", s.query, ui.FieldSpec {
-            w: .Fill, h: .Fixed(36.0), style: field
-        }, |move value| .Query(move value))
-        if s.query != "" { action(s, mut v, "clear", "Clear", false, .Clear) }
-        v.text("count", if s.results.len() == 1 { "1 title" } else { "${s.results.len()} titles" }, soft)
-        action(s, mut v, "filter", watch_label(s.watch_filter), s.watch_filter != 0, .Filter)
-        action(s, mut v, "sort", order_label(s), s.sort_order != 0, .Sort)
-    }
-}
-
 fn cover_color(i: u64) -> ui.Color {
     let colors: [u32; 6] = [0x473648, 0x334358, 0x474136, 0x304f4b, 0x39384e, 0x4c302b]
     ui.Color.from_rgb(colors[i % 6], 1.0)
 }
 
-fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
-    let item = s.items[i]
-    let h = w * 1.5
-    let image = poster_id(s.posters, poster_path(s, i))
-    let frame = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: cover_color(i), to: panel(), vertical: true })
-        clip_children: true, radius: 10.0, corners: .Squircle
-    })
-    v.col("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame, justify: .Center }) { mut v =>
-        if !image.is_none() {
-            v.image("poster", ui.Size { w, h }, image)
-        } else {
-            let gold = type_style(mut v, 12.0, accent(s), true)
-            let name = type_style(mut v, 17.0, ink(), true)
-            v.col("cover", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
-                v.text("tag", item.kind, gold)
-                v.space()
-                v.text_box("name", item.title, .Fill, .Fixed(24.0), name)
-                v.text_box("meta", if item.episode == "" { item.year.clone() } else { item.episode.clone() }, .Fill, .Fixed(18.0), gold)
-            }
-        }
-    }
-}
-
 fn progress_bar(s: State, path: str, width: f32, mut v: ui.View<Msg>) {
     let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
-    let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.16)), radius: 2.0 })
+    let track = v.style(ui.Style { bg: .Some(white_overlay(0.16)), radius: 2.0 })
     for watch in s.prefs.history {
         if watch.path != path { continue }
         if watch.duration_seconds == 0 || watch.position_seconds >= watch.duration_seconds { break }
@@ -195,97 +87,19 @@ fn progress_bar(s: State, path: str, width: f32, mut v: ui.View<Msg>) {
     }
 }
 
-fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
-    let item = s.items[i]
-    let card = v.style(ui.Style {
-        radius: 12.0, clip_children: true, pad: ui.Insets.all(5.0)
-        hover_bg: .Some(ui.Color.from_rgb(0x29292e, 1.0))
-        pressed_bg: .Some(ui.Color.from_rgb(0x473725, 1.0))
-    })
-    let title = type_style(mut v, 14.0, ink(), true)
-    let soft = type_style(mut v, 12.0, muted(), false)
-    let resume = resume_seconds(s.prefs, item.path)
-    let meta = if watched(s.prefs, item.path) { "Watched" }
-        else if resume > 0 { "Resume at ${clock_text(resume)}" } else { metadata(item) }
-    v.col_ix(i, ui.Box { w: .Fixed(width), style: card, gap: 5.0 }) { mut v =>
-        artwork(s, i, width - 10.0, mut v)
-        if resume > 0 { progress_bar(s, item.path, width - 10.0, mut v) }
-        v.text_box("title", item.title, .Fill, .Fixed(19.0), title)
-        v.text_box("meta", meta, .Fill, .Fixed(16.0), soft)
-    }
-    v.on_click(.Detail(i))
-}
-
-fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
-    let item = s.items[i]
-    let resume = resume_seconds(s.prefs, item.path)
-    let hero = v.style(ui.Style {
-        radius: 16.0, pad: ui.Insets.all(20.0), clip_children: true
-        gradient: .Some(ui.Gradient { from: cover_color(i), to: panel(), vertical: false })
-    })
-    let title = type_style(mut v, if detail { 32.0 } else { 24.0 }, ink(), true)
-    let gold = type_style(mut v, 13.0, accent(s), true)
-    let soft = type_style(mut v, 13.0, muted(), false)
-    let primary = if resume > 0 { "Resume at ${clock_text(resume)}" } else { "Play" }
-    let w = if detail && v.width() > 1080.0 { 224.0 } else if detail { 160.0 } else { 126.0 }
-    v.row("feature", ui.Box { gap: 24.0, align: .Center, style: hero }) { mut v =>
-        artwork(s, i, w, mut v)
-        v.col("info", ui.Box { gap: 12.0, w: .Fill }) { mut v =>
-            v.text("label", if detail { metadata(item) } else if resume > 0 { "Continue watching" } else { "From your library" }, gold)
-            v.text_box("title", item.title, .Fill, .Fixed(if detail { 42.0 } else { 32.0 }), title)
-            if detail {
-                v.text_box("file", item.description, .Fill, .Fixed(20.0), soft)
-            } else {
-                v.text("meta", metadata(item), soft)
-            }
-            if resume > 0 { progress_bar(s, item.path, 248.0, mut v) }
-            v.row("playback", ui.Box { gap: 8.0 }) { mut v =>
-                action(s, mut v, "play", primary, true, .Play(i))
-                if detail && resume > 0 { action(s, mut v, "restart", "Start over", false, .Restart(i)) }
-                if !detail { action(s, mut v, "info", "Details", false, .Detail(i)) }
-            }
-            if detail {
-                let favorite = if is_favorite(s.prefs, item.path) { "Remove from my list" } else { "Add to my list" }
-                let seen = if watched(s.prefs, item.path) { "Mark unwatched" } else { "Mark watched" }
-                v.row("manage", ui.Box { gap: 8.0 }) { mut v =>
-                    action(s, mut v, "favorite", favorite, false, .Favorite(i))
-                    action(s, mut v, "seen", seen, false, .Watched(i))
-                }
-                if !s.prefs.child { v.text_box("path", item.path, .Fill, .Fixed(20.0), soft) }
-            }
-        }
-    }
-}
-
 fn onboarding(s: State, mut v: ui.View<Msg>) {
-    let heading = type_style(mut v, 28.0, ink(), true)
-    let title = type_style(mut v, 18.0, ink(), true)
+    let title = type_style(mut v, 30.0, ink(), true)
     let text = type_style(mut v, 14.0, muted(), false)
-    let card = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x24232a, 1.0), to: panel(), vertical: true })
-        radius: 16.0, pad: ui.Insets.all(22.0)
+    let tile = v.style(ui.Style {
+        bg: .Some(panel()), radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.1))
     })
-    v.col("welcome", ui.Box { gap: 20.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
-        v.text("heading", "Welcome to LoomTV", heading)
-        v.row("sources", ui.Box { gap: 16.0 }) { mut v =>
-            v.col("local", ui.Box { w: .Fill, gap: 12.0, style: card }) { mut v =>
-                v.text("title", "Local files", title)
-                v.text("hint", "Browse movies and episodes in a folder.", text)
-                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                    action(s, mut v, "add", "Add folder", true, .AddFolder)
-                    action(s, mut v, "file", "Open file", false, .OpenFile)
-                }
-            }
-            v.col("remote", ui.Box { w: .Fill, gap: 12.0, style: card }) { mut v =>
-                v.text("title", "LoomTV server", title)
-                v.text("hint", "Sign in to a library or start a server.", text)
-                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                    action(s, mut v, "connect", "Connect", true, .Server(.Remote))
-                    action(s, mut v, "manage", "Set up server", false, .Go(.Server))
-                }
-            }
+    v.col("welcome", ui.Box { h: .Fixed(448.0), align: .Center, justify: .Center, pad: ui.Insets {top:96.0}, gap: 22.0 }) { mut v =>
+        v.col("icon", ui.Box { w: .Fixed(80.0), h: .Fixed(80.0), style: tile, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "add", "folder-plus", 36.0)
         }
-        v.text("hint", "Press ${command_modifier()}K to find commands and recent files.", text)
+        v.text("heading", if s.scan.active { "Scanning your library" } else { "Build your cinematic library" }, title)
+        v.text("hint", if s.scan.active { "Looking for titles…" } else { "Add anime, TV shows, or movies to your library." }, text)
+        if !s.scan.active { action(s, mut v, "folder", "Add a folder", true, .AddFolder) }
     }
 }
 
@@ -321,32 +135,6 @@ fn empty_library(s: State, mut v: ui.View<Msg>) {
         if s.query != "" { action(s, mut v, "clear", "Clear search", false, .Clear) }
         else if blank { action(s, mut v, "add", "Choose a folder", true, .AddFolder) }
         else { action(s, mut v, "library", "Browse library", false, .Go(.Home)) }
-    }
-}
-
-fn library_grid(s: State, mut v: ui.View<Msg>) {
-    if s.results.len() == 0 { empty_library(s, mut v); return }
-    let w = catalog_width(mut v)
-    let cols = column_count(w)
-    let cell = (w - (cols - 1).to_f32() * 10.0) / cols.to_f32()
-    let width = if cell > 40.0 { cell } else { 40.0 }
-    let end = page_end(s)
-    for start in s.offset..end {
-        if (start - s.offset) % cols != 0 { continue }
-        v.row_ix(start, ui.Box { gap: 10.0 }) { mut v =>
-            for j in 0..cols {
-                if start + j >= end { break }
-                tile(s, s.results[start + j], width, mut v)
-            }
-        }
-    }
-    if s.results.len() > PAGE_SIZE {
-        let soft = type_style(mut v, 13.0, muted(), false)
-        v.row("pages", ui.Box { gap: 12.0, align: .Center, justify: .Center }) { mut v =>
-            if s.offset > 0 { action(s, mut v, "previous", "Previous", false, .Previous) }
-            v.text("count", "${s.offset + 1} to $end of ${s.results.len()}", soft)
-            if end < s.results.len() { action(s, mut v, "next", "Next", false, .Next) }
-        }
     }
 }
 
@@ -410,44 +198,162 @@ fn episode_links(s: State, i: u64, mut v: ui.View<Msg>) {
     }
 }
 
-fn content(s: State, mut v: ui.View<Msg>) {
-    toolbar(s, mut v)
-    if s.status != "" {
-        let warning = type_style(mut v, 14.0, accent(s), false)
-        v.row("status", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.text_box("message", s.status, .Fill, .Fixed(22.0), warning)
-            action(s, mut v, "dismiss", "Dismiss", false, .Dismiss)
-        }
+// The shared desktop frame has two insets after the fixed 80 pt rail.
+// The inner one belongs to the copy, while hero art extends under both.
+fn frame_inset(mut v: ui.View<Msg>) -> f32 {
+    let w = v.width()
+    let inset = std.num.clamp<f32>(0.026 * w, 32.0, 56.0)
+    std.num.max<f32>(2.0 * inset, (w - sidebar_width(mut v) - 1440.0) / 2.0)
+}
+
+fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x171819, 0.90)), radius
+        border_w: 1.0, border: .Some(white_overlay(0.14))
+    })
+}
+
+fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
+    let selected = if s.detail is .Some(i) {
+        if is_anime(s, i) { page == .Anime } else if s.items[i].kind == "Series" { page == .Series } else { page == .Movies }
+    } else { s.page == page }
+    let style = v.style(ui.Style {
+        radius: 20.0
+        bg: if selected { .Some(ink()) } else { .None }
+        hover_bg: .Some(if selected { ink() } else { white_overlay(0.10) })
+    })
+    let label = type_style(mut v, 12.0, if selected { black() } else { ui.Color.from_rgb(0xc3c3c5, 1.0) }, true)
+    let compact = page == .Favorites
+    let inset: f32 = if compact { 16.0 } else { 20.0 }
+    v.row(title_for(page), ui.Box { style, w: .Hug, h: .Fixed(38.0), pad: ui.Insets.xy(inset, 0.0), align: .Center }) { mut v =>
+        if compact { glyph(s, mut v, "saved", if selected { "bookmark-fill-black" } else { "bookmark" }, 16.0) }
+        else { v.text("label", title_for(page), label) }
     }
-    if s.detail is .Some(i) {
-        v.key(.Escape, ui.Mods {}, .Back)
-        v.scroll("detail$i", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
-            feature(s, i, true, mut v)
-            if !s.prefs.child { details_panel(s, mut v) }
-            list_actions(s, i, mut v)
-            if !s.prefs.child {
-                metadata_panel(s, i, mut v)
-                organize_panel(s, mut v)
-            }
-            episode_links(s, i, mut v)
+    v.on_click(.Go(page))
+}
+
+fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: Msg) {
+    let style = bar_surface(mut v, 24.0)
+    v.col(key, ui.Box { style, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
+        glyph(s, mut v, "icon", icon, 16.0)
+    }
+    v.on_click(move msg)
+}
+
+fn library_header(s: State, mut v: ui.View<Msg>) {
+    let inset = frame_inset(mut v)
+    let style = bar_surface(mut v, 24.0)
+    let filtering = has_catalog(s.page) && s.detail is .None
+    if s.detail is .None && (s.searching || s.query != "") {
+        let field = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(16.0, ui.FACE_REGULAR) })
+        v.row("tools", ui.Box { pad: ui.Insets { left: inset, right: inset, top: 24.0 }, gap: 12.0, align: .Center }) { mut v =>
+            v.field("search", "Search your library", s.query, ui.FieldSpec {
+                w: .Fill, h: .Fixed(48.0), style: field
+            }, |move value| .Query(move value))
+            header_button(s, mut v, "Close search", "x", .Clear)
         }
         return
     }
-    if has_catalog(s.page) { search(s, mut v) }
+    v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
+        v.space()
+        v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
+            category_link(s, mut v, .Home)
+            if visible_category(s, .Anime) { category_link(s, mut v, .Anime) }
+            if visible_category(s, .Series) { category_link(s, mut v, .Series) }
+            if visible_category(s, .Movies) { category_link(s, mut v, .Movies) }
+            category_link(s, mut v, .Favorites)
+        }
+        v.rect("spacing", ui.Box { w: .Fixed(12.0) })
+        header_button(s, mut v, "Search library", "search", .Commands(.Find))
+        v.row("right", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            if filtering { header_button(s, mut v, "Filter library", "funnel", .ToggleFilters) }
+        }
+    }
+    if filtering && s.filters {
+        v.key(.Escape, ui.Mods {}, .ToggleFilters)
+        let card = bar_surface(mut v, 18.0)
+        v.row("menu-position", ui.Box { pad: ui.Insets { top: 80.0, right: inset }, justify: .End }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed(210.0), gap: 4.0, style: card, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+                let soft = type_style(mut v, 12.0, muted(), true)
+                v.text("filter", "Watch status", soft)
+                for n in 0..4 {
+                    action(s, mut v, "filter$n", watch_label(n), n == s.watch_filter, .WatchMode(n))
+                }
+                v.text("sort", "Sort by", soft)
+                let names: [str; 4] = [if s.page == .Home { "Shelves" } else if s.page == .History { "Recent" } else { "Title A to Z" }, "Title Z to A", "Newest year", "Oldest year"]
+                for n in 0..4 {
+                    action(s, mut v, "sort$n", names[n], n == s.sort_order, .OrderBy(n))
+                }
+            }
+        }
+    }
+}
+
+fn page_body(s: State, mut v: ui.View<Msg>) {
+    let inset = frame_inset(mut v)
+    if s.detail is .Some(i) {
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.scroll("detail$i", ui.Box { h: .Fill }) { mut v =>
+            feature(s, i, true, mut v)
+            v.col("below", ui.Box { gap: 20.0, pad: ui.Insets { left: inset, right: inset, top: 28.0, bottom: 64.0 } }) { mut v =>
+                if !s.prefs.child { details_panel(s, mut v) }
+                episode_links(s, i, mut v)
+                list_actions(s, i, mut v)
+                if !s.prefs.child {
+                    metadata_panel(s, i, mut v)
+                    organize_panel(s, mut v)
+                }
+            }
+        }
+        return
+    }
     let scroll_key = "${title_for(s.page)}-${s.offset}-${s.watch_filter}-${s.sort_order}-${s.query}"
-    v.scroll(scroll_key, ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
-        match s.page {
-            .Settings => settings_panel(s, mut v)
-            .Server => server_panel(s, mut v)
-            .Live => live_panel(s, mut v)
-            .Discover => discover_panel(s, mut v)
-            .Downloads => downloads_panel(s, mut v)
-            .Photos => photos_panel(s, mut v)
-            .Folders => folders(s, mut v)
-            .History => { if !s.prefs.child { recent_panel(s, mut v) }; if s.results.len() > 0 || s.prefs.recent_files.len() == 0 { library_grid(s, mut v) } }
-            .Lists => { list_panel(s, mut v); library_grid(s, mut v) }
-            .Home if is_shelf_view(s) => home_shelves(s, mut v)
-            _ => library_grid(s, mut v)
+    if is_shelf_view(s) {
+        v.scroll(scroll_key, ui.Box { h: .Fill }) { mut v => home_shelves(s, mut v) }
+        return
+    }
+    let special = s.page is .Discover | .Live
+    let top: f32 = if special { 24.0 } else { 112.0 }
+    let title = type_style(mut v, 20.0, ink(), true)
+    v.scroll(scroll_key, ui.Box { h: .Fill }) { mut v =>
+        v.col("frame", ui.Box { gap: 24.0, pad: ui.Insets { top, left: inset, right: inset, bottom: 56.0 } }) { mut v =>
+            if !special {
+                v.row("heading", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("title", if s.query == "" { title_for(s.page) } else { "Search results" }, title)
+                    v.space()
+                    if s.watch_filter != 0 || s.sort_order != 0 {
+                        action(s, mut v, "reset", "Clear filters", false, .Go(s.page))
+                    }
+                }
+            }
+            match s.page {
+                .Server => server_panel(s, mut v)
+                .Live => live_panel(s, mut v)
+                .Discover => discover_panel(s, mut v)
+                .Downloads => downloads_panel(s, mut v)
+                .Photos => photos_panel(s, mut v)
+                .Folders => folders(s, mut v)
+                .History => { if !s.prefs.child { recent_panel(s, mut v) }; if s.results.len() > 0 || s.prefs.recent_files.len() == 0 { library_grid(s, mut v) } }
+                .Lists => { list_panel(s, mut v); library_grid(s, mut v) }
+                _ => library_grid(s, mut v)
+            }
+        }
+    }
+}
+
+fn content(s: State, mut v: ui.View<Msg>) {
+    if s.page == .Settings && s.detail is .None { settings_panel(s, mut v) }
+    else {
+        v.stack("surface", ui.Box { h: .Fill }) { mut v =>
+            page_body(s, mut v)
+            if s.detail is .Some(_) || !(s.page is .Live | .Discover | .Photos) { library_header(s, mut v) }
+        }
+    }
+    if s.status != "" {
+        let warning = type_style(mut v, 14.0, ink(), false)
+        v.row("status", ui.Box { pad: ui.Insets.xy(24.0, 10.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("message", s.status, .Fill, .Fixed(22.0), warning)
+            action(s, mut v, "dismiss", "Dismiss", false, .Dismiss)
         }
     }
 }
@@ -458,15 +364,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     if s.commands.active { command_palette(s, mut v); return }
     let style = v.style(ui.Style { bg: .Some(black()) })
     v.col("loom", ui.Box { style, h: .Fill }) { mut v =>
-        if !s.prefs.child { desktop_shortcuts(mut v) }
+        if !s.prefs.child { desktop_shortcuts(s, mut v) }
         if s.detail is .None && has_catalog(s.page) {
-            if s.query != "" { v.key(.Escape, ui.Mods {}, .Clear) }
+            if s.query != "" || s.searching { v.key(.Escape, ui.Mods {}, .Clear) }
             if s.offset > 0 { v.key(.Left, ui.Mods { cmd: true, shift: true }, .Previous) }
             if page_end(s) < s.results.len() && !is_shelf_view(s) { v.key(.Right, ui.Mods { cmd: true, shift: true }, .Next) }
         }
         v.row("desktop", ui.Box { h: .Fill }) { mut v =>
             navigate(s, mut v)
-            v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 18.0), gap: 16.0 }) { mut v =>
+            v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 content(s, mut v)
             }
         }

@@ -2,7 +2,8 @@ namespace loom
 
 pub extern service Platform {
     fn choose(mode: u64, mut path: [u8]) -> u64 = "loom_choose_path"
-    fn poster(path: [u8], mut pixels: [u8]) -> u64 = "loom_poster"
+    fn artwork(mode: u64, path: [u8], mut pixels: [u8]) -> u64 = "loom_artwork"
+    fn heading(rgb: u64, title: [u8], mut pixels: [u8]) -> u64 = "loom_heading"
 }
 
 priv fn choose_path(mode: u64) -> str needs { Platform } {

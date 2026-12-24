@@ -1,0 +1,84 @@
+namespace loom
+
+// Modern desktop rail. The active item keeps its shape and contrast while
+// hovering another link. A single tab stop owns each icon and its label.
+fn sidebar_width(mut _v: ui.View<Msg>) -> f32 { 80.0 }
+
+priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selected: bool, move command: Msg) {
+    let fill = white_overlay(0.10)
+    let st = v.style(ui.Style {
+        bg: if selected { .Some(fill) } else { .None }
+        hover_bg: .Some(fill), pressed_bg: .Some(white_overlay(0.20))
+        opacity: if selected { 1.0 } else { 0.38 }, hover_opacity: .Some(1.0), radius: 24.0
+    })
+    let size: f32 = if symbol.starts_with("discover") { 28.0 } else { 24.0 }
+    v.row(label, ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        glyph(s, mut v, "icon", symbol, size)
+    }
+    v.on_click(move command)
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
+}
+
+priv fn nav_link(s: State, page: Page, symbol: str, mut v: ui.View<Msg>) {
+    let active = s.page == page && !s.searching
+    let selected = if active && glyph_index("$symbol-fill") < ICON_COUNT { "$symbol-fill" } else { symbol.clone() }
+    nav_button(s, mut v, title_for(page), selected, active, .Go(page))
+}
+
+// The desktop uses linked folders. Blood scans mixed folders, so a category
+// becomes available as soon as the scanner sees a matching title.
+fn visible_category(s: State, page: Page) -> bool {
+    match page {
+        .Anime => !s.prefs.child && (s.browse.has_anime || s.page == page)
+        .Series => s.browse.has_series || s.page == page
+        .Movies => s.browse.has_movies || s.page == page
+        _ => true
+    }
+}
+
+fn navigate(s: State, mut v: ui.View<Msg>) {
+    let width = sidebar_width(mut v)
+    let inset = ui.Insets { top: 44.0, bottom: 20.0 }
+    let child = s.prefs.child
+    v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, pad: inset, align: .Center, gap: 12.0 }) { mut v =>
+        v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
+            v.col("links", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                nav_button(s, mut v, "Search library", "search", s.searching, .Commands(.Find))
+                nav_link(s, .Home, "house", mut v)
+                if visible_category(s, .Anime) {
+                    nav_link(s, .Anime, "anime", mut v)
+                }
+                if visible_category(s, .Series) { nav_link(s, .Series, "series", mut v) }
+                if visible_category(s, .Movies) { nav_link(s, .Movies, "movie", mut v) }
+                if !child { nav_link(s, .Discover, "discover", mut v) }
+                nav_link(s, .Favorites, "bookmark", mut v)
+                let rule = v.style(ui.Style { bg: .Some(white_overlay(0.22)) })
+                v.row("divider", ui.Box { w: .Fixed(32.0), h: .Fixed(9.0), align: .Center }) { mut v =>
+                    v.rect("rule", ui.Box { style: rule, h: .Fixed(1.0) })
+                }
+                if child {
+                    nav_link(s, .History, "history", mut v)
+                } else {
+                    nav_link(s, .Live, "radio", mut v)
+                    if s.prefs.photo_root != "" || s.page == .Photos { nav_link(s, .Photos, "photos", mut v) }
+                    if s.prefs.downloads.len() > 0 || s.page == .Downloads { nav_link(s, .Downloads, "download", mut v) }
+                    let more = s.page is .History | .Lists | .Server | .Folders
+                    nav_button(s, mut v, "More commands", "ellipsis", more, .Commands(.Open))
+                }
+            }
+        }
+        if !child && s.scan.active {
+            nav_button(s, mut v, "Refreshing library", "refresh-cw", false, .Refresh)
+        }
+        let profile = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0))
+            hover_bg: .Some(accent(s)), radius: 18.0,
+            border: .Some(ui.Color.from_rgb(0xffffff, if s.page == .Settings { 1.0 } else { 0.2 })), border_w: 1.0
+        })
+        v.row("profile", ui.Box { style: profile, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "avatar", "smile", 24.0)
+        }
+        v.on_click(.Go(.Settings))
+        v.describe(0u8, "${s.prefs.profile}, profiles and settings")
+    }
+}

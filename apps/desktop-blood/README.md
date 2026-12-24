@@ -2,6 +2,8 @@
 
 This experimental client keeps its own library and runs alongside LoomTV Electron. Blood handles the interface, library, profiles, playback controls and server catalog. The macOS app uses Objective-C for system dialogs, libmpv and WebKit. It bundles Node, the existing LoomTV server, FFmpeg and FFprobe.
 
+Home uses the Modern desktop layout. The first title in Continue Watching fills the banner. When the row is empty, use the dots to browse featured titles.
+
 ## Build for Apple Silicon
 
 Use macOS 15 or newer, Xcode Command Line Tools 16.3 or newer, Git, standalone arm64 Node.js 26 and the workspace version of pnpm. The packaging script checks that Node only links to system libraries.
@@ -20,7 +22,7 @@ See the [Windows and Linux instructions](portable/README.md) for experimental x6
 ## Local library and profiles
 
 - Press Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Use Ctrl on Windows and Linux. Background scans wait for playback to finish.
-- Name episodes with a season and episode number such as `S01E03` or `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Scans skip hidden files and symlinks inside a folder.
+- Name episodes with a season and episode number such as `S01E03` or `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Use `Title-backdrop.jpg`, `Title-fanart.jpg` or `Title-background.jpg` for the banner and Continue Watching. A shared `backdrop`, `fanart` or `background` image also works. Scans skip hidden files and symlinks inside a folder.
 - Open a title to manage lists, edit metadata or choose artwork. **Find cast and episode details** sends the search text and media type to Cinemeta when you select Search. Choose a match before saving it. Local posters take priority over downloaded artwork. Search also matches genres, cast, directors and episode titles. The Anime page uses imported or matched title information.
 - Use **Preview rename** or **Move to library folder** to inspect the proposed names for the video and matching subtitles, artwork and metadata. Confirm the move only after reviewing the list. The destination must support hard links on the same volume. LoomTV refuses existing destinations. A forced shutdown during a move can leave duplicate files. Check both folders before retrying.
 - In Settings, lock an adult profile with the device’s guardian PIN or create a child profile. Approve individual titles from an adult profile. Child profiles only show approved local videos. The PIN controls in-app access. Anyone with access to the files can still read them.
@@ -29,7 +31,7 @@ See the [Windows and Linux instructions](portable/README.md) for experimental x6
 
 ## Import from Electron
 
-In an adult profile, open Settings and choose **Preview Electron backup**. Use a standalone SQLite database backup from an unprotected owner profile or a LoomTV adult profile JSON export. The importer reads the selected file locally. It refuses databases with active SQLite sidecar files.
+In an adult profile, open **Settings → Library → Advanced** and choose **Preview Electron backup**. Use a standalone SQLite database backup from an unprotected owner profile or a LoomTV adult profile JSON export. The importer reads the selected file locally. It refuses databases with active SQLite sidecar files.
 
 A database backup can supply folders, favorites, watchlist entries, progress and title information. Choose which folders to scan, then select **Merge into this profile**. Existing entries take priority. Imported title details are shared by adult profiles. JSON profile exports supply local progress only because the list IDs in those files cannot be mapped to local videos. If history is off, LoomTV skips progress. The import leaves the source file unchanged.
 

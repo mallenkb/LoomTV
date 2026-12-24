@@ -7,9 +7,12 @@ struct Guide {
     group: str = ""
     group_page: u64 = 0
     showing: bool = false
+    remote: bool = false
+    sort: u64 = 0
+    choosing_group: bool = false
 }
 
-enum GuideOp { ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage, Groups(u64), Group(u64), All, Sort }
+enum GuideOp { ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage, ChooseGroup, Groups(u64), Group(u64), All, Sort }
 
 fn guide_attribute(line: str, field: str) -> str {
     let parts = std.text.split(line, "$field=\"")
@@ -48,7 +51,14 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
             if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
             s.hub.guide.schedule = .None
         }
-        .Manage => s.hub.guide.showing = !s.hub.guide.showing
+        .Manage => {
+            s.hub.guide.showing = !s.hub.guide.showing
+            s.hub.guide.choosing_group = false
+        }
+        .ChooseGroup => {
+            s.hub.guide.choosing_group = !s.hub.guide.choosing_group
+            s.hub.guide.showing = false
+        }
         .Open(i) => if i < s.prefs.playlists.len() {
             if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
             let path = s.prefs.playlists[i].clone()
@@ -68,12 +78,16 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
         .Group(i) => if i < s.hub.guide.groups.len() {
             s.hub.guide.group = s.hub.guide.groups[i].clone()
             s.hub.channel_page = 0
-            s.hub.guide.showing = false
+            s.hub.guide.choosing_group = false
         }
         .Groups(n) => s.hub.guide.group_page = n
-        .All => { s.hub.guide.group = ""; s.hub.channel_page = 0 }
+        .All => { s.hub.guide.group = ""; s.hub.channel_page = 0; s.hub.guide.choosing_group = false }
         .Sort => {
-            s.hub.channels.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering { a.name.cmp(b.name) })
+            let order = if s.hub.guide.sort == 1 { 2u64 } else { 1u64 }
+            s.hub.guide.sort = order
+            s.hub.channels.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering {
+                if order == 1 { a.name.cmp(b.name) } else { b.name.cmp(a.name) }
+            })
             s.hub.channel_page = 0
         }
     }
@@ -81,31 +95,30 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
 
 fn guide_panel(s: State, mut v: ui.View<Msg>) {
     let soft = type_style(mut v, 13.0, muted(), false)
-    if s.hub.guide.group != "" {
-        v.row("active-group", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text_box("name", s.hub.guide.group, .Fill, .Fixed(20.0), soft)
-            action(s, mut v, "clear", "All groups", false, .MediaOp(.Guide(.All)))
-        }
-    }
-    if !s.hub.guide.showing { return }
-    v.col("playlists", ui.Box { gap: 10.0 }) { mut v =>
-        v.text("title", "Local playlists", soft)
-        if s.prefs.playlists.len() == 0 { v.text("empty", "Open a local M3U playlist to remember it here.", soft) }
-        for i in 0..s.prefs.playlists.len() {
-            let path = s.prefs.playlists[i]
-            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text_box("name", media_name(path), .Fill, .Fixed(20.0), soft)
-                action(s, mut v, "open", "Load", false, .MediaOp(.Guide(.Open(i))))
-                action(s, mut v, "remove", "Forget", false, .MediaOp(.Guide(.Remove(i))))
+    if s.hub.guide.showing {
+        v.col("playlists", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("title", "Local playlists", soft)
+            if s.prefs.playlists.len() == 0 { v.text("empty", "Open a local M3U playlist to remember it here.", soft) }
+            for i in 0..s.prefs.playlists.len() {
+                let path = s.prefs.playlists[i]
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("name", media_name(path), .Fill, .Fixed(20.0), soft)
+                    action(s, mut v, "open", "Load", false, .MediaOp(.Guide(.Open(i))))
+                    action(s, mut v, "remove", "Forget", false, .MediaOp(.Guide(.Remove(i))))
+                }
             }
         }
     }
+    if !s.hub.guide.choosing_group { return }
     let groups = s.hub.guide.groups.len()
     if groups == 0 { return }
     let start = s.hub.guide.group_page
     let end = media_end(start, groups, 20)
     v.col("groups", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "$groups channel groups", soft)
+        v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("title", "$groups channel groups", soft)
+            action(s, mut v, "clear", "All groups", false, .MediaOp(.Guide(.All)))
+        }
         for i in start..end {
             v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text_box("group", s.hub.guide.groups[i], .Fill, .Fixed(20.0), soft)

@@ -104,55 +104,6 @@ fn photos_panel(s: State, mut v: ui.View<Msg>) {
     media_pager(s, mut v, "photos", .Photos, offset, count)
 }
 
-fn live_panel(s: State, mut v: ui.View<Msg>) {
-    if s.locked || s.prefs.child { return }
-    media_header(mut v, "intro", "Channel playlists", "Import an M3U or M3U8 playlist. LoomTV only plays HTTPS streams.")
-    v.row("sources", ui.Box { gap: 8.0 }) { mut v =>
-        action(s, mut v, "local", "Open playlist", true, .MediaOp(.Local))
-        action(s, mut v, "remote", "Load from HTTPS", false, .MediaOp(.Remote))
-        action(s, mut v, "direct", "Play stream URL", false, .MediaOp(.Direct))
-        action(s, mut v, "manage", "Playlists and groups", s.hub.guide.showing, .MediaOp(.Guide(.Manage)))
-    }
-    pending_feed(s, mut v)
-    guide_panel(s, mut v)
-    if s.hub.channels.len() == 0 { return }
-    schedule_controls(s, mut v)
-    let field = v.style(ui.Style { bg: .Some(panel()), color: .Some(ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
-    let text = type_style(mut v, 13.0, muted(), false)
-    v.row("filter", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-        action(s, mut v, "order", "Sort A to Z", false, .MediaOp(.Guide(.Sort)))
-        v.field("query", "Channel or group", s.hub.filter, ui.FieldSpec { style: field, w: .Fill },
-            |move q| .MediaOp(.Filter(move q)))
-        if s.hub.filter != "" { action(s, mut v, "clear", "Clear", false, .MediaOp(.Filter(""))) }
-        action(s, mut v, "favorites", "Favorites", s.hub.favorites, .MediaOp(.Favorites))
-    }
-    let query = std.text.lower(s.hub.filter.trim())
-    let offset = s.hub.channel_page
-    let total: u64 = 0
-    let stars = Map.new<str, bool>()
-    for name in s.prefs.channel_favorites { stars.insert(name.clone(), true) }
-    for i in 0..s.hub.channels.len() {
-        let entry = s.hub.channels[i]
-        if s.hub.guide.group != "" && entry.info != s.hub.guide.group { continue }
-        if query != "" && !std.text.lower("${entry.name} ${entry.info}").contains(query) { continue }
-        let starred = stars.contains(entry.name)
-        if s.hub.favorites && !starred { continue }
-        total += 1
-        if total <= offset || total > offset + 20 { continue }
-        v.row_ix(i, ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            let program = match s.hub.guide.schedule {
-                .Some(schedule) => current_program(schedule, entry, s.hub.guide.now)
-                .None => ""
-            }
-            media_caption(mut v, entry.name, if program != "" { program.clone() } else { entry.info.clone() })
-            action(s, mut v, "star", if starred { "Unfavorite" } else { "Favorite" }, false, .MediaOp(.Star(i)))
-            action(s, mut v, "play", "Play", true, .MediaOp(.Channel(i)))
-        }
-    }
-    if total == 0 { v.text("empty", "No matching channels.", text) }
-    media_pager(s, mut v, "channels", .Channels, offset, total)
-}
-
 @derive(Copy, Eq)
 enum HubPage { Photos, Channels, Manifest, Results, Streams, Downloads, Groups, Episodes }
 
@@ -207,25 +158,13 @@ fn feed_rows(s: State, section: HubPage, entries: Vec<HubEntry>, offset: u64, mu
 fn discover_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked || s.prefs.child { return }
     if s.hub.archive.open { archive_panel(s, mut v); return }
-    media_header(mut v, "provider", "Cinemeta", "Browse movies and series or search Cinemeta for a title to find in your library.")
-    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-        action(s, mut v, "movies", "Movies", false, .MediaOp(.Catalog("movie")))
-        action(s, mut v, "series", "Series", false, .MediaOp(.Catalog("series")))
-        action(s, mut v, "search-movies", "Search movies", false, .MediaOp(.Search("movie")))
-        action(s, mut v, "search-series", "Search series", false, .MediaOp(.Search("series")))
-        action(s, mut v, "archive", "Archive.org", false, .MediaOp(.Archive(.Open)))
-    }
-    v.row("addon", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        media_caption(mut v, "Stremio add-on", "Use a trusted HTTPS manifest. Only direct HTTPS streams are supported.")
-        action(s, mut v, "manager", "Installed", s.hub.provider.manager, .MediaOp(.Addon(.Manage)))
-        action(s, mut v, "add", "Open manifest", true, .MediaOp(.Manifest))
-    }
+    discover_navigation(s, mut v)
     pending_feed(s, mut v)
     if s.hub.provider.id != "" { provider_details(s, mut v); return }
     installed_addons(s, mut v)
+    if s.hub.catalog.len() == 0 { discover_grid(s, mut v) }
     if s.hub.catalog.len() > 0 {
         v.col("results", ui.Box { gap: 12.0 }) { mut v =>
-            media_header(mut v, "titles", s.hub.heading, "")
             feed_rows(s, .Results, s.hub.catalog, s.hub.catalog_page, mut v)
         }
     }

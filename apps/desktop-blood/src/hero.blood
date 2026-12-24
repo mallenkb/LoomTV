@@ -1,0 +1,316 @@
+namespace loom
+
+// Home and title details use the same desktop artwork frame.
+fn hero_height(mut v: ui.View<Msg>) -> f32 {
+    let height = v.height() * 0.76
+    if height < 608.0 { return 608.0 }
+    if height > 691.2 { return 691.2 }
+    height
+}
+
+// Continue watching takes priority. Otherwise Modern Home chooses up to six
+// titles from the first populated category in anime, series, movie order.
+priv fn hero_items(s: State) -> Vec<u64> {
+    if s.locked { return [] }
+    let home = s.browse
+    if home.continuing.len() > 0 { return [home.continuing[0]] }
+    let candidates = if home.anime.len() > 0 { home.anime }
+        else if home.series.len() > 0 { home.series } else { home.movies }
+    let picks = Vec.new<u64>()
+    for i in candidates {
+        if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { continue }
+        picks.push(i)
+        if picks.len() == 6 { break }
+    }
+    move picks
+}
+
+// The frame loop only reads the six cached indices.
+fn select_heroes(mut s: State) {
+    s.browse.heroes = hero_items(s)
+    s.browse.featured = if s.browse.heroes.len() == 0 { .None } else { .Some(s.browse.heroes[0]) }
+}
+
+fn hero_select(mut s: State, i: u64) {
+    if s.locked || !is_shelf_view(s) || s.detail is .Some(_) || i >= s.items.len() { return }
+    if s.prefs.child && !child_item(s, i) { return }
+    for index in s.browse.heroes {
+        if index == i { s.browse.featured = .Some(i); return }
+    }
+}
+
+priv fn hero_label(s: State, i: u64) -> str {
+    let item = s.items[i]
+    let label = if is_anime(s, i) { "Anime" } else if item.kind == "Series" { "TV Show" } else { "Movie" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        for j in 0..info.genres.len() {
+            if j == 2 { break }
+            label.push(" · ")
+            label.push(info.genres[j])
+        }
+    }
+    move label
+}
+
+priv fn hero_summary(s: State, i: u64) -> str {
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.summary != "" { return info.summary.clone() }
+    }
+    let item = s.items[i]
+    if item.episode != "" { return "${item.episode}    ${episode_label(s, i)}" }
+    if item.description != "" && item.description != media_name(item.path) { return item.description.clone() }
+    if s.prefs.child { return "" }
+    "Open details to find a summary, cast and artwork."
+}
+
+priv fn hero_text(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), clip_children: true })
+}
+
+priv fn hero_metadata(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let size: f32 = if detail { 14.0 } else { std.num.clamp<f32>(v.width() * 0.0135, 16.0, 23.2) }
+    let text = hero_text(mut v, size, ui.FACE_SEMIBOLD, ink())
+    v.row("metadata", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("genres", hero_label(s, i), text)
+        if title_for_item(s, i) is .Some(t) {
+            let rating = s.titles.titles[t].content_rating
+            if rating != "" {
+                let badge_color = if detail { ink() } else { accent(s) }
+                let badge = v.style(ui.Style {
+                    radius: 4.0, border_w: 1.0, border: .Some(badge_color.with_alpha(0.75)),
+                    bg: .Some(white_overlay(0.10))
+                })
+                let small = hero_text(mut v, 12.0, ui.FACE_SEMIBOLD, badge_color)
+                v.row("certification", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), style: badge }) { mut v =>
+                    v.text("rating", rating, small)
+                }
+            }
+        }
+    }
+}
+
+priv fn hero_stats(s: State, i: u64, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let text = hero_text(mut v, 15.0, ui.FACE_SEMIBOLD, white_overlay(0.88))
+    let year = item.year.clone()
+    let score: u64 = 0
+    let duration = ""
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if year == "" { year = info.year.clone() }
+        score = info.rating
+        duration = info.runtime.clone()
+    }
+    if item.kind == "Movie" && duration == "" {
+        for record in s.prefs.history {
+            if record.path != item.path || record.duration_seconds == 0 { continue }
+            let minutes = record.duration_seconds / 60
+            if minutes > 0 { duration = if minutes >= 60 { "${minutes/60}h ${minutes%60}m" } else { "${minutes}m" } }
+            break
+        }
+    }
+    v.row("stats", ui.Box { align: .Center, gap: 8.0, h: .Fixed(20.0) }) { mut v =>
+        if score > 0 {
+            glyph(s, mut v, "star", "star", 16.0)
+            v.text("score", rating_text(score), text)
+            if year != "" { v.text("separator", "•", text) }
+        }
+        if year != "" { v.text("year", year, text) }
+        if duration != "" { v.text("runtime", duration, text) }
+        if item.episode != "" { v.text("episode", item.episode, text) }
+    }
+}
+
+priv fn hero_pager(s: State, i: u64, mut v: ui.View<Msg>) {
+    let picks = s.browse.heroes
+    if picks.len() < 2 { return }
+    v.row("pager", ui.Box { w: .Hug, h: .Fixed(56.0), align: .Center }) { mut v =>
+        for n in 0..picks.len() {
+            let target = picks[n]
+            let active = target == i
+            let mark = v.style(ui.Style {
+                radius: 3.0, bg: .Some(white_overlay(if active { 1.0 } else { 0.30 }))
+            })
+            let w: f32 = if active { 32.0 } else { 6.0 }
+            v.row_ix(n, ui.Box { w: .Fixed(w+8.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Hero(target))
+                v.describe(if active { ui.SELECTED } else { 0u8 }, "Show ${s.items[target].title}")
+                v.rect("dot", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: mark })
+            }
+        }
+    }
+}
+
+priv fn hero_segment(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg) {
+    let hover = v.style(ui.Style {
+        radius: 8.0, bg: .Some(ui.Color.from_rgb(0, 0.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0, 0.4)), pressed_bg: .Some(ui.Color.from_rgb(0, 0.55))
+    })
+    v.row(key, ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+        glyph(s, mut v, "icon", name, 20.0)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+priv fn hero_actions(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let path = s.items[i].path
+    let saved = is_favorite(s.prefs, path)
+    let seen = watched(s.prefs, path)
+    let group = v.style(ui.Style { radius: 28.0, clip_children: true, bg: .Some(white_overlay(0.10)) })
+    let divider = v.style(ui.Style { bg: .Some(white_overlay(0.20)) })
+    v.row("actions", ui.Box { w: .Hug, h: .Fixed(56.0), style: group, align: .Center }) { mut v =>
+        hero_segment(s, mut v, "list", if saved { "bookmark-fill" } else { "bookmark" },
+            if saved { "Remove from My List" } else { "Add to My List" }, .Favorite(i))
+        v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fixed(28.0), style: divider })
+        hero_segment(s, mut v, "watched", if seen { "eye-fill" } else { "eye" },
+            if seen { "Mark unwatched" } else { "Mark watched" }, .Watched(i))
+        if !detail || !s.prefs.child {
+            v.rect("divider-2", ui.Box { w: .Fixed(1.0), h: .Fixed(28.0), style: divider })
+            if detail {
+                hero_segment(s, mut v, "more", "ellipsis", "More actions", .HeroMore)
+            } else {
+                hero_segment(s, mut v, "details", "circle-help", "Open details", .Detail(i))
+            }
+        }
+    }
+}
+
+priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let resume = resume_seconds(s.prefs, s.items[i].path)
+    let label = if detail && resume > 0 { "Resume" } else { "Play" }
+    let bg = if detail { accent(s) } else { ui.Color.from_rgb(0xffffff, 1.0) }
+    let style = v.style(ui.Style { radius: 28.0, clip_children: true, bg: .Some(bg),
+        hover_bg: .Some(bg.mix_srgb(ink(), 0.18)), pressed_bg: .Some(bg.mix_srgb(black(), 0.20)) })
+    let strong = hero_text(mut v, 16.0, ui.FACE_BOLD, black())
+    let small = hero_text(mut v, 11.0, ui.FACE_MEDIUM, black())
+    let width: f32 = if detail { 200.0 } else { 130.0 }
+    let duration: u64 = 0
+    if detail && resume > 0 {
+        for entry in s.prefs.history {
+            if entry.path == s.items[i].path { duration = entry.duration_seconds; break }
+        }
+    }
+    v.stack("play", ui.Box { w: .Fixed(width), h: .Fixed(56.0), style }) { mut v =>
+        v.on_click(.Play(i))
+        v.describe(0u8, "$label ${s.items[i].title}")
+        if duration > resume {
+            let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.20)) })
+            let progress = width * resume.to_f32() / duration.to_f32()
+            v.rect("played", ui.Box { w: .Fixed(progress), h: .Fill, style: fill })
+        }
+        v.row("caption", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            glyph(s, mut v, "icon", if detail { "play-black" } else { "clapperboard-black" }, if detail { 28.0 } else { 20.0 })
+            v.col("labels", ui.Box { w: if detail { .Fixed(112.0) } else { .Hug } }) { mut v =>
+                v.text("label", label, strong)
+                if duration > resume {
+                    let position = std.num.max<u64>(1, (resume + 30) / 60)
+                    let total = std.num.max<u64>(1, (duration + 30) / 60)
+                    v.text("position", "${position}m of ${total}m", small)
+                }
+            }
+        }
+    }
+}
+
+fn current_heading(s: State) -> str {
+    if s.locked || !is_shelf_view(s) || s.detail is .Some(_) { return "" }
+    let .Some(i) = s.browse.featured else { return "" }
+    if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
+    let title = s.items[i].title
+    let split = title.find(":") ?? title.len()
+    if split > 0 && split+1 < title.len() { return title[..split].trim().clone() }
+    title.clone()
+}
+
+priv fn home_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
+    let width = v.width() - 80.0 - 2.0 * inset
+    let title_size = std.num.clamp<f32>(v.width() * 0.042, 36.0, 60.0)
+    let summary_size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 23.2)
+    let heading = hero_text(mut v, title_size, ui.FACE_BOLD, accent(s))
+    let note = hero_text(mut v, summary_size, ui.FACE_REGULAR, ink())
+    let title = s.items[i].title
+    let split = title.find(":") ?? title.len()
+    let label = current_heading(s)
+    let art = s.posters.heading
+    let art_width = title_size * art.width.to_f32() / 120.0
+    let max_title = std.num.min<f32>(672.0, width)
+    v.col("copy", ui.Box { h: .Fill, justify: .End, gap: 12.0, pad: ui.Insets { left: inset, right: inset, bottom: 36.0 } }) { mut v =>
+        if art.image is .Some(image) && art.label == label && art.rgb == s.prefs.accent_rgb && art_width <= max_title {
+            v.image("title", ui.Size { w: art_width, h: title_size * 1.2 }, image)
+            v.describe(0u8, label)
+        } else { v.text_box("title", label, .Fixed(max_title), .Hug, heading) }
+        if split > 0 && split+1 < title.len() {
+            let sub = hero_text(mut v, 24.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffc627, 0.95))
+            v.text_box("kicker", title[split+1..].trim(), .Fixed(max_title), .Hug, sub)
+        }
+        hero_metadata(s, i, false, mut v)
+        let summary_width = std.num.min<f32>(width / 2.0, 480.0)
+        v.text_box("summary", hero_summary(s, i), .Fixed(summary_width), .Fixed(summary_size * 2.9), note)
+        hero_stats(s, i, mut v)
+        v.row("controls", ui.Box { pad: ui.Insets { top: 8.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            hero_play(s, i, false, mut v)
+            hero_actions(s, i, false, mut v)
+            v.space()
+            hero_pager(s, i, mut v)
+        }
+    }
+}
+
+priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
+    let heading = hero_text(mut v, 36.0, ui.FACE_BOLD, ink())
+    let note = hero_text(mut v, 14.0, ui.FACE_SEMIBOLD, ink())
+    let button = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.from_rgb(0x151518, 0.70)),
+        border: .Some(white_overlay(0.14)), border_w: 1.0,
+        hover_bg: .Some(ui.Color.from_rgb(0x323238, 0.90)) })
+    v.col("content", ui.Box { h: .Fill, pad: ui.Insets { top: 24.0, bottom: 40.0, left: inset, right: inset } }) { mut v =>
+        v.row("back", ui.Box { w: .Hug, h: .Fixed(40.0), style: button, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+            v.on_click(.Back)
+            glyph(s, mut v, "arrow", "arrow-left", 20.0)
+            v.text("label", "Back", note)
+        }
+        v.space()
+        if s.prefs.child && resume_seconds(s.prefs, s.items[i].path) > 0 {
+            action(s, mut v, "restart", "Start over", false, .Restart(i))
+        }
+        if s.hero_more && !s.prefs.child {
+            v.row("more", ui.Box { justify: .End, gap: 8.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
+                action(s, mut v, "restart", "Start over", false, .Restart(i))
+                action(s, mut v, "info", "File info", false, .Metadata(.Info(i)))
+                action(s, mut v, "reveal", "Show in folder", false, .Metadata(.Reveal(i)))
+                action(s, mut v, "close", "Close", false, .HeroMore)
+            }
+        }
+        v.row("identity", ui.Box { gap: 24.0, align: .End }) { mut v =>
+            artwork(s, i, 112.0, mut v)
+            v.col("title-copy", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.text_box("title", s.items[i].title, .Fill, .Hug, heading)
+                hero_metadata(s, i, true, mut v)
+                hero_stats(s, i, mut v)
+            }
+            v.row("controls", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                hero_actions(s, i, true, mut v)
+                hero_play(s, i, true, mut v)
+            }
+        }
+    }
+}
+
+fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return }
+    let width = v.width() - 80.0
+    let height = hero_height(mut v)
+    let inset = frame_inset(mut v)
+    let image = hero_image(s)
+    let ground = v.style(ui.Style {
+        clip_children: true
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x19202e, 1.0), to: black(), vertical: true })
+    })
+    v.stack("hero", ui.Box { w: .Fill, h: .Fixed(height), style: ground }) { mut v =>
+        if !image.is_none() { v.image("backdrop", ui.Size { w: width, h: height }, image) }
+        if detail { detail_copy(s, i, inset, mut v) }
+        else { home_copy(s, i, inset, mut v) }
+    }
+}

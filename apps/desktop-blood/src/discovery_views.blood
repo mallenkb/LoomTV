@@ -1,0 +1,129 @@
+namespace loom
+
+// Keep provider requests opt-in. The starting grid draws from this profile,
+// with one poster per series, until the viewer chooses an online catalog.
+fn discover_items(s: State) -> Vec<u64> {
+    let visible = Vec.new<u64>()
+    if s.locked || s.prefs.child || s.hub.archive.open || s.hub.provider.id != "" ||
+        s.hub.heading != "" || s.hub.provider.manager || s.hub.catalog.len() != 0 { return move visible }
+    let seen = Map.new<str, bool>()
+    let count: u64 = 0
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if s.hub.discover_kind == "movie" && item.kind != "Movie" { continue }
+        if s.hub.discover_kind == "series" && item.kind != "Series" { continue }
+        if s.hub.discover_kind == "anime" && !is_anime(s, i) { continue }
+        if !catalog_matches(s, i, s.hub.discover_query) { continue }
+        if item.kind == "Series" {
+            let key = title_key(item)
+            if seen.contains(key) { continue }
+            seen.insert(move key, true)
+        }
+        if count >= s.hub.discover_page { visible.push(i) }
+        count += 1
+        if visible.len() > 20 { break }
+    }
+    move visible
+}
+
+fn discover_posters(s: State) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if s.locked || s.prefs.child { return move paths }
+    if s.detail is .Some(i) {
+        if i < s.items.len() { add_poster(mut paths, s, i) }
+        return move paths
+    }
+    let items = discover_items(s)
+    for n in 0..media_end(0, items.len(), 20) { add_poster(mut paths, s, items[n]) }
+    move paths
+}
+
+priv fn discover_tab(s: State, mut v: ui.View<Msg>, kind: str, name: str) {
+    let active = s.hub.discover_kind == kind
+    let style = v.style(ui.Style {
+        radius: 20.0, bg: if active { .Some(ink()) } else { .None },
+        hover_bg: .Some(if active { ink() } else { white_overlay(0.10) })
+    })
+    let text = type_style(mut v, 12.0, if active { black() } else { ui.Color.from_rgb(0xc3c3c5, 1.0) }, true)
+    v.row(kind, ui.Box { style, w: .Hug, h: .Fixed(38.0), pad: ui.Insets.xy(20.0, 0.0), align: .Center }) { mut v =>
+        v.text("label", name, text)
+    }
+    v.on_click(.MediaOp(.Discovery(kind.clone())))
+}
+
+fn discover_navigation(s: State, mut v: ui.View<Msg>) {
+    let frame = bar_surface(mut v, 24.0)
+    let kind = s.hub.discover_kind
+    v.row("categories", ui.Box { align: .Center, justify: .Center, gap: 12.0, h: .Fixed(48.0) }) { mut v =>
+        v.row("tabs", ui.Box { w: .Hug, h: .Fill, style: frame, pad: ui.Insets.all(5.0), align: .Center }) { mut v =>
+            discover_tab(s, mut v, "movie", "Movies")
+            discover_tab(s, mut v, "series", "Series")
+            discover_tab(s, mut v, "anime", "Anime")
+        }
+        if s.hub.heading != "" && kind != "anime" {
+            header_button(s, mut v, "Search Cinemeta", "search", .MediaOp(.Search(kind.clone())))
+        } else {
+            header_button(s, mut v, "Search library", "search", .MediaOp(.DiscoverSearch))
+        }
+    }
+    if s.hub.discover_search && s.hub.heading == "" {
+        let input = v.style(ui.Style {
+            bg: .Some(panel()), radius: 20.0, color: .Some(ink()),
+            pad: ui.Insets.xy(16.0, 8.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.row("search-box", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.field("query", "Search your library", s.hub.discover_query, ui.FieldSpec { style: input, w: .Fill },
+                |move query| .MediaOp(.DiscoverQuery(move query)))
+            if kind != "anime" { action(s, mut v, "remote", "Search Cinemeta", false, .MediaOp(.Search(kind.clone()))) }
+            action(s, mut v, "cancel", "Cancel", false, .MediaOp(.DiscoverSearch))
+        }
+    }
+    v.row("sources", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let heading = type_style(mut v, 20.0, ink(), true)
+        let name = if s.hub.provider.manager { "Add-ons" }
+            else if s.hub.heading != "" { s.hub.heading.clone() } else { "From your library" }
+        v.text_box("source", name, .Fill, .Fixed(28.0), heading)
+        if kind != "anime" { action(s, mut v, "movies", "Cinemeta", false, .MediaOp(.Catalog(kind.clone()))) }
+        action(s, mut v, "archive", "Archive.org", false, .MediaOp(.Archive(.Open)))
+        action(s, mut v, "manager", "Add-ons", s.hub.provider.manager, .MediaOp(.Addon(.Manage)))
+    }
+    if s.hub.provider.manager {
+        v.row("manifest", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            media_caption(mut v, "Stremio add-on", "Use a trusted HTTPS manifest with direct HTTPS streams.")
+            action(s, mut v, "add", "Open manifest", true, .MediaOp(.Manifest))
+        }
+    }
+}
+
+fn discover_grid(s: State, mut v: ui.View<Msg>) {
+    if s.hub.heading != "" || s.hub.provider.manager { return }
+    let visible = discover_items(s)
+    let width = catalog_width(mut v)
+    let columns = column_count(width)
+    let cell = poster_width(width)
+    let limit = media_end(0, visible.len(), 20)
+    if limit == 0 {
+        let soft = type_style(mut v, 14.0, muted(), false)
+        let text = if s.hub.discover_query != "" { "No matching titles." }
+            else if s.hub.discover_kind == "anime" { "Match an anime title or import your Electron library to see it here." }
+            else { "Add a library folder or browse an online catalog." }
+        v.row("empty", ui.Box { h: .Fixed(120.0), justify: .Center, align: .Center }) { mut v =>
+            v.text("notice", text, soft)
+        }
+    }
+    for start in 0..limit {
+        if start % columns != 0 { continue }
+        v.row_ix(start, ui.Box { gap: if width < 640.0 { 14.0 } else { 24.0 } }) { mut v =>
+            for n in start..media_end(start, limit, columns) {
+                tile(s, visible[n], cell, mut v)
+            }
+        }
+    }
+    let page = s.hub.discover_page
+    if page > 0 || visible.len() > 20 {
+        v.row("discover-pages", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+            if page >= 20 { action(s, mut v, "prev", "Previous", false, .MediaOp(.DiscoverPage(page - 20))) }
+            if visible.len() > 20 { action(s, mut v, "next", "Next", false, .MediaOp(.DiscoverPage(page + 20))) }
+        }
+    }
+}
