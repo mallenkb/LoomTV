@@ -7,6 +7,7 @@ pub struct Media {
     year: str = "",
     episode: str = "",
     episode_order: u64 = 0,
+    episode_title: str = "",
     poster: str = "",
     kind: str = "Movie",
     description: str = "",
@@ -16,7 +17,7 @@ pub fn media_matches(item: Media, query: str) -> bool {
     if query.len() == 0 { return true }
     let needle = std.text.lower(query.trim())
     if needle.len() == 0 { return true }
-    let fields = std.text.lower("${item.title} ${item.year} ${item.episode} ${item.kind}")
+    let fields = std.text.lower("${item.title} ${item.year} ${item.episode} ${item.episode_title} ${item.kind}")
     for word in std.text.split_whitespace(needle) {
         if !fields.contains(word) { return false }
     }
@@ -46,6 +47,18 @@ fn digit_end(s: str, start: u64) -> u64 {
     i
 }
 
+// A second episode in one file, such as S01E01E02, S01E01-E02 or S01E01-02, and
+// a release revision such as S01E03v2 keep the first episode's code.
+fn episode_suffix(rest: str) -> bool {
+    if rest.len() == 0 { return true }
+    let i: u64 = 0
+    if rest.byte(0) == '-' { i = 1 }
+    if i < rest.len() && (rest.byte(i) == 'e' || rest.byte(i) == 'x' || (i == 0 && rest.byte(i) == 'v')) { i += 1 }
+    if i == 0 || digit_end(rest, i) == i { return false }
+    let end = digit_end(rest, i)
+    end == rest.len() || episode_suffix(rest[end..].clone())
+}
+
 // Recognize S01E02 and 1x02, without interpreting resolutions as episodes.
 fn episode_code(word: str) -> str {
     if word.len() < 3 { return "" }
@@ -55,7 +68,8 @@ fn episode_code(word: str) -> str {
     let marker = if start == 1 { 'e' } else { 'x' }
     if word.byte(middle) != marker { return "" }
     let end = digit_end(word, middle + 1)
-    if end == middle + 1 || end > middle + 4 || end != word.len() { return "" }
+    if end == middle + 1 || end > middle + 4 { return "" }
+    if end != word.len() && !episode_suffix(word[end..].clone()) { return "" }
     let season = word[start..middle]
     let episode = word[middle + 1..end]
     "S${season}E${episode}"
@@ -79,35 +93,147 @@ fn quality_marker(word: str) -> bool {
     }
 }
 
+// Future years stay in the title, so "Blade Runner 2049" keeps its name.
+fn release_year(word: str) -> bool {
+    if word.len() != 4 || digit_end(word, 0) != 4 { return false }
+    let year = std.num.parse_u64(word) ?? 0
+    year >= 1900 && year <= 2035
+}
+
+fn trim_parens(word: str) -> str {
+    let start: u64 = if word.starts_with("(") { 1 } else { 0 }
+    let end = word.len()
+    while end > start && word.byte(end - 1) == ')' { end -= 1 }
+    word[start..end].clone()
+}
+
+fn join_words(words: Vec<str>, from: u64, until: u64) -> str {
+    let text: str = ""
+    for i in from..until {
+        if text.len() > 0 { text.push(" ") }
+        text.push(words[i])
+    }
+    move text
+}
+
+struct ParsedName {
+    title: str = ""
+    year: str = ""
+    episode: str = ""
+    episode_title: str = ""
+}
+
+fn parse_name(raw: str) -> ParsedName {
+    let stem = raw.clone()
+    // Fansub releases put the group first, as in "[Group] Show - 10".
+    if stem.starts_with("[") {
+        let close = std.text.find(stem, "]") ?? 0
+        if close > 0 && close + 1 < stem.len() { stem = stem[close + 1..].clone() }
+    }
+    let clean = stem.replace(".", " ").replace("_", " ").replace("(", " (").replace(")", ") ")
+        .replace("[", " ").replace("]", " ")
+    let result = ParsedName {}
+    let words = Vec.new<str>()
+    let after = Vec.new<str>()
+    let title_end: Option<u64> = .None
+    let certain = false
+    let dash = false
+    let stopped = false
+    for part in std.text.split_whitespace(clean) {
+        if part == "-" || part == "–" { dash = true; continue }
+        let bare = trim_parens(part)
+        if bare == "" { continue }
+        let word = std.text.ascii_lower_str(bare)
+        if result.episode != "" {
+            if !stopped && quality_marker(word) { stopped = true }
+            if !stopped { after.push(move bare) }
+            continue
+        }
+        let code = episode_code(word)
+        if code == "" && dash && words.len() > 0 && (word.len() == 2 || word.len() == 3) && digit_end(word, 0) == word.len() {
+            code = "S01E${word}"
+        }
+        dash = false
+        if code != "" { result.episode = move code; continue }
+        if stopped {
+            // Some movie releases put the year after the resolution.
+            if title_end is .None && release_year(word) { result.year = move word; title_end = .Some(words.len()) }
+            continue
+        }
+        if words.len() > 0 && quality_marker(word) { stopped = true; continue }
+        if words.len() > 0 && !certain && release_year(word) {
+            // A year in parentheses wins. Otherwise the last one is the release year.
+            certain = part.starts_with("(")
+            title_end = .Some(words.len())
+            result.year = word.clone()
+        }
+        words.push(move bare)
+    }
+    let end = if title_end is .Some(n) { n } else { words.len() }
+    result.title = join_words(words, 0, end)
+    result.episode_title = join_words(after, 0, after.len())
+    move result
+}
+
+// Returns the season for "Season 01", "S01" and "Specials" folders.
+fn season_folder(name: str) -> Option<u64> {
+    let word = std.text.ascii_lower_str(name.trim())
+    if word == "specials" { return .Some(0) }
+    let digits = if word.starts_with("season") { word[6..].trim() }
+        else if word.starts_with("series") { word[6..].trim() }
+        else if word.starts_with("s") { word[1..].trim() } else { return .None }
+    if digits.len() == 0 || digits.len() > 2 || digit_end(digits, 0) != digits.len() { return .None }
+    .Some(std.num.parse_u64(digits) ?? 0)
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn folder_name(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    if parent == "" { return "" }
+    std.path.file_name_in(flavor, parent) ?? ""
+}
+
 fn describe_video(path: str, name: str, poster: str) -> Media {
     let stem = file_stem(name)
-    let clean = stem.replace(".", " ").replace("_", " ").replace("(", " ").replace(")", " ")
-        .replace("[", " ").replace("]", " ")
-    let title: str = ""
-    let year: str = ""
-    let episode: str = ""
-    let done = false
-    for part in std.text.split_whitespace(clean) {
-        let word = std.text.ascii_lower_str(part)
-        let code = episode_code(word)
-        if code.len() > 0 {
-            episode = move code
-            done = true
-        } else if title.len() > 0 && word.len() == 4 && (word.starts_with("19") || word.starts_with("20")) && digit_end(word, 2) == 4 {
-            if year.len() == 0 { year = word.clone() }
-            done = true
-        } else if title.len() > 0 && quality_marker(word) {
-            done = true
-        } else if !done && word != "-" {
-            if title.len() > 0 { title.push(" ") }
-            title.push(part)
+    let parsed = parse_name(stem)
+    let parent = folder_name(path)
+    let show = parent.clone()
+    let in_season = false
+    if season_folder(parent) is .Some(season) {
+        in_season = true
+        show = folder_name(std.path.parent_in(std.path.host_flavor(), path) ?? "")
+        // Inside a season folder, "05 - Title" and "Episode 5" are episodes.
+        if parsed.episode == "" {
+            let words = std.text.split_whitespace(stem.replace(".", " ").replace("_", " "))
+            let first: u64 = if words.len() > 1 && std.text.ascii_lower_str(words[0]) == "episode" { 1 } else { 0 }
+            if words.len() > first {
+                let digits = words[first].clone()
+                if digits.len() < 4 && digits.len() > 0 && digit_end(digits, 0) == digits.len() {
+                    let number = std.num.parse_u64(digits) ?? 0
+                    parsed.episode = "S${two_digits(season)}E${two_digits(number)}"
+                    let rest = Vec.new<str>()
+                    for i in first + 1..words.len() { if words[i] != "-" { rest.push(words[i].clone()) } }
+                    parsed.episode_title = join_words(rest, 0, rest.len())
+                }
+            }
         }
     }
-    if title.len() == 0 { title = stem.clone() }
-    let kind: str = if episode.len() == 0 { "Movie" } else { "Series" }
-    let episode_order = episode_number(episode)
+    // Organized libraries name the show once, on its folder. Files hold only the episode.
+    if parsed.episode != "" && show != "" && (in_season || parsed.title == "") {
+        let folder = parse_name(show)
+        if folder.title != "" {
+            parsed.title = folder.title.clone()
+            if folder.year != "" { parsed.year = folder.year.clone() }
+        }
+    }
+    let title = if parsed.title == "" { stem.clone() } else { parsed.title.clone() }
+    let kind: str = if parsed.episode.len() == 0 { "Movie" } else { "Series" }
+    let episode_order = episode_number(parsed.episode)
     Media {
-        episode_order, path: path.clone(), title: move title, year: move year, episode: move episode,
+        episode_order, path: path.clone(), title: move title, year: parsed.year.clone(),
+        episode: parsed.episode.clone(), episode_title: parsed.episode_title.clone(),
         poster: poster.clone(), kind: move kind, description: name.clone(),
     }
 }
@@ -146,6 +272,7 @@ struct Scan {
     pending: Vec<str> = []
     seen: Map<str, bool> = Map.new<str, bool>()
     found: Vec<Media> = []
+    covers: Map<str, str> = Map.new<str, str>()
     skipped: u64 = 0
     active: bool = false
 }
@@ -171,13 +298,19 @@ fn scan_batch(mut scan: Scan) needs { std.sys.Fs } {
             continue
         } }
         let art = scan_artwork(entries, dir)
+        // Season folders inherit the show's poster from the folder above.
+        let shared = poster_for("", art)
+        if shared == "" { shared = scan.covers.get_cloned(dir) ?? "" }
         for entry in entries {
             if entry.hidden || entry.name.starts_with(".") { continue }
             if entry.kind == .Dir {
-                scan.pending.push(std.path.join_in(std.path.host_flavor(), dir, entry.name))
+                let child = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+                if shared != "" && season_folder(entry.name) is .Some(_) { scan.covers.insert(child.clone(), shared.clone()) }
+                scan.pending.push(move child)
             } else if entry.kind == .File && video_file(entry.name) {
                 let path = std.path.join_in(std.path.host_flavor(), dir, entry.name)
-                scan.found.push(describe_video(path, entry.name, poster_for(entry.name, art)))
+                let poster = poster_for(entry.name, art)
+                scan.found.push(describe_video(path, entry.name, if poster == "" { shared.clone() } else { move poster }))
             }
         }
     }

@@ -21,15 +21,24 @@ See the [Windows and Linux instructions](portable/README.md) for experimental x6
 
 - Press Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Use Ctrl on Windows and Linux. Background scans wait for playback to finish.
 - Name episodes with a season and episode number such as `S01E03` or `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Scans skip hidden files and symlinks inside a folder.
-- Open a title to manage lists, edit metadata, choose artwork or organize the video. Moving a video leaves separate subtitles and artwork in place. Cinemeta lookup sends the approved title to the provider.
+- Open a title to manage lists, edit metadata or choose artwork. **Find cast and episode details** sends the search text and media type to Cinemeta when you select Search. Choose a match before saving it. Local posters take priority over downloaded artwork. Search also matches genres, cast, directors and episode titles. The Anime page uses imported or matched title information.
+- Use **Preview rename** or **Move to library folder** to inspect the proposed names for the video and matching subtitles, artwork and metadata. Confirm the move only after reviewing the list. The destination must support hard links on the same volume. LoomTV refuses existing destinations. A forced shutdown during a move can leave duplicate files. Check both folders before retrying.
 - In Settings, lock an adult profile with the device’s guardian PIN or create a child profile. Approve individual titles from an adult profile. Child profiles only show approved local videos. The PIN controls in-app access. Anyone with access to the files can still read them.
 - Backups include profiles, paths and history in plain JSON. They exclude PINs, videos, metadata edits, skip markers and server data. Keep backups private. macOS stores the PIN in Keychain and supports resetting it through system authentication.
 - Preferences live in the operating system’s state directory under `loomtv-blood`. On macOS this defaults to `~/.local/state/loomtv-blood`, unless `XDG_STATE_HOME` is set.
+
+## Import from Electron
+
+In an adult profile, open Settings and choose **Preview Electron backup**. Use a standalone SQLite database backup from an unprotected owner profile or a LoomTV adult profile JSON export. The importer reads the selected file locally. It refuses databases with active SQLite sidecar files.
+
+A database backup can supply folders, favorites, watchlist entries, progress and title information. Choose which folders to scan, then select **Merge into this profile**. Existing entries take priority. Imported title details are shared by adult profiles. JSON profile exports supply local progress only because the list IDs in those files cannot be mapped to local videos. If history is off, LoomTV skips progress. The import leaves the source file unchanged.
 
 ## Playback and discovery
 
 Press Space to pause, Left or Right to seek, F for full screen and Escape to stop. Select tracks, adjust timing, navigate chapters or set manual skip markers. The player can suggest intro, recap and credit ranges from chapters and local analysis. Save a suggestion to keep it. Profiles remember playback speed, subtitle size and detection preferences.
 
+- **Preview** shows a still from a local video. Drag the preview slider and select **Jump here** to seek. The preview stays in memory.
+- Under **Subtitles**, choose **Find files** to look for nearby subtitles matching the video. Review the language and file before loading it. **Add file** still opens the manual picker.
 - **Live TV** opens local and HTTPS M3U playlists. Choose an XMLTV file or HTTPS feed for current and upcoming programs. Local playlist paths persist per profile. Remote playlists and program guides last for the session.
 - **Discover** browses Cinemeta, Internet Archive films and compatible Stremio catalogs. You choose a provider before requesting streams. Only public root manifests persist. Configured URLs stay in memory. Playback and downloads require direct HTTPS video links. Torrents and streams requiring custom proxy headers are unsupported.
 - **Photos** browses a selected folder. macOS uses Quick Look for previews.
@@ -47,8 +56,8 @@ Run the isolated checks from `apps/desktop-blood` after building with the bundle
 ```sh
 export XDG_STATE_HOME="$(mktemp -d)" BLOOD_OFFLINE=1
 out/blood-0.0.22/blood test src/*_tests.blood --engine native
-node --test scripts/detection.test.mjs scripts/server-sync.test.mjs
-python3 -B portable/test_host.py
+node --test scripts/*.test.mjs scripts/workers/*.test.mjs
+python3 -B -m unittest discover -s portable
 ```
 
-The layout tests use synthetic text metrics and open no windows. They cannot verify playback, keyboard focus, real credentials or visual fidelity. Windows and Linux use external mpv and browser windows. The server viewer handles remote playback. **Check for updates** opens the project's releases page. Automatic installation, notarization and migration from Electron are unavailable.
+The layout tests use synthetic text metrics and open no windows. They cannot verify playback, keyboard focus, real credentials or visual fidelity. Windows and Linux use external mpv and browser windows. The server viewer handles remote playback. **Check for updates** opens the project's releases page. Automatic installation and notarization are unavailable. Import covers the fields listed above and leaves other Electron preferences in place.

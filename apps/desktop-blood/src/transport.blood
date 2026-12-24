@@ -83,7 +83,8 @@ priv fn transport_options(s: State, mut v: ui.View<Msg>) {
     let subtitle = type_style(mut v, 13.0, ink(), false)
     let p = s.player
     v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        if p.section >= 4 { marker_editor(s, mut v) }
+        if p.section == 2 && caption_browser_open(s) { captions_panel(s, mut v) }
+        else if p.section >= 4 { marker_editor(s, mut v) }
         else if p.section == 1 {
             action(s, mut v, "track", "Switch audio", false, .Audio)
             v.text_box("track-name", p.audio_track, .Fill, .Fixed(20.0), subtitle)
@@ -94,7 +95,10 @@ priv fn transport_options(s: State, mut v: ui.View<Msg>) {
         } else if p.section == 2 {
             action(s, mut v, "track", "Switch", false, .Subtitles)
             v.text_box("track-name", p.sub_track, .Fill, .Fixed(20.0), subtitle)
-            action(s, mut v, "external", "Add file", false, .AddSubtitle)
+            if !s.prefs.child && !s.locked {
+                action(s, mut v, "external", "Add file", false, .AddSubtitle)
+                if is_local_media_path(s.playing) { action(s, mut v, "discover", "Find files", false, .Captions(.Find)) }
+            }
             let delay = p.sub_delay
             let scale = p.sub_scale
             action(s, mut v, "earlier", "−100 ms", false, .Transport(.CaptionDelay(delay - 100)))
@@ -133,6 +137,7 @@ priv fn transport_strip(s: State, mut v: ui.View<Msg>) {
     let duration = clock_text(player_duration(s.player))
     let vol = s.prefs.volume
     let section = s.player.section
+    if preview_open(s) { previews_panel(s, mut v); return }
     let seek_width = v.width() - (if player_embedded(s.player) { 48.0 } else { 104.0 })
     let strip = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(22.0, 14.0) })
     v.col("controls", ui.Box { gap: 10.0, h: .Fixed(204.0), style: strip }) { mut v =>
@@ -143,6 +148,7 @@ priv fn transport_strip(s: State, mut v: ui.View<Msg>) {
             action(s, mut v, "subtitles", "Subtitles", section == 2, .Transport(.Section(2)))
             action(s, mut v, "chapters", "Chapters", section == 3, .Transport(.Section(3)))
             if is_local_media_path(s.playing) && s.player.duration > 0 && !s.locked && !s.prefs.child {
+                action(s, mut v, "preview", "Preview", false, .Previews(.Open))
                 action(s, mut v, "markers", "Markers", section >= 4, .Transport(.Section(4)))
             }
             action(s, mut v, "fullscreen", "Full screen", false, .Fullscreen)

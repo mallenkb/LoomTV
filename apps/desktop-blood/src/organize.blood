@@ -1,0 +1,205 @@
+namespace loom
+
+@derive(std.Json)
+struct OrganizeRequest {
+    path: str = ""
+    roots: Vec<str> = []
+    folder: str = ""
+    title: str = ""
+    year: str = ""
+    episode: str = ""
+    episode_title: str = ""
+    apply: bool = false
+    approval: str = ""
+}
+
+@derive(std.Json)
+struct FileMove { from: str, to: str }
+
+@derive(std.Json)
+struct MovePlan {
+    error: str = ""
+    approval: str = ""
+    files: Vec<FileMove> = []
+}
+
+struct Organize {
+    running: bool = false
+    applying: bool = false
+    request: OrganizeRequest = OrganizeRequest {}
+    preview: MovePlan = MovePlan {}
+}
+
+enum OrganizeAction { Rename, Folder, Apply, Cancel }
+
+fn organize_ready(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.playing == "" && !s.scan.active &&
+        !jobs_running(s) && !s.detection.running && !s.server_catalog.loading &&
+        !s.hub.downloading && s.hub.pending == 0 && s.prefs.version == 1 &&
+        s.metadata.saved.version == 1 && s.markers.version == 1 && s.titles.version == 1
+}
+
+fn organize_matches(r: OrganizeRequest, item: Media) -> bool {
+    r.path == item.path && r.title == item.title && r.year == item.year &&
+        r.episode == item.episode && r.episode_title == item.episode_title
+}
+
+// Never let a stale grant to a missing file give a child access to a new one.
+fn organize_conflict(s: State, dest: str) -> bool {
+    if find_item(s, dest) is .Some(_) { return true }
+    for p in s.prefs.others {
+        if p.child && approved(p.allowed_paths, dest) { return true }
+    }
+    for entry in s.metadata.saved.entries { if entry.path == dest { return true } }
+    for marker in s.markers.ranges { if marker.path == dest { return true } }
+    false
+}
+
+fn organize_action(mut s: State, move msg: OrganizeAction)
+    needs { WorkerHost, Platform, SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child || s.organize.applying { return }
+    if msg is .Cancel {
+        if s.organize.running { WorkerHost.cancel(SLOT_ORGANIZE) }
+        s.organize = Organize {}
+        s.status = ""
+        return
+    }
+    let .Some(i) = s.detail else { return }
+    if i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
+    if !organize_ready(s) {
+        s.status = "Stop playback, finish background tasks and check library permissions first."
+        return
+    }
+    let item = s.items[i]
+    let request = OrganizeRequest {
+        path: item.path.clone(), roots: s.prefs.roots.clone(), title: item.title.clone(),
+        year: item.year.clone(), episode: item.episode.clone(), episode_title: item.episode_title.clone()
+    }
+    if msg is .Folder {
+        request.folder = choose_folder()
+        if request.folder == "" { return }
+    }
+    if msg is .Apply {
+        let plan = s.organize.preview
+        if plan.files.len() == 0 || plan.approval == "" || !organize_matches(s.organize.request, item) ||
+                s.organize.request.roots != s.prefs.roots || plan.files[0].from != item.path { return }
+        if organize_conflict(s, plan.files[0].to) {
+            s.status = "This destination already belongs to a library entry. Choose another name or folder."
+            return
+        }
+        let count = plan.files.len() - 1
+        let note = "Move the video and $count matching files?\n\n${item.path}\n\nTo\n${plan.files[0].to}\n\nExisting files will stay in place."
+        if SettingsHost.confirm("Apply these file changes?", note) != 1 { return }
+        request.folder = s.organize.request.folder.clone()
+        request.apply = true
+        request.approval = plan.approval.clone()
+    }
+    if WorkerHost.start(SLOT_ORGANIZE, "organize", std.json.encode(request)) != 1i32 {
+        s.status = "Could not start the file organizer."
+        return
+    }
+    s.organize = Organize { running: true, applying: request.apply, request: move request }
+    s.status = if s.organize.applying { "Moving files…" } else { "Checking filenames and destinations…" }
+}
+
+fn move_art(mut path: str, files: Vec<FileMove>) -> bool {
+    if path == "" { return false }
+    for file in files {
+        if path == file.from { path = file.to.clone(); return true }
+    }
+    false
+}
+
+fn update_move_paths(mut s: State, files: Vec<FileMove>) -> bool {
+    let old = files[0].from
+    let next = files[0].to
+    move_preference_paths(mut s.prefs, old, next)
+    for item in mut s.items {
+        if item.path == old { item.path = next.clone() }
+        let _ = move_art(mut item.poster, files)
+    }
+    for entry in mut s.metadata.saved.entries {
+        if entry.path == old { entry.path = next.clone() }
+        let _ = move_art(mut entry.poster, files)
+    }
+    for marker in mut s.markers.ranges { if marker.path == old { marker.path = next.clone() } }
+    for link in mut s.server_catalog.links { if link.path == old { link.path = next.clone() } }
+    let changed = false
+    for title in mut s.titles.titles {
+        if move_art(mut title.poster, files) { changed = true }
+        if move_art(mut title.backdrop, files) { changed = true }
+        if move_art(mut title.logo, files) { changed = true }
+        for person in mut title.cast { if move_art(mut person.image, files) { changed = true } }
+        for person in mut title.crew { if move_art(mut person.image, files) { changed = true } }
+        for episode in mut title.episodes { if move_art(mut episode.still, files) { changed = true } }
+    }
+    changed
+}
+
+fn organize_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if !s.organize.running { return false }
+    let result = worker_poll(SLOT_ORGANIZE)
+    if result is .Running { return false }
+    let applying = s.organize.applying
+    s.organize.running = false
+    s.organize.applying = false
+    s.status = if applying { "Could not verify the move. Check both folders and rescan." }
+        else { "Could not preview these files." }
+    let .Done(text) = move result else { return true }
+    let plan = try { std.json.decode<MovePlan>(text)? } catch { _ => return true }
+    if plan.error != "" { s.status = move plan.error; return true }
+    if plan.files.len() == 0 || plan.files[0].from != s.organize.request.path || plan.approval == "" { return true }
+    if !applying {
+        s.organize.preview = move plan
+        s.status = ""
+        return true
+    }
+    if plan.approval != s.organize.request.approval { return true }
+    let artwork = update_move_paths(mut s, plan.files)
+    let saved = save_preferences(s.prefs)
+    if !save_metadata(s.metadata.saved) { saved = false }
+    if !save_markers(s.markers) { saved = false }
+    if artwork && !save_titles(s.titles) { saved = false }
+    s.organize = Organize {}
+    reload(mut s)
+    s.status = if saved { "Moved ${plan.files.len()} files." }
+        else { "Files moved, but some library changes could not be saved. Check permissions." }
+    true
+}
+
+fn organize_finish(mut s: State) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if !s.organize.applying { return }
+    WorkerHost.wait(SLOT_ORGANIZE)
+    let _ = organize_poll(mut s)
+}
+
+fn organize_panel(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.detail else { return }
+    if s.locked || s.prefs.child || i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
+    let normal = type_style(mut v, 13.0, ink(), false)
+    v.col("organizer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let preview = s.organize.preview.files
+        if preview.len() > 0 && organize_matches(s.organize.request, s.items[i]) {
+            let folder_path = std.path.parent(preview[0].to) ?? ""
+            v.text_box("destination", "Destination  $folder_path", .Fill, .Fixed(22.0), normal)
+            for n in 0..preview.len() {
+                let file = preview[n]
+                let source = media_name(file.from)
+                let dest = media_name(file.to)
+                let label = if source == dest { source.clone() } else { "$source → $dest" }
+                v.text_box("move$n", label, .Fill, .Fixed(20.0), normal)
+            }
+            v.row("approve", ui.Box { gap: 8.0 }) { mut v =>
+                action(s, mut v, "apply", "Apply changes", true, .Organize(.Apply))
+                action(s, mut v, "cancel", "Cancel", false, .Organize(.Cancel))
+            }
+        } else if s.organize.running {
+            if !s.organize.applying { action(s, mut v, "stop", "Cancel preview", false, .Organize(.Cancel)) }
+        } else {
+            v.row("preview", ui.Box { gap: 8.0 }) { mut v =>
+                action(s, mut v, "rename", "Preview rename", false, .Organize(.Rename))
+                action(s, mut v, "folder", "Move to library folder…", false, .Organize(.Folder))
+            }
+        }
+    }
+}

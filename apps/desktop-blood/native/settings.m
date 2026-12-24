@@ -21,15 +21,23 @@ uint64_t loom_settings_prompt(uint64_t kind, const uint8_t *seed, size_t seedLen
                               uint8_t *out, size_t capacity) {
     @autoreleasepool {
         NSString *value;
-        if (kind == 2 || kind == 3) {
+        if (kind == 2 || kind == 3 || kind == 4) {
             NSSavePanel *panel = kind == 2 ? NSSavePanel.savePanel : NSOpenPanel.openPanel;
-            panel.allowedContentTypes = @[UTTypeJSON];
+            NSMutableArray *types = [NSMutableArray arrayWithObject:UTTypeJSON];
+            if (kind == 4) {
+                for (NSString *extension in @[@"db", @"sqlite", @"sqlite3"]) {
+                    UTType *type = [UTType typeWithFilenameExtension:extension];
+                    if (type) [types addObject:type];
+                }
+            }
+            panel.allowedContentTypes = types;
             if (kind == 2) {
                 panel.nameFieldStringValue = @"LoomTV profiles.json";
                 panel.message = @"The backup includes local folder paths and watch history for every profile.";
                 panel.prompt = @"Export";
             } else {
-                panel.message = @"Choose a LoomTV profiles backup you trust.";
+                panel.message = kind == 4 ? @"Choose a trusted LoomTV Electron database backup or profile export."
+                                          : @"Choose a LoomTV profiles backup you trust.";
                 panel.prompt = @"Choose";
             }
             if ([panel runModal] != NSModalResponseOK || !panel.URL.isFileURL) return 0;

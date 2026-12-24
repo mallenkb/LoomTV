@@ -27,6 +27,8 @@ test "autoplay requires the end of a local episode and stays within the series" 
     s.prefs.autoplay = false
     assert next_episode(s) is .None
     s.prefs.autoplay = true
+    s.items[1].year = "2024"
+    assert next_episode(s) is .None
     s.items[1].title = "Other"
     assert next_episode(s) is .None
     s.playing = "https://media.invalid/test.mkv"

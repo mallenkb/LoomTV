@@ -1,0 +1,50 @@
+namespace loom
+
+test "organizer updates every profile, server link, marker and artwork reference" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [Media { title: "Signal", path: "/fixture/old.mkv", poster: "/fixture/old.jpg" }],
+        results: []
+    }
+    s.prefs.favorites.push("/fixture/old.mkv")
+    s.prefs.others.push(LocalProfile { profile: "Child", child: true, allowed_paths: ["/fixture/old.mkv"] })
+    s.server_catalog.links.push(MatchedVideo { id: "fixture", path: "/fixture/old.mkv" })
+    s.markers.ranges.push(SkipRange { path: "/fixture/old.mkv", kind: "intro", begin: 5, until: 35 })
+    s.titles.titles.push(TitleInfo { key: "signal", poster: "/fixture/old.jpg" })
+    let files: Vec<FileMove> = [FileMove { from: "/fixture/old.mkv", to: "/fixture/new.mkv" },
+        FileMove { from: "/fixture/old.jpg", to: "/fixture/new.jpg" }]
+    assert update_move_paths(mut s, files)
+    assert s.items[0].path == "/fixture/new.mkv"
+    assert s.items[0].poster == "/fixture/new.jpg"
+    assert s.titles.titles[0].poster == "/fixture/new.jpg"
+    assert s.prefs.favorites[0] == "/fixture/new.mkv"
+    assert s.prefs.others[0].allowed_paths[0] == "/fixture/new.mkv"
+    assert s.server_catalog.links[0].path == "/fixture/new.mkv"
+    assert s.markers.ranges[0].path == "/fixture/new.mkv"
+}
+
+test "organizer blocks busy libraries and stale destinations" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    assert organize_ready(s)
+    s.playing = "/fixture/other.mkv"
+    assert !organize_ready(s)
+    s.playing = ""
+    s.scan.active = true
+    assert !organize_ready(s)
+    s.scan.active = false
+    s.importer.running = true
+    assert !organize_ready(s)
+    s.prefs.others.push(LocalProfile { profile: "Child", child: true, allowed_paths: ["/fixture/missing.mkv"] })
+    assert organize_conflict(s, "/fixture/missing.mkv")
+    assert !organize_conflict(s, "/fixture/new.mkv")
+}
+
+test "organizer decodes worker approvals and cannot reuse one after a metadata edit" {
+    let plan = std.json.decode<MovePlan>(r#"{"approval":"fixture","files":[{"from":"one","to":"two"}]}"#)?
+    assert plan.files[0].from == "one" && plan.files[0].to == "two"
+    let item = Media { title: "Film", path: "one" }
+    let request = OrganizeRequest { title: "Film", path: "one" }
+    assert organize_matches(request, item)
+    item.title = "Changed"
+    assert !organize_matches(request, item)
+}

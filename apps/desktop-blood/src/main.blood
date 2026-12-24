@@ -1,7 +1,7 @@
 namespace loom
 
 @derive(Eq, Copy)
-enum Page { Home, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos }
+enum Page { Home, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
 
 enum Msg {
     Commands(CommandAction), PlayPath(str), RevealPath(str)
@@ -11,6 +11,7 @@ enum Msg {
     Tick(u64), Pause, Seek(i64), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
     Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
     Transport(TransportAction), MediaOp(MediaOp), Dismiss
+    Import(ImportAction), Details(DetailsAction), Organize(OrganizeAction), Captions(CaptionAction), Previews(PreviewAction)
 }
 
 const PAGE_SIZE: u64 = 24
@@ -30,6 +31,12 @@ struct State {
     server_root: str = ""
     metadata: MetadataBook = MetadataBook {}
     hub: MediaHub = MediaHub {}
+    titles: TitleBook = TitleBook {}
+    importer: Importer = Importer {}
+    details: Details = Details {}
+    organize: Organize = Organize {}
+    captions: Captions = Captions {}
+    previews: Previews = Previews {}
     scan: Scan = Scan {}
     posters: Posters
     player: PlayerState
@@ -152,7 +159,7 @@ fn next_episode(s: State) -> Option<u64> {
         let candidate = s.items[n]
         if candidate.title != item.title { break }
         if candidate.kind == "Series" && candidate.episode_order > item.episode_order &&
-            (item.year == "" || candidate.year == "" || candidate.year == item.year) { return .Some(n) }
+            candidate.year == item.year { return .Some(n) }
     }
     .None
 }
@@ -181,8 +188,10 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost } {
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
     if !profile_permits(s, msg) { return }
+    // Keep profile and path references stable until a confirmed file move finishes.
+    if s.organize.applying && !(msg is .Tick(_)) { return }
     match move msg {
         .Commands(a) => command_action(mut s, move a, mut cmds)
         .RevealPath(path) => MediaHost.show(path, 1)
@@ -203,6 +212,13 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.markers = Markers {}
                 s.hub = MediaHub {}
                 MediaHost.shutdown()
+                worker_shutdown()
+                s.titles = TitleBook {}
+                s.importer = Importer {}
+                s.details = Details {}
+                s.organize = Organize {}
+                s.captions = Captions {}
+                s.previews = Previews {}
                 s.scan = Scan {}
                 s.items.clear()
                 s.results.clear()
@@ -214,6 +230,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 if !s.locked && !s.prefs.child {
                     s.metadata = load_metadata()
                     s.markers = load_markers()
+                    s.titles = load_titles()
                     load_hub(mut s)
                 }
                 reload(mut s)
@@ -223,6 +240,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
         }
         .MediaOp(a) => media_action(mut s, move a, mut cmds)
+        .Import(a) => import_action(mut s, move a)
+        .Details(a) => details_action(mut s, move a)
+        .Organize(a) => organize_action(mut s, move a)
+        .Captions(a) => captions_action(mut s, move a)
+        .Previews(a) => previews_action(mut s, move a)
         .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Go(page) => {
@@ -297,7 +319,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .SeekTo(seconds) => player_seek_to(mut s.player, seconds)
         .AddSubtitle => {
             let path = choose_subtitle()
-            if path != "" { player_add_subtitle(path) }
+            if path != "" {
+                if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+                s.captions = Captions {}
+                player_add_subtitle(path)
+            }
         }
         .Stop => finish(mut s)
         .Volume(level) => {
@@ -322,12 +348,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
     if !s.locked && !s.prefs.child {
         s.metadata = load_metadata()
         s.markers = load_markers()
+        s.titles = load_titles()
     }
     reload(mut s)
     if s.prefs.version == 0 {
         s.status = "Could not read preferences. Changes will only last until LoomTV closes."
     }
-    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost } {
+    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
         if !s.locked && !s.prefs.child { load_hub(mut s) }
         run_desktop(move s)
     }

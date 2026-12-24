@@ -1,0 +1,43 @@
+namespace loom
+
+fn named(path: str) -> Media {
+    describe_video(path, std.path.file_name_in(std.path.host_flavor(), path) ?? "", "")
+}
+
+test "years inside movie titles stay in the title" {
+    let runner = named("/m/Blade.Runner.2049.2017.1080p.mkv")
+    assert runner.title == "Blade Runner 2049" && runner.year == "2017"
+    let wonder = named("/m/Wonder Woman 1984 (2020).mkv")
+    assert wonder.title == "Wonder Woman 1984" && wonder.year == "2020"
+    let bare = named("/m/Blade Runner 2049.mkv")
+    assert bare.title == "Blade Runner 2049" && bare.year == ""
+    let war = named("/m/1917.2019.mkv")
+    assert war.title == "1917" && war.year == "2019"
+    let heat = named("/m/Heat.1995.Directors.Cut.1080p.mkv")
+    assert heat.title == "Heat" && heat.year == "1995" && heat.kind == "Movie"
+}
+
+test "multi-episode files and revisions are episodes" {
+    for name in ["/t/Show.S01E01E02.mkv", "/t/Show.S01E01-E02.mkv", "/t/Show S01E01-02.mkv", "/t/Show.S01E01v2.mkv"] {
+        let item = named(name)
+        assert item.title == "Show" && item.episode == "S01E01" && item.kind == "Series"
+        assert item.episode_order == 1001
+    }
+    assert named("/t/Show.1920x1080.mkv").kind == "Movie"
+}
+
+test "organized folders give episodes their show name and year" {
+    if std.path.host_flavor() is .Windows { return }
+    let item = named("/tv/Sample Show (2011)/Season 02/S02E05 - A Quiet Day.mkv")
+    assert item.title == "Sample Show" && item.year == "2011"
+    assert item.episode == "S02E05" && item.episode_title == "A Quiet Day"
+    let numbered = named("/tv/Sample Show/Season 3/07 - Homecoming.mkv")
+    assert numbered.title == "Sample Show" && numbered.episode == "S03E07" && numbered.episode_title == "Homecoming"
+    let special = named("/tv/Sample Show/Specials/S00E01 - Extras.mkv")
+    assert special.title == "Sample Show" && special.episode_order == 1
+}
+
+test "fansub names use the number after the dash" {
+    let item = named("/anime/[Group] Sample_Show_-_10_[1080p].mkv")
+    assert item.title == "Sample Show" && item.episode == "S01E10" && item.kind == "Series"
+}

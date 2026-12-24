@@ -444,6 +444,7 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+    import_panel(s, mut v)
     v.col("backups", ui.Box { style: card, gap: 14.0 }) { mut v =>
         v.text("heading", "Profile backups", heading)
         v.text("help", "Backups contain all profiles, paths, lists and history in plain text.", soft)

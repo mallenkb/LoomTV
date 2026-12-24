@@ -139,6 +139,7 @@ def main():
         (package / "Contents/Resources/Server").mkdir(parents=True, exist_ok=True)
         subprocess.run(["node", "scripts/server-package.mjs", "--portable", package], cwd=APP, check=True)
         subprocess.run(["node", "scripts/detection-package.mjs", package], cwd=APP, check=True)
+        subprocess.run(["node", "scripts/workers-package.mjs", package], cwd=APP, check=True)
         shutil.copyfile(HERE / "README.md", package / "README.md")
         output = Path(shutil.make_archive(str(stage / package.name), "zip" if WIN else "gztar",
                                           root_dir=stage, base_dir=package.name))

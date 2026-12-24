@@ -42,6 +42,10 @@ def settings(mode, seed):
             title="Export all profiles, folder paths and watch history",
             initialfile="LoomTV profiles.json", defaultextension=".json",
             filetypes=[("LoomTV profiles", "*.json")])
+    if mode == 4:
+        return filedialog.askopenfilename(
+            title="Choose a trusted LoomTV Electron backup or profile export",
+            filetypes=[("LoomTV backup", "*.sqlite *.sqlite3 *.db *.json")])
     if mode == 3:
         return filedialog.askopenfilename(title="Choose a trusted LoomTV backup",
                                           filetypes=[("LoomTV profiles", "*.json")])
@@ -85,6 +89,9 @@ def handle(op, mode, a, b):
             from tkinter import messagebox
             messagebox.showerror("LoomTV", "Could not open the releases page.")
         return 0
+    if 32 <= op <= 38:
+        import worker
+        return worker.handle(op, mode, a, b)
     return -1
 
 
@@ -103,7 +110,7 @@ def serve(source, sink):
             reply = handle(op, mode, a, b)
             data = reply if isinstance(reply, bytes) else b""
             status = int(reply) if isinstance(reply, int) else 0
-            if len(data) > 4 * 1024 * 1024:
+            if len(data) > (64 if op == 34 else 4) * 1024 * 1024:
                 status, data = -1, b""
         except Exception:
             # A failed dialog, image or service must not take down other services.
@@ -125,7 +132,7 @@ if __name__ == "__main__":
         with suppress(BrokenPipeError):
             serve(sys.stdin.buffer, output)
     finally:
-        for module, stop in (("detection", 20), ("metadata", 9), ("media", 16), ("server", 30)):
+        for module, stop in (("detection", 20), ("metadata", 9), ("media", 16), ("server", 30), ("worker", 37)):
             if module in sys.modules:
                 with suppress(Exception):
                     handle(stop, 0, b"", b"")

@@ -1,0 +1,37 @@
+namespace loom
+
+test "Electron preview merges chosen roots once and preserves existing watch positions" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\media\\a.mp4" } else { "/media/a.mp4" }
+    let root = if std.path.host_flavor() is .Windows { "C:\\media" } else { "/media" }
+    let data = ElectronData {
+        roots: [root.clone()], favorites: [path.clone()], watchlist: [path.clone()],
+        history: [Watch { path: path.clone(), position_seconds: 20, duration_seconds: 100, completed: false }]
+    }
+    let p = initial_preferences(1)
+    record_watch(mut p, path, 35, 100)
+    merge_electron(mut p, data, [])
+    assert p.roots.len() == 0
+    let selected: Vec<str> = [root.clone()]
+    merge_electron(mut p, data, selected)
+    assert p.roots.len() == 1
+    assert p.favorites.len() == 1 && p.lists.len() == 1 && p.lists[0].paths.len() == 1
+    assert p.history.len() == 1 && p.history[0].position_seconds == 35
+    let child = initial_preferences(1)
+    child.child = true
+    merge_electron(mut child, data, selected)
+    assert child.roots.len() == 0 && child.favorites.len() == 0 && child.history.len() == 0
+}
+
+test "Electron imports respect disabled history and preserve local title details" {
+    let data = std.json.decode<ElectronData>(r#"{"history":[{"path":"/sample.mp4","position_seconds":50,"duration_seconds":60,"completed":false}],"titles":[{"title":"Sample","kind":"Movie","year":"2024","anime":true,"summary":"First"}]}"#)?
+    let p = initial_preferences(1)
+    p.track_history = false
+    merge_electron(mut p, data, [])
+    assert p.history.len() == 0
+    let book = TitleBook {}
+    merge_electron_titles(mut book, data.titles)
+    assert book.titles.len() == 1 && book.titles[0].anime
+    book.titles[0].summary = "Custom"
+    merge_electron_titles(mut book, data.titles)
+    assert book.titles.len() == 1 && book.titles[0].summary == "Custom"
+}

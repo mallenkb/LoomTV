@@ -1,0 +1,45 @@
+namespace loom
+
+// Background jobs run scripts/workers/<name>.mjs with the bundled Node runtime.
+// A job reads one JSON request on stdin and writes one JSON document on stdout.
+// Each feature owns its slots, so starting a job only replaces its own last one.
+pub extern service WorkerHost {
+    fn start(slot: u64, script: [u8], request: [u8]) -> i32 = "loom_worker_start"
+    fn size(slot: u64) -> i64 = "loom_worker_size"
+    fn take(slot: u64, mut result: [u8]) -> i64 = "loom_worker_take"
+    fn wait(slot: u64) = "loom_worker_wait"
+    fn cancel(slot: u64) = "loom_worker_cancel"
+    fn open(url: [u8]) = "loom_worker_open"
+}
+
+const SLOT_IMPORT: u64 = 0
+const SLOT_DETAILS: u64 = 1
+const SLOT_DETAILS_ART: u64 = 2
+const SLOT_SUBTITLES: u64 = 3
+const SLOT_PREVIEWS: u64 = 4
+const SLOT_ORGANIZE: u64 = 5
+const SLOT_MEDIA: u64 = 6
+const SLOT_MEDIA_ART: u64 = 7
+const SLOT_PLAYBACK: u64 = 8
+const SLOT_INTERFACE: u64 = 9
+const SLOT_COUNT: u64 = 12
+
+enum WorkerResult { Running, Failed, Done(str) }
+
+// Poll only after a successful start. Done and Failed both free the slot.
+fn worker_poll(slot: u64) -> WorkerResult needs { WorkerHost } {
+    let size = WorkerHost.size(slot)
+    if size == 0 { return .Running }
+    if size < 0 || size > 67108864 { return .Failed }
+    let count = size.to_u64()
+    let bytes = std.bytes.Bytes.zeroed(count)
+    let buf = bytes.slice_mut(0, count)
+    if WorkerHost.take(slot, mut buf) != size { return .Failed }
+    let text = bytes.to_str_range(0, count) ?? ""
+    if text == "" { return .Failed }
+    .Done(move text)
+}
+
+fn worker_shutdown() needs { WorkerHost } {
+    for slot in 0..SLOT_COUNT { WorkerHost.cancel(slot) }
+}

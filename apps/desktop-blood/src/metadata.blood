@@ -47,7 +47,7 @@ fn load_metadata() -> MetadataBook needs { std.sys.Fs, std.sys.Env } {
     } catch { _ => readonly.clone() }
 }
 
-priv fn save_metadata(saved: Edits) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn save_metadata(saved: Edits) -> bool needs { std.sys.Fs, std.sys.Env } {
     let dir = edits_folder()
     if saved.version != 1 || dir == "" { return false }
     try {
@@ -99,9 +99,10 @@ fn folder_health(s: State, mut v: ui.View<Msg>) {
     let normal = type_style(mut v, 15.0, ink(), true)
     let missing_poster: u64 = 0
     let missing_year: u64 = 0
-    for item in s.items {
+    for i in 0..s.items.len() {
+        let item = s.items[i]
         if !is_local_media_path(item.path) { continue }
-        if item.poster == "" { missing_poster += 1 }
+        if poster_path(s, i) == "" { missing_poster += 1 }
         if item.year == "" { missing_year += 1 }
     }
     let watch = if !s.metadata.monitor_ok { "Automatic scans unavailable. Use Refresh to scan again." }
@@ -130,7 +131,6 @@ fn metadata_panel(s: State, i: u64, mut v: ui.View<Msg>) {
         v.row("files", ui.Box { gap: 8.0 }) { mut v =>
             action(s, mut v, "info", "File info", false, .Metadata(.Info(i)))
             action(s, mut v, "finder", "Show in folder", false, .Metadata(.Reveal(i)))
-            action(s, mut v, "organize", "Rename or move", false, .Metadata(.Organize(i)))
         }
     }
 }

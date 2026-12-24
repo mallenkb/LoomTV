@@ -1,0 +1,58 @@
+namespace loom
+
+test "frame requests stay inside the playable duration" {
+    assert preview_time(10, 0) == 0
+    assert preview_time(1, 1) == 0
+    assert preview_time(15, 120) == 15
+    assert preview_time(121, 120) == 119
+}
+
+test "malformed frame pixels never reach the window" {
+    provide { std.mem.Arena } {
+        let rgba: [u8] = std.slice.new<u8>(4, 0u8)
+        assert preview_pixels("11aa00ff", mut rgba)
+        assert rgba[0] == 17 && rgba[1] == 170 && rgba[2] == 0 && rgba[3] == 255
+        assert !preview_pixels("abcd", mut rgba)
+        assert !preview_pixels("g0000000", mut rgba)
+    }
+}
+
+test "preview rejects stale playback, remote streams and restricted profiles" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [], results: [], playing: "/fixture/movie.mp4"
+    }
+    if std.path.host_flavor() is .Windows { s.playing = "C:\\fixture\\movie.mp4" }
+    s.player.running = true
+    s.player.duration = 120
+    s.previews.active = true
+    assert preview_open(s)
+    s.prefs.child = true
+    assert !preview_open(s)
+    s.prefs.child = false
+    s.locked = true
+    assert !preview_open(s)
+    s.locked = false
+    s.generation += 1
+    assert !preview_open(s)
+    s.playing = "https://example.invalid/movie.mp4"
+    assert !preview_allowed(s)
+}
+
+test "preview controls lay out headlessly for embedded and external playback" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [], results: [], playing: "/fixture/movie.mp4"
+    }
+    if std.path.host_flavor() is .Windows { s.playing = "C:\\fixture\\movie.mp4" }
+    s.player.running = true
+    s.player.duration = 180
+    s.player.embedded = true
+    s.previews.active = true
+    s.previews.running = true
+    check_layout(s, 920.0, 640.0)
+    s.player.embedded = false
+    s.previews.running = false
+    s.previews.failed = true
+    check_layout(s, 920.0, 640.0)
+}

@@ -1,0 +1,181 @@
+namespace loom
+
+// Keep the frame in memory. The source file and decoded pixels never enter
+// the poster cache or profile backups. The window owns one temporary texture.
+struct Previews {
+    active: bool = false
+    generation: u64 = 0
+    selected: u64 = 0
+    requested: u64 = 0
+    running: bool = false
+    failed: bool = false
+    pixels: str = ""
+}
+
+@derive(std.Json)
+struct PreviewRequest { path: str, seconds: u64 }
+
+@derive(std.Json)
+struct PreviewFrame { pixels: str }
+
+enum PreviewAction { Open, Select(u64), Retry, Jump, Cancel }
+
+fn preview_allowed(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.player.running && s.player.duration > 0 && is_local_media_path(s.playing)
+}
+
+fn preview_open(s: State) -> bool {
+    s.previews.active && s.previews.generation == s.generation && preview_allowed(s)
+}
+
+fn preview_time(seconds: u64, duration: u64) -> u64 {
+    if duration == 0 { return 0 }
+    if seconds >= duration { return duration - 1 }
+    seconds
+}
+
+priv fn request_frame(mut s: State) needs { WorkerHost } {
+    let seconds = s.previews.selected
+    let input = PreviewRequest { path: s.playing.clone(), seconds }
+    s.previews.requested = seconds
+    s.previews.pixels = ""
+    s.previews.running = WorkerHost.start(SLOT_PREVIEWS, "previews", std.json.encode(input)) == 1i32
+    s.previews.failed = !s.previews.running
+}
+
+priv fn close_preview(mut s: State) needs { WorkerHost } {
+    if s.previews.running { WorkerHost.cancel(SLOT_PREVIEWS) }
+    s.previews = Previews {}
+}
+
+fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost, Player } {
+    if msg is .Open {
+        if !preview_allowed(s) { return }
+        close_preview(mut s)
+        s.previews.active = true
+        s.previews.generation = s.generation
+        s.previews.selected = preview_time(s.player.seconds, s.player.duration)
+        request_frame(mut s)
+        return
+    }
+    if !preview_open(s) { return }
+    match move msg {
+        .Select(seconds) => {
+            let target = preview_time(seconds, s.player.duration)
+            if target == s.previews.selected { return }
+            s.previews.selected = target
+            // Coalesce drag events into the latest request while FFmpeg is busy.
+            if !s.previews.running { request_frame(mut s) }
+        }
+        .Jump => {
+            player_seek_to(mut s.player, s.previews.selected)
+            close_preview(mut s)
+        }
+        .Retry => if !s.previews.running { request_frame(mut s) }
+        .Cancel => close_preview(mut s)
+        .Open => {}
+    }
+}
+
+fn previews_poll(mut s: State) -> bool needs { WorkerHost } {
+    if !s.previews.active { return false }
+    if !preview_open(s) {
+        close_preview(mut s)
+        return true
+    }
+    if !s.previews.running { return false }
+    let result = worker_poll(SLOT_PREVIEWS)
+    if result is .Running { return false }
+    s.previews.running = false
+    if s.previews.selected != s.previews.requested {
+        request_frame(mut s)
+        return true
+    }
+    s.previews.failed = true
+    if result is .Done(payload) {
+        let frame = try { std.json.decode<PreviewFrame>(payload)? } catch { _ => return true }
+        if frame.pixels.len() == 192 * 108 * 8 {
+            s.previews.pixels = frame.pixels.clone()
+            s.previews.failed = false
+        }
+    }
+    true
+}
+
+priv fn preview_digit(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    255u8
+}
+
+fn preview_pixels(hex: str, mut pixels: [u8]) -> bool {
+    if hex.len() != pixels.len() * 2 { return false }
+    for i in 0..pixels.len() {
+        let high = preview_digit(hex.byte(i * 2))
+        let low = preview_digit(hex.byte(i * 2 + 1))
+        if high > 15 || low > 15 { return false }
+        pixels[i] = high * 16 + low
+    }
+    true
+}
+
+fn sync_preview(mut p: Previews, mut texture: Option<ui.ImageId>, mut window: ui.Window) -> bool
+    needs { ui.WindowHost } {
+    if p.active && !p.running && !p.failed && p.pixels == "" { return false }
+    let changed = false
+    if texture is .Some(image) {
+        window.release_image(image)
+        texture = .None
+        changed = true
+    }
+    if !p.active || p.pixels == "" { return changed }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(192 * 108 * 4, 0u8)
+        p.failed = !preview_pixels(p.pixels, mut pixels)
+        p.pixels = ""
+        if !p.failed {
+            let image = window.upload_image(pixels, 192, 108)
+            if image.is_none() { p.failed = true }
+            else { texture = .Some(image) }
+        }
+    }
+    true
+}
+
+// The embedded player reserves the lower 204 points for all controls.
+fn previews_panel(s: State, mut v: ui.View<Msg>) {
+    let strip = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(22.0, 14.0) })
+    let text = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 13.0, muted(), false)
+    let target = s.previews.selected
+    let at = clock_text(target)
+    let end = clock_text(s.player.duration)
+    let pause = if s.player.paused { "Resume" } else { "Pause" }
+    let width = v.width() - (if player_embedded(s.player) { 48.0 } else { 104.0 })
+    v.col("preview-strip", ui.Box { gap: 12.0, h: .Fixed(204.0), style: strip }) { mut v =>
+        v.row("frame-row", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            if s.posters.preview is .Some(image) && !s.previews.running && !s.previews.failed {
+                v.image("frame", ui.Size { w: 192.0, h: 108.0 }, image)
+            } else {
+                let status = if s.previews.failed { "Preview unavailable" } else { "Loading preview…" }
+                v.text_box("waiting", status, .Fixed(192.0), .Fixed(108.0), note)
+            }
+            v.col("preview-tools", ui.Box { gap: 10.0, w: .Fill }) { mut v =>
+                v.text("time", "Preview  $at  /  $end", text)
+                v.row("preview-actions", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    action(s, mut v, "jump", "Jump here", true, .Previews(.Jump))
+                    action(s, mut v, "cancel", "Back", false, .Previews(.Cancel))
+                    if s.previews.failed { action(s, mut v, "retry", "Retry", false, .Previews(.Retry)) }
+                    action(s, mut v, "pause", pause, false, .Pause)
+                    action(s, mut v, "stop", "Stop", false, .Stop)
+                }
+                v.text("hint", "Move the slider to preview a frame without seeking.", note)
+            }
+        }
+        if s.player.duration > 1 {
+            ui.kit.slider(mut v, "preview-time", "Preview time", target.to_f32(),
+                ui.kit.SliderSpec { max: (s.player.duration - 1).to_f32(), width, step: 1.0 },
+                .Dark, |value| .Previews(.Select(value.to_u64())))
+        }
+    }
+}

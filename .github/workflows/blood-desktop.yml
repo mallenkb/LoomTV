@@ -91,8 +91,8 @@ jobs:
         run: |
           export XDG_STATE_HOME="$(mktemp -d)" BLOOD_OFFLINE=1
           (cd apps/desktop-blood && out/blood-0.0.22/blood test src/*_tests.blood --engine native)
-          node --test apps/desktop-blood/scripts/detection.test.mjs apps/desktop-blood/scripts/server-sync.test.mjs
-          python3 -B apps/desktop-blood/portable/test_host.py
+          node --test apps/desktop-blood/scripts/*.test.mjs apps/desktop-blood/scripts/workers/*.test.mjs
+          python3 -B -m unittest discover -s apps/desktop-blood/portable
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: LoomTV-Blood-macos-arm64

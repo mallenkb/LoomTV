@@ -14,7 +14,7 @@ struct Browse {
 }
 
 fn has_catalog(page: Page) -> bool {
-    page is .Home | .Movies | .Series | .Favorites | .History | .Lists
+    page is .Home | .Movies | .Series | .Anime | .Favorites | .History | .Lists
 }
 
 fn is_shelf_view(s: State) -> bool {
@@ -67,7 +67,7 @@ fn filter_items(mut s: State) {
     }
     for path in s.prefs.favorites { favorites.insert(path.clone(), true) }
     let landing = is_shelf_view(s)
-    let group = s.page == .Series && s.query == ""
+    let group = (s.page == .Series || s.page == .Anime) && s.query == ""
     for i in 0..s.items.len() {
         let item = s.items[i]
         let favorite = favorites.contains(item.path)
@@ -88,25 +88,27 @@ fn filter_items(mut s: State) {
         if landing {
             if favorite && shelves.saved.len() < 8 { shelves.saved.push(i) }
             if item.kind == "Movie" && shelves.movies.len() < 8 { shelves.movies.push(i) }
-            if progress == 1 && shelves.featured is .None && item.poster != "" { shelves.featured = .Some(i) }
+            if progress == 1 && shelves.featured is .None && poster_path(s, i) != "" { shelves.featured = .Some(i) }
         }
         let include = match s.page {
             .Home => true
             .Movies => item.kind == "Movie"
             .Series => item.kind == "Series"
+            .Anime => is_anime(s, i)
             .Favorites => favorite
             .Lists => in_selected_list(s.prefs, item.path)
             .History => history.contains(item.path)
             _ => false
         }
-        if !include || (s.watch_filter != 0 && s.watch_filter != progress) || !media_matches(item, s.query) {
+        if !include || (s.watch_filter != 0 && s.watch_filter != progress) || !catalog_matches(s, i, s.query) {
             if s.page == .History {
                 if history.get_cloned(item.path) is .Some(n) { timeline[n] = .None }
             }
             continue
         }
         if (landing || group) && item.kind == "Series" {
-            if first.get_cloned(item.title) is .Some(pos) {
+            let series = title_key(item)
+            if first.get_cloned(series) is .Some(pos) {
                 // A series opens at the first unfinished episode in scan order.
                 let previous = indices[pos]
                 if progress != 3 {
@@ -116,7 +118,7 @@ fn filter_items(mut s: State) {
                 }
                 continue
             }
-            first.insert(item.title.clone(), indices.len())
+            first.insert(move series, indices.len())
         }
         if s.page != .History { indices.push(i) }
     }
@@ -145,23 +147,24 @@ fn page_end(s: State) -> u64 {
     if s.results.len() < s.offset + PAGE_SIZE { s.results.len() } else { s.offset + PAGE_SIZE }
 }
 
-fn add_poster(mut paths: Vec<str>, item: Media) {
-    if item.poster != "" { paths.push(item.poster.clone()) }
+fn add_poster(mut paths: Vec<str>, s: State, i: u64) {
+    let path = poster_path(s, i)
+    if path != "" { paths.push(move path) }
 }
 
 fn visible_posters(s: State) -> Vec<str> {
     if s.page == .Photos { return photo_paths(s) }
     let posters = Vec.new<str>()
     if s.detail is .Some(i) {
-        add_poster(mut posters, s.items[i])
+        add_poster(mut posters, s, i)
     } else if is_shelf_view(s) {
-        if s.browse.featured is .Some(i) { add_poster(mut posters, s.items[i]) }
-        for i in s.browse.continuing { add_poster(mut posters, s.items[i]) }
-        for i in s.browse.movies { add_poster(mut posters, s.items[i]) }
-        for i in s.browse.series { add_poster(mut posters, s.items[i]) }
-        for i in s.browse.saved { add_poster(mut posters, s.items[i]) }
+        if s.browse.featured is .Some(i) { add_poster(mut posters, s, i) }
+        for i in s.browse.continuing { add_poster(mut posters, s, i) }
+        for i in s.browse.movies { add_poster(mut posters, s, i) }
+        for i in s.browse.series { add_poster(mut posters, s, i) }
+        for i in s.browse.saved { add_poster(mut posters, s, i) }
     } else {
-        for pos in s.offset..page_end(s) { add_poster(mut posters, s.items[s.results[pos]]) }
+        for pos in s.offset..page_end(s) { add_poster(mut posters, s, s.results[pos]) }
     }
     move posters
 }

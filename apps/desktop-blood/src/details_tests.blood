@@ -1,0 +1,46 @@
+namespace loom
+
+priv fn detail_fixture() -> State {
+    State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video("/a.mkv", "Sample.S01E01.mkv", ""),
+                describe_video("/b.mkv", "Other.S01E01.mkv", "")],
+        results: [], detail: .Some(0)
+    }
+}
+
+test "details only accept a result for the current adult title" {
+    let s = detail_fixture()
+    s.details.key = title_key(s.items[0])
+    assert current_details(s) is .Some(_)
+    s.detail = .Some(1)
+    assert current_details(s) is .None
+    s.detail = .Some(0)
+    s.locked = true
+    assert current_details(s) is .None
+    s.locked = false
+    s.prefs.child = true
+    assert current_details(s) is .None
+}
+
+test "saved trailer actions only allow canonical YouTube watch links" {
+    assert details_trailer("https://www.youtube.com/watch?v=aBCdEfGh-12")
+    assert !details_trailer("https://www.youtube.com/watch?v=bad&next=1!")
+    assert !details_trailer("https://example.invalid/watch?v=aBCdEfGh-12")
+}
+
+test "cinemeta records and episode panels accept missing optional fields" {
+    let s = detail_fixture()
+    let info = std.json.decode<TitleInfo>(r#"{"key":"","title":"Sample","kind":"Series","imdb":"tt0000001","rating":85,"cast":[{"name":"One"}],"episodes":[{"order":1001,"title":"Part one","air_date":"2024-02-01"}]}"#)?
+    info.key = title_key(s.items[0])
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    assert title_for_item(s, 0) is .Some(_)
+    let panel = ui.View.new<Msg>(512, 920.0, 640.0)
+    details_panel(s, mut panel)
+    assert panel.decl.len() > 5
+    s.prefs.child = true
+    let restricted = ui.View.new<Msg>(512, 920.0, 640.0)
+    details_panel(s, mut restricted)
+    assert restricted.decl.len() == 0
+}

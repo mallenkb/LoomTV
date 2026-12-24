@@ -22,7 +22,7 @@ test "desktop routes build headless layouts at the minimum window size" {
         results: []
     }
     let routes: Vec<Page> = [.Home, .Movies, .Series, .Favorites, .History, .Folders, .Lists,
-                             .Settings, .Server, .Live, .Discover, .Downloads, .Photos]
+                             .Settings, .Server, .Live, .Discover, .Downloads, .Photos, .Anime]
     for route in routes {
         s.page = route
         filter_items(mut s)
@@ -33,5 +33,34 @@ test "desktop routes build headless layouts at the minimum window size" {
     check_layout(s, 1250.0, 820.0)
     s.detail = .None
     s.locked = true
+    check_layout(s, 920.0, 640.0)
+}
+
+test "populated Electron import, title details and local subtitle controls lay out headlessly" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\Signal.mkv" } else { "/fixture/Signal.mkv" }
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Settings,
+        items: [describe_video(path, "Signal.2024.S01E03.mkv", "")], results: []
+    }
+    s.importer.preview = .Some(ElectronData { roots: ["/fiction", "/examples"], favorites: [path.clone()] })
+    check_layout(s, 920.0, 640.0)
+    s.page = .Series
+    s.detail = .Some(0)
+    let key = title_key(s.items[0])
+    put_title(mut s.titles, TitleInfo {
+        key: key.clone(), title: "Signal", year: "2024", kind: "Series", genres: ["Adventure"],
+        summary: "A fictional story.", cast: [Person { name: "Sample Actor" }],
+        episodes: [EpisodeInfo { order: 1003, title: "Arrival" }]
+    })
+    index_titles(mut s.titles)
+    s.details = Details { key: move key, query: "Signal",
+        matches: [DetailsMatch { title: "Signal", year: "2024", id: "tt1234567" }] }
+    check_layout(s, 920.0, 640.0)
+    s.playing = path.clone()
+    s.player.running = true
+    s.player.section = 2
+    s.player.duration = 120
+    s.captions.open = true
+    s.captions.matches.files.push(CaptionFile { path: "/fixture/movie.en.srt", label: "English" })
     check_layout(s, 920.0, 640.0)
 }

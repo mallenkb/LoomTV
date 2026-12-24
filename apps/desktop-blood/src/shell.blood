@@ -39,6 +39,7 @@ fn title_for(page: Page) -> str {
         .Server => "Server"
         .Discover => "Discover"
         .Downloads => "Downloads"
+        .Anime => "Anime"
     }
 }
 
@@ -90,7 +91,7 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
     let soft = type_style(mut v, 12.0, muted(), true)
     let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0e0e10, 1.0)), pad: ui.Insets.xy(13.0, 18.0) })
     let top_pages: [Page; 4] = [.Home, .Discover, .Live, .Server]
-    let library: [Page; 5] = [.Movies, .Series, .Photos, .Downloads, .Folders]
+    let library: [Page; 6] = [.Movies, .Series, .Anime, .Photos, .Downloads, .Folders]
     let personal: [Page; 3] = [.Favorites, .Lists, .History]
     v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, gap: 14.0, style: frame }) { mut v =>
         v.row("brand", ui.Box { pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
@@ -159,7 +160,7 @@ fn cover_color(i: u64) -> ui.Color {
 fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
     let item = s.items[i]
     let h = w * 1.5
-    let image = poster_id(s.posters, item.poster)
+    let image = poster_id(s.posters, poster_path(s, i))
     let frame = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: cover_color(i), to: panel(), vertical: true })
         clip_children: true, radius: 10.0, corners: .Squircle
@@ -372,7 +373,7 @@ fn episode_links(s: State, i: u64, mut v: ui.View<Msg>) {
     let episodes = Vec.new<u64>()
     let selected: u64 = 0
     for j in 0..s.items.len() {
-        if s.items[j].title == item.title && s.items[j].episode != "" {
+        if s.items[j].title == item.title && s.items[j].year == item.year && s.items[j].episode != "" {
             if j == i { selected = episodes.len() }
             episodes.push(j)
         }
@@ -402,7 +403,7 @@ fn episode_links(s: State, i: u64, mut v: ui.View<Msg>) {
         let progress = resume_seconds(s.prefs, ep.path)
         v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
             action(s, mut v, "episode", ep.episode, i == j, .Detail(j))
-            v.text_box("file", ep.description, .Fill, .Fixed(20.0), soft)
+            v.text_box("file", episode_label(s, j), .Fill, .Fixed(20.0), soft)
             if watched(s.prefs, ep.path) { v.text("seen", "Watched", gold) }
             action(s, mut v, "play", if progress > 0 { "Resume" } else { "Play" }, false, .Play(j))
         }
@@ -422,8 +423,12 @@ fn content(s: State, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .Back)
         v.scroll("detail$i", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
             feature(s, i, true, mut v)
+            if !s.prefs.child { details_panel(s, mut v) }
             list_actions(s, i, mut v)
-            if !s.prefs.child { metadata_panel(s, i, mut v) }
+            if !s.prefs.child {
+                metadata_panel(s, i, mut v)
+                organize_panel(s, mut v)
+            }
             episode_links(s, i, mut v)
         }
         return

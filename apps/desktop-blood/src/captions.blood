@@ -1,0 +1,127 @@
+namespace loom
+
+@derive(std.Json)
+struct CaptionSearch { video: str }
+
+@derive(std.Json)
+struct CaptionFile { path: str, label: str }
+
+@derive(std.Json)
+struct CaptionMatches { files: Vec<CaptionFile> = [], truncated: bool = false }
+
+struct Captions {
+    running: bool = false
+    open: bool = false
+    generation: u64 = 0
+    index: u64 = 0
+    matches: CaptionMatches = CaptionMatches {}
+    notice: str = ""
+}
+
+enum CaptionAction { Find, Cancel, Previous, Next, Load(u64, u64) }
+
+fn can_find_captions(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.player.running && is_local_media_path(s.playing)
+}
+
+fn caption_browser_open(s: State) -> bool {
+    s.captions.open && s.captions.generation == s.generation && can_find_captions(s)
+}
+
+fn caption_extension(path: str) -> bool {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "sup" | "smi" | "ttml" => true
+        _ => false
+    }
+}
+
+// A file can disappear or become a symlink between discovery and selection.
+priv fn caption_readable(path: str) -> bool needs { std.sys.Fs } {
+    if !is_local_media_path(path) || path.contains("\0") || !caption_extension(path) { return false }
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind == .File && info.len > 0 && info.len <= 67108864 && std.sys.Fs.resolve(path)? == path
+    } catch { _ => false }
+}
+
+fn captions_action(mut s: State, move msg: CaptionAction) needs { WorkerHost, Player, std.sys.Fs } {
+    if !can_find_captions(s) { return }
+    if msg is .Find {
+        let request = CaptionSearch { video: s.playing.clone() }
+        s.captions = Captions { open: true, generation: s.generation }
+        s.captions.running = WorkerHost.start(SLOT_SUBTITLES, "captions", std.json.encode(request)) == 1i32
+        if !s.captions.running { s.captions.notice = "Could not start the subtitle search." }
+        return
+    }
+    if !caption_browser_open(s) { return }
+    let count = s.captions.matches.files.len()
+    match move msg {
+        .Find => {}
+        .Cancel => {
+            if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+            s.captions = Captions {}
+        }
+        .Previous => if s.captions.index > 0 { s.captions.index -= 1 }
+        .Next => if s.captions.index + 1 < count { s.captions.index += 1 }
+        .Load(generation, index) => {
+            if generation != s.generation || index != s.captions.index || index >= count { return }
+            let path = s.captions.matches.files[index].path
+            if !caption_readable(path) {
+                s.captions.notice = "This file changed or is unavailable. Search again."
+                s.captions.matches = CaptionMatches {}
+                return
+            }
+            player_add_subtitle(path)
+            s.captions = Captions {}
+        }
+    }
+}
+
+fn captions_poll(mut s: State) -> bool needs { WorkerHost } {
+    if !s.captions.open { return false }
+    if !caption_browser_open(s) {
+        if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+        s.captions = Captions {}
+        return true
+    }
+    if !s.captions.running { return false }
+    match worker_poll(SLOT_SUBTITLES) {
+        .Running => return false
+        .Failed => s.captions.notice = "Could not read the video folder."
+        .Done(text) => {
+            try {
+                let matches = std.json.decode<CaptionMatches>(text)?
+                if matches.files.len() == 0 {
+                    s.captions.notice = if matches.truncated { "Search limit reached. Use Add file." }
+                        else { "No matching subtitles beside this video or in subtitle folders." }
+                }
+                s.captions.matches = move matches
+            } catch { _ => s.captions.notice = "Could not read the subtitle results." }
+        }
+    }
+    s.captions.running = false
+    true
+}
+
+// Occupies the existing player options row, including at the minimum width.
+fn captions_panel(s: State, mut v: ui.View<Msg>) {
+    if !caption_browser_open(s) { return }
+    let style = type_style(mut v, 13.0, ink(), false)
+    let c = s.captions
+    let count = c.matches.files.len()
+    action(s, mut v, "back-subtitles", if c.running { "Cancel" } else { "Back" }, false, .Captions(.Cancel))
+    if c.running {
+        v.text("finding", "Looking for local subtitles…", style)
+    } else if c.index < count {
+        let limit = if c.matches.truncated { "+" } else { "" }
+        v.text("counter", "${c.index + 1} / $count$limit", style)
+        if c.index > 0 { action(s, mut v, "previous-file", "Previous", false, .Captions(.Previous)) }
+        v.text_box("filename", c.matches.files[c.index].label, .Fill, .Fixed(20.0), style)
+        if c.index + 1 < count { action(s, mut v, "next-file", "Next", false, .Captions(.Next)) }
+        action(s, mut v, "load-file", "Use subtitles", true, .Captions(.Load(c.generation, c.index)))
+    } else {
+        v.text_box("notice", c.notice, .Fill, .Fixed(20.0), style)
+        action(s, mut v, "retry", "Search again", false, .Captions(.Find))
+        action(s, mut v, "choose", "Add file", false, .AddSubtitle)
+    }
+}

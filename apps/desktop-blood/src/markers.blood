@@ -18,7 +18,7 @@ fn load_markers() -> Markers needs { std.sys.Fs, std.sys.Env } {
     } catch { _ => Markers { version: 0 } }
 }
 
-priv fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
     let base = std.sys.state_dir() ?? ""
     if m.version != 1 || base == "" { return false }
     let dir = std.path.join(base, "loomtv-blood")

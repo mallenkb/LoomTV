@@ -1,0 +1,33 @@
+namespace loom
+
+test "local subtitle results belong to one playing video in one adult session" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: []
+    }
+    s.player.running = true
+    s.playing = if std.path.host_flavor() is .Windows { "C:\\fixture\\episode.mkv" } else { "/fixture/episode.mkv" }
+    s.generation = 3
+    s.captions = Captions { open: true, generation: 3 }
+    assert caption_browser_open(s)
+    s.generation = 4
+    assert !caption_browser_open(s)
+    s.generation = 3
+    s.prefs.child = true
+    assert !caption_browser_open(s)
+    assert !profile_permits(s, .Captions(.Find))
+    s.prefs.child = false
+    s.locked = true
+    assert !caption_browser_open(s)
+    s.locked = false
+    s.playing = "https://example.invalid/video.mp4"
+    assert !can_find_captions(s)
+}
+
+test "subtitle results decode filenames and retain the search limit" {
+    let data = r#"{"files":[{"path":"/fixture/film.en.SRT","label":"English · film.en.SRT"}],"truncated":true}"#
+    let result = std.json.decode<CaptionMatches>(data)?
+    assert result.truncated && result.files.len() == 1
+    assert caption_extension(result.files[0].path)
+    assert !caption_extension("film.srt.mp4")
+    assert !caption_extension("film.srt/command")
+}

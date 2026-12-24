@@ -205,7 +205,7 @@ static int64_t rpc(uint32_t op, uint32_t mode, const void *a, size_t n, const vo
     int64_t status;
     uint32_t count;
     if (!send_bytes(hdr, sizeof hdr) || !send_bytes(a, n) || !send_bytes(b, m) ||
-        !read_bytes(&status, sizeof status) || !read_bytes(&count, sizeof count) || count > 4194304) goto lost;
+        !read_bytes(&status, sizeof status) || !read_bytes(&count, sizeof count) || count > (op == 34 ? 67108864u : 4194304u)) goto lost;
     if (count > cap) {
         uint8_t discard[4096];
         while (count) {
@@ -261,3 +261,9 @@ uint64_t loom_server_snapshot(LOOM_OUT){return safe(rpc(28,(uint32_t)cap,NULL,0,
 uint64_t loom_server_epoch(void){return safe(SIMPLE(29,0));}
 void loom_server_shutdown(void){if(connected)SIMPLE(30,0);}
 void loom_settings_updates(void){SIMPLE(31,0);}
+int32_t loom_worker_start(uint64_t slot,LOOM_INPUT,const uint8_t *b,size_t m){return rpc(32,(uint32_t)slot,a,n,b,m,NULL,0)==1;}
+int64_t loom_worker_size(uint64_t slot){return SIMPLE(33,(uint32_t)slot);}
+int64_t loom_worker_take(uint64_t slot,LOOM_OUT){return rpc(34,(uint32_t)slot,NULL,0,NULL,0,dst,cap);}
+void loom_worker_wait(uint64_t slot){if(connected)SIMPLE(38,(uint32_t)slot);}
+void loom_worker_cancel(uint64_t slot){if(connected)SIMPLE(35,(uint32_t)slot);}
+void loom_worker_open(LOOM_INPUT){rpc(36,0,a,n,NULL,0,NULL,0);}

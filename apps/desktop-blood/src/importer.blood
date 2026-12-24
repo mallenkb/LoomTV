@@ -1,0 +1,193 @@
+namespace loom
+
+@derive(std.Json)
+struct ImportedTitle {
+    title: str, kind: str, year: str, anime: bool, summary: str
+}
+
+@derive(std.Json)
+struct ElectronData {
+    issue: str = ""
+    roots: Vec<str> = []
+    favorites: Vec<str> = []
+    watchlist: Vec<str> = []
+    history: Vec<Watch> = []
+    titles: Vec<ImportedTitle> = []
+    skipped: u64 = 0
+}
+
+struct Importer {
+    running: bool = false
+    preview: Option<ElectronData> = .None
+    selected: Vec<str> = []
+    index: u64 = 0
+    notice: str = ""
+}
+
+enum ImportAction { Choose, Previous, Next, Toggle, Apply, Cancel }
+
+// A merge keeps existing local progress and list order. An unchecked folder
+// is never added to a scan, even if the backup contains history from it.
+fn import_paths(mut paths: Vec<str>, incoming: Vec<str>) {
+    let seen = Map.new<str, bool>()
+    for path in paths { seen.insert(path.clone(), true) }
+    for path in incoming {
+        if !local_path(path) || seen.contains(path) { continue }
+        seen.insert(path.clone(), true)
+        paths.push(path.clone())
+    }
+}
+
+fn merge_electron(mut p: Preferences, data: ElectronData, selected: Vec<str>) {
+    if p.version != 1 || p.child { return }
+    for root in selected {
+        if local_path(root) && approved(data.roots, root) { add_root(mut p, root) }
+    }
+    import_paths(mut p.favorites, data.favorites)
+    if data.watchlist.len() > 0 {
+        let at = p.lists.len()
+        for i in 0..p.lists.len() {
+            if p.lists[i].name == "Electron watchlist" { at = i; break }
+        }
+        if at == p.lists.len() { p.lists.push(MediaList { name: "Electron watchlist" }) }
+        import_paths(mut p.lists[at].paths, data.watchlist)
+    }
+    if !p.track_history { return }
+    let seen = Map.new<str, bool>()
+    for watch in p.history { seen.insert(watch.path.clone(), true) }
+    for watch in data.history {
+        if !local_path(watch.path) || seen.contains(watch.path) { continue }
+        seen.insert(watch.path.clone(), true)
+        p.history.push(watch.clone())
+    }
+}
+
+fn merge_electron_titles(mut book: TitleBook, titles: Vec<ImportedTitle>) {
+    for entry in titles {
+        let key = title_key_parts(entry.kind, entry.title, entry.year)
+        if book.index.contains(key) { continue }
+        put_title(mut book, TitleInfo {
+            key: move key, title: entry.title.clone(), kind: entry.kind.clone(),
+            year: entry.year.clone(), anime: entry.anime, summary: entry.summary.clone()
+        })
+    }
+    index_titles(mut book)
+}
+
+priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.importer.preview is .None || s.prefs.version != 1 { return }
+    if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+    let count = s.importer.selected.len()
+    let note = "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Title details are shared by adult profiles. Existing entries stay unchanged."
+    if SettingsHost.confirm("Import Electron library?", note) != 1 { return }
+    let .Some(data) = s.importer.preview else { return }
+    let next = s.prefs.clone()
+    merge_electron(mut next, data, s.importer.selected)
+    if std.json.encode(next).len > 33554432 || !save_preferences(next) {
+        s.importer.notice = "Could not save the merged profile. Check space and the 32 MB size limit."
+        return
+    }
+    s.prefs = move next
+    let titles_saved = true
+    if data.titles.len() > 0 {
+        let book = s.titles.clone()
+        merge_electron_titles(mut book, data.titles)
+        if save_titles(book) { s.titles = move book } else { titles_saved = false }
+    }
+    s.importer = Importer {}
+    if count > 0 { reload(mut s) }
+    filter_items(mut s)
+    s.importer.notice = if titles_saved { "Imported missing entries. Your Electron files are unchanged." }
+        else { "Saved the profile, but could not save title details." }
+}
+
+fn import_action(mut s: State, move msg: ImportAction)
+    needs { WorkerHost, SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child { return }
+    match move msg {
+        .Cancel => {
+            if s.importer.running { WorkerHost.cancel(SLOT_IMPORT) }
+            s.importer = Importer {}
+        }
+        .Choose => {
+            if s.importer.running || s.prefs.version != 1 { return }
+            let path = prompt_setting(4, "")
+            if path == "" { return }
+            s.importer = Importer {}
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(path)) == 1i32
+            if !s.importer.running { s.importer.notice = "Could not start the import preview." }
+        }
+        .Apply => apply_import(mut s)
+        .Previous => if s.importer.index > 0 { s.importer.index -= 1 }
+        .Next => {
+            if s.importer.preview is .Some(data) && s.importer.index + 1 < data.roots.len() {
+                s.importer.index += 1
+            }
+        }
+        .Toggle => {
+            let .Some(data) = s.importer.preview else { return }
+            if s.importer.index >= data.roots.len() { return }
+            let path = data.roots[s.importer.index]
+            if approved(s.importer.selected, path) {
+                s.importer.selected.retain(|other: str| -> bool { other != path })
+            } else { s.importer.selected.push(path.clone()) }
+        }
+    }
+}
+
+fn import_poll(mut s: State) -> bool needs { WorkerHost } {
+    if !s.importer.running { return false }
+    match worker_poll(SLOT_IMPORT) {
+        .Running => return false
+        .Failed => s.importer.notice = "Could not read this Electron backup."
+        .Done(text) => {
+            let data = try { std.json.decode<ElectronData>(text)? } catch { _ => ElectronData { issue: "format" } }
+            s.importer.notice = match data.issue {
+                "live" => "Choose an exported backup. The database has active sidecar files."
+                "owner" => "Export a profile from Electron to import its local progress."
+                "size" => "This backup is too large. Try an Electron profile export."
+                "" => ""
+                _ => "Choose an Electron database backup or an adult profile export."
+            }
+            if data.issue == "" { s.importer.preview = .Some(move data) }
+        }
+    }
+    s.importer.running = false
+    true
+}
+
+fn import_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    let label = type_style(mut v, 13.0, muted(), false)
+    v.col("electron-import", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "Import from LoomTV Electron", type_style(mut v, 15.0, ink(), true))
+        if s.importer.notice != "" { v.text("notice", s.importer.notice, label) }
+        if s.importer.running {
+            v.text("reading", "Reading backup…", label)
+            action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
+        } else if s.importer.preview is .Some(data) {
+            let n = data.history.len()
+            let progress = if s.prefs.track_history { "$n history entries" } else { "History disabled" }
+            v.text("stats", "$progress    ${data.favorites.len()} favorites    ${data.watchlist.len()} watchlist    ${data.titles.len()} titles    ${data.skipped} skipped", label)
+            let i = s.importer.index
+            if i < data.roots.len() {
+                let path = data.roots[i]
+                let marked = approved(s.importer.selected, path)
+                v.text_box("path", path, .Fill, .Fixed(28.0), label)
+                v.row("choose", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("count", "Folder ${i+1} of ${data.roots.len()}", label)
+                    if i > 0 { action(s, mut v, "prev", "Previous", false, .Import(.Previous)) }
+                    if i+1 < data.roots.len() { action(s, mut v, "next", "Next", false, .Import(.Next)) }
+                    action(s, mut v, "toggle", if marked { "Remove from scan" } else { "Include in scan" }, marked, .Import(.Toggle))
+                }
+            }
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                action(s, mut v, "apply", "Merge into this profile", true, .Import(.Apply))
+                action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
+            }
+        } else {
+            v.text("source", "Choose a trusted database backup for the unlocked owner or a profile export for local progress.", label)
+            action(s, mut v, "choose", "Preview Electron backup", false, .Import(.Choose))
+        }
+    }
+}
