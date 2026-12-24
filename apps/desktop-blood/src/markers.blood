@@ -1,0 +1,99 @@
+namespace loom
+
+@derive(std.Json)
+struct SkipRange { path: str, kind: str, begin: u64, until: u64 }
+
+@derive(std.Json)
+struct Markers { version: u64 = 1, ranges: Vec<SkipRange> = [] }
+
+fn load_markers() -> Markers needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return Markers { version: 0 } }
+    let file = std.path.join(std.path.join(base, "loomtv-blood"), "markers.json")
+    try {
+        if !std.sys.Fs.exists(file)? { return Markers {} }
+        let data = std.json.decode<Markers>(std.sys.Fs.read_text(file)?)?
+        if data.version != 1 { return Markers { version: 0 } }
+        move data
+    } catch { _ => Markers { version: 0 } }
+}
+
+priv fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if m.version != 1 || base == "" { return false }
+    let dir = std.path.join(base, "loomtv-blood")
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        std.sys.write_text(std.path.join(dir, "markers.json"), std.json.encode(m))?
+        true
+    } catch { _ => false }
+}
+
+enum MarkerAction { Begin, End, Clear }
+
+priv fn marker_kind(page: u64) -> str {
+    if page == 5 { "recap" } else if page == 6 { "credits" } else { "intro" }
+}
+
+// The duration is outside the valid start interval. An end of zero is unfinished.
+priv fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u64) {
+    for r in m.ranges {
+        if r.path == path && r.kind == kind && r.begin < duration {
+            return (r.begin, if r.until <= duration { r.until } else { 0u64 })
+        }
+    }
+    (duration, 0u64)
+}
+
+fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerAction)
+    needs { std.sys.Fs, std.sys.Env } {
+    if m.version != 1 || !path.starts_with("/") || p.duration == 0 { return }
+    let kind = marker_kind(p.section)
+    let (start, end) = marker_range(m, path, kind, p.duration)
+    let now = p.seconds
+    let (begin, until) = match move edit {
+        .Begin => {
+            if now >= p.duration { return }
+            (now, if end > now { end } else if kind == "credits" { p.duration } else { 0u64 })
+        }
+        .End => {
+            if start >= now || now > p.duration { return }
+            (start, now)
+        }
+        .Clear => (p.duration, 0u64)
+    }
+    m.ranges.retain(|r: SkipRange| -> bool { r.path != path || r.kind != kind })
+    if begin < p.duration {
+        m.ranges.push(SkipRange { path: path.clone(), kind: kind.clone(), begin, until })
+    }
+    if !save_markers(m) { m = load_markers(); m.version = 0 }
+}
+
+fn marker_editor(s: State, mut v: ui.View<Msg>) {
+    let section = s.player.section
+    let style = type_style(mut v, 13.0, ink(), false)
+    if s.markers.version == 0 { v.text("warning", "Skip markers are read-only.", style); return }
+    action(s, mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
+    action(s, mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
+    action(s, mut v, "credits", "Credits", section == 6, .Transport(.Section(6)))
+    let (begin, until) = marker_range(s.markers, s.playing, marker_kind(section), s.player.duration)
+    let start = if begin < s.player.duration { clock_text(begin) } else { "--:--" }
+    let end = if until > begin { clock_text(until) } else { "--:--" }
+    v.text_box("range", "$start to $end", .Fill, .Fixed(20.0), style)
+    action(s, mut v, "start", "Set start", false, .Transport(.Marker(.Begin)))
+    if s.player.seconds > begin { action(s, mut v, "end", "Set end", false, .Transport(.Marker(.End))) }
+    if begin < s.player.duration { action(s, mut v, "clear", "Clear", false, .Transport(.Marker(.Clear))) }
+}
+
+fn skip_action(s: State, mut v: ui.View<Msg>) {
+    if !s.playing.starts_with("/") { return }
+    for r in s.markers.ranges {
+        if r.path == s.playing && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
+            action(s, mut v, "skip", "Skip ${r.kind}", true, .SeekTo(r.until))
+            return
+        }
+    }
+}

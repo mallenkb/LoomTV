@@ -62,8 +62,9 @@ fn episode_code(word: str) -> str {
 }
 
 fn episode_number(code: str) -> u64 {
-    if code == "" { return 0 }
+    if code.len() < 4 || code.len() > 7 || !code.starts_with("S") { return 0 }
     let middle = digit_end(code, 1)
+    if middle < 2 || middle > 3 || middle >= code.len() || code.byte(middle) != 'E' { return 0 }
     let season = std.num.parse_u64(code[1..middle]) ?? 0
     let number = std.num.parse_u64(code[middle + 1..]) ?? 0
     season * 1000 + number

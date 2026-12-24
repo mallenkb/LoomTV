@@ -8,11 +8,12 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["loom_choose_path", "loom_poster", "loom_player_*", "loom_open_server", "loom_server_prompt"]
+        symbols: ["loom_choose_path", "loom_poster", "loom_player_*", "loom_open_server", "loom_server_*", "loom_metadata_*", "loom_settings_*", "loom_media_*"]
         macos: Link {
-            c_sources: ["native/platform.m", "native/server.m", "native/player.m"]
+            c_sources: ["native/platform.m", "native/server.m", "native/player.m", "native/metadata.m", "native/settings.m", "native/media.m"]
+            include_dirs: ["native/mpv-headers"]
             c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "UniformTypeIdentifiers"]
+            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "UniformTypeIdentifiers", "CoreServices", "CoreMedia", "AVFoundation", "OpenGL", "Quartz", "MediaPlayer", "IOKit"]
         }
     } }
 }

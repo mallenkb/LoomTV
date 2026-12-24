@@ -9,12 +9,53 @@ pub struct Watch {
 }
 
 @derive(std.Json)
+pub struct MediaList {
+    name: str,
+    paths: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct LocalProfile {
+    profile: str,
+    roots: Vec<str> = [],
+    favorites: Vec<str> = [],
+    history: Vec<Watch> = [],
+    volume: u64 = 80,
+    lists: Vec<MediaList> = [],
+    selected_list: u64 = 0,
+    resume: bool = true,
+    track_history: bool = true,
+    autoplay: bool = false,
+    accent_rgb: u32 = 0xffac38,
+    photo_root: str = "",
+    downloads: Vec<str> = [],
+    recent_files: Vec<str> = [],
+    playlist: str = "",
+    channel_favorites: Vec<str> = [],
+}
+
+// Keep the active profile at the top level so the original single-profile
+// file decodes without a migration. Profiles never share mutable state.
+@derive(std.Json)
 pub struct Preferences {
     version: u64,
     roots: Vec<str>,
     favorites: Vec<str>,
     history: Vec<Watch>,
     volume: u64,
+    profile: str = "Default",
+    lists: Vec<MediaList> = [],
+    selected_list: u64 = 0,
+    resume: bool = true,
+    track_history: bool = true,
+    autoplay: bool = false,
+    accent_rgb: u32 = 0xffac38,
+    photo_root: str = "",
+    downloads: Vec<str> = [],
+    recent_files: Vec<str> = [],
+    playlist: str = "",
+    channel_favorites: Vec<str> = [],
+    others: Vec<LocalProfile> = [],
 }
 
 // Version zero is a read-only session. Never replace unreadable or newer state.
@@ -91,6 +132,11 @@ pub fn watched(p: Preferences, path: str) -> bool {
 }
 
 pub fn resume_seconds(p: Preferences, path: str) -> u64 {
+    if !p.resume { return 0 }
+    saved_position(p, path)
+}
+
+fn saved_position(p: Preferences, path: str) -> u64 {
     for item in p.history {
         if item.path != path { continue }
         if item.completed || item.position_seconds <= 10 { return 0 }
@@ -116,7 +162,7 @@ priv fn remember_watch(mut p: Preferences, path: str, position: u64, duration: u
 }
 
 pub fn record_watch(mut p: Preferences, path: str, position_seconds: u64, duration_seconds: u64) {
-    if path == "" || position_seconds == 0 { return }
+    if !p.track_history || path == "" || position_seconds == 0 { return }
     let position = if duration_seconds > 0 && position_seconds > duration_seconds {
         duration_seconds
     } else { position_seconds }
@@ -136,4 +182,146 @@ pub fn toggle_watched(mut p: Preferences, path: str) {
         }
         remember_watch(mut p, path, duration, duration, true)
     }
+}
+
+fn activate_profile(mut p: Preferences, move next: LocalProfile) {
+    let previous = LocalProfile {
+        profile: std.mem.replace(mut p.profile, move next.profile),
+        roots: std.mem.replace(mut p.roots, move next.roots),
+        favorites: std.mem.replace(mut p.favorites, move next.favorites),
+        history: std.mem.replace(mut p.history, move next.history),
+        lists: std.mem.replace(mut p.lists, move next.lists),
+        photo_root: std.mem.replace(mut p.photo_root, move next.photo_root),
+        downloads: std.mem.replace(mut p.downloads, move next.downloads),
+        recent_files: std.mem.replace(mut p.recent_files, move next.recent_files),
+        playlist: std.mem.replace(mut p.playlist, move next.playlist),
+        channel_favorites: std.mem.replace(mut p.channel_favorites, move next.channel_favorites),
+        selected_list: p.selected_list,
+        volume: p.volume,
+        resume: p.resume,
+        track_history: p.track_history,
+        autoplay: p.autoplay,
+        accent_rgb: p.accent_rgb,
+    }
+    p.selected_list = next.selected_list
+    p.volume = next.volume
+    p.resume = next.resume
+    p.track_history = next.track_history
+    p.autoplay = next.autoplay
+    p.accent_rgb = next.accent_rgb
+    p.others.push(move previous)
+}
+
+fn list_has(list: MediaList, path: str) -> bool {
+    for entry in list.paths { if entry == path { return true } }
+    false
+}
+
+fn in_selected_list(p: Preferences, path: str) -> bool {
+    p.selected_list < p.lists.len() && list_has(p.lists[p.selected_list], path)
+}
+
+fn toggle_membership(mut list: MediaList, path: str) {
+    if list_has(list, path) {
+        list.paths.retain(|entry: str| -> bool { entry != path })
+    } else {
+        list.paths.push(path.clone())
+    }
+}
+
+fn replace_path(mut paths: Vec<str>, before: str, after: str) {
+    for i in 0..paths.len() {
+        if paths[i] == before { paths[i] = after.clone() }
+    }
+}
+
+fn update_profile_paths(mut favorites: Vec<str>, mut lists: Vec<MediaList>, mut history: Vec<Watch>, before: str, after: str) {
+    replace_path(mut favorites, before, after)
+    for i in 0..lists.len() { replace_path(mut lists[i].paths, before, after) }
+    for i in 0..history.len() {
+        if history[i].path == before { history[i].path = after.clone() }
+    }
+}
+
+fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
+    replace_path(mut p.downloads, old_path, new_path)
+    replace_path(mut p.recent_files, old_path, new_path)
+    update_profile_paths(mut p.favorites, mut p.lists, mut p.history, old_path, new_path)
+    for i in 0..p.others.len() {
+        replace_path(mut p.others[i].downloads, old_path, new_path)
+        replace_path(mut p.others[i].recent_files, old_path, new_path)
+        update_profile_paths(mut p.others[i].favorites, mut p.others[i].lists, mut p.others[i].history, old_path, new_path)
+    }
+}
+
+fn local_path(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !path.contains("\0")
+}
+
+const RECENT_LIMIT: u64 = 12
+
+// A file picked directly can be outside every library folder. Preserve its
+// position in the same history so adding its folder later keeps the resume point.
+fn remember_open(mut p: Preferences, path: str) {
+    if !p.track_history || !local_path(path) { return }
+    p.recent_files.retain(|entry: str| -> bool { entry != path })
+    p.recent_files.insert(0, path.clone()) ?? ()
+    if p.recent_files.len() > RECENT_LIMIT { p.recent_files.truncate(RECENT_LIMIT) }
+}
+
+fn forget_file(mut p: Preferences, path: str) {
+    p.history.retain(|watch: Watch| -> bool { watch.path != path })
+    p.recent_files.retain(|entry: str| -> bool { entry != path })
+}
+
+fn valid_profile(name: str, roots: Vec<str>, lists: Vec<MediaList>, favorites: Vec<str>,
+                 history: Vec<Watch>, selected: u64, volume: u64,
+                 photo_root: str, downloads: Vec<str>, playlist: str, recent_files: Vec<str>) -> bool {
+    if recent_files.len() > RECENT_LIMIT { return false }
+    // The system file picker also supports movie formats outside the scanner's extension list.
+    for path in recent_files { if !local_path(path) { return false } }
+    if photo_root != "" && !local_path(photo_root) { return false }
+    if playlist != "" && !local_path(playlist) { return false }
+    for path in downloads { if !local_path(path) { return false } }
+    for path in favorites { if !local_path(path) { return false } }
+    for watch in history {
+        if !local_path(watch.path) || watch.position_seconds > 4294967295 || watch.duration_seconds > 4294967295 { return false }
+        if watch.duration_seconds > 0 && watch.position_seconds > watch.duration_seconds { return false }
+    }
+    if name.trim() == "" || name.len > 160 || volume > 100 { return false }
+    if selected != 0 && selected >= lists.len() { return false }
+    for path in roots {
+        if !local_path(path) { return false }
+    }
+    let names = Map.new<str, bool>()
+    for list in lists {
+        if list.name.trim() == "" || list.name.len > 160 || names.contains(list.name) { return false }
+        names.insert(list.name.clone(), true)
+        for path in list.paths { if !local_path(path) { return false } }
+    }
+    true
+}
+
+fn valid_accent(rgb: u32) -> bool {
+    rgb == 0xffac38 || rgb == 0x85baff || rgb == 0x76deb8 || rgb == 0xc3a4ff || rgb == 0xff96ac
+}
+
+fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if info.kind != .File || info.len > 33554432 { return .None }
+        let data = std.sys.Fs.read_text(path)?
+        let p = std.json.decode<Preferences>(data)?
+        if p.version != 1 || !valid_accent(p.accent_rgb) || !valid_profile(p.profile, p.roots, p.lists, p.favorites, p.history,
+            p.selected_list, p.volume, p.photo_root, p.downloads, p.playlist, p.recent_files) { return .None }
+        let names = Map.new<str, bool>()
+        names.insert(p.profile.clone(), true)
+        for other in p.others {
+            if !valid_accent(other.accent_rgb) || names.contains(other.profile) { return .None }
+            names.insert(other.profile.clone(), true)
+            if !valid_profile(other.profile, other.roots, other.lists, other.favorites, other.history,
+                other.selected_list, other.volume, other.photo_root, other.downloads, other.playlist, other.recent_files) { return .None }
+        }
+        Option.Some(move p)
+    } catch { _ => .None }
 }

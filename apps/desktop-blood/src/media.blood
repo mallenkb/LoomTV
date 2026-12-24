@@ -1,0 +1,376 @@
+namespace loom
+
+pub extern service MediaHost {
+    fn input(kind: u64, mut bytes: [u8]) -> u64 = "loom_media_input"
+    fn local(path: [u8], mut data: [u8]) -> u64 = "loom_media_local"
+    fn start(url: [u8], download: u64) -> i64 = "loom_media_start"
+    fn poll(download: u64) -> i64 = "loom_media_poll"
+    fn take(download: u64, mut bytes: [u8]) -> u64 = "loom_media_take"
+    fn show(path: [u8], reveal: u64) = "loom_media_show"
+    fn cancel(download: u64) = "loom_media_cancel"
+    fn shutdown() = "loom_media_shutdown"
+}
+
+struct HubEntry {
+    name: str
+    info: str = ""
+    url: str = ""
+    id: str = ""
+    kind: str = ""
+}
+
+struct MediaHub {
+    photos: Vec<str> = []
+    photo_page: u64 = 0
+    channels: Vec<HubEntry> = []
+    channel_page: u64 = 0
+    manifest_page: u64 = 0
+    download_page: u64 = 0
+    stream_page: u64 = 0
+    favorites: bool = false
+    filter: str = ""
+    catalog: Vec<HubEntry> = []
+    catalogs: Vec<HubEntry> = []
+    catalog_page: u64 = 0
+    streams: Vec<HubEntry> = []
+    endpoint: str = ""
+    heading: str = ""
+    pending: u64 = 0
+    downloading: bool = false
+    percent: u64 = 0
+}
+
+enum MediaOp {
+    Photos, ClearPhotos, Show(u64), PhotoPage(u64)
+    Local, Remote, Direct, Channel(u64), Star(u64), Favorites, Channels(u64), Filter(str)
+    Catalog(str), Search(str), Manifest, Browse(u64), Results(u64), Select(u64), Stream(u64)
+    StreamPage(u64), CatalogPage(u64), DownloadPage(u64)
+    Download, Save(u64), Cancel, File(u64), Reveal(u64), Forget(u64), CancelFeed
+}
+
+fn media_input(kind: u64) -> str needs { MediaHost } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(8192, 0u8)
+        let n = MediaHost.input(kind, mut bytes)
+        std.text.from_utf8_slice(bytes[..n]) ?? ""
+    }
+}
+
+fn media_text(mode: u64, path: str) -> str needs { MediaHost } {
+    let data = std.bytes.Bytes.zeroed(if mode == 1 { 8192u64 } else { 4194304u64 })
+    let buf = data.slice_mut(0, data.len())
+    let n = if mode == 2 { MediaHost.local(path, mut buf) } else { MediaHost.take(mode, mut buf) }
+    data.to_str_range(0, n) ?? ""
+}
+
+fn scan_photos(mut s: State) needs { std.sys.Fs } {
+    s.hub.photos.clear()
+    s.hub.photo_page = 0
+    if s.prefs.photo_root == "" { return }
+    let entries = std.sys.Fs.list(s.prefs.photo_root) ?? Vec.new()
+    for file in entries {
+        if file.hidden || file.kind != .File || file.name.starts_with(".") { continue }
+        let ext = std.text.ascii_lower_str(std.path.extension(file.name) ?? "")
+        if ext is "jpg" | "jpeg" | "heic" | "webp" | "tif" | "tiff" | "png" | "gif" {
+            s.hub.photos.push(std.path.join_in(std.path.host_flavor(), s.prefs.photo_root, file.name))
+        }
+    }
+    s.hub.photos.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+}
+
+fn import_channels(mut s: State, text: str) {
+    let channels = Vec.new<HubEntry>()
+    let name = ""
+    let group = ""
+    for row in std.text.lines(text) {
+        let line = row.trim()
+        if line.starts_with("#EXTINF:") {
+            name = ""
+            group = ""
+            let at = std.text.rfind(line, ",") ?? line.len()
+            if at < line.len() { name = line[at+1..].trim().clone() }
+            let groups = std.text.split(line, "group-title=\"")
+            if groups.len() > 1 {
+                let end = groups[1].find("\"") ?? 0
+                group = groups[1][..end].clone()
+            }
+        } else if line.starts_with("https://") {
+            if name == "" { name = "Channel ${channels.len()+1}" }
+            channels.push(HubEntry { name: name.clone(), info: group.clone(), url: line.clone() })
+            name = ""
+            group = ""
+        } else if line != "" && !line.starts_with("#") { name = ""; group = "" }
+    }
+    if channels.len() == 0 { s.status = "No HTTPS channels found in the playlist."; return }
+    s.hub.channels = move channels
+    s.hub.filter = ""
+    s.hub.channel_page = 0
+    s.hub.favorites = false
+}
+
+fn load_hub(mut s: State) needs { std.sys.Fs, MediaHost } {
+    scan_photos(mut s)
+    if s.prefs.playlist != "" {
+        let text = media_text(2, s.prefs.playlist)
+        import_channels(mut s, text)
+    }
+}
+
+fn reset_hub(mut s: State) needs { std.sys.Fs, MediaHost } {
+    MediaHost.shutdown()
+    s.hub = MediaHub {}
+    load_hub(mut s)
+}
+
+fn request_feed(mut s: State, url: str, purpose: u64) needs { MediaHost } {
+    if MediaHost.start(url, 0) != 1 { s.status = "Enter a valid HTTPS address."; return }
+    s.hub.pending = purpose
+    s.status = ""
+}
+
+fn start_transfer(mut s: State, url: str) needs { MediaHost } {
+    if url == "" { return }
+    let result = MediaHost.start(url, 1)
+    if result == 1 {
+        s.hub.downloading = true
+        s.hub.percent = 0
+        s.page = .Downloads
+        s.detail = .None
+        s.status = ""
+    } else if result == -3 { s.status = "Choose a new filename for the video." }
+    else if result == -2 { s.status = "Wait for the current download to finish." }
+    else if result < 0 { s.status = "Enter a direct HTTPS video address." }
+}
+
+fn hub_field(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+fn catalog_part(text: str) -> bool {
+    if text == "" || text == "." || text == ".." { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+            || c == '_' || c == '-' || c == ':' || c == '.') { return false }
+    }
+    true
+}
+
+fn parse_catalog(mut s: State, text: str, purpose: u64) {
+    let data = std.json.Value.parse(text) ?? std.json.Value.Null
+    let key = if purpose == 2 { "catalogs" } else if purpose == 3 { "metas" } else { "streams" }
+    let .Some(list) = data.get_view(key) else { s.status = "This provider returned an unsupported response."; return }
+    let entries = Vec.new<HubEntry>()
+    for i in 0..list.len() {
+        if entries.len() >= 500 { break }
+        let .Some(obj) = list.at_view(i) else { continue }
+        let id = hub_field(obj, "id")
+        let kind = hub_field(obj, "type")
+        let name = hub_field(obj, "name")
+        if purpose == 4 {
+            let url = hub_field(obj, "url")
+            if !url.starts_with("https://") { continue }
+            entries.push(HubEntry { name: if name == "" { "Stream ${i+1}" } else { name.clone() },
+                info: hub_field(obj, "title"), url: move url })
+        } else if catalog_part(id) && catalog_part(kind) {
+            entries.push(HubEntry { name: if name == "" { id.clone() } else { name.clone() },
+                info: hub_field(obj, "description"), kind: move kind, id: move id })
+        }
+    }
+    if entries.len() == 0 {
+        s.status = if purpose == 4 { "This title has no direct HTTPS streams." } else { "No titles found." }
+    }
+    if purpose == 2 { s.hub.manifest_page = 0; s.hub.catalogs = move entries }
+    else if purpose == 3 { s.hub.catalog = move entries; s.hub.catalog_page = 0 }
+    else { s.hub.stream_page = 0; s.hub.streams = move entries }
+}
+
+fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs } {
+    let changed = false
+    if s.hub.pending != 0 {
+        let code = MediaHost.poll(0)
+        if code == 1 || code < 0 {
+            let purpose = s.hub.pending
+            s.hub.pending = 0
+            changed = true
+            if code < 0 {
+                MediaHost.cancel(0)
+                s.status = if code == -2 { "The response exceeded 4 MB." } else { "Could not load the requested catalog or playlist." }
+            } else {
+                let text = media_text(0, "")
+                if purpose == 1 { import_channels(mut s, text) }
+                else { parse_catalog(mut s, text, purpose) }
+            }
+        }
+    }
+    if s.hub.downloading {
+        let code = MediaHost.poll(1)
+        if code == 1 || code < 0 {
+            changed = true
+            s.hub.downloading = false
+            if code == 1 {
+                let path = media_text(1, "")
+                if path != "" {
+                    s.hub.download_page = 0
+                    s.prefs.downloads.insert(0, move path) ?? ()
+                    persist(mut s)
+                    s.status = "Video saved."
+                }
+            } else {
+                MediaHost.cancel(1)
+                s.status = "Could not save the video. Check the link and destination."
+            }
+        } else if code >= 2 && s.hub.percent != (code - 2).to_u64() {
+            s.hub.percent = (code - 2).to_u64()
+            changed = true
+        }
+    }
+    changed
+}
+
+fn launch_stream(mut s: State, url: str, label: str, mut cmds: ui.Cmds<Msg>)
+    needs { Player, std.sys.Fs, std.sys.Env } {
+    if url == "" { return }
+    finish(mut s)
+    s.status = player_stream(mut s.player, url)
+    if s.status != "" { return }
+    s.playing = "stream"
+    s.playing_title = label.clone()
+    s.generation += 1
+    player_volume(s.prefs.volume)
+    cmds.after(std.time.seconds(1), .Tick(s.generation))
+}
+
+fn cinemeta(mut s: State, kind: str, query: str) needs { MediaHost } {
+    let extra = if query == "" { "" } else { "/search=$query" }
+    s.hub.endpoint = ""
+    s.hub.catalog.clear()
+    s.hub.catalogs.clear()
+    s.hub.streams.clear()
+    s.hub.heading = if kind == "movie" { "Movies" } else { "Series" }
+    request_feed(mut s, "https://v3-cinemeta.strem.io/catalog/$kind/top${extra}.json", 3)
+}
+
+fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
+    needs { Player, Platform, MediaHost, std.sys.Fs, std.sys.Env } {
+    s.status = ""
+    match move op {
+        .StreamPage(n) => s.hub.stream_page = n
+        .CatalogPage(n) => s.hub.manifest_page = n
+        .DownloadPage(n) => s.hub.download_page = n
+        .Photos => {
+            let folder = choose_folder()
+            if folder == "" { return }
+            s.prefs.photo_root = move folder
+            scan_photos(mut s)
+            persist(mut s)
+        }
+        .ClearPhotos => { s.prefs.photo_root = ""; scan_photos(mut s); persist(mut s) }
+        .PhotoPage(n) => s.hub.photo_page = n
+        .Show(i) => if i < s.hub.photos.len() { MediaHost.show(s.hub.photos[i], 0) }
+        .Local => {
+            let path = media_input(0)
+            if path == "" { return }
+            let text = media_text(2, path)
+            import_channels(mut s, text)
+            if s.status == "" { s.prefs.playlist = move path; persist(mut s) }
+        }
+        .Remote => {
+            let address = media_input(1)
+            if address != "" { request_feed(mut s, address, 1) }
+        }
+        .Direct => {
+            let address = media_input(2)
+            launch_stream(mut s, address, "Live TV", mut cmds)
+        }
+        .Channel(i) => if i < s.hub.channels.len() {
+            let channel = s.hub.channels[i].url.clone()
+            let label = s.hub.channels[i].name.clone()
+            launch_stream(mut s, channel, label, mut cmds)
+        }
+        .Star(i) => if i < s.hub.channels.len() {
+            let name = s.hub.channels[i].name.clone()
+            let before = s.prefs.channel_favorites.len()
+            s.prefs.channel_favorites.retain(|x: str| -> bool { x != name })
+            if s.prefs.channel_favorites.len() == before { s.prefs.channel_favorites.push(move name) }
+            s.hub.channel_page = 0
+            persist(mut s)
+        }
+        .Favorites => { s.hub.favorites = !s.hub.favorites; s.hub.channel_page = 0 }
+        .Filter(text) => { s.hub.filter = move text; s.hub.channel_page = 0 }
+        .Channels(n) => s.hub.channel_page = n
+        .Catalog(kind) => cinemeta(mut s, kind, "")
+        .Search(kind) => {
+            let text = media_input(5)
+            if text != "" { cinemeta(mut s, kind, text) }
+        }
+        .Manifest => {
+            let url = media_input(4)
+            let suffix = "/manifest.json"
+            if url == "" { return }
+            if !url.starts_with("https://") || !url.ends_with(suffix) {
+                s.status = "Enter an HTTPS address ending in /manifest.json."
+                return
+            }
+            s.hub.endpoint = url[..url.len()-suffix.len()].clone()
+            s.hub.heading = "Add-on catalogs"
+            s.hub.catalogs.clear()
+            s.hub.catalog.clear()
+            s.hub.streams.clear()
+            request_feed(mut s, url, 2)
+        }
+        .Browse(i) => if i < s.hub.catalogs.len() {
+            let url = "${s.hub.endpoint}/catalog/${s.hub.catalogs[i].kind}/${s.hub.catalogs[i].id}.json"
+            s.hub.heading = s.hub.catalogs[i].name.clone()
+            s.hub.catalog.clear()
+            s.hub.streams.clear()
+            request_feed(mut s, url, 3)
+        }
+        .Results(n) => s.hub.catalog_page = n
+        .Select(i) => if i < s.hub.catalog.len() {
+            if s.hub.endpoint == "" {
+                s.page = .Home
+                s.query = s.hub.catalog[i].name.clone()
+                s.offset = 0
+                s.watch_filter = 0
+                filter_items(mut s)
+            } else {
+                let url = "${s.hub.endpoint}/stream/${s.hub.catalog[i].kind}/${s.hub.catalog[i].id}.json"
+                s.hub.heading = s.hub.catalog[i].name.clone()
+                s.hub.streams.clear()
+                request_feed(mut s, url, 4)
+            }
+        }
+        .Stream(i) => if i < s.hub.streams.len() {
+            let url = s.hub.streams[i].url.clone()
+            let label = s.hub.heading.clone()
+            launch_stream(mut s, url, label, mut cmds)
+        }
+        .Download => {
+            let url = media_input(3)
+            start_transfer(mut s, url)
+        }
+        .Save(i) => if i < s.hub.streams.len() {
+            let url = s.hub.streams[i].url.clone()
+            start_transfer(mut s, url)
+        }
+        .Cancel => { MediaHost.cancel(1); s.hub.downloading = false }
+        .CancelFeed => { MediaHost.cancel(0); s.hub.pending = 0 }
+        .File(i) => if i < s.prefs.downloads.len() {
+            let path = s.prefs.downloads[i].clone()
+            let item = media_for_file(path)
+            start_video(mut s, path, item.title, false, mut cmds)
+        }
+        .Reveal(i) => if i < s.prefs.downloads.len() { MediaHost.show(s.prefs.downloads[i], 1) }
+        .Forget(i) => { let _ = s.prefs.downloads.try_remove(i); s.hub.download_page = 0; persist(mut s) }
+    }
+}
+
+fn channel_favorite(s: State, i: u64) -> bool {
+    if i >= s.hub.channels.len() { return false }
+    for name in s.prefs.channel_favorites {
+        if name == s.hub.channels[i].name { return true }
+    }
+    false
+}

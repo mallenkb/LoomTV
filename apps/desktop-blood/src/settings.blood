@@ -1,0 +1,350 @@
+namespace loom
+
+pub extern service SettingsHost {
+    fn prompt(kind: u64, seed: [u8], mut output: [u8]) -> u64 = "loom_settings_prompt"
+    fn confirm(title: [u8], message: [u8]) -> u64 = "loom_settings_confirm"
+}
+
+@derive(Copy)
+enum SettingsAction {
+    CreateProfile, RenameProfile, SwitchProfile(u64), RemoveProfile(u64)
+    ToggleResume, ToggleTracking, ToggleAutoplay, Accent(u32), ClearHistory, Forget(u64), ForgetRecent(u64)
+    CreateList, CreateFor(u64), RenameList(u64), DeleteList(u64)
+    SelectList(u64), ChangeList(u64, u64), Export, Import
+}
+
+fn prompt_setting(kind: u64, seed: str) -> str needs { SettingsHost } {
+    provide { std.mem.Arena } {
+        let output: [u8] = std.slice.new<u8>(4096, 0u8)
+        let count = SettingsHost.prompt(kind, seed, mut output)
+        if count == 0 || count > output.len() { return "" }
+        std.text.from_utf8_slice(output[..count]) ?? ""
+    }
+}
+
+fn reset_library(mut s: State) needs { std.sys.Fs } {
+    s.query = ""
+    s.detail = .None
+    s.offset = 0
+    s.sort_order = 0
+    s.watch_filter = 0
+    s.browse = Browse {}
+    s.items = Vec.new<Media>()
+    s.results = Vec.new<u64>()
+    reload(mut s)
+}
+
+fn profile_name(mut s: State, seed: str) -> str needs { SettingsHost } {
+    let name = prompt_setting(0, seed)
+    if name == "" || name == seed { return "" }
+    if name == s.prefs.profile {
+        s.status = "A profile with that name already exists."
+        return ""
+    }
+    for other in s.prefs.others {
+        if other.profile == name {
+            s.status = "A profile with that name already exists."
+            return ""
+        }
+    }
+    move name
+}
+
+fn request_list(mut s: State, item: Option<u64>) needs { SettingsHost } {
+    let name = prompt_setting(1, "")
+    if name == "" { return }
+    for list in s.prefs.lists {
+        if list.name == name { s.status = "A list with that name already exists."; return }
+    }
+    let list = MediaList { name: move name }
+    if item is .Some(i) {
+        if i >= s.items.len() { return }
+        list.paths.push(s.items[i].path.clone())
+    }
+    s.prefs.selected_list = s.prefs.lists.len()
+    s.prefs.lists.push(move list)
+    s.offset = 0
+    s.query = ""
+}
+
+fn export_backup(mut s: State) needs { std.sys.Fs, SettingsHost } {
+    if s.prefs.version != 1 { s.status = "Preferences are unavailable."; return }
+    let path = prompt_setting(2, "")
+    if path == "" { return }
+    try {
+        let data = std.json.encode(s.prefs)
+        if data.len > 33554432 { s.status = "Backup exceeds the 32 MB import limit."; return }
+        std.sys.write_text(path, data)?
+        s.status = "Exported all profiles."
+    } catch { _ => s.status = "Could not write the backup. Choose another location." }
+}
+
+fn import_backup(mut s: State) needs { std.sys.Fs, std.sys.Env, Player, SettingsHost } {
+    let path = prompt_setting(3, "")
+    if path == "" { return }
+    let imported = read_backup(path)
+    match move imported {
+        .None => s.status = "Choose a valid LoomTV profiles backup up to 32 MB."
+        .Some(p) => {
+            if SettingsHost.confirm("Replace all profiles?", "This replaces local preferences, folders, lists and history. LoomTV will scan the folders in the backup. Media files stay on disk.") == 0 { return }
+            finish(mut s)
+            if !save_preferences(p) { s.status = "Could not save the imported profiles."; return }
+            s.prefs = move p
+            reset_library(mut s)
+            s.status = "Restored all profiles."
+        }
+    }
+}
+
+fn settings_action(mut s: State, move choice: SettingsAction)
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, SettingsHost } {
+    s.status = ""
+    match choice {
+        .CreateProfile => {
+            let name = profile_name(mut s, "")
+            if name == "" { return }
+            finish(mut s)
+            activate_profile(mut s.prefs, LocalProfile { profile: move name })
+            reset_library(mut s)
+        }
+        .RenameProfile => {
+            let current = s.prefs.profile.clone()
+            let name = profile_name(mut s, current)
+            if name == "" { return }
+            s.prefs.profile = move name
+        }
+        .SwitchProfile(i) => {
+            if i >= s.prefs.others.len() { return }
+            finish(mut s)
+            let next = s.prefs.others.remove(i) ?? LocalProfile { profile: "Default" }
+            activate_profile(mut s.prefs, move next)
+            reset_library(mut s)
+        }
+        .RemoveProfile(i) => {
+            if i >= s.prefs.others.len() { return }
+            if SettingsHost.confirm("Remove ${s.prefs.others[i].profile}?", "This deletes the profile's preferences, lists and history. Media files stay on disk.") == 0 { return }
+            let _ = s.prefs.others.try_remove(i)
+        }
+        .ToggleResume => s.prefs.resume = !s.prefs.resume
+        .ToggleAutoplay => s.prefs.autoplay = !s.prefs.autoplay
+        .Accent(rgb) => if valid_accent(rgb) { s.prefs.accent_rgb = rgb }
+        .ToggleTracking => s.prefs.track_history = !s.prefs.track_history
+        .ClearHistory => {
+            if SettingsHost.confirm("Clear watch history?", "This removes recent files, watched marks and saved positions for this profile. Your files stay on disk.") == 0 { return }
+            finish(mut s)
+            s.prefs.history = Vec.new<Watch>()
+            s.prefs.recent_files = Vec.new<str>()
+        }
+        .Forget(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            if path == s.playing { finish(mut s) }
+            forget_file(mut s.prefs, path)
+        }
+        .ForgetRecent(i) => {
+            if i >= s.prefs.recent_files.len() { return }
+            let path = s.prefs.recent_files[i].clone()
+            if path == s.playing { finish(mut s) }
+            forget_file(mut s.prefs, path)
+        }
+        .CreateList => request_list(mut s, .None)
+        .CreateFor(i) => request_list(mut s, .Some(i))
+        .RenameList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            let name = prompt_setting(1, s.prefs.lists[i].name)
+            if name == "" { return }
+            for list in s.prefs.lists {
+                if list.name == name { s.status = "A list with that name already exists."; return }
+            }
+            s.prefs.lists[i].name = move name
+        }
+        .DeleteList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            if SettingsHost.confirm("Delete ${s.prefs.lists[i].name}?", "This removes the list. Your videos stay in the library.") == 0 { return }
+            let _ = s.prefs.lists.try_remove(i)
+            if s.prefs.selected_list == i { s.prefs.selected_list = 0 }
+            if s.prefs.selected_list > i { s.prefs.selected_list -= 1 }
+            s.offset = 0
+        }
+        .SelectList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            s.prefs.selected_list = i
+            s.offset = 0
+            s.query = ""
+        }
+        .ChangeList(i, index) => {
+            if i >= s.items.len() || index >= s.prefs.lists.len() { return }
+            toggle_membership(mut s.prefs.lists[index], s.items[i].path)
+        }
+        .Export => { export_backup(mut s); return }
+        .Import => { import_backup(mut s); return }
+    }
+    filter_items(mut s)
+    persist(mut s)
+}
+
+fn accent_choice(mut v: ui.View<Msg>, name: str, rgb: u32, selected: u32) {
+    let color = ui.Color.from_rgb(rgb, 1.0)
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0), radius: 9.0
+        bg: .Some(if rgb == selected { color } else { ui.Color.from_rgb(0x26262b, 1.0) })
+        color: .Some(if rgb == selected { black() } else { color })
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let text = if rgb == selected { "✓ $name" } else { name.clone() }
+    v.button_styled(name, text, style, .Settings(.Accent(rgb)))
+}
+
+fn settings_panel(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 21.0, ink(), true)
+    let label = type_style(mut v, 15.0, ink(), true)
+    let soft = type_style(mut v, 14.0, muted(), false)
+    let card = v.style(ui.Style { radius: 14.0, bg: .Some(panel()), pad: ui.Insets.all(18.0) })
+    v.col("profiles", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.row("current", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("profile", s.prefs.profile, .Fill, .Fixed(30.0), heading)
+            action(s, mut v, "rename", "Rename", false, .Settings(.RenameProfile))
+            action(s, mut v, "new", "New profile", true, .Settings(.CreateProfile))
+        }
+        v.text("folders", "Each profile has its own folders, lists and history on this Mac.", soft)
+        v.text("access", "Anyone using this app can switch profiles. Switching stops playback.", soft)
+        for i in 0..s.prefs.others.len() {
+            v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("profile", s.prefs.others[i].profile, .Fill, .Fixed(24.0), label)
+                action(s, mut v, "switch", "Switch", false, .Settings(.SwitchProfile(i)))
+                action(s, mut v, "remove", "Remove", false, .Settings(.RemoveProfile(i)))
+            }
+        }
+    }
+    v.row("theme", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", "Accent color", .Fill, .Fixed(24.0), label)
+        accent_choice(mut v, "Amber", 0xffac38, s.prefs.accent_rgb)
+        accent_choice(mut v, "Sky", 0x85baff, s.prefs.accent_rgb)
+        accent_choice(mut v, "Mint", 0x76deb8, s.prefs.accent_rgb)
+        accent_choice(mut v, "Lilac", 0xc3a4ff, s.prefs.accent_rgb)
+        accent_choice(mut v, "Rose", 0xff96ac, s.prefs.accent_rgb)
+    }
+    v.col("playback", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("heading", "Playback", heading)
+        v.row("volume", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("level", "Volume   ${s.prefs.volume}%", .Fill, .Fixed(24.0), label)
+            let down = if s.prefs.volume < 10 { 0u64 } else { s.prefs.volume - 10 }
+            let up = if s.prefs.volume > 90 { 100u64 } else { s.prefs.volume + 10 }
+            action(s, mut v, "lower", "Lower", false, .Volume(down))
+            action(s, mut v, "higher", "Raise", false, .Volume(up))
+        }
+        v.row("resume", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Resume from saved positions", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.resume { "On" } else { "Off" }, s.prefs.resume, .Settings(.ToggleResume))
+        }
+        v.row("autoplay", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Play the next episode automatically", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.autoplay { "On" } else { "Off" }, s.prefs.autoplay, .Settings(.ToggleAutoplay))
+        }
+        v.row("history", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Save playback history", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.track_history { "On" } else { "Off" }, s.prefs.track_history, .Settings(.ToggleTracking))
+            if s.prefs.history.len() > 0 || s.prefs.recent_files.len() > 0 {
+                action(s, mut v, "clear", "Clear history", false, .Settings(.ClearHistory))
+            }
+        }
+    }
+    v.col("backups", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("heading", "Profile backups", heading)
+        v.text("help", "Backups include all profiles, folder paths, lists and history. Videos stay on disk.", soft)
+        v.row("files", ui.Box { gap: 10.0 }) { mut v =>
+            action(s, mut v, "export", "Export backup", false, .Settings(.Export))
+            action(s, mut v, "restore", "Restore backup", false, .Settings(.Import))
+        }
+    }
+}
+
+fn list_panel(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 14.0, muted(), false)
+    v.row("create", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text_box("hint", "Open a title to add it to a list.", .Fill, .Fixed(22.0), label)
+        action(s, mut v, "new", "New list", true, .Settings(.CreateList))
+    }
+    v.col("lists", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..s.prefs.lists.len() {
+            let list = s.prefs.lists[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action(s, mut v, "show", list.name, s.prefs.selected_list == i, .Settings(.SelectList(i)))
+                v.text_box("count", "${list.paths.len()}", .Fill, .Fixed(22.0), label)
+                action(s, mut v, "rename", "Rename", false, .Settings(.RenameList(i)))
+                action(s, mut v, "delete", "Delete", false, .Settings(.DeleteList(i)))
+            }
+        }
+    }
+}
+
+fn list_actions(s: State, i: u64, mut v: ui.View<Msg>) {
+    if i >= s.items.len() { return }
+    let heading = type_style(mut v, 18.0, ink(), true)
+    let label = type_style(mut v, 15.0, ink(), false)
+    let path = s.items[i].path
+    v.col("lists", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("manage", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("heading", "Lists", .Fill, .Fixed(28.0), heading)
+            for watch in s.prefs.history {
+                if watch.path == path {
+                    action(s, mut v, "forget", "Remove from history", false, .Settings(.Forget(i)))
+                    break
+                }
+            }
+            action(s, mut v, "create", "Add to new list", false, .Settings(.CreateFor(i)))
+        }
+        for j in 0..s.prefs.lists.len() {
+            let list = s.prefs.lists[j]
+            let saved = list_has(list, path)
+            v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("name", list.name, .Fill, .Fixed(24.0), label)
+                action(s, mut v, "change", if saved { "Remove" } else { "Add" }, false, .Settings(.ChangeList(i, j)))
+            }
+        }
+    }
+}
+
+fn recent_panel(s: State, mut v: ui.View<Msg>) {
+    if s.offset != 0 || s.prefs.recent_files.len() == 0 { return }
+    let title = type_style(mut v, 19.0, ink(), true)
+    let label = type_style(mut v, 15.0, ink(), true)
+    let secondary = type_style(mut v, 13.0, muted(), false)
+    let query = std.text.lower(s.query.trim())
+    let rows = Vec.new<u64>()
+    for i in 0..s.prefs.recent_files.len() {
+        let path = s.prefs.recent_files[i]
+        if query != "" && !std.text.lower(path).contains(query) { continue }
+        if s.watch_filter != 0 {
+            let progress = if watched(s.prefs, path) { 3u64 }
+                else if saved_position(s.prefs, path) > 0 { 2u64 } else { 1u64 }
+            if s.watch_filter != progress { continue }
+        }
+        rows.push(i)
+    }
+    if rows.len() == 0 {
+        if s.results.len() == 0 { v.text("recentEmpty", "No recent files match your search or filter.", secondary) }
+        return
+    }
+    let card = v.style(ui.Style { radius: 14.0, bg: .Some(panel()), pad: ui.Insets.all(16.0) })
+    v.col("recentFiles", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("recent", "Recently opened files", title)
+        for i in rows {
+            let path = s.prefs.recent_files[i]
+            let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+            let resume = resume_seconds(s.prefs, path)
+            let play = if resume > 0 { "Resume at ${clock_text(resume)}" }
+                else if watched(s.prefs, path) { "Play again" } else { "Play" }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text_box("name", name, .Fill, .Fixed(22.0), label)
+                    v.text_box("path", path, .Fill, .Fixed(19.0), secondary)
+                }
+                action(s, mut v, "play", play, false, .PlayPath(path.clone()))
+                action(s, mut v, "reveal", "Show in Finder", false, .RevealPath(path.clone()))
+                action(s, mut v, "forget", "Remove", false, .Settings(.ForgetRecent(i)))
+            }
+        }
+    }
+    if s.results.len() > 0 { v.text("libraryHistory", "Library history", title) }
+}

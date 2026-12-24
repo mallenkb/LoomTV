@@ -31,10 +31,14 @@ fi
 name="LoomTV Blood.app"
 app="$stage/$name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p native/mpv-headers/mpv
+cp ../desktop/native/libmpv/render-bridge/include/mpv/*.h native/mpv-headers/mpv/
 "$BLOOD_BIN" pkg fetch
 "$BLOOD_BIN" build loom.main --opt 1 -o "$app/Contents/MacOS/LoomTV"
 cp Info.plist "$app/Contents/"
 cp ../desktop/resources/icon.icns "$app/Contents/Resources/Loom.icns"
+node scripts/server-package.mjs "$app"
+bash scripts/package-media.sh "$app"
 codesign --force --sign - "$app"
 if [[ -e "out/$name" ]]; then mv "out/$name" "$stage/previous.app"; fi
 mv "$app" out/

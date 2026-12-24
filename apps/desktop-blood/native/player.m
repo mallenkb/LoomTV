@@ -1,17 +1,147 @@
-// macOS process and private, bidirectional IPC transport. Only the UI thread calls this bridge.
+// Use the same threaded OpenGL renderer and dynamically loaded libmpv API as the
+// Electron client. The Blood app owns its window, transport and playback state.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#import "../../desktop/native/libmpv/render-bridge/bridge.m"
+#pragma clang diagnostic pop
 #import <Foundation/Foundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+static void *embedded;
+static NSView *surface;
 static NSTask *child;
 static int channel = -1;
 static char input[65536];
 static size_t used;
 
+uint64_t loom_player_write(const uint8_t *bytes, size_t count);
+
+// Scope all commands to our current video. The token also invalidates callbacks
+// still queued when the user switches files or quits playback.
+static NSObject *mediaSession;
+static NSMutableArray<NSArray *> *mediaHandlers;
+static IOPMAssertionID displayAssertion = kIOPMNullAssertionID;
+
+static void keepDisplayAwake(BOOL playing) {
+    if (playing && displayAssertion == kIOPMNullAssertionID) {
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                    CFSTR("LoomTV video playback"), &displayAssertion);
+    } else if (!playing && displayAssertion != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(displayAssertion);
+        displayAssertion = kIOPMNullAssertionID;
+    }
+}
+
+static void addMediaCommand(MPRemoteCommand *command, NSArray *args) {
+    NSObject *session = mediaSession;
+    id token = [command addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        NSArray *message = args;
+        if ([event isKindOfClass:MPChangePlaybackPositionCommandEvent.class]) {
+            double seconds = ((MPChangePlaybackPositionCommandEvent *)event).positionTime;
+            if (!isfinite(seconds) || seconds < 0) return MPRemoteCommandHandlerStatusCommandFailed;
+            message = @[@"seek", @(seconds), @"absolute+exact"];
+        }
+        if (!message) return MPRemoteCommandHandlerStatusCommandFailed;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (mediaSession != session) return;
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"command":message} options:0 error:NULL];
+            if (!json) return;
+            NSMutableData *frame = [json mutableCopy];
+            [frame appendBytes:"\n" length:1];
+            loom_player_write(frame.bytes, frame.length);
+        });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    NSArray *intervals = [command isKindOfClass:MPSkipIntervalCommand.class]
+        ? ((MPSkipIntervalCommand *)command).preferredIntervals : nil;
+    [mediaHandlers addObject:@[command, token, @(command.enabled), intervals ?: @[]]];
+    command.enabled = YES;
+}
+
+static void beginMediaSession(void) {
+    mediaSession = [NSObject new];
+    mediaHandlers = [NSMutableArray array];
+    MPRemoteCommandCenter *center = MPRemoteCommandCenter.sharedCommandCenter;
+    addMediaCommand(center.playCommand, @[@"set_property", @"pause", @NO]);
+    addMediaCommand(center.pauseCommand, @[@"set_property", @"pause", @YES]);
+    addMediaCommand(center.togglePlayPauseCommand, @[@"cycle", @"pause"]);
+    addMediaCommand(center.stopCommand, @[@"stop"]);
+    addMediaCommand(center.skipBackwardCommand, @[@"seek", @(-10), @"relative+exact"]);
+    addMediaCommand(center.skipForwardCommand, @[@"seek", @10, @"relative+exact"]);
+    center.skipBackwardCommand.preferredIntervals = @[@10];
+    center.skipForwardCommand.preferredIntervals = @[@10];
+    addMediaCommand(center.changePlaybackPositionCommand, nil);
+}
+
+// This interface accepts only numeric playback state. File paths, stream URLs,
+// artwork and library metadata stay out of system Now Playing.
+void loom_player_publish(uint64_t paused, uint64_t position, uint64_t duration, uint64_t percent) {
+    if (!embedded && channel < 0) return;
+    keepDisplayAwake(!paused);
+    static double lastUpdate, lastPosition, lastRate;
+    static uint64_t lastDuration;
+    double now = NSProcessInfo.processInfo.systemUptime;
+    double rate = paused ? 0 : (double)percent / 100;
+    if (!mediaSession) beginMediaSession();
+    else if (lastRate == rate && lastDuration == duration &&
+             fabs(lastPosition + (now - lastUpdate) * rate - position) < 1.5) return;
+    lastUpdate = now;
+    lastPosition = position;
+    lastRate = rate;
+    lastDuration = duration;
+    MPRemoteCommandCenter *commands = MPRemoteCommandCenter.sharedCommandCenter;
+    commands.changePlaybackPositionCommand.enabled = duration > 0;
+    commands.skipBackwardCommand.enabled = duration > 0;
+    commands.skipForwardCommand.enabled = duration > 0;
+    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+    NSMutableDictionary *info = [@{
+        MPMediaItemPropertyTitle: @"LoomTV",
+        MPNowPlayingInfoPropertyMediaType: @(MPNowPlayingInfoMediaTypeVideo),
+        MPNowPlayingInfoPropertyElapsedPlaybackTime: @(position),
+        MPNowPlayingInfoPropertyPlaybackRate: @(rate)
+    } mutableCopy];
+    if (duration) info[MPMediaItemPropertyPlaybackDuration] = @(duration);
+    center.nowPlayingInfo = info;
+    center.playbackState = paused ? MPNowPlayingPlaybackStatePaused : MPNowPlayingPlaybackStatePlaying;
+}
+
+static void endMediaSession(void) {
+    keepDisplayAwake(NO);
+    if (!mediaSession) return;
+    mediaSession = nil;
+    for (NSArray *entry in mediaHandlers) {
+        MPRemoteCommand *command = entry[0];
+        [command removeTarget:entry[1]];
+        command.enabled = [entry[2] boolValue];
+        if ([command isKindOfClass:MPSkipIntervalCommand.class]) {
+            ((MPSkipIntervalCommand *)command).preferredIntervals = entry[3];
+        }
+    }
+    mediaHandlers = nil;
+    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+    center.playbackState = MPNowPlayingPlaybackStateStopped;
+    center.nowPlayingInfo = nil;
+}
+
 void loom_player_close(void) {
+    endMediaSession();
+    if (embedded) {
+        void *engine = embedded;
+        embedded = NULL;
+        [surface removeFromSuperview];
+        surface = nil;
+        // Destroy detaches the renderer on the UI thread and waits for the
+        // decoder on a worker thread. The window can redraw immediately.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            loom_mpv_destroy(engine);
+        });
+    }
     // Closing the private client tells mpv to quit, including on parent exit.
     if (channel >= 0) close(channel);
     channel = -1;
@@ -31,8 +161,73 @@ static NSString *mpvPath(void) {
     return nil;
 }
 
-uint64_t loom_player_open(void) {
+static NSWindow *loomWindow(void) {
+    for (NSWindow *window in NSApp.windows) {
+        if (window.visible && [window.title isEqualToString:@"LoomTV"]) return window;
+    }
+    return nil;
+}
+
+// Allow clicks on the movie to reach the Blood view directly beneath it.
+@interface LoomMovieSurface : NSView
+@end
+@implementation LoomMovieSurface
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+@end
+
+static BOOL attachVideo(BOOL network) {
+    NSView *root = loomWindow().contentView;
+    if (!root || !NSThread.isMainThread) return NO;
+    NSString *override = NSProcessInfo.processInfo.environment[@"LOOMTV_LIBMPV_PATH"];
+    NSArray *paths = override.length ? @[override] : @[
+        [(NSBundle.mainBundle.resourcePath ?: @"") stringByAppendingPathComponent:@"mpv/lib/libmpv.dylib"],
+        @"/opt/homebrew/lib/libmpv.dylib", @"/usr/local/lib/libmpv.dylib"
+    ];
+    char reason[512];
+    for (NSString *path in paths) {
+        if (!path.absolutePath || ![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
+        embedded = loom_mpv_create(path.fileSystemRepresentation, reason, sizeof reason);
+        if (embedded) break;
+    }
+    if (!embedded) return NO;
+    LMEngine *core = (__bridge LMEngine *)embedded;
+    if (network) {
+        const char *settings[][2] = {{"options/access-references", "no"}, {"options/autoload-files", "no"},
+                                     {"options/tls-verify", "yes"}, {"options/load-unsafe-playlists", "no"}};
+        for (size_t i = 0; i < sizeof settings / sizeof settings[0]; ++i) {
+            if (core->api.mpv_set_property_string(core->player, settings[i][0], settings[i][1]) < 0) {
+                loom_player_close();
+                return NO;
+            }
+        }
+    } else {
+        core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
+    }
+    // The lower 204 points are occupied by the Blood transport, even in full screen.
+    NSRect rect = root.bounds;
+    rect.size.height = MAX(1, rect.size.height - 204);
+    if (!root.isFlipped) rect.origin.y += 204;
+    surface = [[LoomMovieSurface alloc] initWithFrame:rect];
+    surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:surface positioned:NSWindowAbove relativeTo:nil];
+    if (loom_mpv_attach(embedded, (__bridge void *)surface, reason, sizeof reason) < 0) {
+        loom_player_close();
+        return NO;
+    }
+    return YES;
+}
+
+uint64_t loom_player_url(const uint8_t *bytes, size_t size) {
+    if (!size || size > 8192 || memchr(bytes, 0, size)) return 0;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding];
+    if (!text || [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return 0;
+    NSURLComponents *url = [NSURLComponents componentsWithString:text];
+    return [url.scheme.lowercaseString isEqual:@"https"] && url.host.length && !url.user && !url.password && url.URL != nil;
+}
+
+uint64_t loom_player_open(uint64_t network) {
     loom_player_close();
+    if (!NSProcessInfo.processInfo.environment[@"LOOMTV_MPV_PATH"].length && attachVideo(network != 0)) return 3;
     NSString *path = mpvPath();
     if (!path) return 1;
     int pair[2];
@@ -51,7 +246,13 @@ uint64_t loom_player_open(void) {
     child.standardOutput = child.standardError = NSFileHandle.fileHandleWithNullDevice;
     child.arguments = @[@"--no-config", @"--no-terminal", @"--no-input-terminal",
                         @"--no-ytdl", @"--no-load-scripts", @"--idle=once",
+                        @"--no-input-media-keys", @"--force-media-title=LoomTV", @"--stop-screensaver=no",
                         @"--input-ipc-client=fd://0", @"--title=LoomTV"];
+    if (network) {
+        child.arguments = [child.arguments arrayByAddingObjectsFromArray:@[
+            @"--no-access-references", @"--no-autoload-files", @"--tls-verify=yes", @"--no-load-unsafe-playlists"
+        ]];
+    }
     BOOL started = [child launchAndReturnError:NULL];
     [peer closeFile];
     if (!started) {
@@ -61,7 +262,48 @@ uint64_t loom_player_open(void) {
     return 0;
 }
 
+// Both transports accept the same newline-delimited JSON messages from Blood.
+static BOOL embeddedCommand(NSDictionary *message) {
+    LMEngine *core = (__bridge LMEngine *)embedded;
+    NSArray *args = message[@"command"];
+    if (![args isKindOfClass:NSArray.class] || !args.count) return NO;
+    if ([args[0] isEqual:@"observe_property"] && args.count == 3) {
+        NSString *name = args[2];
+        // The shared renderer already observes these properties.
+        if ([@[@"time-pos", @"duration", @"pause", @"mute", @"track-list", @"speed"] containsObject:name]) return YES;
+        return core->api.mpv_observe_property(core->player, 100 + [args[1] unsignedLongLongValue],
+                                              name.UTF8String, MPV_FORMAT_NODE) >= 0;
+    }
+    if ([args[0] isEqual:@"cycle"] && args.count == 2) {
+        if ([args[1] isEqual:@"fullscreen"]) {
+            [surface.window toggleFullScreen:nil];
+            return YES;
+        }
+        if (![@[@"pause", @"mute", @"sid", @"aid"] containsObject:args[1]]) return NO;
+        const char *cmd[] = { "cycle", [args[1] UTF8String], NULL };
+        return core->api.mpv_command_async(core->player, 0, cmd) >= 0;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:args options:0 error:NULL];
+    NSString *cmd = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return cmd && loom_mpv_command(embedded, [message[@"request_id"] unsignedLongLongValue],
+                                   cmd.UTF8String, NULL, 0) >= 0;
+}
+
 uint64_t loom_player_write(const uint8_t *bytes, size_t count) {
+    if (embedded) {
+        @autoreleasepool {
+            while (count) {
+                const uint8_t *end = memchr(bytes, '\n', count);
+                if (!end) return 0;
+                NSData *line = [NSData dataWithBytesNoCopy:(void *)bytes length:end - bytes freeWhenDone:NO];
+                id msg = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                if (![msg isKindOfClass:NSDictionary.class] || !embeddedCommand(msg)) return 0;
+                count -= end - bytes + 1;
+                bytes = end + 1;
+            }
+            return 1;
+        }
+    }
     if (channel < 0) return 0;
     if (send(channel, bytes, count, MSG_DONTWAIT) == (ssize_t)count) return 1;
     // Do not allow a truncated frame to run into the following command.
@@ -71,6 +313,39 @@ uint64_t loom_player_write(const uint8_t *bytes, size_t count) {
 
 // A complete line, zero while waiting, -1 on EOF, -2 on transport failure.
 int64_t loom_player_read(uint8_t *out, size_t capacity) {
+    if (embedded) {
+        @autoreleasepool {
+            LMEngine *core = (__bridge LMEngine *)embedded;
+            if (core->view && atomic_exchange(&core->view->renderError, 0) < 0) return -2;
+            for (int i = 0; i < 128; ++i) {
+                mpv_event *event = core->api.mpv_wait_event(core->player, 0);
+                if (!event || event->event_id == MPV_EVENT_NONE) return 0;
+                if (event->event_id == MPV_EVENT_SHUTDOWN) return -1;
+                if (event->event_id == MPV_EVENT_QUEUE_OVERFLOW) return -2;
+                if (event->event_id == MPV_EVENT_COMMAND_REPLY) {
+                    if (event->reply_userdata == 1 && event->error < 0) return -2;
+                    continue;
+                }
+                if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+                    mpv_event_property *prop = event->data;
+                    if (!prop || !prop->name) continue;
+                    if (event->reply_userdata < 100 && ![@[@"time-pos", @"duration", @"pause", @"mute",
+                            @"track-list", @"speed", @"eof-reached"] containsObject:@(prop->name)]) continue;
+                } else if (event->event_id != MPV_EVENT_FILE_LOADED && event->event_id != MPV_EVENT_END_FILE) continue;
+                mpv_node node = {0};
+                if (core->api.mpv_event_to_node(&node, event) < 0) continue;
+                unsigned budget = 8192;
+                id obj = nodeValue(&node, 0, &budget);
+                core->api.mpv_free_node_contents(&node);
+                if (![obj isKindOfClass:NSDictionary.class]) continue;
+                NSData *json = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+                if (!json.length || json.length > capacity) continue;
+                memcpy(out, json.bytes, json.length);
+                return json.length;
+            }
+            return 0;
+        }
+    }
     if (channel < 0) return -2;
     for (;;) {
         char *end = memchr(input, '\n', used);

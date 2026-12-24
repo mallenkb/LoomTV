@@ -1,8 +1,13 @@
 namespace loom
 
-/// WebKit owns the session and credentials. Only the server origin crosses
-/// this boundary. A local connection uses Electron's published identity.
+/// Keep sign-in state inside ephemeral WebKit sessions. The app owns only
+/// the server lifecycle, published origin and optional browse folder.
 pub extern service ServerHost {
+    fn poll() -> i32 = "loom_server_poll"
+    fn control(command: i32) = "loom_server_control"
+    fn shutdown() = "loom_server_shutdown"
+    fn set_folder(path: [u8]) = "loom_server_folder"
+    fn root(mut path: [u8]) -> u64 = "loom_server_root"
     fn prompt(mut origin: [u8], mut written: u64) -> i32 = "loom_server_prompt"
     fn connect(origin: [u8]) -> i32 = "loom_open_server"
 }
@@ -25,5 +30,111 @@ pub fn open_server() -> str needs { ServerHost } {
         if result == 3i32 { return "Restart LoomTV Electron to refresh its server identity." }
         if result != 0i32 { return "Could not open the viewer." }
         ""
+    }
+}
+
+enum ServerAction { Start, Share, Info, Stop, Choose, Admin, Viewer, Remote }
+
+fn server_shutdown() needs { ServerHost } {
+    ServerHost.shutdown()
+}
+
+priv fn server_folder() -> str needs { ServerHost } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(4096, 0u8)
+        let n = ServerHost.root(mut bytes)
+        if n == 0 || n > bytes.len() { return "Choose a folder to browse during setup, or enter paths manually." }
+        std.text.from_utf8_slice(bytes[..n]) ?? "Choose a folder"
+    }
+}
+
+fn server_poll(mut s: State) -> bool needs { ServerHost } {
+    let code = ServerHost.poll()
+    if code == s.server_code && s.server_root != "" { return false }
+    s.server_root = server_folder()
+    s.server_code = code
+    true
+}
+
+fn server_action(mut s: State, move operation: ServerAction) needs { ServerHost, std.sys.Fs, std.sys.Env, Platform } {
+    s.status = ""
+    match move operation {
+        .Start => ServerHost.control(1i32)
+        .Share => ServerHost.control(5i32)
+        .Info => ServerHost.control(6i32)
+        .Stop => ServerHost.control(2i32)
+        .Admin => ServerHost.control(3i32)
+        .Viewer => ServerHost.control(4i32)
+        .Remote => { s.status = open_server() }
+        .Choose => {
+            let path = choose_folder()
+            if path != "" {
+                ServerHost.set_folder(path)
+                s.server_root = server_folder()
+            }
+        }
+    }
+    let _ = server_poll(mut s)
+}
+
+priv fn server_label(code: i32) -> str {
+    if code == 1i32 { return "Starting…" }
+    if code == 2i32 { return "Running on this Mac" }
+    if code == 3i32 { return "Stopping…" }
+    if code == 4i32 { return "Server unavailable. Check storage access and try again." }
+    if code == 5i32 { return "Rebuild LoomTV with the bundled server." }
+    if code == 6i32 { return "Another LoomTV Blood window is hosting this library." }
+    if code == 7i32 { return "Sharing on the local network" }
+    if code == 8i32 { return "Connect to a private Wi-Fi or Ethernet network to share." }
+    if code == 9i32 { return "Start locally and finish owner setup in Manage server before sharing." }
+    if code == 10i32 { return "The server certificate does not match this address." }
+    "Stopped"
+}
+
+fn server_panel(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 20.0, ink(), true)
+    let text = type_style(mut v, 14.0, muted(), false)
+    let label = type_style(mut v, 14.0, accent(s), true)
+    let card = v.style(ui.Style {
+        bg: .Some(panel()), radius: 14.0, pad: ui.Insets.all(20.0)
+    })
+    let shared = s.server_code == 7i32
+    let ready = s.server_code == 2i32 || shared
+    v.col("server", ui.Box { gap: 18.0 }) { mut v =>
+        v.col("this-mac", ui.Box { style: card, gap: 14.0 }) { mut v =>
+            v.text("title", "Local server", heading)
+            v.text("status", server_label(s.server_code), label)
+            v.text("help", "Accounts and libraries stay separate from Electron and your local folders.", text)
+            v.text("path", s.server_root, text)
+            v.row("controls", ui.Box { gap: 10.0 }) { mut v =>
+                if ready {
+                    action(s, mut v, "admin", "Manage server", true, .Server(.Admin))
+                    action(s, mut v, "viewer", "Open viewer", false, .Server(.Viewer))
+                    if shared { action(s, mut v, "details", "Connection details", false, .Server(.Info)) }
+                    v.space()
+                    action(s, mut v, "stop", "Stop server", false, .Server(.Stop))
+                } else if s.server_code == 1i32 {
+                    action(s, mut v, "cancel", "Cancel startup", false, .Server(.Stop))
+                } else if s.server_code != 3i32 {
+                    action(s, mut v, "start", "Start locally", true, .Server(.Start))
+                    action(s, mut v, "share", "Start on LAN", false, .Server(.Share))
+                    action(s, mut v, "browse", "Choose media folder", false, .Server(.Choose))
+                }
+            }
+            if shared {
+                v.text("shared", "Stopping the server or quitting LoomTV ends network sharing.", text)
+            } else if ready {
+                v.text("scope", "Only this Mac can connect. Stop the server to switch to LAN sharing.", text)
+            } else if s.server_code == 0i32 {
+                v.text("tip", "Start locally and open Manage server to create your first account.", text)
+            }
+        }
+        v.col("external", ui.Box { style: card, gap: 14.0 }) { mut v =>
+            v.text("title", "Existing library", heading)
+            v.text("details", "Sign in to another LoomTV server or use Electron’s running library.", text)
+            v.row("remote", ui.Box {}) { mut v =>
+                action(s, mut v, "connect", "Connect to server", false, .Server(.Remote))
+            }
+        }
     }
 }

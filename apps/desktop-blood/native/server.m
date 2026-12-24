@@ -3,6 +3,11 @@
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <errno.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <unistd.h>
 
 static NSString *const savedOrigin = @"LoomBloodViewerOrigin";
@@ -40,7 +45,7 @@ static NSDictionary *desktopEndpoint(void) {
     NSFileHandle *handle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
     NSData *data = [handle readDataUpToLength:file.st_size error:nil];
     [handle closeAndReturnError:nil];
-    if (data.length != file.st_size) return nil;
+    if (data.length != (NSUInteger)file.st_size) return nil;
     id endpoint = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![endpoint isKindOfClass:NSDictionary.class] || ![endpoint[@"version"] isEqual:@1] ||
         ![endpoint[@"origin"] isKindOfClass:NSString.class] ||
@@ -50,13 +55,30 @@ static NSDictionary *desktopEndpoint(void) {
 
 static NSInteger port(NSURL *url) { return url.port ? url.port.integerValue : 443; }
 
-@interface LoomServerViewer : NSObject <WKNavigationDelegate, NSWindowDelegate>
+@interface LoomServerViewer : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSURL *origin;
 @property(nonatomic, strong) NSData *pin;
 @end
 
 static LoomServerViewer *viewer;
+static LoomServerViewer *localViewer;
+static NSTask *service;
+static NSPipe *lifetime;
+static NSPipe *handshake;
+static NSMutableData *frame;
+static NSURL *localOrigin;
+static NSString *boundHost;
+static NSString *fingerprint;
+static NSData *localPin;
+static NSString *localClaim;
+static WKWebsiteDataStore *localSession;
+static int profileLock = -1;
+static int32_t serverState;
+static NSTimeInterval startupDeadline;
+static NSTimeInterval stopDeadline;
+static NSString *const browseFolder = @"LoomBloodServerMediaRoot";
+
 
 @implementation LoomServerViewer
 - (void)windowWillClose:(NSNotification *)notification {
@@ -65,6 +87,7 @@ static LoomServerViewer *viewer;
     [web stopLoading];
     self.window.contentView = nil;
     if (viewer == self) viewer = nil;
+    if (localViewer == self) localViewer = nil;
 }
 
 - (BOOL)matches:(NSURL *)url {
@@ -96,7 +119,8 @@ static LoomServerViewer *viewer;
     if ([self.pin isEqualToData:der]) {
         NSDate *start = CFBridgingRelease(SecCertificateCopyNotValidBeforeDate(leaf));
         NSDate *end = CFBridgingRelease(SecCertificateCopyNotValidAfterDate(leaf));
-        SecPolicyRef policy = SecPolicyCreateSSL(true, CFSTR("localhost"));
+        NSString *host = [self.origin.host isEqual:@"127.0.0.1"] ? @"localhost" : self.origin.host;
+        SecPolicyRef policy = SecPolicyCreateSSL(true, (__bridge CFStringRef)host);
         BOOL valid = start && end && start.timeIntervalSinceNow <= 0 && end.timeIntervalSinceNow >= 0 &&
                      SecTrustSetPolicies(trust, policy) == errSecSuccess &&
                      SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)@[chain.firstObject]) == errSecSuccess &&
@@ -112,9 +136,36 @@ static LoomServerViewer *viewer;
 }
 
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    if (self == localViewer && [self matches:web.URL] &&
+        ([web.URL.path isEqual:@"/setup"] || [web.URL.path isEqual:@"/setup/"]) && localClaim) {
+        // Supply the one-time claim only to the pinned bundled server's setup form.
+        // Keep it out of script source, URLs, local storage and the page's JS world.
+        NSString *fill = @"if (location.origin !== originURL || location.pathname !== '/setup/') return;"
+                          "const field = document.getElementById('bootstrapSecret');"
+                          "if (!field) return;"
+                          "const fill = () => { if (!field.disabled && !field.value) field.value = claim; };"
+                          "const watch = new MutationObserver(() => { fill(); if (!field.disabled) watch.disconnect(); });"
+                          "if (field.disabled) watch.observe(field, {attributes:true, attributeFilter:['disabled']});"
+                          "else fill();";
+        [web callAsyncJavaScript:fill arguments:@{@"originURL": self.origin.absoluteString, @"claim": localClaim}
+                         inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:nil];
+    }
     if (!self.pin && [self matches:web.URL]) {
         [NSUserDefaults.standardUserDefaults setObject:self.origin.absoluteString forKey:savedOrigin];
     }
+}
+
+- (void)webView:(WKWebView *)web runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frameInfo completionHandler:(void (^)(BOOL))finish {
+    if (![self matches:frameInfo.request.URL] || self.window.attachedSheet) { finish(NO); return; }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = self.window.title;
+    alert.informativeText = message;
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Continue"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        finish(result == NSAlertSecondButtonReturn);
+    }];
 }
 
 - (void)showError:(NSError *)error {
@@ -124,6 +175,7 @@ static LoomServerViewer *viewer;
     alert.informativeText = error.localizedDescription;
     [alert addButtonWithTitle:@"Close"];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        (void)result;
         [self.window close];
     }];
 }
@@ -146,13 +198,13 @@ int32_t loom_server_prompt(uint8_t *address, size_t capacity, uint64_t *length) 
     }
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Connect to LoomTV";
-    alert.informativeText = @"Use the library running in LoomTV Electron on this Mac or enter a server address.";
+    alert.informativeText = @"Enter a server address or open the library running in LoomTV Electron.";
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 24)];
     field.placeholderString = @"https://media.example.com";
     field.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:savedOrigin] ?: @"";
     alert.accessoryView = field;
     [alert addButtonWithTitle:@"Connect to address"];
-    [alert addButtonWithTitle:@"Use this Mac"];
+    [alert addButtonWithTitle:@"Use Electron"];
     [alert addButtonWithTitle:@"Cancel"];
     alert.window.initialFirstResponder = field;
     NSModalResponse action = [alert runModal];
@@ -163,6 +215,36 @@ int32_t loom_server_prompt(uint8_t *address, size_t capacity, uint64_t *length) 
     *length = data.length;
     if (data.length && data.length <= capacity) [data getBytes:address length:data.length];
     return 2;
+}
+
+static LoomServerViewer *showViewer(NSURL *origin, NSData *pin, BOOL local) {
+    LoomServerViewer *client = [LoomServerViewer new];
+    client.origin = origin;
+    client.pin = pin;
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                  NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    client.window = window;
+    window.releasedWhenClosed = NO;
+    window.delegate = client;
+    window.title = [@"LoomTV • " stringByAppendingString:(local ? @"Local server" : (pin ? @"Electron" : origin.host))];
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    window.contentMinSize = NSMakeSize(640, 400);
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    configuration.websiteDataStore = local ? localSession : WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *web = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:configuration];
+    web.navigationDelegate = client;
+    web.UIDelegate = client;
+    window.contentView = web;
+    [window center];
+    return client;
+}
+
+static void loadPage(LoomServerViewer *client, NSString *path) {
+    WKWebView *web = (WKWebView *)client.window.contentView;
+    NSURL *url = [NSURL URLWithString:path relativeToURL:client.origin].absoluteURL;
+    [web loadRequest:[NSURLRequest requestWithURL:url]];
+    [client.window makeKeyAndOrderFront:nil];
 }
 
 int32_t loom_open_server(const uint8_t *address, size_t length) {
@@ -183,25 +265,195 @@ int32_t loom_open_server(const uint8_t *address, size_t length) {
         pin = [[NSData alloc] initWithBase64EncodedString:encoded options:NSDataBase64DecodingIgnoreUnknownCharacters];
         if (!pin.length) return 3;
     }
-    viewer = [LoomServerViewer new];
-    viewer.origin = origin;
-    viewer.pin = pin;
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
-                  NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-    viewer.window = window;
-    window.releasedWhenClosed = NO;
-    window.delegate = viewer;
-    window.title = [@"LoomTV • " stringByAppendingString:pin ? @"This Mac" : origin.host];
-    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    window.contentMinSize = NSMakeSize(640, 400);
-    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
-    configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-    WKWebView *web = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:configuration];
-    web.navigationDelegate = viewer;
-    window.contentView = web;
-    [window center];
-    [window makeKeyAndOrderFront:nil];
-    [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"/app/" relativeToURL:origin].absoluteURL]];
+    viewer = showViewer(origin, pin, NO);
+    loadPage(viewer, @"/app/");
     return 0;
+}
+
+// The native shell owns the sidecar. No credentials, control files or ports
+// are shared with Electron. The child signals readiness via an anonymous pipe.
+enum { Idle, Starting, Ready, Stopping, Failed, Missing, Busy, Shared, NoAddress, NeedsOwner, InvalidCertificate };
+
+static NSString *choosePrivateAddress(void) {
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces)) { serverState = NoAddress; return nil; }
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 300, 28) pullsDown:NO];
+    for (struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET ||
+            !(it->ifa_flags & IFF_UP) || !(it->ifa_flags & IFF_RUNNING) ||
+            it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT) || strncmp(it->ifa_name, "en", 2)) continue;
+        struct in_addr addr = ((struct sockaddr_in *)it->ifa_addr)->sin_addr;
+        uint32_t ip = ntohl(addr.s_addr);
+        if ((ip >> 24) != 10 && (ip >> 20) != 0xac1 && (ip >> 16) != 0xc0a8) continue;
+        char text[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &addr, text, sizeof(text))) [picker addItemWithTitle:@(text)];
+    }
+    freeifaddrs(interfaces);
+    if (!picker.numberOfItems) { serverState = NoAddress; return nil; }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Share on this network until the server stops?";
+    alert.informativeText = @"Devices that can reach this address can open the HTTPS sign-in page. Existing account permissions apply. Only share on a network you trust.";
+    alert.accessoryView = picker;
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Start on LAN"];
+    return [alert runModal] == NSAlertSecondButtonReturn ? picker.titleOfSelectedItem : nil;
+}
+
+static void connectionInfo(void) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Server connection";
+    alert.informativeText = @"Check the SHA-256 certificate fingerprint on the connecting device before signing in.";
+    NSTextField *details = [NSTextField wrappingLabelWithString:
+        [NSString stringWithFormat:@"%@\n\n%@", localOrigin.absoluteString, fingerprint]];
+    details.selectable = YES;
+    details.frame = NSMakeRect(0, 0, 390, 90);
+    alert.accessoryView = details;
+    [alert runModal];
+}
+
+static void releaseServer(int32_t result) {
+    [localViewer.window close];
+    localSession = nil;
+    localClaim = nil;
+    localOrigin = nil;
+    fingerprint = nil;
+    boundHost = nil;
+    localPin = nil;
+    lifetime = nil;
+    handshake = nil;
+    frame = nil;
+    service = nil;
+    if (profileLock >= 0) close(profileLock);
+    profileLock = -1;
+    serverState = result;
+}
+
+static void requestStop(void) {
+    [localViewer.window close];
+    if (!service || serverState == Stopping) return;
+    [lifetime.fileHandleForWriting closeAndReturnError:nil];
+    stopDeadline = NSProcessInfo.processInfo.systemUptime + 9.0;
+    serverState = Stopping;
+}
+
+static void startServer(BOOL share) {
+    if (service) return;
+    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+    NSURL *node = [bundle URLByAppendingPathComponent:@"Contents/Helpers/loom-node"];
+    NSURL *entry = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Server/start.mjs"];
+    NSFileManager *fs = NSFileManager.defaultManager;
+    if (![fs isExecutableFileAtPath:node.path] || ![fs isReadableFileAtPath:entry.path]) {
+        serverState = Missing;
+        return;
+    }
+    NSString *host = share ? choosePrivateAddress() : @"127.0.0.1";
+    if (!host) return;
+    NSString *home = NSHomeDirectory();
+    NSString *dir = [home stringByAppendingPathComponent:@"Library/Application Support/LoomTV Blood/Server"];
+    if (![fs createDirectoryAtPath:dir withIntermediateDirectories:YES
+                        attributes:@{NSFilePosixPermissions: @0700} error:nil]) {
+        serverState = Failed;
+        return;
+    }
+    NSString *lock = [dir stringByAppendingPathComponent:@"host.lock"];
+    profileLock = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (profileLock < 0) { serverState = Failed; return; }
+    if (flock(profileLock, LOCK_EX | LOCK_NB)) { releaseServer(Busy); return; }
+
+    service = [NSTask new];
+    service.executableURL = node;
+    NSString *folder = [NSUserDefaults.standardUserDefaults stringForKey:browseFolder];
+    boundHost = host;
+    service.arguments = @[entry.path, folder ?: @"", host];
+    service.environment = @{@"HOME": home, @"TMPDIR": NSTemporaryDirectory(),
+                            @"PATH": @"/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"};
+    service.currentDirectoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+    lifetime = [NSPipe pipe];
+    handshake = [NSPipe pipe];
+    service.standardInput = lifetime;
+    service.standardOutput = handshake;
+    service.standardError = NSFileHandle.fileHandleWithNullDevice;
+    frame = [NSMutableData data];
+    int fd = handshake.fileHandleForReading.fileDescriptor;
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || ![service launchAndReturnError:nil]) {
+        releaseServer(Failed);
+        return;
+    }
+    startupDeadline = NSProcessInfo.processInfo.systemUptime + 30.0;
+    serverState = Starting;
+}
+
+int32_t loom_server_poll(void) {
+    if (!service) return serverState;
+    if (!service.running) {
+        int32_t result = Failed;
+        if (serverState == Stopping && service.terminationStatus == 0) result = Idle;
+        if (service.terminationReason == NSTaskTerminationReasonExit) {
+            if (service.terminationStatus == 20) result = NoAddress;
+            if (service.terminationStatus == 21) result = NeedsOwner;
+            if (service.terminationStatus == 22) result = InvalidCertificate;
+        }
+        releaseServer(result);
+        return serverState;
+    }
+    if (serverState == Stopping && NSProcessInfo.processInfo.systemUptime > stopDeadline) {
+        [service terminate];
+        stopDeadline = NSProcessInfo.processInfo.systemUptime + 2.0;
+    }
+    if (serverState != Starting) return serverState;
+    uint8_t buffer[4096];
+    ssize_t n = read(handshake.fileHandleForReading.fileDescriptor, buffer, sizeof(buffer));
+    if (n < 0 && (errno == EAGAIN || errno == EINTR) &&
+        NSProcessInfo.processInfo.systemUptime < startupDeadline) return Starting;
+    if (n > 0 && frame.length + n <= 16384) {
+        [frame appendBytes:buffer length:n];
+        if (buffer[n - 1] != '\n') return Starting;
+        id info = [NSJSONSerialization JSONObjectWithData:frame options:0 error:nil];
+        frame = nil;
+        if ([info isKindOfClass:NSDictionary.class] && [info[@"port"] isKindOfClass:NSNumber.class] &&
+            [info[@"leaf"] isKindOfClass:NSString.class] && [info[@"fingerprint"] isKindOfClass:NSString.class]) {
+            BOOL localOnly = [boundHost isEqual:@"127.0.0.1"];
+            localOrigin = serverOrigin([NSString stringWithFormat:@"https://%@:%@", boundHost, info[@"port"]]);
+            fingerprint = info[@"fingerprint"];
+            localPin = [[NSData alloc] initWithBase64EncodedString:info[@"leaf"] options:0];
+            localClaim = localOnly && [info[@"claim"] isKindOfClass:NSString.class] ? info[@"claim"] : nil;
+            if (localOrigin && localPin.length && (!localOnly || localClaim.length == 64)) {
+                localSession = WKWebsiteDataStore.nonPersistentDataStore;
+                serverState = localOnly ? Ready : Shared;
+                return serverState;
+            }
+        }
+    }
+    requestStop();
+    return Stopping;
+}
+
+void loom_server_control(int32_t command) {
+    if (command == 1 || command == 5) { startServer(command == 5); return; }
+    if (command == 2) { requestStop(); return; }
+    int32_t state = loom_server_poll();
+    if (state != Ready && state != Shared) return;
+    if (command == 6) { connectionInfo(); return; }
+    if (!localViewer) localViewer = showViewer(localOrigin, localPin, YES);
+    loadPage(localViewer, command == 3 ? @"/admin/" : @"/app/");
+}
+
+void loom_server_folder(const uint8_t *bytes, size_t length) {
+    if (service) return;
+    NSString *path = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    if (path.isAbsolutePath) [NSUserDefaults.standardUserDefaults setObject:path forKey:browseFolder];
+}
+
+uint64_t loom_server_root(uint8_t *bytes, size_t capacity) {
+    NSString *value = serverState == Shared ? localOrigin.absoluteString :
+        [NSUserDefaults.standardUserDefaults stringForKey:browseFolder];
+    NSData *path = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!path.length || path.length > capacity) return 0;
+    [path getBytes:bytes length:path.length];
+    return path.length;
+}
+
+void loom_server_shutdown(void) {
+    [viewer.window close];
+    requestStop();
 }

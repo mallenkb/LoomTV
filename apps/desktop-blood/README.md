@@ -1,40 +1,41 @@
 # LoomTV desktop in Blood
 
-This experimental macOS client runs alongside the Electron and GPUI apps. Its local library works without a server. It keeps its own folder list, favorites, volume and watch history.
+This experimental Apple Silicon client runs alongside LoomTV Electron. Blood handles the interface, local library, profiles and playback controls. Objective-C connects Blood to macOS, libmpv and WebKit. The app bundles the existing Node media server, libmpv, FFmpeg and FFprobe.
 
-## Build and open
+## Build
 
-Use an Apple Silicon Mac with macOS 15 or newer, Xcode Command Line Tools 16.3 or newer and Git. Local playback requires [mpv](https://mpv.io/installation/). If you use Homebrew, install it with `brew install mpv`.
+Use macOS 15 or newer, Xcode Command Line Tools 16.3 or newer, Git, standalone arm64 Node.js with TypeScript stripping and SQLite, and the workspace's pinned pnpm. The development build used Node 26.15.1. A Node binary linked to Homebrew libraries cannot be redistributed by this build script.
 
-From the repository root, run the following commands.
+From the repository root, install the workspace dependencies and build the app.
 
 ```sh
+corepack pnpm install --frozen-lockfile
 bash apps/desktop-blood/build.sh
 open "apps/desktop-blood/out/LoomTV Blood.app"
 ```
 
-With pnpm, use `pnpm desktop:blood:build` to build or `pnpm desktop:blood` to build and open the app.
+The pnpm shortcuts are `desktop:blood:build` and `desktop:blood`. The first build fetches Blood 0.0.22, verifies the compiler archive and fetches the locked libraries. Set `BLOOD_BIN` to use an existing compiler. The build uses the pinned desktop runtime archives and signs the app locally. It does not publish or notarize it.
 
-The first build downloads Blood 0.0.22 into the app's ignored `out/` directory, checks the archive against a pinned SHA-256 digest and fetches the packages in `package.lock`. Set `BLOOD_BIN` to use an existing compiler. The build signs the app locally with an ad hoc signature. Distribution and notarization are separate steps.
+## Local library
 
-## Use a local library
+- Use Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Automatic scans wait for playback to finish. Large directories can still delay the interface.
+- The scanner recognizes episode names such as `S01E03` and `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Hidden files and symlinks inside a folder are skipped.
+- Open a title to manage lists, edit metadata, choose artwork or organize the video. Moving a video leaves separate subtitles and artwork in place. Cinemeta lookup sends the title you approve to the provider.
+- In Settings, choose a local profile, manage history, change the accent, enable autoplay or back up profiles. Local profiles are for organization. They do not restrict access. Backups include paths and history and exclude videos, metadata edits, skip markers and the server database.
+- The app keeps local preferences in `$XDG_STATE_HOME/loomtv-blood` or `~/.local/state/loomtv-blood`. These files are independent of the Electron library.
 
-- Choose **Add folder** or press Command-Shift-O. LoomTV scans subfolders and recognizes episode names such as `S01E03` and `1x03`. It skips hidden entries and symbolic links inside the folder.
-- For artwork, place `Title-poster.jpg` or `Title.jpg` next to `Title.mkv`. Each folder can also have a shared `poster` or `folder` image. JPEG, PNG and WebP files are supported.
-- Choose **Rescan** or press Command-R after changing files. The client processes up to eight directories per UI update. Reading one large or slow directory can still pause the interface.
-- Choose **Open file** or press Command-O to play a video directly. Reopening the file can resume playback. The History and My list pages show titles in the current library folders.
-- Open a title to start playback or mark it watched. Video opens in a separate mpv window. Use LoomTV's playback bar to seek, change volume, cycle audio and subtitle tracks or load a subtitle file. Set `LOOMTV_MPV_PATH` to an absolute executable path if mpv is outside the standard Homebrew or application locations.
+## Playback and online sources
 
-The local preferences file is `$XDG_STATE_HOME/loomtv-blood/preferences.json`, with `~/.local/state` as the default state directory. Removing a folder leaves its media files on disk.
+The player uses bundled libmpv, with an external mpv fallback. Use Space to pause, Left or Right to seek, F for full screen and Escape to stop. Playback controls include track selection, speed, subtitle timing, chapter navigation and manual skip markers. Set `LOOMTV_MPV_PATH` to select an external mpv executable.
 
-## Connect to a server
+Live TV reads local or HTTPS M3U playlists with HTTPS channels. Discover supports Cinemeta and trusted Stremio manifests with direct HTTPS streams. Downloads saves a direct video URL to a location you choose. Photos shows a selected folder and uses Quick Look for previews.
 
-Choose **Connect to server**. Enter an HTTPS origin or select **Use this Mac** while LoomTV Electron's server is running. For a custom Electron data location, set `LOOMTV_DATA_DIR` before starting this app.
+## Server
 
-The server's existing web viewer handles sign-in, profiles, remote browsing and streaming in a separate WebKit window. Closing the viewer ends its temporary session. The app remembers the last successful remote address. Local watch history and favorites do not sync with the server.
+Start the server locally and use the admin window to configure the owner and media folders. The server stores its own data under `~/Library/Application Support/LoomTV Blood/Server`. LAN sharing is a separate opt-in start mode after setup. The server stops when the app exits.
 
-## Scope
+Connect to a remote HTTPS server or use the running Electron server on this Mac. The WebKit viewer handles server sign-in, browsing and playback. Closing the viewer ends its temporary session. Local profiles, history and lists do not sync to the server.
 
-Blood implements the desktop interface, library discovery, filename parsing, watch state and mpv commands. The Objective-C files in `native/` connect to macOS file panels, thumbnail decoding, mpv process I/O and WebKit. This client does not require Rust or Electron for local playback.
+## Remaining differences
 
-The client has no built-in media server, native remote catalog, metadata editor, file organizer, downloads or automatic folder monitoring. The existing desktop apps and their release pipeline are unchanged. Windows and Linux need platform implementations before they can build this client.
+The Blood client currently targets Apple Silicon only. The Electron and Blood apps do not yet have equivalent add-on coverage, library synchronization, automatic skip detection, platform support or update and distribution workflows. Remote browsing and administration use the existing web interfaces. Runtime and visual parity still need verification.

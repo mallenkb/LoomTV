@@ -1,0 +1,224 @@
+namespace loom
+
+pub extern service MetadataHost {
+    fn present(mode: u64, item: [u8], roots: [u8], mut result: [u8]) -> i64 = "loom_metadata_present"
+    fn watch(roots: [u8]) -> i32 = "loom_metadata_watch"
+    fn changed() -> i32 = "loom_metadata_changed"
+    fn stop_watch() = "loom_metadata_stop"
+}
+
+@derive(std.Json)
+struct LocalEdit {
+    path: str, title: str, year: str, episode: str, kind: str, description: str, poster: str
+}
+
+@derive(std.Json)
+struct Edits {
+    version: u64, entries: Vec<LocalEdit>
+}
+
+struct MetadataBook {
+    saved: Edits = Edits { version: 1, entries: [] }
+    skipped: u64 = 0
+    watching: Vec<str> = []
+    monitor_ok: bool = true
+}
+
+enum MetadataAction {
+    Edit(u64), Cover(u64), Info(u64), Reveal(u64), Organize(u64), Reset(u64), MatchTitle(u64)
+}
+
+priv fn edits_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(base, "loomtv-blood")
+}
+
+fn load_metadata() -> MetadataBook needs { std.sys.Fs, std.sys.Env } {
+    let dir = edits_folder()
+    let readonly = MetadataBook { saved: Edits { version: 0, entries: [] } }
+    if dir == "" { return move readonly }
+    let file = std.path.join(dir, "metadata.json")
+    try {
+        if !std.sys.Fs.exists(file)? { return MetadataBook {} }
+        let saved = std.json.decode<Edits>(std.sys.Fs.read_text(file)?)?
+        if saved.version != 1 { return readonly.clone() }
+        MetadataBook { saved: move saved }
+    } catch { _ => readonly.clone() }
+}
+
+priv fn save_metadata(saved: Edits) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = edits_folder()
+    if saved.version != 1 || dir == "" { return false }
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        std.sys.write_text(std.path.join(dir, "metadata.json"), std.json.encode(saved))?
+        true
+    } catch { _ => false }
+}
+
+priv fn set_edit(mut item: Media, edit: LocalEdit) {
+    item.path = edit.path.clone()
+    item.title = edit.title.clone()
+    item.year = edit.year.clone()
+    item.kind = edit.kind.clone()
+    item.episode = edit.episode.clone()
+    item.episode_order = episode_number(edit.episode)
+    item.poster = edit.poster.clone()
+    item.description = edit.description.clone()
+}
+
+fn apply_metadata(mut items: Vec<Media>, book: MetadataBook) {
+    if book.saved.entries.len() == 0 { return }
+    let positions = Map.new<str, u64>()
+    for i in 0..book.saved.entries.len() {
+        positions.insert(book.saved.entries[i].path.clone(), i)
+    }
+    for item in mut items {
+        if positions.lookup(item.path) is .Some(i) { set_edit(mut item, book.saved.entries[i]) }
+    }
+}
+
+fn monitor_library(mut s: State) needs { MetadataHost, std.sys.Fs } {
+    if s.metadata.watching != s.prefs.roots {
+        s.metadata.watching = s.prefs.roots.clone()
+        s.metadata.monitor_ok = MetadataHost.watch(std.json.encode(s.metadata.watching)) == 0i32
+    }
+    if !s.scan.active && s.playing == "" && MetadataHost.changed() != 0i32 {
+        reload(mut s)
+    }
+}
+
+fn close_monitor() needs { MetadataHost } { MetadataHost.stop_watch() }
+
+fn folder_health(s: State, mut v: ui.View<Msg>) {
+    let muted_text = type_style(mut v, 13.0, muted(), false)
+    let normal = type_style(mut v, 15.0, ink(), true)
+    let missing_poster: u64 = 0
+    let missing_year: u64 = 0
+    for item in s.items {
+        if !item.path.starts_with("/") { continue }
+        if item.poster == "" { missing_poster += 1 }
+        if item.year == "" { missing_year += 1 }
+    }
+    let watch = if !s.metadata.monitor_ok { "Automatic scans unavailable. Use Refresh to scan again." }
+        else if s.prefs.roots.len() == 0 { "Choose a folder to enable automatic scans." }
+        else if s.playing != "" { "Automatic scans resume after playback." }
+        else { "Watching for changes in library folders." }
+    v.col("library-health", ui.Box { gap: 6.0, w: .Fill }) { mut v =>
+        v.text("heading", "Library health", normal)
+        v.text("health", "Missing poster  $missing_poster     Missing year  $missing_year     Unreadable folders  ${s.metadata.skipped}", muted_text)
+        v.text("monitor", watch, muted_text)
+        if s.metadata.saved.version == 0 {
+            v.text("warning", "Local metadata is read-only. Check metadata.json and its permissions.", muted_text)
+        }
+    }
+}
+
+fn metadata_panel(s: State, i: u64, mut v: ui.View<Msg>) {
+    if i >= s.items.len() || !s.items[i].path.starts_with("/") { return }
+    v.col("metadata-tools", ui.Box { gap: 8.0, w: .Fill }) { mut v =>
+        v.row("details", ui.Box { gap: 8.0 }) { mut v =>
+            action(s, mut v, "edit", "Edit details", false, .Metadata(.Edit(i)))
+            action(s, mut v, "match-title", "Find on Cinemeta", false, .Metadata(.MatchTitle(i)))
+            action(s, mut v, "poster", "Choose poster", false, .Metadata(.Cover(i)))
+            action(s, mut v, "reset", "Reset details", false, .Metadata(.Reset(i)))
+        }
+        v.row("files", ui.Box { gap: 8.0 }) { mut v =>
+            action(s, mut v, "info", "File info", false, .Metadata(.Info(i)))
+            action(s, mut v, "finder", "Show in Finder", false, .Metadata(.Reveal(i)))
+            action(s, mut v, "organize", "Rename or move", false, .Metadata(.Organize(i)))
+        }
+    }
+}
+
+priv fn as_edit(item: Media) -> LocalEdit {
+    LocalEdit {
+        path: item.path.clone(), title: item.title.clone(), year: item.year.clone(),
+        episode: item.episode.clone(), kind: item.kind.clone(), poster: item.poster.clone(),
+        description: item.description.clone()
+    }
+}
+
+priv fn update_local(mut s: State, i: u64, mode: u64)
+    needs { MetadataHost, std.sys.Fs, std.sys.Env } {
+    if i >= s.items.len() || !(s.detail is .Some(selected) && selected == i) { return }
+    let old = as_edit(s.items[i])
+    if !old.path.starts_with("/") { return }
+    if mode != 3 && mode != 4 {
+        if s.metadata.saved.version != 1 {
+            s.status = "Local metadata is read-only. Check metadata.json."
+            return
+        }
+        if s.scan.active {
+            s.status = "Wait for the library scan to finish."
+            return
+        }
+    }
+    if mode == 5 && (s.playing != "" || s.prefs.version == 0) {
+        s.status = "Stop playback and check that preferences are writable before moving a file."
+        return
+    }
+    let data = std.json.encode(old)
+    let roots = std.json.encode(s.prefs.roots)
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(131072u64, 0u8)
+        let count = MetadataHost.present(mode, data, roots, mut out)
+        if count == 0 { return }
+        if count < 0 || count > 131072 {
+            s.status = "LoomTV could not complete this change. Check the file and its permissions."
+            return
+        }
+        let text = std.text.from_utf8_slice(out[..count.to_u64()]) ?? ""
+        let updated = try { std.json.decode<LocalEdit>(text)? } catch { _ => {
+            s.status = "Could not read the edited details."
+            return
+        } }
+        let next = s.metadata.saved.clone()
+        let cursor = next.entries.len()
+        while cursor > 0 {
+            cursor -= 1
+            if next.entries[cursor].path == old.path || next.entries[cursor].path == updated.path {
+                let _ = next.entries.try_remove(cursor)
+            }
+        }
+        if mode != 6 { next.entries.push(updated.clone()) }
+        let saved = save_metadata(next)
+        // A confirmed exclusive rename already happened on disk. Keep the active
+        // catalog and history pointing at the real file even on a save failure.
+        if saved || mode == 5 {
+            s.metadata.saved = move next
+            if mode == 6 {
+                reload(mut s)
+            } else {
+                set_edit(mut s.items[i], updated)
+                s.status = ""
+                if mode == 5 {
+                    move_preference_paths(mut s.prefs, old.path, updated.path)
+                    persist(mut s)
+                }
+                filter_items(mut s)
+            }
+        }
+        if !saved {
+            s.status = if mode == 5 { "The file moved, but LoomTV could not save its details." }
+                else { "Could not save changes to metadata.json. Check the folder permissions." }
+        }
+    }
+}
+
+fn metadata_action(mut s: State, move msg: MetadataAction)
+    needs { MetadataHost, Platform, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Edit(i) => update_local(mut s, i, 1)
+        .Cover(i) => update_local(mut s, i, 2)
+        .Info(i) => update_local(mut s, i, 3)
+        .Reveal(i) => update_local(mut s, i, 4)
+        .Organize(i) => update_local(mut s, i, 5)
+        .Reset(i) => update_local(mut s, i, 6)
+        .MatchTitle(i) => update_local(mut s, i, 7)
+    }
+}

@@ -58,10 +58,13 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
 }
 
 fn run_desktop(move s: State) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost } {
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost } {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     runner.set_idle_wait_ms(12)
     defer runner.close()
+    defer close_monitor()
+    defer server_shutdown()
+    defer MediaHost.shutdown()
     defer finish(mut s)
     while runner.next(mut s,
         |_, mut shell| {
@@ -70,13 +73,16 @@ fn run_desktop(move s: State) -> u8
                     initial_size: ui.app.Size { w: 1250.0, h: 820.0 }
                     min: .Some(ui.app.Size { w: 920.0, h: 640.0 })
                 }
-                capacity: 1024
+                capacity: 4096
             })
         },
         |_, state, mut v| { draw(state, mut v) },
         |mut state, move msg, mut cmds| { on(mut state, move msg, mut cmds) }
     ) {
         if runner.open_error_count() > 0 { return 2u8 }
+        monitor_library(mut s)
+        let server_changed = server_poll(mut s)
+        let media_changed = media_poll(mut s)
         let scanning = s.scan.active
         if scanning { advance_scan(mut s) }
         let refresh = scanning && !s.scan.active
@@ -89,8 +95,8 @@ fn run_desktop(move s: State) -> u8
             }
             changed = sync_posters(mut s.posters, mut window, paths)
         })
-        if scanning || changed { runner.invalidate(ui.app.MAIN) }
-        runner.set_idle_wait_ms(if scanning || changed { 12u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        if scanning || changed || server_changed || media_changed { runner.invalidate(ui.app.MAIN) }
+        runner.set_idle_wait_ms(if scanning || changed { 12u64 } else if s.hub.pending != 0 || s.hub.downloading { 150u64 } else { 1000u64 })
     }
     0u8
 }
