@@ -116,6 +116,7 @@ priv fn metadata_test_draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn metadata_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
+        .Details(.Provider(source)) => change_provider(mut s.details, s.items[0].kind == "Series", source)
         .Details(.Search) => s.status = "search"
         .Details(.Cancel) => s.status = "cancel"
         .Details(.Select(n, photos)) => s.status = if photos { "photos $n" } else { "details $n" }
@@ -132,6 +133,9 @@ test "metadata overlay traps input, routes Search and dismisses without navigati
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
     w.input_with(mut s, .Activate { id: ui.key("loom").child("stage").child("behind") }, metadata_test_draw, metadata_test_on)
     assert s.status == ""
+    let source = ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog").child("provider")
+    w.input_with(mut s, .Activate { id: source.child("tvmaze") }, metadata_test_draw, metadata_test_on)
+    assert s.details.provider == "tvmaze" && s.details.query == "Sample" && s.status == ""
     w.input_with(mut s, .Focus { id: details_query_id() }, metadata_test_draw, metadata_test_on)
     assert w.eph.focus == details_query_id()
     w.input_with(mut s, .Key { key: .Enter }, metadata_test_draw, metadata_test_on)
@@ -197,4 +201,35 @@ test "backdrop download is independent of poster and respects new sidecars and t
     assert backdrop_path(s, 0) == file
     s.items[0].backdrop = "sidecar.jpg"
     assert backdrop_path(s, 0) == "sidecar.jpg"
+}
+
+test "switching metadata sources requires a new search and keeps the edited query" {
+    let d = Details { key: "series|fixture|", query: "Edited", operation: "search",
+        matches: [DetailsMatch { title: "Original", year: "2024", id: "tt1234567" }] }
+    change_provider(mut d, false, "tvmaze")
+    change_provider(mut d, true, "untrusted")
+    assert d.provider == "cinemeta" && d.matches.len() == 1
+    change_provider(mut d, true, "tvmaze")
+    assert d.provider == "tvmaze" && d.key == "series|fixture|" && d.query == "Edited"
+    assert !d.running && d.matches.len() == 0 && d.operation == "" && d.id == ""
+    d.running = true
+    change_provider(mut d, true, "cinemeta")
+    assert d.provider == "tvmaze"
+}
+
+test "TVmaze series without an IMDb ID stay distinct and accept only their own artwork" {
+    let item = Media { title: "Fixture", path: "/fixture.mkv", kind: "Series" }
+    let info = TitleInfo { key: title_key(item), kind: "Series", tvmaze: "41" }
+    let other = TitleInfo { key: title_key(item), kind: "Series", tvmaze: "42" }
+    let job = Details { provider: "tvmaze", id: "41", operation: "poster" }
+    assert details_match_id(info, job) && !details_match_id(other, job)
+    assert !same_title_match(info, other) && same_title_match(info, info)
+    assert !valid_tvmaze("0") && !valid_tvmaze("41/../../") && !valid_tvmaze("tt0000001")
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\artwork" } else { "/fixture/artwork" }
+    let wrong = std.path.join(std.path.join(folder, "cinemeta-abc"), "poster.jpg")
+    let file = std.path.join(std.path.join(folder, "tvmaze-abc"), "poster.jpg")
+    assert !attach_artwork(mut info, item, job, folder, wrong)
+    assert attach_artwork(mut info, item, job, folder, file)
+    let saved = std.json.decode<TitleInfo>(std.json.encode(info))?
+    assert saved.tvmaze == "41" && saved.imdb == "" && saved.poster == file
 }

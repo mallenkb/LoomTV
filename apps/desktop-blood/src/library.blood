@@ -12,6 +12,7 @@ pub struct Media {
     backdrop: str = "",
     logo: str = "",
     kind: str = "Movie",
+    folder_kind: str = "",
     description: str = "",
 }
 

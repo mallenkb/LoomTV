@@ -5,12 +5,15 @@ pub extern service Player {
     fn open(network: u64) -> u64 = "loom_player_open"
     fn write(frame: [u8]) -> u64 = "loom_player_write"
     fn read(mut frame: [u8]) -> i64 = "loom_player_read"
+    fn intervals(back: u64, forward: u64, rewind: u64) = "loom_player_intervals"
     fn publish(paused: u64, pos: u64, duration: u64, percent: u64) = "loom_player_publish"
+    fn idle_ms(hold: u64) -> u64 = "loom_player_idle_ms"
     fn close() = "loom_player_close"
 }
 
 pub struct PlayerState {
     embedded: bool = false,
+    controls_hidden: bool = false,
     section: u64 = PLAYER_BAR,
     remaining_time: bool = false,
     muted: bool = false,
@@ -44,6 +47,7 @@ pub fn player_error(p: PlayerState) -> str { p.error.clone() }
 
 pub fn player_stop(mut p: PlayerState) needs { Player } {
     Player.close()
+    p.controls_hidden = false
     p.running = false
     p.paused = false
 }
@@ -93,12 +97,24 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
     ""
 }
 
-pub fn player_pause() needs { Player } {
-    let _ = Player.write("{\"command\":[\"cycle\",\"pause\"]}\n")
+// Apply the rewind only when unpausing a seekable video. Opening a file
+// uses its saved position and live streams have no fixed duration.
+fn pause_rewind(p: PlayerState, seconds: u64) -> u64 {
+    if !p.paused || !p.loaded || p.duration == 0 || p.eof { return 0 }
+    if p.seconds < seconds { p.seconds } else { seconds }
 }
 
-pub fn player_seek(delta_seconds: i64) needs { Player } {
-    let _ = Player.write("{\"command\":[\"seek\",${delta_seconds},\"relative+exact\"]}\n")
+pub fn player_pause(mut p: PlayerState, seconds: u64) needs { Player } {
+    let back = pause_rewind(p, seconds)
+    if back > 0 { player_seek(false, back) }
+    if Player.write("{\"command\":[\"cycle\",\"pause\"]}\n") == 1 {
+        p.paused = !p.paused
+    }
+}
+
+pub fn player_seek(forward: bool, seconds: u64) needs { Player } {
+    let sign = if forward { "" } else { "-" }
+    let _ = Player.write("{\"command\":[\"seek\",${sign}${seconds},\"relative+exact\"]}\n")
 }
 
 pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {

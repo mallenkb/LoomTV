@@ -88,12 +88,40 @@ fn channel_matches(s: State, query: str, i: u64, starred: bool) -> bool {
     if guide.geo == 1 && entry.geo_blocked || guide.geo == 2 && !entry.geo_blocked { return false }
     if guide.recent_only {
         let found = false
-        let key = channel_key(entry)
+        let key = channel_key(s, i)
         for item in s.prefs.recent_channels { if item == key { found = true; break } }
         if !found { return false }
     }
     if !channel_in_group(entry.info, guide.group) || !channel_in_group(entry.info, guide.subcategory) { return false }
-    query == "" || std.text.lower("${entry.name} ${entry.info}").contains(query)
+    if query == "" { return true }
+    let searchable = std.text.lower("${entry.name} ${entry.info} ${entry.id}")
+    for term in std.text.split_whitespace(query) {
+        if !searchable.contains(term) { return false }
+    }
+    true
+}
+
+fn matching_channels(s: State) -> Vec<u64> {
+    let count = s.hub.channels.len()
+    let query = std.text.lower(s.hub.filter.trim())
+    let stars = Map.new<str, bool>()
+    if s.hub.favorites { for key in s.prefs.channel_favorites { stars.insert(key.clone(), true) } }
+    let result = Vec.new<u64>()
+    for pos in 0..count {
+        let i = if s.hub.guide.order.len() == count { s.hub.guide.order[pos] } else { pos }
+        let starred = s.hub.favorites && (stars.contains(channel_star(s, i)) || stars.contains(s.hub.channels[i].name))
+        if channel_matches(s, query, i, starred) { result.push(i) }
+    }
+    if s.hub.guide.recent_only {
+        let ranks = Map.new<u64, u64>()
+        for rank in 0..s.prefs.recent_channels.len() { ranks.insert(s.prefs.recent_channels[rank], rank) }
+        result.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let left = ranks.get_cloned(channel_key(s, a)) ?? CHANNEL_HISTORY_LIMIT
+            let right = ranks.get_cloned(channel_key(s, b)) ?? CHANNEL_HISTORY_LIMIT
+            left.cmp(right).then(a.cmp(b))
+        })
+    }
+    move result
 }
 
 priv fn live_choice(hub: MediaHub, menu: GuideMenu) -> str {
@@ -219,7 +247,7 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
     live_options(s, mut v)
 }
 
-priv fn live_section(s: State, mut v: ui.View<Msg>, visible: Vec<u64>, start: u64, end: u64, width: f32, title: str, stars: Map<str,bool>) {
+priv fn live_section(s: State, mut v: ui.View<Msg>, visible: Vec<u64>, start: u64, end: u64, width: f32, title: str) {
     let cols = std.num.max<u64>(1, ((width + 12.0) / 252.0).to_u64())
     let cell = (width + 12.0) / cols.to_f32() - 12.0
     let label = type_style(mut v, 14.0, ink(), true)
@@ -230,7 +258,7 @@ priv fn live_section(s: State, mut v: ui.View<Msg>, visible: Vec<u64>, start: u6
             v.row_ix(row, ui.Box { gap: 12.0 }) { mut v =>
                 for pos in row..media_end(row, end, cols) {
                     let i = visible[pos]
-                    channel_card(s, i, cell, stars.contains(s.hub.channels[i].name), mut v)
+                    channel_card(s, i, cell, channel_favorite(s, i), mut v)
                 }
             }
         }
@@ -241,18 +269,11 @@ fn live_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked || s.prefs.child { return }
     let width = catalog_width(mut v)
     let count = s.hub.channels.len()
-    let query = std.text.lower(s.hub.filter.trim())
     let offset = s.hub.channel_page
-    let total: u64 = 0
-    let stars = Map.new<str, bool>()
+    let matches = matching_channels(s)
+    let total = matches.len()
     let visible = Vec.new<u64>()
-    for name in s.prefs.channel_favorites { stars.insert(name.clone(), true) }
-    for pos in 0..count {
-        let i = if s.hub.guide.order.len() == count { s.hub.guide.order[pos] } else { pos }
-        if !channel_matches(s, query, i, stars.contains(s.hub.channels[i].name)) { continue }
-        if total >= offset && total < offset + 20 { visible.push(i) }
-        total += 1
-    }
+    for pos in offset..media_end(offset, total, 20) { visible.push(matches[pos]) }
     live_header(s, mut v, width, total)
     v.col("content", ui.Box { gap: 24.0, pad: ui.Insets { top: 24.0 } }) { mut v =>
         if count == 0 || s.hub.guide.showing {
@@ -276,7 +297,7 @@ fn live_panel(s: State, mut v: ui.View<Msg>) {
             let title = if s.hub.guide.sort == 0 { channel_category(s.hub.channels[visible[start]].info) } else { "" }
             let end = start + 1
             while end < visible.len() && (title == "" || channel_category(s.hub.channels[visible[end]].info) == title) { end += 1 }
-            live_section(s, mut v, visible, start, end, width, title, stars)
+            live_section(s, mut v, visible, start, end, width, title)
             start = end
         }
         media_pager(s, mut v, "channels", .Channels, offset, total)

@@ -10,6 +10,10 @@ struct Guide {
     remote: bool = false
     sort: u64 = 0
     order: Vec<u64> = []
+    lineup: Vec<u64> = []
+    position: u64 = 0
+    last_channel: Option<u64> = .None
+    player_generation: u64 = 0
     menu: GuideMenu = .Closed
     recent_only: bool = false
     geo: u64 = 0
@@ -38,16 +42,66 @@ fn channel_blocked(line: str, name: str) -> bool {
 
 const CHANNEL_HISTORY_LIMIT: u64 = 100
 
-// Use public station identity, never the playback URL or playlist path. A TVG
+// Persist a numeric identity, never a playback URL or playlist path. A TVG
 // identifier survives renames and rotating stream tokens. Some feeds omit it.
-fn channel_key(entry: HubEntry) -> u64 {
-    if entry.id != "" { return std.hash.wyhash(entry.id, 1) }
-    std.hash.wyhash(std.text.lower(entry.name.trim()), 2)
+fn channel_key(s: State, i: u64) -> u64 {
+    let entry = s.hub.channels[i]
+    let source = if s.hub.guide.remote { 1u64 } else { std.hash.wyhash(s.prefs.playlist, 2) }
+    if entry.id != "" { return std.hash.wyhash(entry.id, source) }
+    std.hash.wyhash(std.text.lower(entry.name.trim()), std.hash.wyhash(entry.info, source))
+}
+
+fn channel_star(s: State, i: u64) -> str { "station:${channel_key(s, i)}" }
+
+fn toggle_channel_star(mut s: State, i: u64) {
+    let key = channel_star(s, i)
+    let name = s.hub.channels[i].name
+    let before = s.prefs.channel_favorites.len()
+    // Existing profiles stored display names. Remove that old mark on toggle.
+    s.prefs.channel_favorites.retain(|x: str| -> bool { x != key && x != name })
+    if s.prefs.channel_favorites.len() == before { s.prefs.channel_favorites.push(move key) }
+    if s.hub.favorites && s.hub.channel_page >= 20 {
+        let remaining = matching_channels(s)
+        if remaining.len() <= s.hub.channel_page { s.hub.channel_page -= 20 }
+    }
+}
+
+// Keep the order seen on entry. Playing from Recently watched moves a station
+// to the top of the saved history without rearranging the player's controls.
+fn note_live_channel(mut s: State, i: u64, stepping: bool) {
+    let previous = lineup_station(s.hub.guide)
+    if !stepping { s.hub.guide.lineup = matching_channels(s) }
+    s.hub.guide.position = s.hub.guide.lineup.len()
+    for pos in 0..s.hub.guide.lineup.len() {
+        if i == s.hub.guide.lineup[pos] { s.hub.guide.position = pos }
+    }
+    if previous != .Some(i) { s.hub.guide.last_channel = previous }
+    s.hub.guide.player_generation = s.generation
+}
+
+fn lineup_station(guide: Guide) -> Option<u64> {
+    if guide.position < guide.lineup.len() { .Some(guide.lineup[guide.position]) } else { .None }
+}
+
+fn adjacent_channel(guide: Guide, forward: bool) -> Option<u64> {
+    let count = guide.lineup.len()
+    if count < 2 || guide.position >= count { return .None }
+    let distance = if forward { 1u64 } else { count - 1 }
+    .Some(guide.lineup[(guide.position + distance) % count])
+}
+
+fn previous_channel(guide: Guide) -> Option<u64> {
+    if guide.last_channel is .Some(i) {
+        for index in guide.lineup {
+            if i == index && lineup_station(guide) != .Some(i) { return .Some(i) }
+        }
+    }
+    .None
 }
 
 fn record_channel(mut s: State, i: u64) {
     if !s.prefs.track_history || s.locked || s.prefs.child || i >= s.hub.channels.len() { return }
-    let key = channel_key(s.hub.channels[i])
+    let key = channel_key(s, i)
     s.prefs.recent_channels.retain(|item: u64| -> bool { item != key })
     s.prefs.recent_channels.insert(0, key) ?? ()
     if s.prefs.recent_channels.len() > CHANNEL_HISTORY_LIMIT { s.prefs.recent_channels.truncate(CHANNEL_HISTORY_LIMIT) }
@@ -59,10 +113,17 @@ fn channel_category(info: str) -> str {
     if first == "" { "Other" } else { first.clone() }
 }
 
+fn channel_group_key(name: str) -> str {
+    let key = ""
+    for word in std.text.split_whitespace(name) { key.push(word) }
+    std.text.lower(key)
+}
+
 fn channel_in_group(info: str, target: str) -> bool {
     if target == "" || info == target { return true }
+    let key = channel_group_key(target)
     for part in std.text.split(info, ";") {
-        if part.trim() == target { return true }
+        if channel_group_key(part) == key { return true }
     }
     false
 }
@@ -71,30 +132,38 @@ fn channel_in_group(info: str, target: str) -> bool {
 fn order_channels(mut hub: MediaHub) {
     let order = hub.guide.sort
     let channels = hub.channels
+    let names = Vec.new<str>()
+    let groups = Vec.new<str>()
+    for channel in channels {
+        names.push(std.text.lower(channel.name))
+        groups.push(std.text.lower(channel.info))
+    }
     hub.guide.order.sort_by(|a: u64, b: u64| -> std.Ordering {
-        let left = channels[a]
-        let right = channels[b]
         if order == 0 {
-            return left.info.cmp(right.info).then(left.name.cmp(right.name))
+            if groups[a] == "" && groups[b] != "" { return .Greater }
+            if groups[b] == "" && groups[a] != "" { return .Less }
+            return groups[a].cmp(groups[b]).then(names[a].cmp(names[b])).then(a.cmp(b))
         }
-        if order == 1 { left.name.cmp(right.name) } else { right.name.cmp(left.name) }
+        if order == 1 { names[a].cmp(names[b]).then(a.cmp(b)) } else { names[b].cmp(names[a]).then(a.cmp(b)) }
     })
 }
 
 fn channel_groups(channels: Vec<HubEntry>, target: str) -> Vec<str> {
     let groups = Vec.new<str>()
     let seen = Map.new<str, bool>()
+    let selected = channel_group_key(target)
     for item in channels {
         if !channel_in_group(item.info, target) { continue }
         for part in std.text.split(item.info, ";") {
             let tag = part.trim()
-            if tag != "" && tag != target && !seen.contains(tag) {
-                seen.insert(tag.clone(), true)
+            let key = channel_group_key(tag)
+            if key != "" && key != selected && !seen.contains(key) {
+                seen.insert(move key, true)
                 groups.push(tag.clone())
             }
         }
     }
-    groups.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    groups.sort_by(|a: str, b: str| -> std.Ordering { std.text.lower(a).cmp(std.text.lower(b)) })
     move groups
 }
 

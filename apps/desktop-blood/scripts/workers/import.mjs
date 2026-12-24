@@ -19,7 +19,29 @@ function local(path, folder = false) {
 }
 
 function snapshot() {
-  return { roots: [], favorites: [], watchlist: [], history: [], titles: [], skipped: 0 };
+  return { roots: [], root_kinds: [], favorites: [], watchlist: [], history: [], titles: [], settings: {}, skipped: 0 };
+}
+
+// Read only fields stored by Electron's profile export or profile_preferences.
+// Layout, pins and keyboard mappings live in renderer localStorage, not in either export.
+function profileSettings(result, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const settings = result.settings;
+  if (['yellow', 'red', 'blue', 'orange', 'twitch'].includes(value.appThemeColor)) {
+    settings.color = value.appThemeColor;
+  }
+  if (['continue-watching', 'featured'].includes(value.appModernHeroMode)) {
+    settings.featured = value.appModernHeroMode === 'featured';
+  }
+  if (typeof value.autoplayNextEnabled === 'boolean') settings.autoplay = value.autoplayNextEnabled;
+  for (const [source, target, min, max] of [
+    ['playbackSkipBackSeconds', 'skip_back_seconds', 1, 3600],
+    ['playbackSkipForwardSeconds', 'skip_forward_seconds', 1, 3600],
+    ['playbackRewindOnResumeSeconds', 'rewind_seconds', 0, 30],
+  ]) {
+    const number = value[source];
+    if (Number.isInteger(number) && number >= min && number <= max) settings[target] = number;
+  }
 }
 
 function watch(result, path, value) {
@@ -43,6 +65,7 @@ function profile(bundle) {
     return { issue: 'format' };
   }
   const result = snapshot();
+  profileSettings(result, bundle.preferences);
   const rows = Object.entries(bundle.progress);
   if (rows.length > maxRows) return { issue: 'size' };
   rows.sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0));
@@ -67,10 +90,21 @@ function database(path) {
       id=(SELECT value FROM meta WHERE key='native_owner_profile')`).get();
     if (!owner || owner.has_pin !== 0) return { issue: 'owner' };
     const result = snapshot();
-    for (const row of rows("SELECT locator FROM library_roots WHERE state!='removed' ORDER BY created_at")) {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='profile_preferences'").get()) {
+      const row = db.prepare(`SELECT preferences_json FROM profile_preferences
+        WHERE profile_id=? AND length(preferences_json) <= 1048576`).get(owner.id);
+      if (typeof row?.preferences_json === 'string') {
+        try { profileSettings(result, JSON.parse(row.preferences_json)); }
+        catch { result.skipped++; }
+      }
+    }
+    const hasKind = db.prepare("SELECT 1 FROM pragma_table_info('library_roots') WHERE name='kind'").get();
+    const rootKind = hasKind ? 'kind' : "'' AS kind";
+    for (const row of rows(`SELECT locator, ${rootKind} FROM library_roots WHERE state!='removed' ORDER BY created_at`)) {
       const root = local(row.locator, true);
-      if (root) result.roots.push(root);
-      else result.skipped++;
+      if (!root) { result.skipped++; continue; }
+      result.roots.push(root);
+      result.root_kinds.push(['movies', 'tvShows', 'anime', 'others'].includes(row.kind) ? row.kind : '');
     }
     const files = new Map();
     for (const source of rows("SELECT media_id, locator FROM media_sources ORDER BY state='online' DESC, indexed_at DESC")) {

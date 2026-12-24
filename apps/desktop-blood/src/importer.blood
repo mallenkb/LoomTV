@@ -6,9 +6,21 @@ struct ImportedTitle {
 }
 
 @derive(std.Json)
+struct ElectronSettings {
+    color: str = ""
+    featured: Option<bool> = .None
+    autoplay: Option<bool> = .None
+    skip_back_seconds: Option<u64> = .None
+    skip_forward_seconds: Option<u64> = .None
+    rewind_seconds: Option<u64> = .None
+}
+
+@derive(std.Json)
 struct ElectronData {
     issue: str = ""
     roots: Vec<str> = []
+    root_kinds: Vec<str> = []
+    settings: ElectronSettings = ElectronSettings {}
     favorites: Vec<str> = []
     watchlist: Vec<str> = []
     history: Vec<Watch> = []
@@ -20,11 +32,66 @@ struct Importer {
     running: bool = false
     preview: Option<ElectronData> = .None
     selected: Vec<str> = []
+    appearance: bool = false
+    playback: bool = false
     index: u64 = 0
     notice: str = ""
 }
 
-enum ImportAction { Choose, Previous, Next, Toggle, Apply, Cancel }
+enum ImportAction { Choose, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
+
+// Only import documented profile fields. Omitted settings keep their local value.
+priv fn electron_accent(value: str) -> u32 {
+    match value {
+        "yellow" => 0xfc9c03
+        "orange" => 0x05d3eb
+        "red" => 0xe20c17
+        "blue" => 0x0367fc
+        "twitch" => 0x9449fc
+        _ => 0
+    }
+}
+
+fn electron_appearance(settings: ElectronSettings) -> str {
+    let fields = Vec.new<str>()
+    let color = match settings.color {
+        "yellow" => "Sunbeam"
+        "orange" => "Tide"
+        "red" => "Ember"
+        "blue" => "Cobalt"
+        "twitch" => "Aurora"
+        _ => ""
+    }
+    if color != "" { fields.push("$color accent") }
+    if settings.featured is .Some(enabled) {
+        fields.push(if enabled { "Featured on Home" } else { "Continue Watching on Home" })
+    }
+    std.text.join(fields, " · ")
+}
+
+fn electron_playback(settings: ElectronSettings) -> str {
+    let fields = Vec.new<str>()
+    if settings.autoplay is .Some(enabled) { fields.push(if enabled { "Autoplay on" } else { "Autoplay off" }) }
+    if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Back ${n}s") }
+    if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Forward ${n}s") }
+    if settings.rewind_seconds is .Some(n) && n <= 30 { fields.push("Rewind on resume ${n}s") }
+    std.text.join(fields, " · ")
+}
+
+fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appearance: bool, playback: bool) {
+    if p.version != 1 || p.child { return }
+    if appearance {
+        let accent = electron_accent(settings.color)
+        if accent != 0 { p.accent_rgb = accent }
+        if settings.featured is .Some(enabled) { p.featured_mode = enabled }
+    }
+    if playback {
+        if settings.autoplay is .Some(enabled) { p.autoplay = enabled }
+        if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_back_seconds = n }
+        if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_forward_seconds = n }
+        if settings.rewind_seconds is .Some(n) && n <= 30 { p.rewind_seconds = n }
+    }
+}
 
 // A merge keeps existing local progress and list order. An unchecked folder
 // is never added to a scan, even if the backup contains history from it.
@@ -40,8 +107,17 @@ fn import_paths(mut paths: Vec<str>, incoming: Vec<str>) {
 
 fn merge_electron(mut p: Preferences, data: ElectronData, selected: Vec<str>) {
     if p.version != 1 || p.child { return }
-    for root in selected {
-        if local_path(root) && approved(data.roots, root) { add_root(mut p, root) }
+    if selected.len() > 0 {
+        let available = Map.new<str, u64>()
+        for i in 0..data.roots.len() { available.insert(data.roots[i].clone(), i) }
+        for root in selected {
+            if !local_path(root) || p.roots.contains(root) { continue }
+            let .Some(i) = available.get_cloned(root) else { continue }
+            add_root(mut p, root)
+            if data.root_kinds.len() == data.roots.len() {
+                let _ = set_folder_kind(mut p, root, data.root_kinds[i])
+            }
+        }
     }
     import_paths(mut p.favorites, data.favorites)
     if data.watchlist.len() > 0 {
@@ -77,12 +153,15 @@ fn merge_electron_titles(mut book: TitleBook, titles: Vec<ImportedTitle>) {
 priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env } {
     if s.importer.preview is .None || s.prefs.version != 1 { return }
     if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
-    let count = s.importer.selected.len()
-    let note = "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Title details are shared by adult profiles. Existing entries stay unchanged."
-    if SettingsHost.confirm("Import Electron library?", note) != 1 { return }
     let .Some(data) = s.importer.preview else { return }
+    let count = s.importer.selected.len()
+    let note = "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Adult profiles share title details."
+    if s.importer.appearance { note.push("\nApply ${electron_appearance(data.settings)}.") }
+    if s.importer.playback { note.push("\nApply ${electron_playback(data.settings)}.") }
+    if SettingsHost.confirm("Import Electron library?", note) != 1 { return }
     let next = s.prefs.clone()
     merge_electron(mut next, data, s.importer.selected)
+    merge_electron_settings(mut next, data.settings, s.importer.appearance, s.importer.playback)
     if std.json.encode(next).len > 33554432 || !save_preferences(next) {
         s.importer.notice = "Could not save the merged profile. Check space and the 32 MB size limit."
         return
@@ -97,7 +176,7 @@ priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env
     s.importer = Importer {}
     if count > 0 { reload(mut s) }
     filter_items(mut s)
-    s.importer.notice = if titles_saved { "Imported missing entries. Your Electron files are unchanged." }
+    s.importer.notice = if titles_saved { "Import complete. Your Electron files are unchanged." }
         else { "Saved the profile, but could not save title details." }
 }
 
@@ -118,6 +197,12 @@ fn import_action(mut s: State, move msg: ImportAction)
             if !s.importer.running { s.importer.notice = "Could not start the import preview." }
         }
         .Apply => apply_import(mut s)
+        .Appearance => if s.importer.preview is .Some(data) && electron_appearance(data.settings) != "" {
+            s.importer.appearance = !s.importer.appearance
+        }
+        .Playback => if s.importer.preview is .Some(data) && electron_playback(data.settings) != "" {
+            s.importer.playback = !s.importer.playback
+        }
         .Previous => if s.importer.index > 0 { s.importer.index -= 1 }
         .Next => {
             if s.importer.preview is .Some(data) && s.importer.index + 1 < data.roots.len() {
@@ -169,6 +254,25 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
             let n = data.history.len()
             let progress = if s.prefs.track_history { "$n history entries" } else { "History disabled" }
             v.text("stats", "$progress    ${data.favorites.len()} favorites    ${data.watchlist.len()} watchlist    ${data.titles.len()} titles    ${data.skipped} skipped", label)
+            let appearance = electron_appearance(data.settings)
+            let playback = electron_playback(data.settings)
+            if appearance != "" || playback != "" {
+                v.text("options", "Choose which settings to replace in this profile.", label)
+            }
+            if appearance != "" {
+                v.row("appearance", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("values", appearance, .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "include", if s.importer.appearance { "Appearance included" } else { "Include appearance" },
+                        s.importer.appearance, .Import(.Appearance))
+                }
+            }
+            if playback != "" {
+                v.row("playback", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("values", playback, .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "include", if s.importer.playback { "Playback included" } else { "Include playback" },
+                        s.importer.playback, .Import(.Playback))
+                }
+            }
             let i = s.importer.index
             if i < data.roots.len() {
                 let path = data.roots[i]
@@ -176,6 +280,10 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
                 v.text_box("path", path, .Fill, .Fixed(28.0), label)
                 v.row("choose", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text("count", "Folder ${i+1} of ${data.roots.len()}", label)
+                    if s.prefs.roots.contains(path) { v.text("existing", "Already added", label) }
+                    else if data.root_kinds.len() == data.roots.len() {
+                        v.text("kind", folder_kind_name(folder_kind_index(data.root_kinds[i])), label)
+                    }
                     if i > 0 { action(s, mut v, "prev", "Previous", false, .Import(.Previous)) }
                     if i+1 < data.roots.len() { action(s, mut v, "next", "Next", false, .Import(.Next)) }
                     action(s, mut v, "toggle", if marked { "Remove from scan" } else { "Include in scan" }, marked, .Import(.Toggle))
@@ -186,7 +294,7 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
                 action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
             }
         } else {
-            v.text("source", "Choose a trusted database backup for the unlocked owner or a profile export for local progress.", label)
+            v.text("source", "Preview an unlocked owner’s database backup or an adult profile export.", label)
             action(s, mut v, "choose", "Preview Electron backup", false, .Import(.Choose))
         }
     }

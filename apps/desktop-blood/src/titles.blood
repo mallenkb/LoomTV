@@ -46,6 +46,7 @@ struct TitleInfo {
     imdb: str = ""
     tmdb: str = ""
     tvdb: str = ""
+    tvmaze: str = ""
     anilist: str = ""
     episodes: Vec<EpisodeInfo> = []
     added: u64 = 0             // unix seconds
@@ -165,6 +166,9 @@ fn title_for_item(s: State, i: u64) -> Option<u64> {
 }
 
 fn is_anime(s: State, i: u64) -> bool {
+    if i >= s.items.len() || s.locked || s.prefs.child { return false }
+    if s.items[i].folder_kind == "anime" { return true }
+    if s.items[i].folder_kind == "movies" || s.items[i].folder_kind == "tvShows" { return false }
     if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].anime }
     false
 }

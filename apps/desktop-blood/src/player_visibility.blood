@@ -1,0 +1,27 @@
+namespace loom
+
+// Match Electron's three-second idle delay. Settings, previews and active skip
+// actions stay reachable, and external mpv retains its own window controls.
+fn may_hide_controls(s: State) -> bool {
+    !s.locked && s.playing != "" && s.player.running && s.player.embedded &&
+        s.player.loaded && !s.player.paused && s.player.section == PLAYER_BAR &&
+        !preview_open(s) && current_skip(s) is .None
+}
+
+fn player_control_mode(section: u64, eligible: bool, idle: u64) -> u64 {
+    if section != PLAYER_BAR { return 1 }
+    if eligible && idle >= 3000 { 2 } else { 0 }
+}
+
+fn sync_player_controls(mut s: State) -> bool needs { Player } {
+    if !s.player.embedded || !s.player.running { return false }
+    let eligible = may_hide_controls(s)
+    let idle = Player.idle_ms(if eligible { 0 } else { 1 })
+    let mode = player_control_mode(s.player.section, eligible, idle)
+    let hide = mode == 2
+    if hide == s.player.controls_hidden { return false }
+    // Update layout and hit targets only after the native surface agreed to resize.
+    if Player.write("{\"command\":[\"loom-controls\",$mode]}\n") != 1 { return false }
+    s.player.controls_hidden = hide
+    true
+}

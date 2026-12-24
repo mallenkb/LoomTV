@@ -10,6 +10,7 @@ pub extern service SettingsHost {
 struct SettingsView {
     tab: u64 = 0
     expanded: u64 = 0
+    folder_edit: str = ""
     review_offset: u64 = 0
     binding: u64 = 0
     hide_empty: bool = false
@@ -21,7 +22,8 @@ struct SettingsView {
 enum SettingsAction {
     Layout(LayoutAction), TogglePin(u64)
     Tab(u64), OpenSearch, CloseSearch, Search(str), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
-    QuickSync, SyncInterval(u64), CheckUpdates
+    EditFolder(str), LibraryKind(str, u64)
+    QuickSync, SyncInterval(u64), CheckUpdates, SkipBack(u64), SkipForward(u64), ResumeRewind(u64)
     LockNow, Unlock, ToggleLock, ChangePin, RecoverPin, CreateChild, Approve(u64, u64), ClearApproved(u64)
     CreateProfile, RenameProfile, SwitchProfile(u64), RemoveProfile(u64)
     FeaturedMode, ToggleResume, ToggleTracking, ToggleAutoplay, Accent(u32), ClearHistory, Forget(u64), ForgetRecent(u64)
@@ -179,7 +181,14 @@ fn settings_action(mut s: State, move choice: SettingsAction)
         .OpenSearch => { s.settings.searching = true; return }
         .CloseSearch => { s.settings.searching = false; s.settings.query = ""; return }
         .Search(text) => { s.settings.query = move text; return }
+        .EditFolder(path) => {
+            if !s.prefs.roots.contains(path) { return }
+            s.settings.folder_edit = if s.settings.folder_edit == path { "" } else { move path }
+            return
+        }
+        .LibraryKind(path, kind) => { choose_library_kind(mut s, path, kind); return }
         .Expand(i) => {
+            s.settings.folder_edit = ""
             s.settings.expanded = if s.settings.expanded == i { 0u64 } else { i }
             s.settings.review_offset = 0
             return
@@ -315,6 +324,9 @@ fn settings_action(mut s: State, move choice: SettingsAction)
             if SettingsHost.confirm("Remove ${s.prefs.others[i].profile}?", "This deletes the profile's preferences, lists and history. Media files stay on disk.") == 0 { return }
             let _ = s.prefs.others.try_remove(i)
         }
+        .SkipBack(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_back_seconds = seconds }
+        .SkipForward(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_forward_seconds = seconds }
+        .ResumeRewind(seconds) => if seconds <= 30 { s.prefs.rewind_seconds = seconds }
         .ToggleResume => s.prefs.resume = !s.prefs.resume
         .ToggleAutoplay => s.prefs.autoplay = !s.prefs.autoplay
         .FeaturedMode => s.prefs.featured_mode = !s.prefs.featured_mode
@@ -375,6 +387,27 @@ fn settings_action(mut s: State, move choice: SettingsAction)
     }
     filter_items(mut s)
     persist(mut s)
+}
+
+enum PlaybackInterval { Back, Forward, Rewind }
+
+priv fn interval_row(s: State, mut v: ui.View<Msg>, kind: PlaybackInterval) {
+    let name = match kind { .Back => "Skip back", .Forward => "Skip forward", .Rewind => "Rewind on resume" }
+    let current = if kind is .Rewind { rewind_interval(s.prefs) } else { skip_interval(s.prefs, kind is .Forward) }
+    let skip: Vec<u64> = [5, 10, 15, 20, 30, 45, 60]
+    let rewind: Vec<u64> = [0, 1, 2, 3, 5, 10, 15, 20, 30]
+    let choices = if kind is .Rewind { move rewind } else { move skip }
+    let label = type_style(mut v, 14.0, ink(), false)
+    v.row(name, ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        let caption = if choices.contains(current) { name.clone() } else { "$name ($current s)" }
+        v.text_box("label", caption, .Fill, .Fixed(24.0), label)
+        for n in choices {
+            let msg = if kind is .Back { SettingsAction.SkipBack(n) }
+                else if kind is .Forward { SettingsAction.SkipForward(n) }
+                else { SettingsAction.ResumeRewind(n) }
+            action(s, mut v, "$n", if n == 0 { "Off" } else { "$n s" }, n == current, .Settings(move msg))
+        }
+    }
 }
 
 fn accent_choice(mut v: ui.View<Msg>, name: str, rgb: u32, selected: u32) {
@@ -505,6 +538,9 @@ fn settings_playback(s: State, mut v: ui.View<Msg>) {
             v.text_box("label", "Resume from saved positions", .Fill, .Fixed(24.0), label)
             action(s, mut v, "toggle", if s.prefs.resume { "On" } else { "Off" }, s.prefs.resume, .Settings(.ToggleResume))
         }
+        interval_row(s, mut v, .Back)
+        interval_row(s, mut v, .Forward)
+        interval_row(s, mut v, .Rewind)
         v.row("autoplay", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text_box("label", "Play the next episode automatically", .Fill, .Fixed(24.0), label)
             action(s, mut v, "toggle", if s.prefs.autoplay { "On" } else { "Off" }, s.prefs.autoplay, .Settings(.ToggleAutoplay))

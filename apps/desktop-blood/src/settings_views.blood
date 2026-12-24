@@ -19,8 +19,8 @@ fn settings_title(i: u64, compact: bool) -> str {
 fn settings_hint(i: u64) -> str {
     match i {
         0 => "Folders, library health, shortcuts, automatic sync, file organization, backups and Electron import"
-        1 => "Volume, history, resume, autoplay, intro detection, speed and subtitles"
-        2 => "Match titles, edit details, choose posters and lock metadata"
+        1 => "Volume, history, resume, skip back, skip forward, rewind, autoplay, intro detection, speed and subtitles"
+        2 => "Match titles with Cinemeta or TVmaze, edit details, choose posters and lock metadata"
         3 => "Stremio manifests, catalogs and streaming sources"
         4 => "M3U playlists, channels and XMLTV program guides"
         5 => "Switch profiles, manage children and change the guardian PIN"
@@ -31,7 +31,7 @@ fn settings_hint(i: u64) -> str {
 }
 
 fn settings_matches(tab: u64, query: str) -> bool {
-    let keywords = if tab == 0 { "home layout rows pinned poster size scale grid spacing player shortcuts quick sync interval schedule hours scan unmatched compare editions rename files refresh metadata tasks" } else { "" }
+    let keywords = if tab == 0 { "library type kinds movies tv shows anime photos mixed automatic detection home layout rows pinned poster size scale grid spacing player shortcuts quick sync interval schedule hours scan unmatched compare editions rename files refresh metadata tasks" } else { "" }
     let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
     for word in std.text.split_whitespace(std.text.lower(query)) {
         if !fields.contains(word) { return false }
@@ -130,28 +130,23 @@ struct LibrarySummary {
 
 fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
     let rows: Vec<LibrarySummary> = [LibrarySummary {}, LibrarySummary {}, LibrarySummary {}, LibrarySummary {}]
-    // Blood scans mixed folders. List a root under every media type it contains.
+    // Legacy roots may contain several types. Explicitly assigned roots stay
+    // in their selected row, even while empty or waiting for a scan.
     let kinds = Vec.new<u64>()
-    for _ in s.prefs.roots { kinds.push(0) }
+    let mixed = Vec.new<u64>()
+    for j in 0..s.prefs.roots.len() {
+        let index = folder_kind_index(configured_folder_kind(s.prefs, s.prefs.roots[j]))
+        if index < 4 { rows[index].folders.push(j) }
+        else { mixed.push(j) }
+        kinds.push(0)
+    }
     let shows = Map.new<str, bool>()
     for i in 0..s.items.len() {
         let item = s.items[i]
-        let anime = false
-        let matched = false
-        if s.titles.titles.len() > 0 {
-            if title_for_item(s, i) is .Some(t) {
-                anime = s.titles.titles[t].anime
-                matched = true
-            }
-        }
-        let group: u64 = if anime { 2 } else if item.kind == "Series" { 1 } else { 0 }
-        for j in 0..s.prefs.roots.len() {
-            let root = s.prefs.roots[j]
-            if root == "" || !item.path.starts_with(root) || item.path.len() <= root.len() { continue }
-            let sep = item.path.byte(root.len())
-            if sep == '/' || sep == '\\' || root.ends_with("/") || root.ends_with("\\") {
-                kinds[j] = kinds[j] | (1u64 << group)
-            }
+        let matched = title_for_item(s, i) is .Some(_)
+        let group: u64 = if is_anime(s, i) { 2 } else if item.kind == "Series" { 1 } else { 0 }
+        for j in mixed {
+            if folder_contains(s.prefs.roots[j], item.path) { kinds[j] = kinds[j] | (1u64 << group) }
         }
         if item.kind == "Series" {
             let key = title_key(item)
@@ -161,7 +156,7 @@ fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
         rows[group].count += 1
         if !matched { rows[group].missing += 1 }
     }
-    for j in 0..kinds.len() {
+    for j in mixed {
         if kinds[j] == 0 { rows[3].folders.push(j); continue }
         for group in 0..3 {
             if (kinds[j] & (1u64 << group)) != 0 { rows[group].folders.push(j) }
@@ -203,8 +198,38 @@ priv fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, sym
     v.describe(0u8, label)
 }
 
+priv fn folder_options(s: State, mut v: ui.View<Msg>, path: str) {
+    let selected = folder_kind_index(configured_folder_kind(s.prefs, path))
+    v.row("types", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for kind in 0u64..4u64 {
+            settings_button(s, mut v, "type$kind", folder_kind_name(kind), "", kind == selected,
+                .Settings(.LibraryKind(path.clone(), kind)))
+        }
+        if path == "" {
+            settings_button(s, mut v, "photos", "Photos", "", false, .MediaOp(.Photos))
+        }
+    }
+}
+
+priv fn photo_library_row(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 12.0, muted(), false)
+    let has_photos = s.prefs.photo_root != ""
+    v.row("photos", ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(13.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+        v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", "folder", 20.0)
+        }
+        v.col("labels", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("name", "Photos", label)
+            v.text_box("folder", if has_photos { s.prefs.photo_root } else { "No folder" }, .Fill, .Fixed(17.0), note)
+        }
+        settings_button(s, mut v, "add", if has_photos { "Change folder" } else { "Add folder" }, "plus", false, .MediaOp(.Photos))
+        if has_photos { settings_button(s, mut v, "remove", "Remove", "", false, .MediaOp(.ClearPhotos)) }
+    }
+}
+
 priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySummary) {
-    let title = match i { 0 => "Movies", 1 => "TV Shows", 2 => "Anime", _ => "Other folders" }
+    let title = folder_kind_name(i)
     let symbol = match i { 0 => "movie", 1 => "series", 2 => "anime", _ => "folder" }
     let expanded = s.settings.expanded == i + 1
     let label = type_style(mut v, 14.0, ink(), true)
@@ -224,7 +249,7 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
                 }
             }
             v.on_click(.Settings(.Expand(i + 1)))
-            settings_button(s, mut v, "add", "Add folder", "plus", false, .AddFolder)
+            settings_button(s, mut v, "add", "Add folder", "plus", false, .Settings(.LibraryKind("", i)))
             v.row("expand", ui.Box { w: .Fixed(32.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
                 settings_icon(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
             }
@@ -232,12 +257,18 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
         }
         if expanded {
             v.col("paths", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-                v.text("hint", "Loom scans each folder for all video types. Removing a folder leaves your files in place.", note)
+                v.text("hint", "Other folders use automatic detection. Removing a folder leaves your files in place.", note)
                 for j in row.folders {
-                    v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                        glyph(s, mut v, "folder", "folder", 16.0)
-                        v.text_box("path", s.prefs.roots[j], .Fill, .Hug, label)
-                        action(s, mut v, "remove", "Remove folder", false, .RemoveFolder(j))
+                    let root = s.prefs.roots[j]
+                    let kind = folder_kind_index(configured_folder_kind(s.prefs, root))
+                    v.col_ix(j, ui.Box { gap: 8.0 }) { mut v =>
+                        v.row("path", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                            glyph(s, mut v, "folder", "folder", 16.0)
+                            v.text_box("name", root, .Fill, .Hug, label)
+                            settings_button(s, mut v, "edit", folder_kind_name(kind), "chevron-down", false, .Settings(.EditFolder(root.clone())))
+                            settings_button(s, mut v, "remove", "Remove folder", "", false, .RemoveFolder(j))
+                        }
+                        if s.settings.folder_edit == root { folder_options(s, mut v, root) }
                     }
                 }
             }
@@ -372,9 +403,15 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
         v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.text("heading", "LIBRARIES", headline)
             v.space()
-            settings_button(s, mut v, "new", "New library", "plus", true, .AddFolder)
+            settings_button(s, mut v, "new", "New library", "plus", true, .Settings(.Expand(NEW_LIBRARY)))
         }
         v.spacer("before-list", .Fill, .Fixed(8.0))
+        if s.settings.expanded == NEW_LIBRARY {
+            v.col("new-library", ui.Box { style: inset, gap: 10.0 }) { mut v =>
+                v.text("label", "Choose a library type, then select a folder.", label)
+                folder_options(s, mut v, "")
+            }
+        }
         v.col("list", ui.Box { style: card }) { mut v =>
             let visible: u64 = 0
             for i in [2u64, 1, 0, 3] {
@@ -383,8 +420,15 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 library_type_row(s, mut v, i, rows[i])
                 visible += 1
             }
+            // Like the current desktop, show the four video choices by default.
+            // Photos can be added from New library and managed here once set.
+            if s.prefs.photo_root != "" {
+                if visible > 0 { settings_line(mut v, "photos-line") }
+                photo_library_row(s, mut v)
+                visible += 1
+            }
             if visible == 0 { v.text("empty", "No libraries yet. Use New library to add your first folder.", note) }
-            if visible < 4 || !s.settings.hide_empty {
+            if visible < (if s.prefs.photo_root == "" { 4u64 } else { 5u64 }) || !s.settings.hide_empty {
                 settings_line(mut v, "footer")
                 v.row("filter", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
                     let text = if s.settings.hide_empty { "Show more library types" } else { "Hide empty library types" }
@@ -411,7 +455,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                     v.row("missing", ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                             v.text("title", "Not matched", label)
-                            v.text("hint", "LoomTV could not identify these titles. Open one and use Find on Cinemeta.", note)
+                            v.text("hint", "LoomTV could not identify these titles. Open one and choose Find cast and episode details.", note)
                         }
                         v.row("count", ui.Box { style: badge, w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                             v.text("number", "$missing", yellow)
@@ -510,10 +554,10 @@ priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 13.0, muted(), false)
     let panel_style = settings_card(mut v, 16.0)
     v.col("metadata", ui.Box { gap: 12.0, style: panel_style }) { mut v =>
-        v.text("provider", "Cinemeta", label)
-        v.text("key", "Cinemeta does not require an API key.", note)
+        v.text("provider", "Cinemeta and TVmaze", label)
+        v.text("key", "Both providers work without an API key. TVmaze is available for series.", note)
         v.text("title", "Edit metadata and locks", label)
-        v.text("hint", "Open a title to choose artwork, edit file details or lock a Cinemeta match. Cinemeta searches only run when you request them.", note)
+        v.text("hint", "Open a title to choose artwork, edit file details or lock a match. Search sends the title to the provider you choose.", note)
         v.row("browse", ui.Box { gap: 8.0 }) { mut v =>
             action(s, mut v, "movies", "Movies", false, .Go(.Movies))
             action(s, mut v, "shows", "TV Shows", false, .Go(.Series))

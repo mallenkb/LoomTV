@@ -264,7 +264,18 @@ int64_t loom_player_read(uint8_t *out, size_t capacity) {
     }
 }
 
+void loom_player_intervals(uint64_t back, uint64_t forward, uint64_t rewind) {
+    // External mpv owns system media keys on these platforms.
+    (void)back; (void)forward; (void)rewind;
+}
+
 void loom_player_publish(uint64_t paused, uint64_t position, uint64_t duration, uint64_t percent) {
     // mpv owns the system session on these platforms. Do not export duplicate metadata.
     (void)paused; (void)position; (void)duration; (void)percent;
+}
+
+uint64_t loom_player_idle_ms(uint64_t hold) {
+    // The external mpv window manages its own control visibility.
+    (void)hold;
+    return 0;
 }

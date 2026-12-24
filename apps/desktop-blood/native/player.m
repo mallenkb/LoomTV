@@ -25,6 +25,14 @@ uint64_t loom_player_write(const uint8_t *bytes, size_t count);
 // Scope all commands to our current video. The token also invalidates callbacks
 // still queued when the user switches files or quits playback.
 static NSObject *mediaSession;
+static uint64_t skipBack = 10, skipForward = 15, resumeRewind = 3;
+static BOOL sessionPaused, sessionSeekable;
+
+void loom_player_intervals(uint64_t back, uint64_t forward, uint64_t rewind) {
+    skipBack = back;
+    skipForward = forward;
+    resumeRewind = rewind;
+}
 static NSMutableArray<NSArray *> *mediaHandlers;
 static IOPMAssertionID displayAssertion = kIOPMNullAssertionID;
 
@@ -50,6 +58,15 @@ static void addMediaCommand(MPRemoteCommand *command, NSArray *args) {
         if (!message) return MPRemoteCommandHandlerStatusCommandFailed;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (mediaSession != session) return;
+            MPRemoteCommandCenter *center = MPRemoteCommandCenter.sharedCommandCenter;
+            if (sessionPaused && sessionSeekable && resumeRewind &&
+                (command == center.playCommand || command == center.togglePlayPauseCommand)) {
+                NSArray *seek = @[@"seek", @(-(int64_t)resumeRewind), @"relative+exact"];
+                NSMutableData *data = [[NSJSONSerialization dataWithJSONObject:@{@"command":seek} options:0 error:NULL] mutableCopy];
+                [data appendBytes:"\n" length:1];
+                if (data) loom_player_write(data.bytes, data.length);
+                sessionPaused = NO;
+            }
             NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"command":message} options:0 error:NULL];
             if (!json) return;
             NSMutableData *frame = [json mutableCopy];
@@ -72,10 +89,10 @@ static void beginMediaSession(void) {
     addMediaCommand(center.pauseCommand, @[@"set_property", @"pause", @YES]);
     addMediaCommand(center.togglePlayPauseCommand, @[@"cycle", @"pause"]);
     addMediaCommand(center.stopCommand, @[@"stop"]);
-    addMediaCommand(center.skipBackwardCommand, @[@"seek", @(-10), @"relative+exact"]);
-    addMediaCommand(center.skipForwardCommand, @[@"seek", @10, @"relative+exact"]);
-    center.skipBackwardCommand.preferredIntervals = @[@10];
-    center.skipForwardCommand.preferredIntervals = @[@10];
+    addMediaCommand(center.skipBackwardCommand, @[@"seek", @(-(int64_t)skipBack), @"relative+exact"]);
+    addMediaCommand(center.skipForwardCommand, @[@"seek", @(skipForward), @"relative+exact"]);
+    center.skipBackwardCommand.preferredIntervals = @[@(skipBack)];
+    center.skipForwardCommand.preferredIntervals = @[@(skipForward)];
     addMediaCommand(center.changePlaybackPositionCommand, nil);
 }
 
@@ -88,6 +105,8 @@ void loom_player_publish(uint64_t paused, uint64_t position, uint64_t duration, 
     static uint64_t lastDuration;
     double now = NSProcessInfo.processInfo.systemUptime;
     double rate = paused ? 0 : (double)percent / 100;
+    sessionPaused = paused != 0;
+    sessionSeekable = duration > 0;
     if (!mediaSession) beginMediaSession();
     else if (lastRate == rate && lastDuration == duration &&
              fabs(lastPosition + (now - lastUpdate) * rate - position) < 1.5) return;
@@ -170,16 +189,64 @@ static NSWindow *loomWindow(void) {
 
 // Allow clicks on the movie to reach the Blood view directly beneath it.
 @interface LoomMovieSurface : NSView
+@property(nonatomic) NSTimeInterval lastInput;
+@property(nonatomic) NSPoint lastPointer;
+@property(nonatomic) BOOL pointerInside;
 @end
 @implementation LoomMovieSurface
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 @end
 
-// Blood reserves a header and a compact control bar above and below the
-// NSView. Expanding settings also reserves space for subtitle and preview tools.
-static NSRect videoRect(NSView *root, BOOL expanded) {
+// Only sample the active player window. No global event monitor, cursor changes,
+// timer or input data survives this surface. Pointer sampling covers events
+// consumed by Blood before an AppKit responder sees them.
+uint64_t loom_player_idle_ms(uint64_t hold) {
+    if (!embedded || !surface || !NSThread.isMainThread) return 0;
+    LoomMovieSurface *view = (LoomMovieSurface *)surface;
+    NSWindow *window = view.window;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (hold || !window.isKeyWindow || !(window.occlusionState & NSWindowOcclusionStateVisible) ||
+        window.inLiveResize || NSWorkspace.sharedWorkspace.voiceOverEnabled ||
+        NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        view.lastInput = now;
+        view.pointerInside = NO;
+        return 0;
+    }
+    NSView *root = view.superview;
+    NSPoint point = [root convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    BOOL inside = NSPointInRect(point, root.bounds);
+    if (view.lastInput == 0 || (inside && (!view.pointerInside || !NSEqualPoints(point, view.lastPointer)))) {
+        view.lastInput = now;
+    }
+    if (inside) view.lastPointer = point;
+    view.pointerInside = inside;
+
+    NSEvent *event = NSApp.currentEvent;
+    if (event.window == window) {
+        switch (event.type) {
+            case NSEventTypeLeftMouseDown:
+            case NSEventTypeLeftMouseDragged:
+                // Never remove a slider while the user is scrubbing.
+                view.lastInput = now;
+                break;
+            case NSEventTypeLeftMouseUp:
+            case NSEventTypeRightMouseDown:
+            case NSEventTypeScrollWheel:
+            case NSEventTypeKeyDown:
+            case NSEventTypeKeyUp:
+                view.lastInput = MAX(view.lastInput, MIN(now, event.timestamp));
+                break;
+            default: break;
+        }
+    }
+    return (uint64_t)(MAX(0, now - view.lastInput) * 1000);
+}
+
+// Mode 0 is the compact bar, 1 expands settings and 2 fills the content view.
+static NSRect videoRect(NSView *root, NSUInteger mode) {
+    if (mode == 2) return root.bounds;
     NSRect rect = root.bounds;
-    CGFloat top = 60, bottom = expanded ? 204 : 94;
+    CGFloat top = 60, bottom = mode == 1 ? 204 : 94;
     rect.size.height = MAX(1, rect.size.height - top - bottom);
     rect.origin.y += root.isFlipped ? top : bottom;
     return rect;
@@ -213,7 +280,7 @@ static BOOL attachVideo(BOOL network) {
     } else {
         core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
     }
-    surface = [[LoomMovieSurface alloc] initWithFrame:videoRect(root, NO)];
+    surface = [[LoomMovieSurface alloc] initWithFrame:videoRect(root, 0)];
     surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:surface positioned:NSWindowAbove relativeTo:nil];
     if (loom_mpv_attach(embedded, (__bridge void *)surface, reason, sizeof reason) < 0) {
@@ -276,7 +343,9 @@ static BOOL embeddedCommand(NSDictionary *message) {
     if ([args[0] isEqual:@"loom-controls"] && args.count == 2) {
         NSView *root = surface.superview;
         if (!root || !NSThread.isMainThread || ![args[1] isKindOfClass:NSNumber.class]) return NO;
-        surface.frame = videoRect(root, [args[1] boolValue]);
+        NSUInteger mode = [args[1] unsignedIntegerValue];
+        if (mode > 2) return NO;
+        surface.frame = videoRect(root, mode);
         return YES;
     }
     if ([args[0] isEqual:@"observe_property"] && args.count == 3) {

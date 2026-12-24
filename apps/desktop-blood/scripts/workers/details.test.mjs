@@ -144,3 +144,93 @@ test('backdrops reject untrusted providers and oversized images', async () => {
   }
   assert.deepEqual(calls, ['https://image.tmdb.org/test.jpg']);
 });
+
+const mazeRequest = { provider: 'tvmaze', kind: 'series', operation: 'metadata', id: '41' };
+const mazeBase = 'https://api.tvmaze.com/shows/41';
+const mazeImage = 'https://static.tvmaze.com/uploads/images/original_untouched/0/1.jpg';
+const show = {
+  id: 41, name: 'Example Series', premiered: '2024-01-01', summary: '<p>Up &amp; <b>away</b></p>',
+  rating: { average: 8.3 }, genres: ['Drama'], status: 'Ended', averageRuntime: 44,
+  externals: { thetvdb: 123 }, image: { original: mazeImage },
+  _embedded: { cast: [{ person: { name: 'Name', image: { medium: mazeImage } }, character: { name: 'Pilot' } }] },
+  _links: { self: { href: 'https://untrusted.invalid/' } },
+};
+const mazeEpisodes = [
+  { season: 2, number: 3, name: 'Arrival', summary: '<p>Episode.</p>', rating: { average: 9 }, airdate: '2024-02-01' },
+  { season: 2, number: 3, name: 'Duplicate' }, { season: 1, number: null },
+];
+
+test('TVmaze search sends the edited query only, with no detail lookup or fallback', async () => {
+  const calls = [];
+  const result = await details({ ...mazeRequest, operation: 'search', query: '  A&B / 1  ', folder: '/fixture' },
+    async (url, options) => {
+      calls.push([String(url), options.redirect]);
+      return Response.json([{ show }, { show }, { show: { ...show, id: -1 } }]);
+    });
+  assert.deepEqual(calls, [['https://api.tvmaze.com/search/shows?q=A%26B%20%2F%201', 'error']]);
+  assert.deepEqual(result.matches, [{ title: show.name, year: '2024', id: '41' }]);
+});
+
+test('TVmaze saves credits, episodes and a stable series ID without fetching images or requiring IMDb', async () => {
+  const calls = [];
+  const info = await details(mazeRequest, async (url, options) => {
+    calls.push(String(url));
+    assert.equal(options.redirect, 'error');
+    return Response.json(url === mazeBase + '/episodes' ? mazeEpisodes : show);
+  });
+  assert.deepEqual(calls, [mazeBase + '?embed[]=seasons&embed[]=cast', mazeBase + '/episodes']);
+  assert.equal(info.tvmaze, '41');
+  assert.equal(info.imdb, '');
+  assert.equal(info.tvdb, '123');
+  assert.equal(info.rating, 83);
+  assert.equal(info.summary, 'Up & away');
+  assert.equal(info.runtime, '44 min');
+  assert.deepEqual(info.cast, [{ name: 'Name', role: 'Pilot' }]);
+  assert.deepEqual(info.episodes, [{ order: 2003, title: 'Arrival', summary: 'Episode.',
+    air_date: '2024-02-01', rating: 90, runtime: 0 }]);
+  assert.ok(!JSON.stringify(info).includes('https:'));
+});
+
+test('TVmaze rejects movie lookups, invalid IDs, substituted titles and cross-provider artwork', async () => {
+  let calls = 0;
+  const fetcher = async () => {
+    calls++;
+    return Response.json({ ...show, image: { original: meta.poster } });
+  };
+  for (const invalid of [{ kind: 'movie' }, { id: '../41' }, { id }, { provider: 'untrusted' }]) {
+    await assert.rejects(details({ ...mazeRequest, ...invalid }, fetcher));
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(details({ ...mazeRequest, id: '42' }, fetcher));
+  await assert.rejects(details({ ...mazeRequest, operation: 'poster', folder: tmpdir() }, fetcher));
+  assert.equal(calls, 2);
+});
+
+test('TVmaze downloads poster, backdrop and portraits only through explicit choices', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'loom-tvmaze-test-'));
+  try {
+    const bytes = Buffer.from([255, 216, 255, 224, 255, 217]);
+    const calls = [];
+    const fetcher = async (url, options) => {
+      calls.push(String(url));
+      assert.equal(options.redirect, 'error');
+      if (String(url) === mazeImage) return new Response(bytes);
+      if (url === mazeBase + '/episodes') return Response.json(mazeEpisodes);
+      if (url === mazeBase + '/images') {
+        return Response.json([{ type: 'background', resolutions: { original: { url: mazeImage } } }]);
+      }
+      return Response.json(show);
+    };
+    const poster = await details({ ...mazeRequest, operation: 'poster', folder }, fetcher);
+    const backdrop = await details({ ...mazeRequest, operation: 'backdrop', folder }, fetcher);
+    const info = await details({ ...mazeRequest, portraits: true, folder }, fetcher);
+    for (const path of [poster.path, backdrop.path, info.cast[0].image]) {
+      assert.ok(path.startsWith(join(folder, 'tvmaze-')));
+      assert.deepEqual(await readFile(path), bytes);
+    }
+    assert.deepEqual(calls, [mazeBase, mazeImage, mazeBase, mazeBase + '/images', mazeImage,
+      mazeBase + '?embed[]=seasons&embed[]=cast', mazeBase + '/episodes', mazeImage]);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});

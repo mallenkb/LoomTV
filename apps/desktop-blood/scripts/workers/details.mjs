@@ -1,9 +1,11 @@
-// Only the edited search text, media type and selected IMDb ID leave the app.
+// Only the edited search text, media type and selected provider ID leave the app.
 // The local artwork directory is never used to construct a network request.
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
-const provider = 'https://v3-cinemeta.strem.io';
+const cinemeta = 'https://v3-cinemeta.strem.io';
+const tvmaze = 'https://api.tvmaze.com';
+const tvmazeId = /^[1-9]\d{0,9}$/;
 const idPattern = /^tt\d{7,12}$/;
 const list = value => Array.isArray(value) ? value : [];
 const clean = (value, length = 180) => typeof value === 'string'
@@ -12,6 +14,7 @@ const names = value => [...new Set(list(value).map(v => clean(v?.name ?? v, 90))
 const rating = n => Number(n) > 0 && Number(n) <= 10 ? Math.round(Number(n) * 10) : 0;
 const year = item => String(item.year ?? item.releaseInfo ?? '').match(/^(?:18|19|20)\d\d/)?.[0] ?? '';
 const imdb = item => clean(item.imdb_id || item.id);
+
 function credits(meta) {
   const people = new Map();
   for (const person of list(meta.app_extras?.cast).length ? meta.app_extras.cast : list(meta.cast)) {
@@ -22,10 +25,7 @@ function credits(meta) {
   return people;
 }
 
-function shape(meta, kind, id, people) {
-  if (!meta || imdb(meta) !== id || !clean(meta.name) || (meta.type && meta.type !== kind)) {
-    throw new Error('Unexpected title');
-  }
+function shape(meta, kind, people) {
   const genres = names(meta.genres);
   const trailer = list(meta.trailers).find(t => /^[a-zA-Z0-9_-]{11}$/.test(t?.source) &&
     (!t.type || clean(t.type).toLowerCase() === 'trailer'));
@@ -57,7 +57,7 @@ function shape(meta, kind, id, people) {
     crew: names(meta.director).map(name => ({ name, role: 'Director' })),
     anime: genres.some(g => /^anime$/i.test(g)) || (genres.includes('Animation') && /\bJapan\b/i.test(clean(meta.country))),
     trailer: trailer ? 'https://www.youtube.com/watch?v=' + trailer.source : '',
-    episodes, imdb: id, updated: Math.floor(Date.now() / 1000),
+    episodes, updated: Math.floor(Date.now() / 1000),
   };
 }
 
@@ -76,18 +76,19 @@ async function read(url, fetcher, signal, imageLimit = 0) {
   return imageLimit ? data : JSON.parse(data.toString('utf8'));
 }
 
-async function artwork(source, folder, fetcher, signal, type) {
+async function artwork(source, folder, fetcher, signal, type, provider) {
   const url = new URL(source);
+  const hosts = provider === 'tvmaze' ? ['static.tvmaze.com']
+    : ['images.metahub.space', 'image.tmdb.org', 'm.media-amazon.com', 'v3-cinemeta.strem.io'];
   if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-      !['images.metahub.space', 'image.tmdb.org', 'm.media-amazon.com', 'v3-cinemeta.strem.io'].includes(url.hostname) ||
-      !isAbsolute(folder)) throw new Error('Unavailable artwork');
+      !hosts.includes(url.hostname) || !isAbsolute(folder)) throw new Error('Unavailable artwork');
   const data = await read(url, fetcher, signal, (type === 'portrait' ? 2 : 8) * 1024 * 1024);
   const ext = data.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'jpg'
     : data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'png' : '';
   if (!ext) throw new Error('Unsupported artwork');
   await mkdir(folder, { recursive: true, mode: 0o700 });
   if (!(await lstat(folder)).isDirectory()) throw new Error('Invalid folder');
-  const temp = await mkdtemp(join(folder, 'cinemeta-'));
+  const temp = await mkdtemp(join(folder, provider + '-'));
   const path = join(temp, type + '.' + ext);
   try {
     await writeFile(path, data, { flag: 'wx', mode: 0o600 });
@@ -98,34 +99,101 @@ async function artwork(source, folder, fetcher, signal, type) {
   }
 }
 
+function plainText(value) {
+  if (typeof value !== 'string') return '';
+  const entities = { amp: '&', quot: '"', apos: "'", '#39': "'", lt: '<', gt: '>', nbsp: ' ' };
+  return value.slice(0, 8192).replace(/<[^<>]*>/g, ' ')
+    .replace(/&(amp|quot|apos|#39|lt|gt|nbsp);/g, (_, key) => entities[key]);
+}
+
+async function search(provider, kind, query, fetcher, signal) {
+  if (typeof query !== 'string' || !query.trim() || query.length > 256) throw new Error('Invalid search');
+  const title = encodeURIComponent(query.trim());
+  const maze = provider === 'tvmaze';
+  const url = maze ? tvmaze + '/search/shows?q=' + title
+    : cinemeta + '/catalog/' + kind + '/top/search=' + title + '.json';
+  const catalog = await read(url, fetcher, signal);
+  const matches = [];
+  for (const entry of list(maze ? catalog : catalog.metas)) {
+    const item = maze ? entry?.show : entry;
+    if (!item || (!maze && item.type && item.type !== kind)) continue;
+    if (maze && !Number.isSafeInteger(item.id)) continue;
+    const title = clean(item.name);
+    const id = maze ? String(item.id) : imdb(item);
+    if (!title || !(maze ? tvmazeId : idPattern).test(id) || matches.some(m => m.id === id)) continue;
+    matches.push({ title, year: year(maze ? { year: item.premiered } : item), id });
+    if (matches.length === 10) break;
+  }
+  return { matches };
+}
+
+// Use the selected show's fixed API endpoints. Never follow URLs returned in
+// _links, and only request the artwork gallery for explicit artwork downloads.
+async function tvmazeRecord(id, operation, fetcher, signal) {
+  const base = tvmaze + '/shows/' + id;
+  const show = await read(base + (operation === 'metadata' ? '?embed[]=seasons&embed[]=cast' : ''), fetcher, signal);
+  if (!Number.isSafeInteger(show?.id) || String(show.id) !== id || !clean(show.name)) throw new Error('Unexpected show');
+  if (operation !== 'metadata') {
+    const key = operation === 'backdrop' ? 'background' : 'poster';
+    const poster = show.image?.original || show.image?.medium;
+    if (key === 'poster' && poster) return { poster };
+    const images = list(await read(base + '/images', fetcher, signal));
+    const match = images.find(image => image?.type === key && image.main) || images.find(image => image?.type === key);
+    return { [key]: match?.resolutions?.original?.url || match?.resolutions?.medium?.url };
+  }
+  const episodes = await read(base + '/episodes', fetcher, signal);
+  const minutes = show.averageRuntime || show.runtime;
+  return {
+    name: show.name, year: show.premiered, genres: show.genres, status: show.status,
+    description: plainText(show.summary), country: show.network?.country?.name || show.webChannel?.country?.name,
+    runtime: Number.isInteger(minutes) && minutes > 0 && minutes < 1440 ? minutes + ' min' : '',
+    rating: show.rating?.average,
+    imdb: typeof show.externals?.imdb === 'string' && idPattern.test(show.externals.imdb) ? show.externals.imdb : '',
+    tvdb: tvmazeId.test(String(show.externals?.thetvdb)) ? String(show.externals.thetvdb) : '',
+    cast: list(show._embedded?.cast).slice(0, 64).map(entry => ({
+      name: entry?.person?.name, character: entry?.character?.name,
+      photo: entry?.person?.image?.medium || entry?.person?.image?.original,
+    })),
+    videos: list(episodes).filter(ep => ep?.season > 0).slice(0, 1500).map(ep => ({
+      name: ep.name, season: ep.season, episode: ep.number, overview: plainText(ep.summary),
+      rating: ep.rating?.average, released: ep.airdate, runtime: ep.runtime,
+    })),
+  };
+}
+
 export async function details(request, fetcher = fetch) {
-  const { operation, kind, query, id, folder } = request;
+  const { operation, kind, query, id, folder, provider = 'cinemeta' } = request;
   const signal = AbortSignal.timeout(18_000);
-  if (!['movie', 'series'].includes(kind)) throw new Error('Invalid type');
-  if (operation === 'search') {
-    if (typeof query !== 'string' || !query.trim() || query.length > 256) throw new Error('Invalid search');
-    const url = provider + '/catalog/' + kind + '/top/search=' + encodeURIComponent(query.trim()) + '.json';
-    const catalog = await read(url, fetcher, signal);
-    const matches = [];
-    for (const item of list(catalog.metas)) {
-      if (!item || (item.type && item.type !== kind)) continue;
-      const title = clean(item.name), id = imdb(item);
-      if (!title || !idPattern.test(id) || matches.some(m => m.id === id)) continue;
-      matches.push({ title, year: year(item), id });
-      if (matches.length === 10) break;
+  const maze = provider === 'tvmaze';
+  if (maze ? kind !== 'series' : provider !== 'cinemeta' || !['movie', 'series'].includes(kind)) {
+    throw new Error('Invalid provider or type');
+  }
+  if (operation === 'search') return search(provider, kind, query, fetcher, signal);
+  if (!['metadata', 'poster', 'backdrop'].includes(operation) || typeof id !== 'string' ||
+      !(maze ? tvmazeId : idPattern).test(id)) throw new Error('Invalid selection');
+  let meta;
+  if (maze) {
+    meta = await tvmazeRecord(id, operation, fetcher, signal);
+  } else {
+    ({ meta } = await read(cinemeta + '/meta/' + kind + '/' + id + '.json', fetcher, signal));
+    if (!meta || imdb(meta) !== id || !clean(meta.name) || (meta.type && meta.type !== kind)) {
+      throw new Error('Unexpected title');
     }
-    return { matches };
   }
-  if (!['metadata', 'poster', 'backdrop'].includes(operation) || typeof id !== 'string' || !idPattern.test(id)) {
-    throw new Error('Invalid selection');
-  }
-  const { meta } = await read(provider + '/meta/' + kind + '/' + id + '.json', fetcher, signal);
-  const people = credits(meta ?? {});
-  const result = shape(meta, kind, id, people);
   if (operation === 'poster' || operation === 'backdrop') {
     const source = operation === 'backdrop' ? meta.background : meta.poster;
     if (typeof source !== 'string' || !source.trim()) return { path: '' };
-    return artwork(source, folder, fetcher, signal, operation);
+    return artwork(source, folder, fetcher, signal, operation, provider);
+  }
+  const people = credits(meta);
+  const result = shape(meta, kind, people);
+  if (maze) {
+    result.tvmaze = id;
+    result.tvdb = meta.tvdb;
+    result.imdb = meta.imdb;
+    result.rating = rating(meta.rating);
+  } else {
+    result.imdb = id;
   }
   if (request.portraits === true && typeof folder === 'string' && isAbsolute(folder)) {
     // Only trust images attached to the selected title's own credits.
@@ -137,7 +205,7 @@ export async function details(request, fetcher = fetch) {
         if (typeof source !== 'string') return;
         const url = /^\/[a-zA-Z0-9_-]+\.(?:jpg|png)$/i.test(source)
           ? 'https://image.tmdb.org/t/p/w185' + source : source;
-        actor.image = (await artwork(url, folder, fetcher, signal, 'portrait')).path;
+        actor.image = (await artwork(url, folder, fetcher, signal, 'portrait', provider)).path;
       }));
     }
   }

@@ -110,3 +110,89 @@ test "guide labels use host times without changing absolute programme progress" 
     let airing = Airing { start: 900, stop: 2000 }
     assert channel_progress(airing, 1450) == 0.5
 }
+
+test "live lineup follows filtered ordering, wraps and retains the last channel" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.playing = "stream"
+    s.playing_title = "City"
+    s.hub.channels.push(HubEntry {name: "City", id: "north", info: "World News"})
+    s.hub.channels.push(HubEntry {name: "Unrelated", id: "sports"})
+    s.hub.channels.push(HubEntry {name: "City", id: "south", info: "World News"})
+    s.hub.channels.push(HubEntry {name: "alpha City", id: "central", info: "World News"})
+    index_channels(mut s.hub)
+    s.hub.filter = "news city"
+    let filtered = matching_channels(s)
+    assert filtered.len() == 3 && filtered[0] == 3 && filtered[1] == 0 && filtered[2] == 2
+    note_live_channel(mut s, 2, false)
+    assert current_player_channel(s) == .Some(2)
+    assert adjacent_channel(s.hub.guide, false) == .Some(0)
+    assert adjacent_channel(s.hub.guide, true) == .Some(3)
+    s.generation += 1
+    assert current_player_channel(s) is .None
+    note_live_channel(mut s, 3, true)
+    assert previous_channel(s.hub.guide) == .Some(2)
+    assert adjacent_channel(s.hub.guide, false) == .Some(2)
+    s.hub.filter = "south"
+    note_live_channel(mut s, 2, false)
+    assert previous_channel(s.hub.guide) is .None
+    assert adjacent_channel(s.hub.guide, true) is .None
+}
+
+test "favorite channel keys distinguish station IDs, scopes and old name entries" {
+    let s = addon_fixture()
+    s.prefs.playlist = "/Sample/First.m3u"
+    s.hub.channels.push(HubEntry {name: "City", id: "one"})
+    s.hub.channels.push(HubEntry {name: "City", id: "two"})
+    toggle_channel_star(mut s, 0)
+    assert channel_favorite(s, 0) && !channel_favorite(s, 1)
+    s.hub.channels[0].name = "Renamed"
+    assert channel_favorite(s, 0)
+    s.prefs.playlist = "/Sample/Second.m3u"
+    assert !channel_favorite(s, 0)
+    s.prefs.playlist = "/Sample/First.m3u"
+    s.hub.favorites = true
+    let filtered = matching_channels(s)
+    assert filtered.len() == 1 && filtered[0] == 0
+    toggle_channel_star(mut s, 0)
+    assert !channel_favorite(s, 0)
+    s.prefs.channel_favorites.push("City")
+    assert channel_favorite(s, 1)
+    toggle_channel_star(mut s, 1)
+    assert !channel_favorite(s, 1)
+}
+
+test "recent channel stepping preserves the original order across updates" {
+    let s = addon_fixture()
+    for i in 0..3 {
+        s.hub.channels.push(HubEntry {name: "Channel $i"})
+        record_channel(mut s, i)
+    }
+    s.hub.guide.recent_only = true
+    let recent = matching_channels(s)
+    assert recent.len() == 3 && recent[0] == 2 && recent[1] == 1 && recent[2] == 0
+    note_live_channel(mut s, 1, false)
+    record_channel(mut s, 1)
+    assert matching_channels(s)[0] == 1
+    assert adjacent_channel(s.hub.guide, true) == .Some(0)
+    assert adjacent_channel(s.hub.guide, false) == .Some(2)
+}
+
+test "group and subcategory filters ignore spaces and case without duplicate tags" {
+    let s = addon_fixture()
+    s.hub.channels.push(HubEntry {name: "A", info: "World News;Local"})
+    s.hub.channels.push(HubEntry {name: "B", info: "worldnews;LOCAL;East"})
+    index_channels(mut s.hub)
+    assert s.hub.guide.groups.len() == 3
+    assert channel_in_group(s.hub.channels[1].info, "World News")
+    let secondary = channel_groups(s.hub.channels, "World News")
+    assert secondary.len() == 2 && secondary[0] == "East" && secondary[1] == "Local"
+}
+
+test "regional channels share a guide but keep their own station identity" {
+    let schedule = parse_schedule(r#"<tv><programme channel="Station@west" start="19700102000000 +0000" stop="19700102020000 +0000"><title>Sunrise</title></programme></tv>"#)?
+    let east = HubEntry {name: "Station", id: "Station@east"}
+    assert current_airing(schedule, east, 86400).title == "Sunrise"
+    assert guide_channel_key("news@desk@feed") == "news@desk"
+    assert guide_channel_key("news") == "news"
+}

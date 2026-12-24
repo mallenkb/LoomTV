@@ -11,11 +11,12 @@ struct DetailsArtwork { path: str }
 
 @derive(std.Json)
 struct DetailsRequest {
-    operation: str, kind: str, query: str = "", id: str = "", folder: str = "", portraits: bool = false
+    operation: str, kind: str, provider: str = "cinemeta", query: str = "", id: str = "", folder: str = "", portraits: bool = false
 }
 
 struct Details {
     running: bool = false
+    provider: str = "cinemeta"
     key: str = ""
     query: str = ""
     id: str = ""
@@ -24,14 +25,46 @@ struct Details {
     matches: Vec<DetailsMatch> = []
 }
 
-enum DetailsAction { Open, Query(str), Search, Select(u64, bool), Poster, Backdrop, Trailer, ToggleLock, Cancel }
+enum DetailsAction { Open, Provider(str), Attribution, Query(str), Search, Select(u64, bool), Poster, Backdrop, Trailer, ToggleLock, Cancel }
 
 fn details_slot(operation: str) -> u64 {
     if operation == "poster" || operation == "backdrop" { SLOT_DETAILS_ART } else { SLOT_DETAILS }
 }
 
+priv fn provider_name(provider: str) -> str {
+    if provider == "tvmaze" { "TVmaze" } else { "Cinemeta" }
+}
+
+fn valid_tvmaze(id: str) -> bool {
+    if id == "" || id.len() > 10 || id.byte(0) == '0' { return false }
+    for n in 0..id.len() {
+        if id.byte(n) < '0' || id.byte(n) > '9' { return false }
+    }
+    true
+}
+
+priv fn details_provider(info: TitleInfo) -> str {
+    if info.kind == "Series" && valid_tvmaze(info.tvmaze) { "tvmaze" } else { "cinemeta" }
+}
+
+fn change_provider(mut d: Details, series: bool, provider: str) {
+    if !series || d.running || d.provider == provider || (provider != "tvmaze" && provider != "cinemeta") { return }
+    // A provider change keeps the edited search, never the old selection.
+    d = Details { key: d.key.clone(), query: d.query.clone(), provider: provider.clone() }
+}
+
+fn details_match_id(info: TitleInfo, job: Details) -> bool {
+    if job.id == "" || details_provider(info) != job.provider { return false }
+    if job.provider == "tvmaze" { info.tvmaze == job.id } else { info.imdb == job.id }
+}
+
+fn same_title_match(info: TitleInfo, old: TitleInfo) -> bool {
+    if valid_tvmaze(info.tvmaze) && valid_tvmaze(old.tvmaze) { return info.tvmaze == old.tvmaze }
+    info.imdb != "" && info.imdb == old.imdb
+}
+
 fn missing_artwork(info: TitleInfo, item: Media, operation: str) -> bool {
-    if info.imdb == "" { return false }
+    if info.imdb == "" && details_provider(info) != "tvmaze" { return false }
     if operation == "backdrop" { return item.backdrop == "" && info.backdrop == "" }
     operation == "poster" && item.poster == "" && info.poster == ""
 }
@@ -39,11 +72,11 @@ fn missing_artwork(info: TitleInfo, item: Media, operation: str) -> bool {
 // Recheck sidecars and the match after the worker returns. A scan or manual
 // edit may have supplied artwork while the request was in flight.
 fn attach_artwork(mut info: TitleInfo, item: Media, job: Details, folder: str, path: str) -> bool {
-    if info.imdb != job.id || !missing_artwork(info, item, job.operation) { return false }
+    if !details_match_id(info, job) || !missing_artwork(info, item, job.operation) { return false }
     if folder == "" || !is_local_media_path(path) || path.contains("\0") { return false }
     let flavor = std.path.host_flavor()
     let dir = std.path.parent_in(flavor, path) ?? ""
-    if (std.path.parent_in(flavor, dir) ?? "") != folder || !media_name(dir).starts_with("cinemeta-") { return false }
+    if (std.path.parent_in(flavor, dir) ?? "") != folder || !media_name(dir).starts_with("${job.provider}-") { return false }
     let name = media_name(path)
     if name != "${job.operation}.jpg" && name != "${job.operation}.png" { return false }
     if job.operation == "backdrop" { info.backdrop = path.clone() }
@@ -59,7 +92,7 @@ priv fn cancel_details(mut d: Details) needs { WorkerHost } {
 priv fn request_details(mut s: State, i: u64, move request: DetailsRequest) needs { WorkerHost } {
     let d = Details {
         key: title_key(s.items[i]), query: s.details.query.clone(), id: request.id.clone(),
-        operation: request.operation.clone()
+        operation: request.operation.clone(), provider: request.provider.clone()
     }
     d.running = WorkerHost.start(details_slot(d.operation), "details", std.json.encode(request)) == 1i32
     if !d.running {
@@ -67,7 +100,7 @@ priv fn request_details(mut s: State, i: u64, move request: DetailsRequest) need
             s.status = "Could not start the ${d.operation} download."
             return
         }
-        d.notice = "Could not start the Cinemeta lookup. Try again."
+        d.notice = "Could not start the ${provider_name(d.provider)} lookup. Try again."
     }
     s.details = move d
 }
@@ -111,7 +144,7 @@ fn details_trailer(url: str) -> bool {
 fn details_action(mut s: State, move msg: DetailsAction)
     needs { WorkerHost, Platform, SettingsHost, std.sys.Fs, std.sys.Env } {
     if msg is .Cancel { cancel_details(mut s.details); return }
-    if msg is .Query(_) | .Search | .Select(_, _) {
+    if msg is .Query(_) | .Search | .Select(_, _) | .Provider(_) {
         if !details_modal_open(s) { return }
     }
     let .Some(i) = s.detail else { return }
@@ -127,7 +160,14 @@ fn details_action(mut s: State, move msg: DetailsAction)
         .Cancel => {}
         .Open => {
             if record is .Some(t) && s.titles.titles[t].locked { return }
-            s.details = Details { key: move key, query: s.items[i].title.clone() }
+            let provider = if record is .Some(t) { details_provider(s.titles.titles[t]) } else { "cinemeta" }
+            s.details = Details { key: move key, query: s.items[i].title.clone(), provider }
+        }
+        .Provider(source) => change_provider(mut s.details, kind == "series", source)
+        .Attribution => {
+            let .Some(t) = record else { return }
+            let id = s.titles.titles[t].tvmaze
+            if valid_tvmaze(id) { WorkerHost.open("https://www.tvmaze.com/shows/$id") }
         }
         .Query(q) => {
             s.details.notice = ""
@@ -137,7 +177,7 @@ fn details_action(mut s: State, move msg: DetailsAction)
         .Search => {
             if s.details.query.trim() == "" { s.details.notice = "Enter a movie or series title."; return }
             if s.details.query.len() > 256 { s.details.notice = "Try a shorter title."; return }
-            let request = DetailsRequest { kind, operation: "search", query: s.details.query.trim().clone() }
+            let request = DetailsRequest { kind, provider: s.details.provider.clone(), operation: "search", query: s.details.query.trim().clone() }
             request_details(mut s, i, move request)
         }
         .Select(n, portraits) => {
@@ -150,20 +190,21 @@ fn details_action(mut s: State, move msg: DetailsAction)
             let folder = if portraits { artwork_folder() } else { "" }
             if portraits {
                 if folder == "" { s.details.notice = "The artwork folder is unavailable."; return }
-                if SettingsHost.confirm("Download cast photos?", "LoomTV will download up to 12 photos from Cinemeta’s image providers and save them with this title’s details for all local profiles.") != 1 { return }
+                if SettingsHost.confirm("Download cast photos?", "LoomTV will download up to 12 photos from ${provider_name(s.details.provider)}’s image providers and save them with this title’s details for all local profiles.") != 1 { return }
             }
-            let request = DetailsRequest { kind, operation: "metadata", id: pick.id.clone(), portraits, folder }
+            let request = DetailsRequest { kind, provider: s.details.provider.clone(), operation: "metadata", id: pick.id.clone(), portraits, folder }
             request_details(mut s, i, move request)
         }
         .Poster | .Backdrop => {
             let .Some(t) = record else { return }
             let operation = if backdrop { "backdrop" } else { "poster" }
             if !missing_artwork(s.titles.titles[t], s.items[i], operation) { return }
-            let id = s.titles.titles[t].imdb.clone()
+            let provider = details_provider(s.titles.titles[t])
+            let id = if provider == "tvmaze" { s.titles.titles[t].tvmaze.clone() } else { s.titles.titles[t].imdb.clone() }
             let folder = artwork_folder()
             if folder == "" { s.status = "The artwork folder is unavailable."; return }
-            if SettingsHost.confirm("Download a $operation?", "Send the IMDb ID to Cinemeta and download the $operation from its image provider. LoomTV saves the image in its artwork folder.") != 1 { return }
-            request_details(mut s, i, DetailsRequest { kind, operation, id, folder })
+            if SettingsHost.confirm("Download a $operation?", "Send the title ID to ${provider_name(provider)} and download the $operation from its image provider. LoomTV saves the image in its artwork folder.") != 1 { return }
+            request_details(mut s, i, DetailsRequest { kind, operation, provider, id, folder })
         }
         .Trailer => {
             let .Some(t) = record else { return }
@@ -193,7 +234,7 @@ fn details_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.En
             s.status = "Could not download the ${s.details.operation}. Check the connection and try again."
             s.details = Details {}
         } else {
-            s.details.notice = "Could not load details from Cinemeta. Check the connection and search again."
+            s.details.notice = "Could not load details from ${provider_name(s.details.provider)}. Check the connection and search again."
         }
         return true
     }
@@ -211,29 +252,30 @@ fn details_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.En
         let .Some(t) = record else { return true }
         let result = try { std.json.decode<DetailsArtwork>(text)? } catch { _ => return true }
         if result.path == "" {
-            s.status = "Cinemeta has no ${job.operation} for this title."
+            s.status = "${provider_name(job.provider)} has no ${job.operation} for this title."
             return true
         }
         if !attach_artwork(mut next.titles[t], s.items[i], job, artwork_folder(), result.path) { return true }
     } else {
         let info = try { std.json.decode<TitleInfo>(text)? }
-            catch { _ => { s.status = "Cinemeta returned incomplete details."; return true } }
-        if info.imdb != job.id || info.kind != s.items[i].kind { return true }
+            catch { _ => { s.status = "${provider_name(job.provider)} returned incomplete details."; return true } }
+        if !details_match_id(info, job) || info.kind != s.items[i].kind { return true }
         info.key = move job.key
         info.locked = true
         if record is .Some(t) {
             let old = s.titles.titles[t]
             if old.locked { return true }
             info.added = old.added
-            if info.imdb == old.imdb {
+            if same_title_match(info, old) {
                 info.poster = old.poster.clone()
                 info.backdrop = old.backdrop.clone()
                 info.logo = old.logo.clone()
                 info.tmdb = old.tmdb.clone()
-                info.tvdb = old.tvdb.clone()
+                if info.imdb == "" { info.imdb = old.imdb.clone() }
+                if info.tvdb == "" { info.tvdb = old.tvdb.clone() }
                 info.anilist = old.anilist.clone()
                 info.anime = info.anime || old.anime
-                info.providers = old.providers.clone()
+                if info.providers.len() == 0 { info.providers = old.providers.clone() }
                 info.studios = old.studios.clone()
                 info.scores = old.scores.clone()
                 if info.episodes.len() == 0 { info.episodes = old.episodes.clone() }
@@ -428,6 +470,9 @@ fn details_panel(s: State, mut v: ui.View<Msg>) {
                     let info = s.titles.titles[t]
                     if !info.locked { action(s, mut v, "match", "Change match", false, .Details(.Open)) }
                     action(s, mut v, "lock", if info.locked { "Unlock match" } else { "Lock match" }, false, .Details(.ToggleLock))
+                    if details_provider(info) == "tvmaze" {
+                        action(s, mut v, "credit", "TVmaze · CC BY-SA", false, .Details(.Attribution))
+                    }
                     if details_trailer(info.trailer) { action(s, mut v, "trailer", "Trailer on YouTube", false, .Details(.Trailer)) }
                 } else {
                     action(s, mut v, "match", "Find cast and episode details", false, .Details(.Open))
@@ -454,7 +499,7 @@ priv fn details_results(s: State, width: f32, mut v: ui.View<Msg>) {
     let rule = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
     let narrow = width < 560.0
     let row_h: f32 = if narrow { 113.0 } else { 67.0 }
-    let height = std.num.min<f32>(s.details.matches.len().to_f32() * row_h, std.num.max<f32>(112.0, v.height() - 296.0))
+    let height = std.num.min<f32>(s.details.matches.len().to_f32() * row_h, std.num.max<f32>(112.0, v.height() - 340.0))
     v.scroll("matches", ui.Box { h: .Fixed(height) }) { mut v =>
         for n in 0..s.details.matches.len() {
             let pick = s.details.matches[n]
@@ -484,6 +529,8 @@ priv fn details_save_actions(s: State, n: u64, mut v: ui.View<Msg>) {
 
 fn details_modal(s: State, mut v: ui.View<Msg>) {
     if !details_modal_open(s) { return }
+    let .Some(i) = s.detail else { return }
+    let provider = provider_name(s.details.provider)
     let overlay = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.72)) })
     let card = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x161618, 1.0)),
@@ -505,10 +552,22 @@ fn details_modal(s: State, mut v: ui.View<Msg>) {
                     action(s, mut v, "cancel", "Cancel", false, .Details(.Cancel))
                 }
                 if s.details.running {
-                    let label = if s.details.operation == "search" { "Searching Cinemeta…" } else { "Loading title details…" }
+                    let label = if s.details.operation == "search" { "Searching $provider…" } else { "Loading title details…" }
                     v.text("progress", label, note)
                 } else {
-                    v.text_box("notice", "Search sends the title below and the media type to Cinemeta. Saving a match updates details for all local profiles.", .Fill, .Hug, note)
+                    if s.items[i].kind == "Series" {
+                        v.row("provider", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("label", "Source", note)
+                            action(s, mut v, "cinemeta", "Cinemeta", s.details.provider == "cinemeta", .Details(.Provider("cinemeta")))
+                            action(s, mut v, "tvmaze", "TVmaze", s.details.provider == "tvmaze", .Details(.Provider("tvmaze")))
+                        }
+                    }
+                    let notice = if s.details.provider == "tvmaze" {
+                        "Search sends the title below to TVmaze. Saving a match updates all local profiles with TVmaze data licensed under CC BY-SA."
+                    } else {
+                        "Search sends the title below and the media type to Cinemeta. Saving a match updates details for all local profiles."
+                    }
+                    v.text_box("notice", notice, .Fill, .Hug, note)
                     let field = v.style(ui.Style {
                         bg: .Some(black()), color: .Some(ink()), font: ui.Font.sized(15.0, ui.FACE_REGULAR),
                         radius: 10.0, pad: ui.Insets.xy(12.0, 8.0), border_w: 1.0, border: .Some(white_overlay(0.18))

@@ -24,7 +24,18 @@ priv fn apply_subtitle_scale(mut p: PlayerState, percent: u64) -> bool needs { P
     true
 }
 
+fn skip_interval(p: Preferences, forward: bool) -> u64 {
+    let value = if forward { p.skip_forward_seconds } else { p.skip_back_seconds }
+    if value > 0 && value <= 3600 { return value }
+    if forward { 15 } else { 10 }
+}
+
+fn rewind_interval(p: Preferences) -> u64 {
+    if p.rewind_seconds <= 30 { p.rewind_seconds } else { 3 }
+}
+
 fn apply_playback_defaults(mut s: State) needs { Player } {
+    Player.intervals(skip_interval(s.prefs, false), skip_interval(s.prefs, true), rewind_interval(s.prefs))
     s.detection.enabled = !s.locked && !s.prefs.child && s.prefs.detect_skips
     if s.prefs.playback_speed != 100 && !apply_speed(mut s.player, s.prefs.playback_speed) {
         s.status = "Could not apply the saved playback speed."
@@ -48,13 +59,14 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, Platfor
         .Section(page) => {
             if page > PLAYER_BAR { return }
             if page >= 4 && page < PLAYER_BAR && (s.prefs.child || !is_local_media_path(s.playing)) { return }
-            if s.player.embedded && (s.player.section == PLAYER_BAR) != (page == PLAYER_BAR) {
+            if s.player.embedded && (s.player.controls_hidden || (s.player.section == PLAYER_BAR) != (page == PLAYER_BAR)) {
                 let expanded = if page == PLAYER_BAR { 0u64 } else { 1u64 }
                 if Player.write("{\"command\":[\"loom-controls\",$expanded]}\n") != 1 {
                     s.status = "Could not resize the playback controls."
                     return
                 }
             }
+            s.player.controls_hidden = false
             s.player.section = page
         }
         .Frame(forward) => {
@@ -162,12 +174,12 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
         let vol = s.prefs.volume
         v.key(.Down, ui.Mods {}, .Volume(if vol > 5 { vol - 5 } else { 0 }))
         v.key(.Up, ui.Mods {}, .Volume(if vol < 95 { vol + 5 } else { 100 }))
-        v.key(.Left, ui.Mods {}, .Seek(-10))
-        v.key(.Right, ui.Mods {}, .Seek(10))
+        v.key(.Left, ui.Mods {}, .Seek(false))
+        v.key(.Right, ui.Mods {}, .Seek(true))
         let keys = if valid_player_keys(s.prefs.layout.keys) { s.prefs.layout.keys } else { DEFAULT_PLAYER_KEYS }
         v.key(.Char { ch: keys.byte(0).to_u32() }, ui.Mods {}, .Pause)
-        v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods {}, .Seek(-10))
-        v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods {}, .Seek(10))
+        v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods {}, .Seek(false))
+        v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods {}, .Seek(true))
         v.key(.Char { ch: keys.byte(3).to_u32() }, ui.Mods {}, .Fullscreen)
         v.key(.Char { ch: keys.byte(4).to_u32() }, ui.Mods {}, .Transport(.Speed(100)))
         v.key(.Char { ch: keys.byte(5).to_u32() }, ui.Mods {}, .Transport(.Frame(false)))
@@ -175,8 +187,8 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitles)
         v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
-        player_header(s, mut v)
+        if !s.player.controls_hidden { player_header(s, mut v) }
         v.button_box("movie-toggle", "Play or pause", .Fill, .Fill, bg, .Pause)
-        transport_strip(s, mut v)
+        if !s.player.controls_hidden { transport_strip(s, mut v) }
     }
 }

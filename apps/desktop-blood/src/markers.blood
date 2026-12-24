@@ -104,22 +104,29 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
     if manual.0 < s.player.duration { action(s, mut v, "clear", "Clear", false, .Transport(.Marker(.Clear))) }
 }
 
-fn skip_action(s: State, mut v: ui.View<Msg>) {
-    if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return }
+struct SkipOffer { kind: str, until: u64 }
+
+fn current_skip(s: State) -> Option<SkipOffer> {
+    if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return .None }
     for r in s.markers.ranges {
         if r.path == s.playing && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
-            action(s, mut v, "skip", "Skip ${r.kind}", true, .SeekTo(r.until))
-            return
+            return .Some(SkipOffer { kind: r.kind.clone(), until: r.until })
         }
     }
-    if !s.detection.enabled { return }
+    if !s.detection.enabled { return .None }
     for kind in ["recap", "intro", "credits"] {
         // An unfinished manual edit also overrides the detector.
         if marker_range(s.markers, s.playing, kind, s.player.duration).0 < s.player.duration { continue }
         let (begin, until) = suggestion(s, kind, s.player.seconds)
         if begin <= s.player.seconds && s.player.seconds < until {
-            action(s, mut v, "skip-detected", "Skip $kind", true, .SeekTo(until))
-            return
+            return .Some(SkipOffer { kind: kind.clone(), until })
         }
+    }
+    .None
+}
+
+fn skip_action(s: State, mut v: ui.View<Msg>) {
+    if current_skip(s) is .Some(offer) {
+        action(s, mut v, "skip", "Skip ${offer.kind}", true, .SeekTo(offer.until))
     }
 }

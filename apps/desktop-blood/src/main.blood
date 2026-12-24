@@ -9,7 +9,7 @@ enum Msg {
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
     Favorite(u64), Bookmark(u64), Watched(u64), Play(u64), Restart(u64)
-    Tick(u64), Pause, Seek(i64), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
+    Tick(u64), Pause, Seek(bool), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
     Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
     Transport(TransportAction), MediaOp(MediaOp), Dismiss
     Import(ImportAction), Details(DetailsAction), Organize(OrganizeAction), Captions(CaptionAction), Previews(PreviewAction)
@@ -90,6 +90,7 @@ fn advance_scan(mut s: State) needs { std.sys.Fs } {
     if scan.skipped > 1 { s.status = "Could not read ${scan.skipped} folders. Check their permissions and scan again." }
     s.metadata.skipped = scan.skipped
     apply_metadata(mut scan.found, s.metadata)
+    classify_folders(mut scan.found, s.prefs)
     scan.found.sort_by(|a: Media, b: Media| -> std.Ordering {
         a.title.cmp(b.title).then(a.episode_order.cmp(b.episode_order)).then(a.path.cmp(b.path))
     })
@@ -374,8 +375,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             start_video(mut s, path, title, true, mut cmds)
         }
         .Tick(generation) => poll_video(mut s, generation, mut cmds)
-        .Pause => { player_pause(); save_progress(mut s) }
-        .Seek(delta) => player_seek(delta)
+        .Pause => { player_pause(mut s.player, rewind_interval(s.prefs)); save_progress(mut s) }
+        .Seek(forward) => player_seek(forward, skip_interval(s.prefs, forward))
         .SeekTo(seconds) => player_seek_to(mut s.player, seconds)
         .AddSubtitle => {
             let path = choose_subtitle()

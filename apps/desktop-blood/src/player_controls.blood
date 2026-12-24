@@ -27,6 +27,10 @@ fn live_playback(s: State) -> bool {
 
 fn current_player_channel(s: State) -> Option<u64> {
     if s.prefs.child || s.page != .Live || s.playing != "stream" { return .None }
+    if s.hub.guide.lineup.len() > 0 {
+        if s.hub.guide.player_generation != s.generation { return .None }
+        return lineup_station(s.hub.guide)
+    }
     let found: Option<u64> = .None
     for i in 0..s.hub.channels.len() {
         if s.hub.channels[i].name != s.playing_title { continue }
@@ -136,10 +140,16 @@ fn player_volume_controls(s: State, mut v: ui.View<Msg>) {
 }
 
 fn player_neighbors(s: State, mut v: ui.View<Msg>) {
-    if current_player_channel(s) is .Some(i) {
-        if i > 0 { player_button(s, mut v, "Previous channel", "skip-back", 20.0, false, .MediaOp(.Channel(i - 1))) }
-        if i + 1 < s.hub.channels.len() {
-            player_button(s, mut v, "Next channel", "skip-forward", 20.0, false, .MediaOp(.Channel(i + 1)))
+    if current_player_channel(s) is .Some(_) {
+        let guide = s.hub.guide
+        if adjacent_channel(guide, false) is .Some(i) {
+            player_button(s, mut v, "Previous channel", "skip-back", 20.0, false, .MediaOp(.Channel(i)))
+        }
+        if adjacent_channel(guide, true) is .Some(i) {
+            player_button(s, mut v, "Next channel", "skip-forward", 20.0, false, .MediaOp(.Channel(i)))
+        }
+        if previous_channel(guide) is .Some(i) {
+            player_button(s, mut v, "Last watched channel", "history", 20.0, false, .MediaOp(.Channel(i)))
         }
     } else if is_local_media_path(s.playing) {
         if find_item(s, s.playing) is .Some(i) {
@@ -199,8 +209,8 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
                     v.text("duration", clock_text(s.player.duration), soft)
                 }
                 v.on_click(.Transport(.TimeDisplay))
-                player_button(s, mut v, "Back 10 seconds", "rotate-ccw", 20.0, false, .Seek(-10))
-                player_button(s, mut v, "Forward 10 seconds", "rotate-cw", 20.0, false, .Seek(10))
+                player_button(s, mut v, "Skip back ${skip_interval(s.prefs, false)} s", "rotate-ccw", 20.0, false, .Seek(false))
+                player_button(s, mut v, "Skip forward ${skip_interval(s.prefs, true)} s", "rotate-cw", 20.0, false, .Seek(true))
             }
             player_volume_controls(s, mut v)
             v.space()

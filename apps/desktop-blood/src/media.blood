@@ -413,20 +413,17 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             launch_stream(mut s, address, "Live TV", mut cmds)
         }
         .Channel(i) => if i < s.hub.channels.len() {
+            let stepping = current_player_channel(s) is .Some(_)
             let channel = s.hub.channels[i].url.clone()
             let label = s.hub.channels[i].name.clone()
             launch_stream(mut s, channel, label, mut cmds)
-            if s.status == "" && s.prefs.track_history {
-                record_channel(mut s, i)
-                persist(mut s)
+            if s.status == "" {
+                note_live_channel(mut s, i, stepping)
+                if s.prefs.track_history { record_channel(mut s, i); persist(mut s) }
             }
         }
         .Star(i) => if i < s.hub.channels.len() {
-            let name = s.hub.channels[i].name.clone()
-            let before = s.prefs.channel_favorites.len()
-            s.prefs.channel_favorites.retain(|x: str| -> bool { x != name })
-            if s.prefs.channel_favorites.len() == before { s.prefs.channel_favorites.push(move name) }
-            s.hub.channel_page = 0
+            toggle_channel_star(mut s, i)
             persist(mut s)
         }
         .Favorites => { s.hub.favorites = !s.hub.favorites; s.hub.channel_page = 0 }
@@ -482,8 +479,9 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
 
 fn channel_favorite(s: State, i: u64) -> bool {
     if i >= s.hub.channels.len() { return false }
+    let key = channel_star(s, i)
     for name in s.prefs.channel_favorites {
-        if name == s.hub.channels[i].name { return true }
+        if name == key || name == s.hub.channels[i].name { return true }
     }
     false
 }

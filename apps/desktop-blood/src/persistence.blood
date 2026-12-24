@@ -18,6 +18,7 @@ pub struct MediaList {
 pub struct LocalProfile {
     profile: str,
     roots: Vec<str> = [],
+    folder_kinds: Vec<FolderKind> = [],
     favorites: Vec<str> = [],
     history: Vec<Watch> = [],
     volume: u64 = 80,
@@ -27,6 +28,9 @@ pub struct LocalProfile {
     resume: bool = true,
     track_history: bool = true,
     autoplay: bool = false,
+    skip_back_seconds: u64 = 10,
+    skip_forward_seconds: u64 = 15,
+    rewind_seconds: u64 = 3,
     detect_skips: bool = true,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
@@ -53,6 +57,7 @@ pub struct LocalProfile {
 pub struct Preferences {
     version: u64,
     roots: Vec<str>,
+    folder_kinds: Vec<FolderKind> = [],
     favorites: Vec<str>,
     history: Vec<Watch>,
     volume: u64,
@@ -63,6 +68,9 @@ pub struct Preferences {
     resume: bool = true,
     track_history: bool = true,
     autoplay: bool = false,
+    skip_back_seconds: u64 = 10,
+    skip_forward_seconds: u64 = 15,
+    rewind_seconds: u64 = 3,
     detect_skips: bool = true,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
@@ -104,10 +112,12 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
         if p.version != 1 { return initial_preferences(0) }
+        if !valid_folder_kinds(p.roots, p.folder_kinds) { p.folder_kinds.clear() }
         if !valid_desktop_layout(p.layout) { p.layout = DesktopLayout {} }
         if p.volume > 100 { p.volume = 100 }
         if !valid_sync_interval(p.sync_hours) { p.sync_hours = 0 }
         for other in mut p.others {
+            if !valid_folder_kinds(other.roots, other.folder_kinds) { other.folder_kinds.clear() }
             if !valid_desktop_layout(other.layout) { other.layout = DesktopLayout {} }
             if !valid_sync_interval(other.sync_hours) { other.sync_hours = 0 }
         }
@@ -140,6 +150,7 @@ pub fn add_root(mut p: Preferences, path: str) {
 }
 
 pub fn remove_root(mut p: Preferences, path: str) {
+    p.folder_kinds.retain(|entry: FolderKind| -> bool { entry.root != path })
     p.roots.retain(|root: str| -> bool { root != path })
 }
 
@@ -223,6 +234,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     let previous = LocalProfile {
         profile: std.mem.replace(mut p.profile, move next.profile),
         roots: std.mem.replace(mut p.roots, move next.roots),
+        folder_kinds: std.mem.replace(mut p.folder_kinds, move next.folder_kinds),
         favorites: std.mem.replace(mut p.favorites, move next.favorites),
         bookmarks: std.mem.replace(mut p.bookmarks, move next.bookmarks),
         featured_mode: std.mem.replace(mut p.featured_mode, next.featured_mode),
@@ -245,6 +257,9 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         resume: p.resume,
         track_history: p.track_history,
         autoplay: p.autoplay,
+        skip_back_seconds: p.skip_back_seconds,
+        skip_forward_seconds: p.skip_forward_seconds,
+        rewind_seconds: p.rewind_seconds,
         detect_skips: p.detect_skips,
         playback_speed: p.playback_speed,
         subtitle_scale: p.subtitle_scale,
@@ -259,6 +274,9 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     p.resume = next.resume
     p.track_history = next.track_history
     p.autoplay = next.autoplay
+    p.skip_back_seconds = next.skip_back_seconds
+    p.skip_forward_seconds = next.skip_forward_seconds
+    p.rewind_seconds = next.rewind_seconds
     p.detect_skips = next.detect_skips
     p.playback_speed = next.playback_speed
     p.subtitle_scale = next.subtitle_scale
@@ -425,6 +443,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         let p = std.json.decode<Preferences>(data)?
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
+        if !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
         if !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
         if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
         for path in p.bookmarks { if !local_path(path) { return .None } }
@@ -435,6 +454,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         names.insert(p.profile.clone(), true)
         for other in p.others {
             if !other.child { adult_present = true }
+            if !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
             if !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
             if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
             for path in other.bookmarks { if !local_path(path) { return .None } }

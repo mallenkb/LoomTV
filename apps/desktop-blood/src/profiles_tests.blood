@@ -132,3 +132,52 @@ test "restores reject child-only profiles and nonlocal playlist paths" {
         assert read_backup("remote.json") is .None
     }
 }
+
+test "player intervals migrate and follow the selected profile" {
+    let p = std.json.decode<Preferences>("{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":80}")?
+    assert skip_interval(p, false) == 10 && skip_interval(p, true) == 15
+    assert rewind_interval(p) == 3
+    p.skip_back_seconds = 5
+    p.skip_forward_seconds = 45
+    p.rewind_seconds = 0
+    activate_profile(mut p, LocalProfile { profile: "Other" })
+    assert skip_interval(p, false) == 10 && skip_interval(p, true) == 15
+    assert rewind_interval(p) == 3
+    let saved = std.json.decode<Preferences>(std.json.encode(p))?
+    let first = saved.others.try_remove(0) ?? LocalProfile { profile: "Missing" }
+    activate_profile(mut saved, move first)
+    assert skip_interval(saved, false) == 5 && skip_interval(saved, true) == 45
+    assert rewind_interval(saved) == 0
+}
+
+test "rewind only applies on unpause and stays within the video" {
+    let p = new_player()
+    p.seconds = 2
+    p.loaded = true
+    p.paused = true
+    assert pause_rewind(p, 5) == 0
+    p.duration = 120
+    assert pause_rewind(p, 5) == 2
+    p.seconds = 45
+    assert pause_rewind(p, 5) == 5 && pause_rewind(p, 0) == 0
+    p.paused = false
+    assert pause_rewind(p, 5) == 0
+    p.paused = true
+    p.eof = true
+    assert pause_rewind(p, 5) == 0
+}
+
+test "imported custom skips display in playback settings with valid fallbacks" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.prefs.skip_back_seconds = 0
+    s.prefs.skip_forward_seconds = 3601
+    s.prefs.rewind_seconds = 33
+    assert skip_interval(s.prefs, false) == 10 && skip_interval(s.prefs, true) == 15
+    assert rewind_interval(s.prefs) == 3
+    s.prefs.skip_back_seconds = 12
+    s.prefs.skip_forward_seconds = 90
+    s.prefs.rewind_seconds = 7
+    check_layout(s, 920.0, 640.0)
+}

@@ -80,3 +80,61 @@ test('profile JSON keeps local history, skips remote entries, and refuses unsupp
   writeFileSync(path, JSON.stringify(bundle));
   assert.deepEqual(preview(path), { issue: 'format' });
 });
+
+test('profile preview retains explicit off and zero values and omits unsupported state', () => {
+  const path = join(dir, 'settings.json');
+  const bundle = { format: 'loomtv.profile.v1', profile: { type: 'owner' }, progress: {}, preferences: {
+    appThemeColor: 'twitch', appModernHeroMode: 'continue-watching', autoplayNextEnabled: false,
+    playbackSkipBackSeconds: 8, playbackSkipForwardSeconds: 17, playbackRewindOnResumeSeconds: 0,
+    hiddenSidebarItems: ['movies'], layout: { pins: ['unsupported'] },
+  } };
+  writeFileSync(path, JSON.stringify(bundle));
+  assert.deepEqual(preview(path).settings, {
+    color: 'twitch', featured: false, autoplay: false,
+    skip_back_seconds: 8, skip_forward_seconds: 17, rewind_seconds: 0,
+  });
+  bundle.preferences = { appThemeColor: 'invalid', appModernHeroMode: 1, autoplayNextEnabled: 'false',
+    playbackSkipBackSeconds: 0, playbackSkipForwardSeconds: 3601, playbackRewindOnResumeSeconds: 31 };
+  writeFileSync(path, JSON.stringify(bundle));
+  assert.deepEqual(preview(path).settings, {});
+});
+
+test('database settings follow the unlocked owner and root kinds stay aligned with local roots', () => {
+  const path = join(dir, 'owner-prefs.db');
+  backup(path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      ALTER TABLE library_roots ADD COLUMN kind TEXT;
+      UPDATE library_roots SET kind='anime';
+      INSERT INTO library_roots VALUES ('relative','online',0,'movies');
+      CREATE TABLE profile_preferences(profile_id TEXT, preferences_json TEXT);
+      INSERT INTO profile_preferences VALUES ('b','{"appThemeColor":"blue","autoplayNextEnabled":false}'),
+        ('a','{"appThemeColor":"orange","appModernHeroMode":"featured","autoplayNextEnabled":true}');
+    `);
+  } finally { db.close(); }
+  const before = readFileSync(path);
+  const files = readdirSync(dir);
+  const result = preview(path);
+  assert.deepEqual(result.settings, { color: 'orange', featured: true, autoplay: true });
+  assert.deepEqual(result.roots, [dir]);
+  assert.deepEqual(result.root_kinds, ['anime']);
+  assert.deepEqual(readFileSync(path), before);
+  assert.deepEqual(readdirSync(dir), files);
+});
+
+test('corrupt owner preferences do not discard watch history or import another profile', () => {
+  const path = join(dir, 'corrupt-prefs.db');
+  backup(path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE profile_preferences(profile_id TEXT, preferences_json TEXT);
+      INSERT INTO profile_preferences VALUES ('a','invalid JSON'), ('b','{"autoplayNextEnabled":true}');
+    `);
+  } finally { db.close(); }
+  const result = preview(path);
+  assert.deepEqual(result.settings, {});
+  assert.equal(result.history.length, 1);
+  assert.equal(result.history[0].position_seconds, 45);
+});

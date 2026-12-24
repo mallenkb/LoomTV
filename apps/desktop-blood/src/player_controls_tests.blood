@@ -74,3 +74,54 @@ test "native video and Blood controls share the same vertical bounds" {
         assert video && header && bar
     }
 }
+
+test "immersive mode waits three seconds and keeps user actions reachable" {
+    let s = addon_fixture()
+    s.playing = "/fixture/film.mp4"
+    if std.path.host_flavor() is .Windows { s.playing = "C:\\fixture\\film.mp4" }
+    s.player.running = true
+    s.player.embedded = true
+    s.player.duration = 240
+    assert !may_hide_controls(s)
+    s.player.loaded = true
+    assert may_hide_controls(s)
+    assert player_control_mode(PLAYER_BAR, true, 2999) == 0
+    assert player_control_mode(PLAYER_BAR, true, 3000) == 2
+    assert player_control_mode(PLAYER_BAR, true, 0) == 0
+    assert player_control_mode(PLAYER_BAR, false, 4000) == 0
+    s.player.paused = true
+    assert !may_hide_controls(s)
+    s.player.paused = false
+    s.player.section = 2
+    assert !may_hide_controls(s) && player_control_mode(2, false, 5000) == 1
+    s.player.section = PLAYER_BAR
+    s.previews.active = true
+    s.previews.generation = s.generation
+    assert !may_hide_controls(s)
+    s.previews.active = false
+    s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "intro", begin: 10, until: 30 })
+    s.player.seconds = 10
+    assert !may_hide_controls(s)
+    s.player.seconds = 30
+    assert may_hide_controls(s)
+    s.player.embedded = false
+    assert !may_hide_controls(s)
+}
+
+test "immersive layout drops toolbar hit targets and keeps the full video click area" {
+    let s = addon_fixture()
+    s.playing = "/fixture/example.mp4"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.loaded = true
+    s.player.controls_hidden = true
+    let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+    draw(s, mut v)
+    let laid = ui.engine.Laid.new(4096)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    assert laid.target.len() >= 2
+    for box in laid.target {
+        assert box.y == 0.0 && box.h == 900.0
+        assert box.x == 0.0 && box.w == 1280.0
+    }
+}

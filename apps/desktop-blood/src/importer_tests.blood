@@ -35,3 +35,58 @@ test "Electron imports respect disabled history and preserve local title details
     merge_electron_titles(mut book, data.titles)
     assert book.titles.len() == 1 && book.titles[0].summary == "Custom"
 }
+
+test "Electron settings are opt-in by group and preserve explicit zero and false values" {
+    let data = std.json.decode<ElectronData>(r#"{"settings":{"color":"orange","featured":false,"autoplay":false,"skip_back_seconds":8,"skip_forward_seconds":17,"rewind_seconds":0}}"#)?
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    s.prefs.autoplay = true
+    s.prefs.featured_mode = true
+    s.prefs.track_history = false
+    s.prefs.layout.hidden_rows = 5
+    s.settings.advanced = true
+    s.importer.preview = .Some(data.clone())
+    check_layout(s, 920.0, 640.0)
+    assert !s.importer.appearance && !s.importer.playback
+    merge_electron_settings(mut s.prefs, data.settings, s.importer.appearance, s.importer.playback)
+    assert s.prefs.autoplay && s.prefs.featured_mode && s.prefs.accent_rgb == 0xfc9c03
+    assert electron_appearance(data.settings).contains("Tide") && electron_playback(data.settings).contains("0s")
+    merge_electron_settings(mut s.prefs, data.settings, true, false)
+    assert !s.prefs.featured_mode && s.prefs.accent_rgb == 0x05d3eb
+    assert s.prefs.autoplay && s.prefs.rewind_seconds == 3
+    merge_electron_settings(mut s.prefs, data.settings, false, true)
+    assert !s.prefs.autoplay && s.prefs.skip_back_seconds == 8
+    assert s.prefs.skip_forward_seconds == 17 && s.prefs.rewind_seconds == 0
+    assert !s.prefs.track_history && s.prefs.layout.hidden_rows == 5
+}
+
+test "Electron settings respect protected profiles and skip invalid or absent preferences" {
+    let p = initial_preferences(1)
+    let unsupported = ElectronSettings {
+        color: "invalid", skip_back_seconds: .Some(0), skip_forward_seconds: .Some(3601), rewind_seconds: .Some(31)
+    }
+    assert electron_appearance(unsupported) == "" && electron_playback(unsupported) == ""
+    merge_electron_settings(mut p, unsupported, true, true)
+    assert p.skip_back_seconds == 10 && p.skip_forward_seconds == 15 && p.rewind_seconds == 3
+    let preferences = ElectronSettings { color: "blue", autoplay: .Some(true), featured: .Some(true) }
+    p.child = true
+    merge_electron_settings(mut p, preferences, true, true)
+    assert !p.autoplay && !p.featured_mode && p.accent_rgb == 0xfc9c03
+    p.child = false
+    p.version = 0
+    merge_electron_settings(mut p, preferences, true, true)
+    assert !p.autoplay && !p.featured_mode && p.accent_rgb == 0xfc9c03
+}
+
+test "Electron roots retain selected library kinds without overwriting existing assignments" {
+    let root = if std.path.host_flavor() is .Windows { "C:\\media" } else { "/media" }
+    let extra = if std.path.host_flavor() is .Windows { "C:\\extra" } else { "/extra" }
+    let data = ElectronData { roots: [extra.clone(), root.clone()], root_kinds: ["tvShows", "anime"] }
+    let p = initial_preferences(1)
+    merge_electron(mut p, data, [root.clone()])
+    assert p.roots.len() == 1 && configured_folder_kind(p, root) == "anime"
+    assert configured_folder_kind(p, extra) == ""
+    assert set_folder_kind(mut p, root, "movies")
+    merge_electron(mut p, data, [root.clone(), extra.clone()])
+    assert p.roots.len() == 2 && configured_folder_kind(p, root) == "movies"
+    assert configured_folder_kind(p, extra) == "tvShows"
+}
