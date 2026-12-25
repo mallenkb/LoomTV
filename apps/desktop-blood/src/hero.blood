@@ -284,8 +284,10 @@ priv fn hero_actions(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     let path = s.items[i].path
     let saved = saved_in_library(s.prefs, path)
     let seen = watched(s.prefs, path)
+    // The Home group sits over the dark gradient. Frost there also samples
+    // its white Play sibling, leaving a bright halo on the first segment.
     let group = v.style(ui.Style {
-        overlay: true, blocks_input: false, frost: 0.48,
+        overlay: true, blocks_input: false, frost: if detail { 0.48 } else { 0.0 },
         radius: 28.0, clip_children: true, bg: .Some(white_overlay(0.10))
     })
     let divider = v.style(ui.Style { bg: .Some(white_overlay(0.20)) })

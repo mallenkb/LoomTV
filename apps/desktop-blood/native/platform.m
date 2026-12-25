@@ -154,6 +154,29 @@ uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t
     }
 }
 
+// The cached title is drawn at 36–60 pt from a 120 pt texture. Smooth
+// the premultiplied edges before downsampling to prevent jagged diagonals.
+static void smoothTitleLine(uint8_t *line, size_t count, size_t stride) {
+    unsigned previous = line[0];
+    for (size_t i = 1; i + 1 < count; i++) {
+        line += stride;
+        unsigned center = *line;
+        *line = (previous + 2 * center + line[stride] + 2) / 4;
+        previous = center;
+    }
+}
+
+static void filterHeading(uint8_t *rgba, size_t width, size_t height) {
+    // Two separable 1:2:1 passes produce a one-texel standard deviation.
+    size_t row = width * 4;
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t y = 0; y < height; y++) {
+            for (size_t c = 0; c < 4; c++) smoothTitleLine(rgba + y * row + c, width, 4);
+        }
+        for (size_t x = 0; x < row; x++) smoothTitleLine(rgba + x, height, row);
+    }
+}
+
 // Rasterize the Modern title with the system font at twice its largest size.
 // Blood selects the title, owns the texture and falls back to wrapping long text.
 uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t *out, size_t capacity) {
@@ -164,7 +187,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         NSColor *accent = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
                                               green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
         NSFont *font = [NSFont systemFontOfSize:120 weight:NSFontWeightRegular];
-        NSMutableDictionary *style = [@{NSFontAttributeName:font, NSKernAttributeName:@(-5.05),
+        NSMutableDictionary *style = [@{NSFontAttributeName:font, NSKernAttributeName:@(-4.8),
                                        NSForegroundColorAttributeName:accent} mutableCopy];
         NSSize size = [text sizeWithAttributes:style];
         size_t width = (size_t)ceil(size.width) + 32;
@@ -183,7 +206,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
                                         options:NSStringDrawingUsesDeviceMetrics attributes:style];
         CGFloat baseline = size.height - font.ascender;
         CGFloat y = MAX((144 - size.height) / 2 - 14, 3 - NSMinY(ink) - baseline);
-        NSPoint origin = NSMakePoint(MAX(2, 2 - NSMinX(ink)), y + 2.5);
+        NSPoint origin = NSMakePoint(MAX(0.6, 2 - NSMinX(ink)), y + 1.5);
         // Two offset shadows and the dark blue stroke sit behind the fill.
         NSShadow *shadow = [NSShadow new];
         shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.42];
@@ -191,7 +214,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         shadow.shadowBlurRadius = 2;
         style[NSShadowAttributeName] = shadow;
         style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.6];
-        style[NSStrokeWidthAttributeName] = @3.33;
+        style[NSStrokeWidthAttributeName] = @4.1;
         style[NSStrokeColorAttributeName] = [NSColor colorWithSRGBRed:0 green:0.09 blue:0.18 alpha:0.95];
         [text drawAtPoint:origin withAttributes:style];
         [style removeObjectForKey:NSStrokeWidthAttributeName];
@@ -202,6 +225,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         [text drawAtPoint:origin withAttributes:style];
         [NSGraphicsContext restoreGraphicsState];
         CGContextRelease(ctx);
+        filterHeading(out, width, 144);
         straightAlpha(out, width * 144 * 4);
         return width;
     }
