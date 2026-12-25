@@ -61,6 +61,7 @@ priv fn details_provider(info: TitleInfo) -> str {
     }
     if info.kind == "Series" && valid_tvmaze(info.tvmaze) { return "tvmaze" }
     if info.imdb == "" && valid_tvmaze(info.tmdb) { return "tmdb" }
+    if info.kind == "Series" && info.imdb == "" && valid_tvmaze(info.tvdb) { return "tvdb" }
     "cinemeta"
 }
 
@@ -92,6 +93,8 @@ fn same_title_match(info: TitleInfo, old: TitleInfo) -> bool {
     if valid_tvmaze(info.tvdb) && valid_tvmaze(old.tvdb) { return info.tvdb == old.tvdb }
     if valid_tvmaze(info.tmdb) && valid_tvmaze(old.tmdb) { return info.tmdb == old.tmdb }
     if valid_tvmaze(info.tvmaze) && valid_tvmaze(old.tvmaze) { return info.tvmaze == old.tvmaze }
+    if valid_tvmaze(info.mal) && valid_tvmaze(old.mal) { return info.mal == old.mal }
+    if valid_tvmaze(info.anilist) && valid_tvmaze(old.anilist) { return info.anilist == old.anilist }
     info.imdb != "" && info.imdb == old.imdb
 }
 
@@ -319,6 +322,13 @@ fn merge_title_metadata(mut info: TitleInfo, old: TitleInfo) {
         if info.tvmaze == "" { info.tvmaze = old.tvmaze.clone() }
         if info.tvdb == "" { info.tvdb = old.tvdb.clone() }
         if info.anilist == "" { info.anilist = old.anilist.clone() }
+        if info.mal == "" { info.mal = old.mal.clone() }
+        if info.media.size == 0 { info.media = old.media.clone() }
+        if info.rating == 0 { info.rating = old.rating }
+        if info.content_rating == "" { info.content_rating = old.content_rating.clone() }
+        if info.runtime == "" { info.runtime = old.runtime.clone() }
+        if info.genres.len() == 0 { info.genres = old.genres.clone() }
+        if info.seasons.len() == 0 { info.seasons = old.seasons.clone() }
         info.anime = info.anime || old.anime
         if info.providers.len() == 0 { info.providers = old.providers.clone() }
         if info.studios.len() == 0 { info.studios = old.studios.clone() }
@@ -429,7 +439,7 @@ priv fn detail_list(values: Vec<str>) -> str {
 }
 
 priv fn portrait_key(person: Person) -> str {
-    let path = person.image
+    let path = if person.image != "" { person.image.clone() } else { person.actor_image.clone() }
     if person.name == "" || !is_local_media_path(path) || path.contains("\0") ||
        path.starts_with("//") || path.starts_with("\\\\") { return "" }
     "cast|${path}"
@@ -505,7 +515,8 @@ priv fn cast_rail(s: State, people: Vec<Person>, mut v: ui.View<Msg>) {
                     }
                     v.spacer("gap", .Fill, .Fixed(8.0))
                     v.text_box("actor", person.name, .Fill, .Fixed(16.0), label)
-                    if person.role != "" { v.text_box("role", person.role, .Fill, .Fixed(16.0), role) }
+                    if person.actor != "" { v.text_box("voice", person.actor, .Fill, .Fixed(16.0), role) }
+                    else if person.role != "" { v.text_box("role", person.role, .Fill, .Fixed(16.0), role) }
                 }
             }
         }
@@ -583,6 +594,16 @@ fn details_panel(s: State, mut v: ui.View<Msg>) {
                     if details_trailer(info.trailer) { action(s, mut v, "trailer", "Trailer on YouTube", false, .Details(.Trailer)) }
                 } else {
                     action(s, mut v, "match", "Fix Match", false, .Details(.Open))
+                }
+            }
+            let protected = if record is .Some(t) { s.titles.titles[t].locked || s.titles.titles[t].from_desktop } else { false }
+            if !protected && lookup_allowed(s) && !s.scan.active && !s.organize.applying {
+                if updating_title(s, i) { v.text("refreshing", "Looking up details…", text) }
+                else if s.lookup.urgent == "" {
+                    v.row("lookup", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action(s, mut v, "update", "Fetch details online", false, .Lookup(.Title))
+                        v.text("note", "Shares this title, year and IDs with metadata providers.", text)
+                    }
                 }
             }
             if record is .Some(t) {

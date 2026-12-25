@@ -1,0 +1,40 @@
+namespace loom
+
+// Blood's frosted glass cannot see the video, which plays in its own surface.
+// Send the shapes of the visible pills to the video renderer, which blurs the
+// picture inside them before this window draws the pills on top.
+priv fn backdrop_shape(scene: ui.Scene<Msg>, id: ui.Id, radius: f32, mut shapes: str) {
+    let .Some(area) = scene.rect_of(id) else { return }
+    if area.w < 2.0 || area.h < 2.0 { return }
+    let comma = if shapes == "" { "" } else { "," }
+    shapes = "$shapes$comma[${area.x},${area.y},${area.w},${area.h},$radius]"
+}
+
+fn player_backdrops(s: State, scene: ui.Scene<Msg>) -> str {
+    let shapes = ""
+    let movie = ui.key("movie")
+    let overlays = movie.child("player-overlays")
+    if !s.player.controls_hidden {
+        let header = movie.child("chrome").child("player-header")
+        backdrop_shape(scene, header.child("center").child("title"), 14.0, mut shapes)
+        backdrop_shape(scene, header.child("controls").child("back"), 20.0, mut shapes)
+        backdrop_shape(scene, header.child("controls").child("close"), 20.0, mut shapes)
+        if !s.prefs.classic_controls {
+            let bar = movie.child("chrome").child("controls").child("transport")
+            for key in ["play", "time", "volume", "Previous episode", "Next episode", "Episode list",
+                "Previous channel", "Next channel", "Last watched channel", "Channel list", "Guide", "options"] {
+                backdrop_shape(scene, bar.child(key), 20.0, mut shapes)
+            }
+            backdrop_shape(scene, bar.child("Skip back ${skip_interval(s.prefs, false)} s"), 20.0, mut shapes)
+            backdrop_shape(scene, bar.child("Skip forward ${skip_interval(s.prefs, true)} s"), 20.0, mut shapes)
+        }
+        backdrop_shape(scene, overlays.child("preview-position").child("preview").child("timestamp"), 12.0, mut shapes)
+    }
+    backdrop_shape(scene, overlays.child("skip-position").child("skip"), 21.0, mut shapes)
+    "[$shapes]"
+}
+
+fn send_backdrops(mut p: PlayerState, move shapes: str) needs { Player } {
+    if p.backdrops == shapes { return }
+    if Player.write("{\"command\":[\"loom-backdrops\",$shapes]}\n") == 1 { p.backdrops = move shapes }
+}

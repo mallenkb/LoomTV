@@ -140,3 +140,34 @@ test "Discover control row and ranked poster rows match the 1280 by 900 desktop"
     assert first
     assert last
 }
+
+test "Discover queues trusted posters on receipt and only once per page" {
+    let s = addon_fixture()
+    s.page = .Discover
+    let reply = std.json.decode<DiscoverReply>(r#"{"rows":[{"id":"tt1","name":"One","kind":"movie","poster":"https://images.metahub.space/poster/1.jpg","rating":"7.8","imdb":"tt1"},{"id":"tt2","name":"Two","kind":"movie","poster":"file:///private/2.jpg"}]}"#) ?? DiscoverReply {}
+    discover_content(mut s, "browse", reply)
+    assert s.hub.catalog.len() == 2
+    assert discover_queue_art(mut s)
+    assert s.hub.covers.len() == 2
+    assert s.hub.covers[0].slot == 0 && s.hub.covers[1].slot == 1
+    assert !discover_queue_art(mut s)
+    s.hub.covers.clear()
+    assert !discover_queue_art(mut s)
+    choose_discover_filter(mut s, 1, "Latest")
+    assert discover_queue_art(mut s)
+}
+
+test "Discover add-on review keeps configured links apart from preferences" {
+    let s = addon_fixture()
+    s.hub.provider.review_url = "https://shows.example/token/manifest.json"
+    discover_content(mut s, "review", DiscoverReply { name: "Shows", origin: "https://shows.example", configured: true, streams: true, approval: "review" })
+    let .Some(addon) = s.hub.provider.preview else { assert false; return }
+    assert addon.configured && addon.streams && !addon.catalogs
+    assert !std.json.encode(addon).contains("token")
+    assert s.prefs.addons.len() == 0
+    let vault = Vault {}
+    put_addon(mut vault, "id1", s.hub.provider.review_url)
+    assert secret_addon(vault, "id1") == s.hub.provider.review_url
+    put_addon(mut vault, "id1", "")
+    assert secret_addon(vault, "id1") == ""
+}

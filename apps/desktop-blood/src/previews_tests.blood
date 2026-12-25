@@ -39,22 +39,29 @@ test "preview rejects stale playback, remote streams and restricted profiles" {
     assert !preview_allowed(s)
 }
 
-test "preview controls lay out headlessly for embedded and external playback" {
+test "preview frames sit on a two second grid and load outward from the pointer" {
     let s = State {
         prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
         items: [], results: [], playing: "/fixture/movie.mp4"
     }
     if std.path.host_flavor() is .Windows { s.playing = "C:\\fixture\\movie.mp4" }
     s.player.running = true
-    s.player.duration = 180
-    s.player.embedded = true
-    s.previews.active = true
-    s.previews.running = true
-    check_layout(s, 920.0, 640.0)
-    s.player.embedded = false
-    s.previews.running = false
-    s.previews.failed = true
-    check_layout(s, 920.0, 640.0)
+    s.player.duration = 21
+    s.previews = Previews { active: true, generation: s.generation, selected: 11 }
+    assert next_preview(s) == .Some(10)
+    let image = ui.ImageId.none()
+    s.posters.previews.push(PreviewTile { generation: s.generation, at: 10, image })
+    assert next_preview(s) == .Some(12)
+    s.previews.failed.push(12)
+    assert next_preview(s) == .Some(8)
+    s.posters.previews.push(PreviewTile { generation: s.generation, at: 8, image })
+    assert next_preview(s) is .None
+    s.previews.selected = 20
+    assert next_preview(s) == .Some(20)
+    s.previews.failed.push(20)
+    assert next_preview(s) == .Some(18)
+    s.previews.active = false
+    assert next_preview(s) is .None
 }
 
 priv fn preview_probe(s: State, mut v: ui.View<Msg>) {
@@ -68,9 +75,6 @@ priv fn preview_probe_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg
     s.status = match msg {
         .Pause => "surface"
         .Prompt(_, .Skip(_, until)) => "skip $until"
-        .Previews(.Jump) => "jump"
-        .Previews(.Retry) => "retry"
-        .Previews(.Cancel) => "cancel"
         _ => "unexpected"
     }
     move cmds
@@ -107,33 +111,42 @@ test "preview follows the timeline without covering its edges or the skip prompt
         assert skip.x + skip.w == width - 32.0 && skip.y + skip.h == height - 128.0
         scene.input_with(mut s, .Activate { id: button }, preview_probe, preview_probe_action)
         assert s.status == "skip 46"
-        s.previews = Previews { active: true, hover: true, generation: s.generation, selected: 199, running: true }
+        s.previews = Previews { active: true, generation: s.generation, selected: 199, running: true }
         scene.invalidate()
         let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
         let card = root.child("preview-position").child("preview")
         let .Some(frame) = scene.rect_of(card.child("frame")) else { assert false; return }
         let .Some(at) = scene.rect_of(card.child("timestamp")) else { assert false; return }
         let .Some(raised) = scene.rect_of(button) else { assert false; return }
-        assert frame.x + frame.w == width - 12.0 && raised.y + raised.h < frame.y
+        assert frame.x + frame.w == width - 12.0 && raised.y + raised.h == height - 128.0
         assert at.y + at.h == height - 90.0
         scene.input_with(mut s, .Down { x: 320.0, y: 280.0 }, preview_probe, preview_probe_action)
         scene.input_with(mut s, .Up { x: 320.0, y: 280.0 }, preview_probe, preview_probe_action)
         assert s.status == "surface"
-        s.previews.hover = false
-        s.previews.failed = true
-        s.previews.running = false
-        scene.invalidate()
-        let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
-        let actions = root.child("actions-position").child("actions")
-        for key in ["jump", "retry", "cancel"] {
-            let .Some(area) = scene.rect_of(actions.child(key)) else { assert false; return }
-            assert area.x >= 12.0 && area.x + area.w <= width - 12.0
-            scene.input_with(mut s, .Activate { id: actions.child(key) }, preview_probe, preview_probe_action)
-            assert s.status == key
-        }
         s.prefs.child = true
         scene.invalidate()
         let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
         assert scene.rect_of(button) is .None && scene.rect_of(card) is .None
     }
+}
+
+test "a drag throttles keyframes, settles precisely and preserves the original playhead" {
+    let p = new_player()
+    p.seconds = 20
+    p.scrub = Scrub { kind: .Move, value: 40 }
+    assert scrub_preview_mode(p.scrub, 40, 10) == "absolute+keyframes"
+    p.scrub.preview_at = .Some(40)
+    p.scrub.preview_ms = 10
+    assert scrub_preview_mode(p.scrub, 50, 59) == ""
+    assert scrub_preview_mode(p.scrub, 50, 60) == "absolute+keyframes"
+    assert scrub_preview_mode(p.scrub, 40, 149) == ""
+    assert scrub_preview_mode(p.scrub, 40, 150) == "absolute+exact"
+    p.scrub.refined = true
+    assert scrub_preview_mode(p.scrub, 40, 220) == ""
+    mpv_event(mut p, r#"{"event":"property-change","name":"time-pos","data":40}"#)
+    mpv_event(mut p, r#"{"event":"property-change","name":"pause","data":true}"#)
+    assert !p.paused && p.seconds == 20
+    p.scrub = Scrub {}
+    mpv_event(mut p, r#"{"event":"property-change","name":"time-pos","data":40}"#)
+    assert p.seconds == 40
 }

@@ -5,6 +5,17 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 
+// Hidden runs keep test credentials in their own state folder. Real installs
+// never set this, and it works only together with a separate state folder.
+static inline BOOL LoomTestVault(void) {
+#if defined(LOOM_TESTING)
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    return [env[@"LOOMTV_TEST_VAULT"] isEqual:@"1"] && [env[@"XDG_STATE_HOME"] isAbsolutePath];
+#else
+    return NO;
+#endif
+}
+
 // Restrict credential lookup to the built-in providers. Add-on and server
 // requests never receive an API key. Do not use data supplied by a manifest.
 static inline NSDictionary *LoomKeyQuery(NSString *provider) {
@@ -53,6 +64,7 @@ static inline NSString *LoomReadKey(NSString *provider) {
     if (!base) return nil;
     NSString *local = LoomFileKey(provider);
     if (local) return local;
+    if (LoomTestVault()) return nil;
     NSMutableDictionary *query = [base mutableCopy];
     query[(__bridge id)kSecReturnData] = @YES;
     query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
@@ -61,4 +73,17 @@ static inline NSString *LoomReadKey(NSString *provider) {
     NSData *data = CFBridgingRelease(result);
     if (![data isKindOfClass:NSData.class]) return nil;
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+// Reads a key without letting the system credential store show a prompt.
+static inline NSString *LoomReadKeyQuietly(NSString *provider) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    Boolean allowed = true;
+    SecKeychainGetUserInteractionAllowed(&allowed);
+    SecKeychainSetUserInteractionAllowed(false);
+    NSString *key = LoomReadKey(provider);
+    SecKeychainSetUserInteractionAllowed(allowed);
+#pragma clang diagnostic pop
+    return key;
 }

@@ -10,7 +10,19 @@ umask 077
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 export HOME="$tmp" XDG_STATE_HOME="$tmp" TMPDIR="$tmp"
-printf '1\n00:00:00,100 --> 00:00:07,900\nSample\n' >"$tmp/sample.srt"
+cat >"$tmp/sample.srt" <<'SUBTITLES'
+1
+00:00:00,100 --> 00:00:02,899
+First
+
+2
+00:00:02,900 --> 00:00:05,099
+Second
+
+3
+00:00:05,100 --> 00:00:07,900
+Third
+SUBTITLES
 "$app/Resources/ffmpeg/mac/ffmpeg" -nostdin -loglevel error \
   -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 \
   -map 0:v -map 1:a -map 1:a -c:v mpeg4 -g 12 -c:a aac -ac 2 -t 9 -threads 2 "$tmp/sample.mkv"

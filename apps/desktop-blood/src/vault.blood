@@ -1,0 +1,84 @@
+namespace loom
+
+// Playlist, guide and add-on addresses often hold a password. They are kept in
+// the system credential store with the key that encrypts the lists on disk.
+@derive(std.Json)
+struct SecretSource { id: str, playlist: str = "", guide: str = "" }
+@derive(std.Json)
+struct SecretAddon { id: str, url: str = "" }
+@derive(std.Json)
+struct Secrets { key: str = "", live: Vec<SecretSource> = [], addons: Vec<SecretAddon> = [] }
+
+struct Vault { secrets: Secrets = Secrets {}, opened: bool = false, refused: bool = false }
+
+const VAULT_REFUSED: str = "LoomTV could not read its addresses from the Keychain. Unlock the Keychain and try again."
+const VAULT_UNSAVED: str = "LoomTV could not save the address in the Keychain. Unlock the Keychain and try again."
+
+// Read once and only when an address is needed, because macOS may ask first.
+fn open_vault(mut vault: Vault) -> bool needs { MediaHost } {
+    if vault.opened { return true }
+    if vault.refused { return false }
+    let data = std.bytes.Bytes.zeroed(262144)
+    let buf = data.slice_mut(0, data.len())
+    let n = MediaHost.vault_read(mut buf)
+    if n == 0 { vault.opened = true; return true }
+    if n < 0 { vault.refused = true; return false }
+    let text = data.to_str_range(0, n.to_u64()) ?? ""
+    try { vault.secrets = std.json.decode<Secrets>(text)? } catch { _ => { vault.refused = true; return false } }
+    vault.opened = true
+    true
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let high = (bytes[i] / 16).to_u64()
+        let low = (bytes[i] % 16).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    move out
+}
+
+// Never write after a failed read. That would replace addresses we could not see.
+fn save_vault(mut vault: Vault) -> bool needs { MediaHost } {
+    if !vault.opened { return false }
+    if vault.secrets.key == "" {
+        provide { std.mem.Arena } {
+            let bytes: [u8] = std.slice.new<u8>(32, 0u8)
+            if MediaHost.random(mut bytes) != 1 { return false }
+            vault.secrets.key = hex_text(bytes)
+        }
+    }
+    let text = std.json.encode(vault.secrets)
+    text.len() <= 262144 && MediaHost.vault_write(text) == 1i32
+}
+
+fn secret_source(vault: Vault, id: str) -> SecretSource {
+    for item in vault.secrets.live { if item.id == id { return item.clone() } }
+    SecretSource { id: id.clone() }
+}
+
+fn put_source(mut vault: Vault, move source: SecretSource) {
+    let id = source.id.clone()
+    vault.secrets.live.retain(|item: SecretSource| -> bool { item.id != id })
+    if source.playlist != "" || source.guide != "" { vault.secrets.live.push(move source) }
+}
+
+fn secret_addon(vault: Vault, id: str) -> str {
+    for item in vault.secrets.addons { if item.id == id { return item.url.clone() } }
+    ""
+}
+
+fn put_addon(mut vault: Vault, id: str, url: str) {
+    vault.secrets.addons.retain(|item: SecretAddon| -> bool { item.id != id })
+    if url != "" { vault.secrets.addons.push(SecretAddon { id: id.clone(), url: url.clone() }) }
+}
+
+// Where the background jobs keep channel lists, guides and pictures.
+fn media_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join_in(std.path.host_flavor(), base, "loomtv-blood")
+}

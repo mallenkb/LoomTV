@@ -1,0 +1,35 @@
+namespace loom
+
+test "health counts known issues, grouping seasons and skipping unknown track information" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    assert !s.prefs.auto_details && s.prefs.organize_mode == ORGANIZE_ASK && s.prefs.cleanup_mode == CLEANUP_OFF
+    let base = if std.path.host_flavor() is .Windows { "D:\\fixture" } else { "/fixture" }
+    for folder in ["season 1", "season 2", "other"] {
+        let file = if folder == "season 1" { "Outpost.S01E01.mkv" } else if folder == "season 2" { "Outpost.S02E01.mkv" } else { "Outpost.S02E03.mkv" }
+        s.items.push(describe_video(std.path.join(std.path.join(base, folder), file), file, ""))
+    }
+    let key = title_key(s.items[0])
+    put_title(mut s.titles, TitleInfo { key: key.clone(), title: "Outpost", kind: "Series", tvdb: "123" })
+    index_titles(mut s.titles)
+    s.lookup.shows.insert(key.clone(), ShowNews { key: key.clone(), missing: [EpisodeInfo { order: 2002 }] })
+    s.organize.bare.push(s.items[0].path.clone())
+    assert refresh_health(mut s)
+    assert s.health.silent.len() == 1 && s.health.silent[0] == 0
+    assert s.health.episodes == 1 && s.health.absent.len() == 1
+    assert s.health.groups == 1 && s.health.split.len() == 2
+    assert !refresh_health(mut s)
+    assert library_matched(s, 0)
+    s.prefs.child = true
+    assert !refresh_health(mut s) && !library_matched(s, 0)
+    assert review_items(s, HEALTH_SPLIT).len() == 0
+}
+
+test "technical facts alone do not remove a title from Fix Match" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    s.items.push(describe_video("Example.mkv", "Example.mkv", ""))
+    let key = title_key(s.items[0])
+    put_title(mut s.titles, TitleInfo { key, title: "Example", media: MediaFacts { duration: 900 } })
+    index_titles(mut s.titles)
+    assert !library_matched(s, 0)
+    assert review_items(s, UNMATCHED).len() == 1
+}

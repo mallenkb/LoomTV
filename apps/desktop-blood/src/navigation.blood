@@ -69,7 +69,15 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
                 if child {
                     nav_link(s, .History, "history", mut v)
                 } else {
-                    if s.page == .Live || s.hub.channels.len() > 0 || s.prefs.playlist != "" || s.prefs.playlists.len() > 0 {
+                    if s.prefs.live_sources.len() > 0 {
+                        for source in s.prefs.live_sources {
+                            let active = s.page == .Live && s.hub.live.source == source.id
+                            v.col("source-${source.id}", ui.Box { w: .Fixed(48.0) }) { mut v =>
+                                nav_button(s, mut v, live_name(source), live_source_glyph(source.icon), active,
+                                    .MediaOp(.Live(.Open(source.id.clone()))))
+                            }
+                        }
+                    } else if s.page == .Live || s.hub.channels.len() > 0 || s.prefs.playlist != "" || s.prefs.playlists.len() > 0 {
                         nav_link(s, .Live, "radio", mut v)
                     }
                     if s.prefs.photo_root != "" || s.page == .Photos { nav_link(s, .Photos, "photos", mut v) }

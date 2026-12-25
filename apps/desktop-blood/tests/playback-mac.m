@@ -166,6 +166,19 @@ int main(int argc,char **argv) {
         require(sendPlayer(@[@"sub-add",@"sample.srt",@"select"]),"subtitle");
         until(^BOOL{return tracks>=4;},"subtitle attached");
         puts("Changed audio track, sync, volume and mute. Loaded subtitle.");
+        // Both seek targets straddle a cue change within one 250 ms step.
+        until(^BOOL{return [property(core,"sub-text") isEqual:@"Second"];},"cue after seek");
+        require(sendPlayer(@[@"set_property",@"sub-delay",@0.25]),"delay captions");
+        until(^BOOL{return [property(core,"sub-text") isEqual:@"First"];},"delayed cue");
+        require(sendPlayer(@[@"set_property",@"speed",@1.5]),"change speed with captions");
+        require(sendPlayer(@[@"seek",@5,@"absolute+exact"]),"seek with captions");
+        until(^BOOL{return position>4.9 && position<5.1 && [property(core,"sub-text") isEqual:@"Second"];},"cue at changed speed");
+        require(sendPlayer(@[@"set_property",@"sub-delay",@-0.25]),"advance captions");
+        until(^BOOL{return [property(core,"sub-text") isEqual:@"Third"];},"advanced cue");
+        require(sendPlayer(@[@"set_property",@"sub-delay",@0]),"reset captions");
+        until(^BOOL{return [property(core,"sub-text") isEqual:@"Second"];},"cue after reset");
+        require(sendPlayer(@[@"set_property",@"speed",@1]),"reset speed");
+        puts("Subtitle cues matched after positive and negative delay, reset, seek and speed changes.");
         double anchor=position;
         require(sendPlayer(@[@"frame-step"]), "frame-step");
         until(^BOOL{return position>anchor+.02;},"frame advanced");

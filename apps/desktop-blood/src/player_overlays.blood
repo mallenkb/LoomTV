@@ -28,47 +28,35 @@ priv fn player_skip_prompt(mut v: ui.View<Msg>, generation: u64, offer: SkipOffe
     }) { mut v =>
         let active = v.hover_within(v.scope_id().child("skip"))
         let button = v.style(control_motion(ui.Style {
-            radius: 6.0, border_w: 1.0, border: .Some(white_overlay(0.25)),
-            pad: ui.Insets.xy(20.0, 0.0), frost: 1.0,
+            radius: 21.0, border_w: 1.0, border: .Some(white_overlay(0.25)),
+            pad: ui.Insets.xy(20.0, 12.0), frost: 1.0,
             color: .Some(if active { black() } else { ink() }),
             bg: .Some(if active { ink() } else { ui.Color.from_rgb(0, 0.75) }),
+            shadow_alpha: 0.30, shadow_blur: 20.0, shadow_dy: 10.0,
             font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), fade_enter: true
         }))
         v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .Prompt(generation, .Skip(offer.kind.clone(), offer.until)))
     }
 }
 
-priv fn player_preview_frame(s: State, mut v: ui.View<Msg>, bounds: ui.Rect, target: u64) {
+// While dragging, the video itself follows the pointer and only the time shows.
+priv fn player_preview_frame(s: State, mut v: ui.View<Msg>, bounds: ui.Rect, target: u64, picture: bool) {
     let frame = v.style(ui.Style {
         radius: 8.0, clip_children: true, border_w: 2.0, border: .Some(white_overlay(0.8)),
-        bg: .Some(ui.Color.from_rgb(0, 0.8))
+        bg: .Some(ui.Color.from_rgb(0, 0.8)), shadow_alpha: 0.30, shadow_blur: 15.0, shadow_dy: 8.0
     })
     let pill = v.style(ui.Style { radius: 12.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.55)) })
     let time = type_style(mut v, 12.0, ink(), true)
     v.col("preview-position", ui.Box { h: .Fill, pad: ui.Insets { left: bounds.x, top: bounds.y } }) { mut v =>
         v.col("preview", ui.Box { w: .Fixed(bounds.w), align: .Center, gap: 8.0 }) { mut v =>
-            v.row("frame", ui.Box {
-                h: .Fixed(bounds.h), style: frame, pad: ui.Insets.all(2.0), align: .Center, justify: .Center
-            }) { mut v =>
-                if s.posters.preview is .Some(image) && !s.previews.running && !s.previews.failed && s.previews.requested == target {
-                    v.image("image", ui.Size { w: bounds.w - 4.0, h: bounds.h - 4.0 }, image)
-                } else if s.previews.failed {
-                    v.text("error", "Preview unavailable", time)
+            if picture {
+                v.row("frame", ui.Box { h: .Fixed(bounds.h), style: frame, pad: ui.Insets.all(2.0) }) { mut v =>
+                    let image = nearest_preview(s, target)
+                    if !image.is_none() { v.image("image", ui.Size { w: bounds.w - 4.0, h: bounds.h - 4.0 }, image) }
                 }
-            }
+            } else { v.spacer("frame", .Fixed(1.0), .Fixed(bounds.h)) }
             v.row("timestamp", ui.Box { w: .Hug, h: .Fixed(24.0), style: pill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.text("time", clock_text(target), time)
-            }
-        }
-    }
-    if explicit_preview(s) {
-        let width: f32 = if s.previews.failed { 252.0 } else { 178.0 }
-        let left = std.num.clamp<f32>(bounds.x + (bounds.w - width) * 0.5, 12.0, v.width() - 12.0 - width)
-        v.col("actions-position", ui.Box { h: .Fill, pad: ui.Insets { left, top: bounds.y - 46.0 } }) { mut v =>
-            v.row("actions", ui.Box { w: .Fixed(width), h: .Fixed(38.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                action(s, mut v, "jump", "Jump here", true, .Previews(.Jump))
-                action(s, mut v, "cancel", "Back", false, .Previews(.Cancel))
-                if s.previews.failed { action(s, mut v, "retry", "Retry", false, .Previews(.Retry)) }
             }
         }
     }
@@ -85,21 +73,20 @@ fn timeline_preview_bounds(width: f32, height: f32, seconds: u64, duration: u64,
 priv fn next_episode_button(s: State, progress: f32, mut v: ui.View<Msg>) {
     let bottom = if s.player.controls_hidden { 64.0f32 } else { player_transport_height(s) + 18.0 }
     let button = v.style(ui.Style {
-        radius: 10.0, clip_children: true, bg: .Some(ink()), fade_enter: true, enter_dy: 6.0,
+        radius: 28.0, clip_children: true, bg: .Some(ink()), fade_enter: true, enter_dy: 6.0,
+        shadow_alpha: 0.36, shadow_blur: 24.0, shadow_dy: 8.0,
         transition: .Curve(ui.motion.SWIFT.enter)
     })
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.18)) })
-    let title = type_style(mut v, 16.0, black(), true)
-    let bar = v.style(ui.Style { bg: .Some(black()), radius: 1.0 })
+    let font = ui.Font.sized(16.0, ui.FACE_BOLD)
+    let title = v.style(ui.Style { font, color: .Some(black()) })
+    let width = std.f32.round(v.measure_text("Next Episode", font)) + 94.0
     v.col("next-position", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom } }) { mut v =>
-        v.stack("next", ui.Box { w: .Fixed(202.0), h: .Fixed(56.0), style: button }) { mut v =>
-            v.rect("progress", ui.Box { w: .Fixed(202.0 * progress), h: .Fill, style: shade })
+        v.stack("next", ui.Box { w: .Fixed(width), h: .Fixed(56.0), style: button }) { mut v =>
+            v.rect("progress", ui.Box { w: .Fixed(width * progress), h: .Fill, style: shade })
             v.row("caption", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
                 v.text("title", "Next Episode", title)
-                v.row("symbol", ui.Box { w: .Fixed(20.0), align: .Center }) { mut v =>
-                    glyph(s, mut v, "play", "play-black", 18.0)
-                    v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: bar })
-                }
+                glyph(s, mut v, "symbol", "skip-forward-black", 20.0)
             }
         }
         v.on_click(.Prompt(s.generation, .NextEpisode))
@@ -107,22 +94,97 @@ priv fn next_episode_button(s: State, progress: f32, mut v: ui.View<Msg>) {
     }
 }
 
+fn player_paused_details(s: State) -> bool {
+    s.player.paused && s.player.loaded && !s.player.eof && !s.player.asking && !s.locked && s.playing != ""
+}
+
+fn pause_logo_key(s: State) -> str {
+    if s.locked || s.playing == "" || s.playing == "stream" { return "" }
+    let .Some(i) = find_item(s, s.playing) else { return "" }
+    logo_key(s, i)
+}
+
+fn rating_pill(s: State, mut v: ui.View<Msg>, key: str, tenths: u64, compact: bool) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xf5c451, 1.0)), corners: .Capsule })
+    let text = v.style(ui.Style { color: .Some(black()), font: ui.Font.sized(if compact { 10.0 } else { 14.0 }, ui.FACE_BOLD) })
+    let pad: f32 = if compact { 6.0 } else { 12.0 }
+    v.row(key, ui.Box { style, w: .Hug, h: .Fixed(if compact { 16.0 } else { 24.0 }), align: .Center,
+        gap: if compact { 3.0 } else { 6.0 }, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        glyph(s, mut v, "star", "star-black", if compact { 9.0 } else { 16.0 })
+        v.text("value", rating_text(tenths), text)
+    }
+}
+
+// Title, episode and rating over the lower left of a paused picture.
+priv fn pause_overlay(s: State, mut v: ui.View<Msg>) {
+    let index = if s.playing == "stream" { Option<u64>.None } else { find_item(s, s.playing) }
+    let logo = poster_id(s.posters, pause_logo_key(s))
+    let title = if index is .Some(i) { s.items[i].title.clone() } else { s.playing_title.clone() }
+    let series = false
+    let code = ""
+    let name = ""
+    let rating: u64 = 0
+    if index is .Some(i) {
+        series = s.items[i].kind == "Series" && s.items[i].episode != ""
+        if series {
+            let label = player_episode_label(s, i)
+            code = label.0.clone()
+            name = label.1.clone()
+            rating = episode_info(s, i).rating
+        }
+        if rating == 0 && title_for_item(s, i) is .Some(t) { rating = s.titles.titles[t].rating }
+    }
+    let width = std.num.min<f32>(672.0, v.width() - 48.0)
+    let style = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, blocks_input: false })
+    v.col("pause-position", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 144.0 } }) { mut v =>
+        v.col("pause", ui.Box { w: .Fixed(width), style }) { mut v =>
+            if !logo.is_none() {
+                let size = logo_size(s.posters, pause_logo_key(s))
+                let box_w = std.num.min<f32>(768.0, v.width() * 0.84)
+                let scale = std.num.min<f32>(std.num.min<f32>(160.0, v.height() * 0.28) / size.h, box_w / size.w)
+                v.image("logo", ui.Size { w: 672.0 * scale, h: 216.0 * scale }, logo)
+                v.spacer("gap", .Fixed(1.0), .Fixed(16.0))
+                if !series { shaded_text(mut v, "title", title, 30.0, ui.FACE_SEMIBOLD, ink(), .Fill) }
+            } else {
+                shaded_text(mut v, "title", std.text.upper(title), 48.0, ui.FACE_BOLD, ink(), .Fill)
+                v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
+            }
+            if series {
+                v.row("episode", ui.Box { h: .Fixed(34.0), gap: 12.0, align: .Center }) { mut v =>
+                    shaded_text(mut v, "code", code, 24.0, ui.FACE_SEMIBOLD, white_overlay(0.85), .Hug)
+                    if name != "" {
+                        let limit = width - 200.0
+                        let wide = v.measure_text(name, ui.Font.sized(24.0, ui.FACE_BOLD)) + 2.0
+                        shaded_text(mut v, "name", name, 24.0, ui.FACE_BOLD, ink(), if wide > limit { .Fixed(limit) } else { .Hug })
+                    }
+                    if rating > 0 { rating_pill(s, mut v, "rating", rating, false) }
+                }
+            } else if rating > 0 {
+                v.col("score", ui.Box { pad: ui.Insets { top: 12.0 } }) { mut v => rating_pill(s, mut v, "rating", rating, false) }
+            }
+        }
+    }
+}
+
 fn player_overlays(s: State, mut v: ui.View<Msg>) {
     let next = next_prompt_progress(s)
-    let preview = !s.player.controls_hidden && preview_open(s)
-    let skip: Option<SkipOffer> = if next is .None && !s.player.controls_hidden { current_skip(s) } else { .None }
-    if !preview && skip is .None && next is .None { return }
-    let target = if dragging(s.player, false) { preview_time(s.player.scrub.value, s.player.duration) } else { s.previews.selected }
-    let bounds = timeline_preview_bounds(v.width(), v.height(), target, s.player.duration, s.prefs.classic_controls)
+    let preview = !s.player.controls_hidden && s.player.section == PLAYER_BAR && preview_open(s)
+    let skip: Option<SkipOffer> = if next is .None && !s.player.asking && s.player.section < 4 || next is .None && s.player.section >= PLAYER_BAR { current_skip(s) } else { .None }
+    let paused = player_paused_details(s)
+    let feedback = s.player.feedback.seconds != 0 || s.player.feedback.volume is .Some(_)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    // An empty layer would keep a full window plane alive over the video.
+    if !preview && skip is .None && next is .None && !paused && !feedback { return }
+    let dragged = dragging(s.player, false)
+    let target = if dragged { preview_time(s.player.scrub.value, s.player.duration) } else { s.previews.selected }
+    let bounds = timeline_preview_bounds(v.width(), v.height(), target, s.player.duration, s.prefs.classic_controls)
     v.stack("player-overlays", ui.Box { h: .Fill, style: layer }) { mut v =>
-        if preview { player_preview_frame(s, mut v, bounds, target) }
+        if paused { pause_overlay(s, mut v) }
+        if feedback { feedback_overlay(s, mut v) }
+        if preview { player_preview_frame(s, mut v, bounds, target, !dragged) }
         if next is .Some(progress) { next_episode_button(s, progress, mut v) }
-        else if skip is .Some(offer) && s.player.section == PLAYER_BAR {
-            let overlap = preview && bounds.x + bounds.w > v.width() - 180.0
-            let bottom: f32 = if overlap { v.height() - bounds.y + (if explicit_preview(s) { 58.0 } else { 12.0 }) }
-                else { player_transport_height(s) + 18.0 }
-            player_skip_prompt(mut v, s.generation, offer, bottom)
+        else if skip is .Some(offer) {
+            player_skip_prompt(mut v, s.generation, offer, player_transport_height(s) + 18.0)
         }
     }
 }

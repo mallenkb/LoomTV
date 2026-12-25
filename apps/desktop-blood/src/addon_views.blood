@@ -1,18 +1,18 @@
 namespace loom
 
 fn installed_addons(s: State, mut v: ui.View<Msg>) {
-    if s.hub.provider.manager {
+    if s.hub.provider.manager || s.page == .Settings {
         v.col("installed", ui.Box { gap: 12.0 }) { mut v =>
             media_header(mut v, "title", "Installed add-ons", "Open a provider to refresh its catalogs or change its status for this profile.")
             if s.prefs.addons.len() == 0 {
                 let soft = type_style(mut v, 14.0, muted(), false)
-                v.text("empty", "Open a public manifest to review and install it.", soft)
+                v.text("empty", "Open a manifest to review and install it.", soft)
             }
             for i in 0..s.prefs.addons.len() {
                 let addon = s.prefs.addons[i]
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     media_caption(mut v, addon.name, addon.endpoint)
-                    if addon.enabled { action(s, mut v, "open", "Open", true, .MediaOp(.Addon(.Open(i)))) }
+                    if addon.enabled && addon.catalogs { action(s, mut v, "open", "Open", true, .MediaOp(.Addon(.Open(i)))) }
                     action(s, mut v, "toggle", if addon.enabled { "Disable" } else { "Enable" }, false, .MediaOp(.Addon(.Toggle(i))))
                     action(s, mut v, "remove", "Remove", false, .MediaOp(.Addon(.Remove(i))))
                 }
@@ -25,14 +25,17 @@ fn installed_addons(s: State, mut v: ui.View<Msg>) {
         if addon.catalogs { capabilities.push("Catalogs   ") }
         if addon.metadata { capabilities.push("Title details   ") }
         if addon.streams { capabilities.push("Streams") }
-        let source = if safe { addon.endpoint.clone() } else { "Session only. Configured URLs are never saved." }
+        let source = if addon.configured { "Installation saves this link in the credential store." } else { addon.endpoint.clone() }
         let installed = false
-        for item in s.prefs.addons { if item.endpoint == addon.endpoint { installed = true } }
+        for item in s.prefs.addons { if !addon.configured && !item.configured && item.endpoint == addon.endpoint { installed = true } }
         v.row("preview", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             media_caption(mut v, addon.name, "$source    $capabilities")
-            if safe {
+            if safe && !discover_busy(s) {
                 action(s, mut v, "install", if installed { "Update add-on" } else { "Install add-on" }, true, .MediaOp(.Addon(.Install)))
             }
+        }
+        if s.hub.provider.warning != "" {
+            v.text("warning", s.hub.provider.warning, type_style(mut v, 13.0, muted(), false))
         }
     }
 }
@@ -87,15 +90,15 @@ fn provider_details(s: State, mut v: ui.View<Msg>) {
         media_caption(mut v, session.title, session.details)
         action(s, mut v, "back", "Back to results", false, .MediaOp(.Addon(.Back)))
     }
-    if s.hub.pending != 0 { return }
+    if s.hub.pending != 0 || discover_busy(s) { return }
     if s.hub.streams.len() > 0 { stream_picker(s, mut v) }
     if session.episodes.len() == 0 || session.video != "" {
         v.col("providers", ui.Box { gap: 10.0 }) { mut v =>
             let title = if session.episode == "" { "Choose a provider" } else { "Choose a provider for ${session.episode}" }
             media_header(mut v, "title", title, "Only the provider you select receives the title ID. Install providers from Discover.")
-            if session.preview is .Some(addon) { provider_button(s, addon, s.prefs.addons.len(), mut v) }
+            if s.prefs.addons.len() == 0 { action(s, mut v, "install", "Manage add-ons", false, .MediaOp(.Addon(.Manage))) }
             for i in 0..s.prefs.addons.len() {
-                if s.prefs.addons[i].endpoint != s.hub.endpoint { provider_button(s, s.prefs.addons[i], i, mut v) }
+                provider_button(s, s.prefs.addons[i], i, mut v)
             }
         }
     }

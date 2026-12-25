@@ -71,6 +71,24 @@ def configure(provider, mode):
 
 def inject(request, script):
     data = json.loads(request)
+    if script == "lookup":
+        data["keys"] = {}
+        if data.get("online") is True:
+            for service in _NAMES:
+                try:
+                    data["keys"][service] = _file_key(service) or _vault().get_password(_SERVICE, service) or ""
+                except Exception:
+                    data["keys"][service] = ""
+        return json.dumps(data).encode()
+    if script == "discover":
+        # Only the fixed catalog hosts need this key. Add-on requests never get it.
+        data.pop("tmdb", None)
+        if data.get("cmd", data.get("do")) in ("browse", "options", "detail"):
+            try:
+                data["tmdb"] = _file_key("tmdb") or _vault().get_password(_SERVICE, "tmdb") or ""
+            except Exception:
+                data["tmdb"] = ""
+        return json.dumps(data).encode()
     data.pop("api_key", None)
     provider = data.get("provider")
     if script in ("details", "enrich") and provider in _NAMES and ((provider in ('mdblist', 'fanart')) == (script == 'enrich')):

@@ -1,17 +1,24 @@
 namespace loom
 
-// Keep the frame in memory. The source file and decoded pixels never enter
-// the poster cache or profile backups. The window owns one temporary texture.
+// Frames above the seek bar, like the desktop's SeekPreviewCache: one decode
+// at a time, on a two second grid, then the neighbors of the frame in view.
+// Pixels stay in memory and never enter the poster cache or profile backups.
+const PREVIEW_STEP: u64 = 2
+const PREVIEW_LIMIT: u64 = 12
+const PREVIEW_WIDTH: u64 = 320
+const PREVIEW_HEIGHT: u64 = 180
+
 struct Previews {
     active: bool = false
-    hover: bool = false
     generation: u64 = 0
     selected: u64 = 0
     requested: u64 = 0
     running: bool = false
-    failed: bool = false
+    failed: Vec<u64> = []
     pixels: str = ""
 }
+
+struct PreviewTile { generation: u64, at: u64, image: ui.ImageId }
 
 @derive(std.Json)
 struct PreviewRequest { path: str, seconds: u64 }
@@ -19,7 +26,7 @@ struct PreviewRequest { path: str, seconds: u64 }
 @derive(std.Json)
 struct PreviewFrame { pixels: str }
 
-enum PreviewAction { Open, Select(u64), Retry, Jump, Cancel, Hover(u64), Leave }
+enum PreviewAction { Hover(u64), Leave }
 
 fn preview_allowed(s: State) -> bool {
     !s.locked && !s.prefs.child && s.player.running && s.player.duration > 0 && is_local_media_path(s.playing)
@@ -29,99 +36,93 @@ fn preview_open(s: State) -> bool {
     s.previews.active && s.previews.generation == s.generation && preview_allowed(s)
 }
 
-fn explicit_preview(s: State) -> bool { preview_open(s) && !s.previews.hover }
-
 fn preview_time(seconds: u64, duration: u64) -> u64 {
     if duration == 0 { return 0 }
     if seconds >= duration { return duration - 1 }
     seconds
 }
 
-priv fn request_frame(mut s: State) needs { WorkerHost } {
-    let seconds = s.previews.selected
-    let input = PreviewRequest { path: s.playing.clone(), seconds }
-    s.previews.requested = seconds
-    s.previews.pixels = ""
-    s.previews.running = WorkerHost.start(SLOT_PREVIEWS, "previews", std.json.encode(input)) == 1i32
-    s.previews.failed = !s.previews.running
+fn preview_slot(seconds: u64) -> u64 { seconds / PREVIEW_STEP * PREVIEW_STEP }
+
+priv fn preview_missing(s: State, at: u64) -> bool {
+    if at >= s.player.duration { return false }
+    for old in s.previews.failed { if old == at { return false } }
+    for tile in s.posters.previews { if tile.generation == s.generation && tile.at == at { return false } }
+    true
 }
 
-priv fn close_preview(mut s: State) needs { WorkerHost } {
+// The frame under the pointer comes first, then the ones beside it.
+fn next_preview(s: State) -> Option<u64> {
+    if !preview_open(s) { return .None }
+    let at = preview_slot(s.previews.selected)
+    if preview_missing(s, at) { return .Some(at) }
+    if preview_missing(s, at + PREVIEW_STEP) { return .Some(at + PREVIEW_STEP) }
+    if at >= PREVIEW_STEP && preview_missing(s, at - PREVIEW_STEP) { return .Some(at - PREVIEW_STEP) }
+    .None
+}
+
+fn nearest_preview(s: State, seconds: u64) -> ui.ImageId {
+    let best = PREVIEW_STEP * 2 + 1
+    let image = ui.ImageId.none()
+    for tile in s.posters.previews {
+        if tile.generation != s.generation { continue }
+        let gap = if tile.at > seconds { tile.at - seconds } else { seconds - tile.at }
+        if gap < best { best = gap; image = tile.image }
+    }
+    image
+}
+
+priv fn request_preview(mut s: State) needs { WorkerHost } {
+    if s.previews.running || s.previews.pixels != "" { return }
+    let .Some(at) = next_preview(s) else { return }
+    let input = PreviewRequest { path: s.playing.clone(), seconds: at }
+    s.previews.requested = at
+    s.previews.running = WorkerHost.start(SLOT_PREVIEWS, "previews", std.json.encode(input)) == 1i32
+    if !s.previews.running { s.previews.failed.push(at) }
+}
+
+fn leave_preview(mut s: State) needs { WorkerHost } {
     if s.previews.running { WorkerHost.cancel(SLOT_PREVIEWS) }
     s.previews = Previews {}
 }
 
-fn leave_preview(mut s: State) needs { WorkerHost } {
-    if s.previews.hover { close_preview(mut s) }
-}
-
-fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost, Player } {
-    if msg is .Open {
-        if !preview_allowed(s) { return }
-        close_preview(mut s)
+fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost } {
+    let .Hover(seconds) = msg else { leave_preview(mut s); return }
+    if !preview_allowed(s) || !s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR { return }
+    if !preview_open(s) {
+        leave_preview(mut s)
         s.previews.active = true
         s.previews.generation = s.generation
-        s.previews.selected = preview_time(s.player.seconds, s.player.duration)
-        request_frame(mut s)
-        return
     }
-    if msg is .Leave { leave_preview(mut s); return }
-    if msg is .Hover(seconds) {
-        if !preview_allowed(s) || !s.player.embedded || s.player.controls_hidden ||
-            s.player.section != PLAYER_BAR || explicit_preview(s) { return }
-        let target = preview_time(seconds, s.player.duration)
-        if !preview_open(s) {
-            close_preview(mut s)
-            s.previews = Previews { active: true, hover: true, generation: s.generation, selected: target }
-            request_frame(mut s)
-        } else if target != s.previews.selected {
-            s.previews.selected = target
-            if !s.previews.running { request_frame(mut s) }
-        }
-        return
-    }
-    if !explicit_preview(s) { return }
-    match move msg {
-        .Select(seconds) => {
-            let target = preview_time(seconds, s.player.duration)
-            if target == s.previews.selected { return }
-            s.previews.selected = target
-            // Coalesce drag events into the latest request while FFmpeg is busy.
-            if !s.previews.running { request_frame(mut s) }
-        }
-        .Jump => {
-            player_seek_to(mut s.player, s.previews.selected)
-            close_preview(mut s)
-        }
-        .Retry => if !s.previews.running { request_frame(mut s) }
-        .Cancel => close_preview(mut s)
-        .Open | .Leave | .Hover(_) => {}
-    }
+    s.previews.selected = preview_time(seconds, s.player.duration)
+    // A dragged picture follows the video itself, so only the time shows.
+    if !dragging(s.player, false) { request_preview(mut s) }
 }
 
-fn previews_poll(mut s: State) -> bool needs { WorkerHost } {
+fn previews_poll(mut s: State) -> bool needs { WorkerHost, Platform, Player } {
+    if dragging(s.player, false) && preview_allowed(s) { refresh_scrub(mut s.player, Platform.monotonic_ms()) }
     if !s.previews.active { return false }
-    if !preview_open(s) || (s.previews.hover && (!s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR)) {
-        close_preview(mut s)
+    if !preview_open(s) || !s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR {
+        leave_preview(mut s)
         return true
     }
-    if !s.previews.running { return false }
-    let result = worker_poll(SLOT_PREVIEWS)
-    if result is .Running { return false }
-    s.previews.running = false
-    if s.previews.selected != s.previews.requested {
-        request_frame(mut s)
-        return true
-    }
-    s.previews.failed = true
-    if result is .Done(payload) {
-        let frame = try { std.json.decode<PreviewFrame>(payload)? } catch { _ => return true }
-        if frame.pixels.len() == 192 * 108 * 8 {
-            s.previews.pixels = frame.pixels.clone()
-            s.previews.failed = false
+    if s.previews.running {
+        let result = worker_poll(SLOT_PREVIEWS)
+        if result is .Running { return false }
+        s.previews.running = false
+        let ok = false
+        if result is .Done(payload) {
+            let frame = try { std.json.decode<PreviewFrame>(payload)? } catch { _ => PreviewFrame { pixels: "" } }
+            if frame.pixels.len() == PREVIEW_WIDTH * PREVIEW_HEIGHT * 8 {
+                s.previews.pixels = frame.pixels.clone()
+                ok = true
+            }
         }
+        if !ok { s.previews.failed.push(s.previews.requested) }
+        return true
     }
-    true
+    if !dragging(s.player, false) { request_preview(mut s) }
+    false
 }
 
 priv fn preview_digit(c: u8) -> u8 {
@@ -141,63 +142,33 @@ fn preview_pixels(hex: str, mut pixels: [u8]) -> bool {
     true
 }
 
-fn sync_preview(mut p: Previews, mut texture: Option<ui.ImageId>, mut window: ui.Window) -> bool
+// Uploads a finished frame and drops the oldest ones past the limit. Tiles of
+// another video go first, so stopping playback frees every texture.
+fn sync_preview(mut p: Previews, mut tiles: Vec<PreviewTile>, generation: u64, playing: bool, mut window: ui.Window) -> bool
     needs { ui.WindowHost } {
-    if p.active && !p.running && !p.failed && p.pixels == "" { return false }
     let changed = false
-    if texture is .Some(image) {
-        window.release_image(image)
-        texture = .None
+    let i = tiles.len()
+    while i > 0 {
+        i -= 1
+        if playing && tiles[i].generation == generation { continue }
+        window.release_image(tiles[i].image)
+        let _ = tiles.try_remove(i)
         changed = true
     }
-    if !p.active || p.pixels == "" { return changed }
+    if p.pixels == "" { return changed }
+    if !playing || p.generation != generation { p.pixels = ""; return changed }
     provide { std.mem.Arena } {
-        let pixels: [u8] = std.slice.new<u8>(192 * 108 * 4, 0u8)
-        p.failed = !preview_pixels(p.pixels, mut pixels)
+        let pixels: [u8] = std.slice.new<u8>(PREVIEW_WIDTH * PREVIEW_HEIGHT * 4, 0u8)
+        let image = if preview_pixels(p.pixels, mut pixels) {
+            window.upload_image(pixels, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        } else { ui.ImageId.none() }
         p.pixels = ""
-        if !p.failed {
-            let image = window.upload_image(pixels, 192, 108)
-            if image.is_none() { p.failed = true }
-            else { texture = .Some(image) }
-        }
+        if image.is_none() { p.failed.push(p.requested) }
+        else { tiles.push(PreviewTile { generation, at: p.requested, image }) }
+    }
+    if tiles.len() > PREVIEW_LIMIT {
+        window.release_image(tiles[0].image)
+        let _ = tiles.try_remove(0)
     }
     true
-}
-
-// The external player keeps a separate preview panel in the library window.
-fn previews_panel(s: State, mut v: ui.View<Msg>) {
-    let strip = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(22.0, 14.0) })
-    let text = type_style(mut v, 14.0, ink(), true)
-    let note = type_style(mut v, 13.0, muted(), false)
-    let target = s.previews.selected
-    let at = clock_text(target)
-    let end = clock_text(s.player.duration)
-    let pause = if s.player.paused { "Resume" } else { "Pause" }
-    let width = v.width() - (if player_embedded(s.player) { 48.0 } else { 104.0 })
-    v.col("preview-strip", ui.Box { gap: 12.0, h: .Fixed(204.0), style: strip }) { mut v =>
-        v.row("frame-row", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            if s.posters.preview is .Some(image) && !s.previews.running && !s.previews.failed {
-                v.image("frame", ui.Size { w: 192.0, h: 108.0 }, image)
-            } else {
-                let status = if s.previews.failed { "Preview unavailable" } else { "Loading preview…" }
-                v.text_box("waiting", status, .Fixed(192.0), .Fixed(108.0), note)
-            }
-            v.col("preview-tools", ui.Box { gap: 10.0, w: .Fill }) { mut v =>
-                v.text("time", "Preview  $at  /  $end", text)
-                v.row("preview-actions", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-                    action(s, mut v, "jump", "Jump here", true, .Previews(.Jump))
-                    action(s, mut v, "cancel", "Back", false, .Previews(.Cancel))
-                    if s.previews.failed { action(s, mut v, "retry", "Retry", false, .Previews(.Retry)) }
-                    action(s, mut v, "pause", pause, false, .Pause)
-                    action(s, mut v, "stop", "Stop", false, .Stop)
-                }
-                v.text("hint", "Move the slider to preview a frame without seeking.", note)
-            }
-        }
-        if s.player.duration > 1 {
-            ui.kit.slider(mut v, "preview-time", "Preview time", target.to_f32(),
-                ui.kit.SliderSpec { max: (s.player.duration - 1).to_f32(), width, step: 1.0 },
-                .Dark, |value| .Previews(.Select(value.to_u64())))
-        }
-    }
 }

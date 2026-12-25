@@ -18,6 +18,8 @@ struct Browse {
     in_progress: u64 = 0
     heroes: Vec<u64> = []
     featured: Option<u64> = .None
+    begun: Map<str, bool> = Map.new<str, bool>()   // titles with something watched
+    order: Vec<u64> = []       // items by the title people see, kept until a scan or lookup changes it
 }
 
 fn has_catalog(page: Page) -> bool {
@@ -75,7 +77,11 @@ fn library_matches(s: State, i: u64, progress: u64, saved: bool, favorite: bool)
             let info = s.titles.titles[t]
             info.summary.trim() == "" && info.genres.len() == 0 && info.rating == 0 && info.episodes.len() == 0
         }
-        7 => poster_path(s, i) == "" && backdrop_path(s, i) == ""
+        7 => {
+            if s.items[i].backdrop != "" || poster_path(s, i) != "" { return false }
+            if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].backdrop == "" }
+            true
+        }
         _ => s.watch_filter == progress
     }
 }
@@ -224,14 +230,14 @@ fn page_end(s: State) -> u64 {
 }
 
 fn add_poster(mut paths: Vec<str>, s: State, i: u64) {
-    let path = poster_path(s, i)
+    let path = cover_path(s, i)
     if path != "" { paths.push(move path) }
 }
 
 fn visible_posters(s: State) -> Vec<str> {
     if s.locked { return [] }
     let paths = page_posters(s)
-    if s.player.section == 8 && s.playing != "" { visible_player_stills(s, mut paths) }
+    if s.playing != "" { visible_player_stills(s, mut paths) }
     if s.searching {
         let last = std.num.min<u64>(s.search.offset + PAGE_SIZE, s.search.results.len())
         for pos in s.search.offset..last {

@@ -58,7 +58,7 @@ fn discover_matches(s: State, i: u64, remote: bool) -> bool {
 
 fn discover_sort(s: State, mut items: Vec<u64>, remote: bool) {
     // Keep the original library or provider order for Popular.
-    if s.hub.discover_sort == "Popular" { return }
+    if s.hub.discover_sort == "Popular" || s.hub.discover_sort == "Trending" { return }
     items.sort_by(|a: u64, b: u64| -> std.Ordering {
         if s.hub.discover_sort == "Latest" {
             return discover_year(s, b, remote).cmp(discover_year(s, a, remote)).then(a.cmp(b))
@@ -88,6 +88,7 @@ fn discover_options(s: State, menu: u64) -> Vec<str> {
     let values = Vec.new<str>()
     if menu == 1 {
         values.push("Popular")
+        if s.hub.provider.online { values.push("Trending") }
         values.push("Top Rated")
         values.push("Latest")
         return move values
@@ -111,6 +112,8 @@ fn discover_options(s: State, menu: u64) -> Vec<str> {
 }
 
 fn choose_discover_filter(mut s: State, menu: u64, value: str) {
+    s.hub.provider.covers_pending = true
+    s.hub.provider.refresh = s.hub.provider.online
     s.hub.discover_menu = 0
     s.hub.discover_page = 0
     s.hub.catalog_page = 0
@@ -195,8 +198,8 @@ fn discover_filters(s: State, mut v: ui.View<Msg>) {
             if menu == 1 {
                 let heading = type_style(mut v, 12.0, muted(), true)
                 v.text("source", "Browse", heading)
-                action(s, mut v, "library", "Your library", false, .MediaOp(.Discovery(kind.clone())))
-                if kind != "anime" { action(s, mut v, "movies", "Cinemeta", false, .MediaOp(.Catalog(kind.clone()))) }
+                action(s, mut v, "library", "Your library", false, .MediaOp(.Addon(.Library)))
+                action(s, mut v, "movies", "Online catalog", false, .MediaOp(.Catalog(kind.clone())))
                 action(s, mut v, "archive", "Archive.org", false, .MediaOp(.Archive(.Open)))
                 action(s, mut v, "manager", "Add-ons", s.hub.provider.manager, .MediaOp(.Addon(.Manage)))
             }

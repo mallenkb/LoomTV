@@ -23,6 +23,8 @@ pub struct LocalProfile {
     history: Vec<Watch> = [],
     volume: u64 = 80,
     sync_hours: u64 = 72,
+    organize_mode: u64 = 0,
+    cleanup_mode: u64 = 1,
     desktop_library: bool = false,
     desktop_seeded: bool = false,
     lists: Vec<MediaList> = [],
@@ -38,6 +40,7 @@ pub struct LocalProfile {
     detect_skips: bool = true,
     skipping: SkipOptions = SkipOptions {},
     analyze_new_media: bool = false,
+    auto_details: bool = false,
     dialogue_emphasis: bool = false,
     normalize_volume: bool = false,
     title_sounds: Vec<TitleSound> = [],
@@ -57,6 +60,7 @@ pub struct LocalProfile {
     channel_favorites: Vec<str> = [],
     recent_channels: Vec<u64> = [],
     playlists: Vec<str> = [],
+    live_sources: Vec<LiveSource> = [],
     addons: Vec<Addon> = [],
     pin_required: bool = false,
     child: bool = false,
@@ -74,6 +78,8 @@ pub struct Preferences {
     history: Vec<Watch>,
     volume: u64,
     sync_hours: u64 = 72,
+    organize_mode: u64 = 0,
+    cleanup_mode: u64 = 1,
     desktop_library: bool = false,
     desktop_seeded: bool = false,
     profile: str = "Default",
@@ -90,6 +96,7 @@ pub struct Preferences {
     detect_skips: bool = true,
     skipping: SkipOptions = SkipOptions {},
     analyze_new_media: bool = false,
+    auto_details: bool = false,
     dialogue_emphasis: bool = false,
     normalize_volume: bool = false,
     title_sounds: Vec<TitleSound> = [],
@@ -109,11 +116,14 @@ pub struct Preferences {
     channel_favorites: Vec<str> = [],
     recent_channels: Vec<u64> = [],
     playlists: Vec<str> = [],
+    live_sources: Vec<LiveSource> = [],
     addons: Vec<Addon> = [],
     pin_required: bool = false,
     child: bool = false,
     allowed_paths: Vec<str> = [],
     others: Vec<LocalProfile> = [],
+    // The last batch of moved files these profiles have taken in.
+    organize_seen: u64 = 0,
 }
 
 // Version zero is a read-only session. Never replace unreadable or newer state.
@@ -137,13 +147,17 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         for other in mut p.others { migrate_layout(mut other.layout) }
         if p.version != 1 { return initial_preferences(0) }
         if !valid_title_sounds(p.title_sounds) { p.title_sounds.clear() }
+        if !valid_live_sources(p.live_sources) { p.live_sources.clear() }
         if !valid_folder_kinds(p.roots, p.folder_kinds) { p.folder_kinds.clear() }
         if !valid_desktop_layout(p.layout) { p.layout = DesktopLayout {} }
         if p.volume > 100 { p.volume = 100 }
         if p.display_awake_minutes > 480 { p.display_awake_minutes = 0 }
+        if p.organize_mode > ORGANIZE_OFF { p.organize_mode = ORGANIZE_ASK }
+        for other in mut p.others { if other.organize_mode > ORGANIZE_OFF { other.organize_mode = ORGANIZE_ASK } }
         if !valid_sync_interval(p.sync_hours) { p.sync_hours = 0 }
         for other in mut p.others {
             if !valid_title_sounds(other.title_sounds) { other.title_sounds.clear() }
+            if !valid_live_sources(other.live_sources) { other.live_sources.clear() }
             if !valid_folder_kinds(other.roots, other.folder_kinds) { other.folder_kinds.clear() }
             if !valid_desktop_layout(other.layout) { other.layout = DesktopLayout {} }
             if other.display_awake_minutes > 480 { other.display_awake_minutes = 0 }
@@ -276,6 +290,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         playlist: std.mem.replace(mut p.playlist, move next.playlist),
         channel_favorites: std.mem.replace(mut p.channel_favorites, move next.channel_favorites),
         recent_channels: std.mem.replace(mut p.recent_channels, move next.recent_channels),
+        live_sources: std.mem.replace(mut p.live_sources, move next.live_sources),
         playlists: std.mem.replace(mut p.playlists, move next.playlists),
         addons: std.mem.replace(mut p.addons, move next.addons),
         audio_preference: std.mem.replace(mut p.audio_preference, move next.audio_preference),
@@ -286,6 +301,8 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         selected_list: p.selected_list,
         volume: p.volume,
         sync_hours: p.sync_hours,
+        organize_mode: p.organize_mode,
+        cleanup_mode: p.cleanup_mode,
         desktop_library: p.desktop_library,
         desktop_seeded: p.desktop_seeded,
         resume: p.resume,
@@ -299,6 +316,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         detect_skips: p.detect_skips,
         skipping: std.mem.replace(mut p.skipping, move next.skipping),
         analyze_new_media: p.analyze_new_media,
+        auto_details: p.auto_details,
         dialogue_emphasis: p.dialogue_emphasis, normalize_volume: p.normalize_volume,
         playback_speed: p.playback_speed,
         subtitle_scale: p.subtitle_scale,
@@ -310,6 +328,8 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     p.selected_list = next.selected_list
     p.volume = next.volume
     p.sync_hours = next.sync_hours
+    p.organize_mode = next.organize_mode
+    p.cleanup_mode = next.cleanup_mode
     p.desktop_library = next.desktop_library
     p.desktop_seeded = next.desktop_seeded
     p.resume = next.resume
@@ -322,6 +342,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     p.fit_video = next.fit_video
     p.detect_skips = next.detect_skips
     p.analyze_new_media = next.analyze_new_media
+    p.auto_details = next.auto_details
     p.dialogue_emphasis = next.dialogue_emphasis
     p.normalize_volume = next.normalize_volume
     p.playback_speed = next.playback_speed
@@ -345,46 +366,6 @@ fn toggle_membership(mut list: MediaList, path: str) {
         list.paths.retain(|entry: str| -> bool { entry != path })
     } else {
         list.paths.push(path.clone())
-    }
-}
-
-fn replace_path(mut paths: Vec<str>, before: str, after: str) {
-    for i in 0..paths.len() {
-        if paths[i] == before { paths[i] = after.clone() }
-    }
-}
-
-fn update_profile_paths(mut favorites: Vec<str>, mut lists: Vec<MediaList>, mut history: Vec<Watch>, before: str, after: str) {
-    replace_path(mut favorites, before, after)
-    for i in 0..lists.len() { replace_path(mut lists[i].paths, before, after) }
-    for i in 0..history.len() {
-        if history[i].path == before { history[i].path = after.clone() }
-    }
-}
-
-priv fn move_pin(mut layout: DesktopLayout, before: str, after: str) {
-    if before == after || !is_pinned(layout, before) { return }
-    // A previous file at the destination may already have been pinned.
-    layout.pins.retain(|entry: str| -> bool { entry != after })
-    replace_path(mut layout.pins, before, after)
-}
-
-fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
-    move_title_sound(mut p.title_sounds, old_path, new_path)
-    move_pin(mut p.layout, old_path, new_path)
-    replace_path(mut p.allowed_paths, old_path, new_path)
-    replace_path(mut p.downloads, old_path, new_path)
-    replace_path(mut p.recent_files, old_path, new_path)
-    replace_path(mut p.bookmarks, old_path, new_path)
-    update_profile_paths(mut p.favorites, mut p.lists, mut p.history, old_path, new_path)
-    for i in 0..p.others.len() {
-        move_title_sound(mut p.others[i].title_sounds, old_path, new_path)
-        move_pin(mut p.others[i].layout, old_path, new_path)
-        replace_path(mut p.others[i].allowed_paths, old_path, new_path)
-        replace_path(mut p.others[i].downloads, old_path, new_path)
-        replace_path(mut p.others[i].recent_files, old_path, new_path)
-        replace_path(mut p.others[i].bookmarks, old_path, new_path)
-        update_profile_paths(mut p.others[i].favorites, mut p.others[i].lists, mut p.others[i].history, old_path, new_path)
     }
 }
 
@@ -496,7 +477,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         for other in mut p.others { other.desktop_library = false }
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
-        if !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
+        if !valid_live_sources(p.live_sources) || !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
         if !valid_title_sounds(p.title_sounds) { return .None }
         if p.display_awake_minutes > 480 || !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
         if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
@@ -508,7 +489,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         names.insert(p.profile.clone(), true)
         for other in p.others {
             if !other.child { adult_present = true }
-            if !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
+            if !valid_live_sources(other.live_sources) || !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
             if !valid_title_sounds(other.title_sounds) { return .None }
             if other.display_awake_minutes > 480 || !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
             if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }

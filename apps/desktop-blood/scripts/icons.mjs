@@ -28,6 +28,7 @@ const names = [...Object.keys(vectors),
   'check', 'film', 'history', 'list', 'download', 'server', 'radio', 'user-round', 'smile', 'television-placeholder', 'folder-plus-black', 'radio-fill',
   'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward', 'minimize', 'list-ordered', 'layout-grid', 'chevron-up', 'subtitles', 'play-outline', 'pause-fill', 'scan-search', 'scan-search-black',
   'library', 'key-round', 'puzzle', 'users', 'wifi', 'palette', 'info', 'corner-down-left', 'arrow-up', 'arrow-down',
+  'star-black', 'undo-2', 'skip-forward-black', 'scan-line',
 ];
 
 function svg(name) {
@@ -48,7 +49,7 @@ function svg(name) {
   }
   const key = (name === 'photos' ? 'image' : name).replace(/-black$/, '').replace(/-(fill|outline)$/, '')
     .replace(/(^|-)([a-z0-9])/g, (_, prefix, letter) => letter.toUpperCase());
-  const fill = (name.includes('-fill') && name !== 'radio-fill') || ['star', 'play', 'play-black', 'clapperboard-black'].includes(name);
+  const fill = (name.includes('-fill') && name !== 'radio-fill') || ['star', 'star-black', 'skip-forward-black', 'play', 'play-black', 'clapperboard-black'].includes(name);
   if (!lucide[key]) throw new Error('Missing Lucide icon ' + key);
   const transport = ['play-outline', 'pause', 'volume-2', 'volume-x', 'rotate-ccw', 'rotate-cw',
     'subtitles', 'maximize', 'minimize', 'sliders-horizontal'];

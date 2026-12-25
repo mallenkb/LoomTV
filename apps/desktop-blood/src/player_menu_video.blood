@@ -228,8 +228,6 @@ fn player_video_options(s: State, mut v: ui.View<Msg>) {
                 v.rect("divider", ui.Box { h: .Fixed(1.0), w: .Fill, style: line })
             }
             playback_information(p, mut v)
-            if !live_playback(s) { tray_action(mut v, "chapters", "Chapters", .Transport(.Section(3))) }
-            if local { tray_action(mut v, "preview", "Preview", .Previews(.Open)) }
         }
     }
 }

@@ -4,7 +4,17 @@ namespace loom
 // library import, metadata lookups, the detail page and the browsing filters.
 // Artwork fields are absolute local file paths, never remote URLs.
 @derive(std.Json)
-struct Person { name: str, role: str = "", image: str = "" }
+struct Person { name: str, role: str = "", image: str = "", actor: str = "", actor_image: str = "" }
+
+// What the video file itself holds, read once when details are looked up.
+@derive(std.Json)
+struct MediaFacts {
+    width: u64 = 0, height: u64 = 0, video: str = "", audio: str = ""
+    duration: u64 = 0, size: u64 = 0, subtitles: u64 = 0
+}
+
+@derive(std.Json)
+struct SeasonName { number: u64, title: str = "" }
 
 @derive(std.Json)
 struct Score { source: str, value: str }
@@ -50,6 +60,10 @@ struct TitleInfo {
     tvdb: str = ""
     tvmaze: str = ""
     anilist: str = ""
+    mal: str = ""
+    format: str = ""           // "TV", "MOVIE", "OVA" and so on, for the small badge
+    seasons: Vec<SeasonName> = []
+    media: MediaFacts = MediaFacts {}
     episodes: Vec<EpisodeInfo> = []
     added: u64 = 0             // unix seconds
     updated: u64 = 0           // unix seconds of the last provider lookup

@@ -11,13 +11,47 @@ struct Scrub {
     volume: bool = false
     value: u64 = 0
     was_muted: bool = false
+    preview_at: Option<u64> = .None
+    preview_ms: u64 = 0
+    refined: bool = false
 }
 
 fn dragging(p: PlayerState, volume: bool) -> bool {
     p.scrub.volume == volume && (p.scrub.kind is .Start | .Move)
 }
 
-fn scrub_player(mut s: State, action: RangeAction) needs { Player, WorkerHost, std.sys.Fs, std.sys.Env } {
+// Match usePlayerScrubbing. Show a nearby keyframe while moving and request
+// the exact frame once the pointer settles. The runner also pumps the final
+// move when no more pointer events arrive.
+fn scrub_preview_mode(edit: Scrub, target: u64, now: u64) -> str {
+    if edit.preview_at is .None { return "absolute+keyframes" }
+    if now < edit.preview_ms { return "" }
+    let elapsed = now - edit.preview_ms
+    if edit.preview_at != .Some(target) {
+        if elapsed >= 50 { return "absolute+keyframes" }
+    } else if !edit.refined && elapsed >= 140 { return "absolute+exact" }
+    ""
+}
+
+fn refresh_scrub(mut p: PlayerState, now: u64) needs { Player } {
+    if !dragging(p, false) || !p.embedded || !p.loaded || !p.running || p.duration == 0 { return }
+    let target = preview_time(p.scrub.value, p.duration)
+    let mode = scrub_preview_mode(p.scrub, target, now)
+    if mode == "" { return }
+    // Hold playback during a drag so a preview near the end cannot advance
+    // to the next episode. Keep the saved playhead unchanged until release.
+    let first = p.scrub.preview_at is .None
+    if first && !p.paused && Player.write("{\"command\":[\"set_property_async\",\"pause\",true]}\n") != 1 { return }
+    if Player.write("{\"command\":[\"seek\",$target,\"$mode\"]}\n") != 1 {
+        if first && !p.paused { let _ = Player.write("{\"command\":[\"set_property_async\",\"pause\",false]}\n") }
+        return
+    }
+    p.scrub.preview_at = .Some(target)
+    p.scrub.refined = mode == "absolute+exact"
+    if !p.scrub.refined { p.scrub.preview_ms = now }
+}
+
+fn scrub_player(mut s: State, action: RangeAction) needs { Player, WorkerHost, Platform, std.sys.Fs, std.sys.Env } {
     let previous = s.player.scrub
     if action is .Focus(volume, gained) {
         if gained { s.player.scrub.focus = .Some(volume) }
@@ -28,21 +62,41 @@ fn scrub_player(mut s: State, action: RangeAction) needs { Player, WorkerHost, s
     let next = edit
     next.focus = previous.focus
     if edit.kind is .Start { next.was_muted = s.player.muted }
-    else if dragging(s.player, edit.volume) { next.was_muted = previous.was_muted }
+    else if dragging(s.player, edit.volume) {
+        next.was_muted = previous.was_muted
+        if edit.kind is .Move {
+            next.preview_at = previous.preview_at
+            next.preview_ms = previous.preview_ms
+            next.refined = previous.refined
+        }
+    }
     s.player.scrub = next
     if !edit.volume {
-        if edit.kind is .End | .Cancel { leave_preview(mut s) }
-        else { previews_action(mut s, .Hover(edit.value)) }
-        if edit.kind is .End { player_seek_to(mut s.player, edit.value) }
+        if edit.kind is .End | .Cancel {
+            leave_preview(mut s)
+            if edit.kind is .End { player_seek_to(mut s.player, edit.value) }
+            else if previous.preview_at is .Some(_) {
+                let origin = s.player.seconds
+                player_seek_to(mut s.player, origin)
+            }
+            if previous.preview_at is .Some(_) && !s.player.paused {
+                let _ = Player.write("{\"command\":[\"set_property_async\",\"pause\",false]}\n")
+            }
+        } else {
+            previews_action(mut s, .Hover(edit.value))
+            if preview_allowed(s) { refresh_scrub(mut s.player, Platform.monotonic_ms()) }
+        }
         return
     }
     if edit.kind is .Cancel {
+        show_volume(mut s.player, if next.was_muted { 0u64 } else { s.prefs.volume })
         player_volume(s.prefs.volume)
         let muted = if next.was_muted { "true" } else { "false" }
         let _ = Player.write("{\"command\":[\"set_property\",\"mute\",$muted]}\n")
         return
     }
     if edit.value > 100 { return }
+    show_volume(mut s.player, edit.value)
     player_volume(edit.value)
     if edit.value > 0 && s.player.muted {
         let _ = Player.write("{\"command\":[\"set_property\",\"mute\",false]}\n")
@@ -68,9 +122,8 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
     if limit == 0 || width < 1.0 { return }
     let classic = s.prefs.classic_controls
     let active = dragging(s.player, volume)
-    let picking = !volume && explicit_preview(s)
     let level = if s.player.muted { 0u64 } else { s.prefs.volume }
-    let value = if picking { s.previews.selected } else if active { s.player.scrub.value } else if volume { level } else { s.player.seconds }
+    let value = if active { s.player.scrub.value } else if volume { level } else { s.player.seconds }
     let ratio = ui.clamp01(value.to_f32() / limit.to_f32())
     let color = accent(s)
     let focused = s.player.scrub.focus == .Some(volume)
@@ -93,10 +146,6 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
             let scaled = if volume { std.f32.round(raw / 5.0) * 5.0 } else { std.f32.round(raw) }
             let target = std.num.min<u64>(scaled.to_u64(), limit)
             if ev.kind is .Move && active && target == value { return .None }
-            if picking {
-                if ev.kind is .Cancel { return .None }
-                return .Some(.Previews(.Select(target)))
-            }
             .Some(.Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target }))))
         })
         if volume {
@@ -116,7 +165,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
         v.on_input(|move ev| {
             if ev.kind is .Focus { return .Send(.Transport(.Scrub(.Focus(volume, true)))) }
             if ev.kind is .Blur { return .Send(.Transport(.Scrub(.Focus(volume, false)))) }
-            if volume || picking { return .Pass }
+            if volume { return .Pass }
             if ev.kind is .Leave { return .Send(.Previews(.Leave)) }
             if ev.kind is .Move && !active && ev.rect.w > 0.0 {
                 let ratio = ui.clamp01(ev.x / ev.rect.w)

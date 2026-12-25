@@ -320,3 +320,54 @@ test "TheTVDB remains series-only even with credentials and several provider IDs
     assert same_title_match(info, TitleInfo { kind: "Series", tvdb: "54" })
     assert !same_title_match(info, TitleInfo { kind: "Series", tvdb: "55", imdb: "tt1234567" })
 }
+
+test "automatic lookups require opt-in and respect protected titles" {
+    let s = detail_fixture()
+    assert !s.prefs.auto_details
+    assert lookup_allowed(s)
+    s.prefs.child = true
+    assert !lookup_allowed(s)
+    s.prefs.child = false
+    let key = title_key(s.items[0])
+    let saved = TitleInfo { key: key.clone(), title: "Chosen", kind: "Series", locked: true }
+    assert !lookup_due(saved, 10000, true)
+    put_title(mut s.titles, move saved)
+    assert !apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series" })
+    s.titles.titles[0].locked = false
+    s.titles.titles[0].from_desktop = true
+    assert !apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series" })
+    assert s.titles.titles[0].title == "Chosen"
+}
+
+test "provider updates retain matching details and never erase a known match" {
+    let s = detail_fixture()
+    let key = title_key(s.items[0])
+    put_title(mut s.titles, TitleInfo { key: key.clone(), title: "Chosen", kind: "Series", mal: "24", summary: "Current", poster: "/cover.jpg", rating: 82 })
+    assert apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series", mal: "24", updated: 99 })
+    assert s.titles.titles[0].summary == "Current"
+    assert s.titles.titles[0].poster == "/cover.jpg"
+    assert s.titles.titles[0].rating == 82
+    assert display_title(s, 0) == "New"
+    assert apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "Missing", kind: "Series", updated: 101 })
+    assert s.titles.titles[0].title == "New" && s.titles.titles[0].updated == 101
+}
+
+test "episode thumbnails deduplicate work and use a provider still first" {
+    let s = detail_fixture()
+    let base = if std.path.host_flavor() is .Windows { "C:/fixture" } else { "/fixture" }
+    let path = "$base/a.mkv"
+    s.items[0].path = path.clone()
+    let ep = episode_info(s, 0)
+    let key = episode_image(s, 0, ep)
+    assert key == "wide|frame|$path"
+    let wanted = Vec.new<str>()
+    let ready = split_frames([key.clone(), cover_path(s, 0), "/other.jpg"], mut wanted)
+    assert wanted.len() == 1 && wanted[0] == path
+    assert ready.len() == 1 && ready[0] == "/other.jpg"
+    s.frames.images.insert(path.clone(), "$base/thumbnail.jpg")
+    assert episode_image(s, 0, ep) == "wide|$base/thumbnail.jpg"
+    ep.still = "$base/still.jpg"
+    assert episode_image(s, 0, ep) == "wide|$base/still.jpg"
+    s.prefs.child = true
+    assert frame_path(s, path) == ""
+}

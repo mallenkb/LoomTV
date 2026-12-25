@@ -169,7 +169,7 @@ fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
     let shows = Map.new<str, bool>()
     for i in 0..s.items.len() {
         let item = s.items[i]
-        let matched = title_for_item(s, i) is .Some(_)
+        let matched = library_matched(s, i)
         let group: u64 = if is_anime(s, i) { 2 } else if item.kind == "Series" { 1 } else { 0 }
         for j in mixed {
             if folder_contains(s.prefs.roots[j], item.path) { kinds[j] = kinds[j] | (1u64 << group) }
@@ -339,6 +339,9 @@ fn review_items(s: State, kind: u64) -> Vec<u64> {
     let items = Vec.new<u64>()
     if s.locked || s.prefs.child { return move items }
     let seen = Map.new<str, bool>()
+    if kind == HEALTH_SPLIT { return s.health.split.clone() }
+    if kind == HEALTH_MISSING { return s.health.absent.clone() }
+    if kind == HEALTH_NO_CAPTIONS { return s.health.silent.clone() }
     if kind == EDITIONS {
         for item in s.items {
             let key = "${title_key(item)}:${item.episode}"
@@ -352,7 +355,7 @@ fn review_items(s: State, kind: u64) -> Vec<u64> {
             let key = "${title_key(item)}:${item.episode}"
             if seen.get(key) ?? false { items.push(i) }
         } else if kind == UNMATCHED {
-            if title_for_item(s, i) is .Some(_) { continue }
+            if library_matched(s, i) { continue }
             if item.kind == "Series" {
                 let key = title_key(item)
                 if seen.contains(key) { continue }
@@ -374,14 +377,24 @@ priv fn library_review(s: State, mut v: ui.View<Msg>) {
     if rows.len() == 0 { v.text("none", "No titles have multiple files for the same movie or episode.", note) }
     for j in start..end {
         let i = rows[j]
+        if i >= s.items.len() { continue }
         let item = s.items[i]
+        let description = item.path.clone()
+        if kind == HEALTH_MISSING && show_news(s, i) is .Some(news) {
+            let codes = Vec.new<str>()
+            for ep in news.missing {
+                if codes.len() >= 4 { break }
+                codes.push("S${two_digits(ep.order / 1000)}E${two_digits(ep.order % 1000)}")
+            }
+            description = std.text.join(codes, ", ")
+        }
         settings_line(mut v, "line$j")
         v.row_ix(j, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.col("info", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                 v.text_box("name", "${item.title} ${item.year} ${item.episode}", .Fill, .Fixed(19.0), label)
-                v.text_box("path", item.path, .Fill, .Fixed(17.0), note)
+                v.text_box("path", description, .Fill, .Fixed(17.0), note)
             }
-            if kind == EDITIONS { settings_button(s, mut v, "show", "Show file", "folder", false, .RevealPath(item.path.clone())) }
+            if kind == EDITIONS || kind == HEALTH_SPLIT { settings_button(s, mut v, "show", "Show file", "folder", false, .RevealPath(item.path.clone())) }
             settings_button(s, mut v, "open", "Open title", "", false, .Detail(i))
         }
     }
@@ -491,30 +504,18 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             if s.scan.active { v.text("scanning", "Scanning library folders…", note) }
             else {
                 let missing = rows[0].missing + rows[1].missing + rows[2].missing
-                if missing > 0 {
-                    let expanded = s.settings.expanded == UNMATCHED
-                    let badge = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x332910, 1.0)) })
-                    let yellow = type_style(mut v, 12.0, ui.Color.from_rgb(0xffdf88, 1.0), true)
-                    let missing_style = settings_disclosure(mut v, "missing")
-                    v.row("missing", ui.Box { style: missing_style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
-                        v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                            v.text("title", "Not matched", label)
-                            v.text("hint", "LoomTV could not identify these titles. Open one and use Fix Match.", note)
-                        }
-                        v.row("count", ui.Box { style: badge, w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                            v.text("number", "$missing", yellow)
-                        }
-                        settings_icon(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
-                    }
-                    v.on_click(.Settings(.Expand(UNMATCHED)))
-                    if expanded { library_review(s, mut v) }
-                }
+                let issues = missing + s.health.groups + s.health.episodes + s.health.silent.len() + s.organize.skipped.len()
+                health_section(s, mut v, UNMATCHED, "Not matched", "Open a title and use Fix Match to identify it.", missing)
+                health_section(s, mut v, HEALTH_MISSING, "Not added yet", "Episodes that have aired in seasons you have.", s.health.episodes)
+                health_section(s, mut v, HEALTH_SPLIT, "Shows in more than one folder", "Open the files to compare their locations.", s.health.groups)
+                health_section(s, mut v, HEALTH_NO_CAPTIONS, "No subtitles", "Files without a subtitle track or a separate subtitle file.", s.health.silent.len())
+                health_section(s, mut v, HEALTH_SKIPPED, "Left out of renaming", "Review which files kept their names and why.", s.organize.skipped.len())
                 if s.metadata.skipped > 0 {
                     v.text("unreadable", "Unreadable folders  ${s.metadata.skipped}", note)
                 }
                 if s.metadata.saved.version == 0 || s.titles.version == 0 {
                     v.text("warning", "Some saved metadata is unreadable. Check your library files and permissions.", note)
-                } else if missing == 0 && s.metadata.skipped == 0 {
+                } else if issues == 0 && s.metadata.skipped == 0 {
                     v.text("healthy", "Nothing needs attention.", note)
                 }
             }
@@ -567,18 +568,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 if !s.scan.active { settings_button(s, mut v, "refresh", "Refresh", "", false, .Settings(.RefreshMetadata)) }
             }
             settings_line(mut v, "rename-line")
-            v.row("rename", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
-                v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                    v.text("heading", "Rename files after sync", label)
-                    v.text("hint", "Open a title to preview and approve its new filename.", note)
-                }
-                if s.items.len() > 0 {
-                    settings_button(s, mut v, "review", if s.settings.expanded == RENAME_FILES { "Close" } else { "Review files" }, "", false, .Settings(.Expand(RENAME_FILES)))
-                }
-            }
-            if s.settings.expanded == RENAME_FILES {
-                v.col("files", ui.Box { gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v => library_review(s, mut v) }
-            }
+            organize_settings(s, mut v)
         }
     }
     v.col("advanced", ui.Box { style: inset, gap: 14.0 }) { mut v =>
@@ -597,6 +587,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
+    lookup_settings(s, mut v)
     provider_keys(s, mut v)
     let label = type_style(mut v, 14.0, ink(), true)
     let note = type_style(mut v, 13.0, muted(), false)
@@ -630,7 +621,7 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
                     1 => settings_playback(s, mut v)
                     2 => settings_metadata(s, mut v)
                     3 => discover_panel(s, mut v)
-                    4 => live_panel(s, mut v)
+                    4 => live_settings(s, mut v)
                     5 => settings_profiles(s, mut v)
                     6 => server_panel(s, mut v)
                     7 => settings_appearance(s, mut v)
@@ -646,6 +637,42 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.spacer("end", .Fill, .Fixed(32.0))
+        }
+    }
+}
+
+priv fn health_section(s: State, mut v: ui.View<Msg>, kind: u64, name: str, hint: str, count: u64) {
+    if count == 0 { return }
+    let expanded = s.settings.expanded == kind
+    let badge = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x332910, 1.0)) })
+    let yellow = type_style(mut v, 12.0, ui.Color.from_rgb(0xffdf88, 1.0), true)
+    let label = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 13.0, muted(), false)
+    let style = settings_disclosure(mut v, "issue$kind")
+    v.row("issue$kind", ui.Box { style, h: .Fixed(42.0), align: .Center, gap: 12.0 }) { mut v =>
+        v.col("details", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("title", name, label)
+            v.text_box("hint", hint, .Fill, .Fixed(17.0), note)
+        }
+        v.row("count", ui.Box { style: badge, w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("number", "$count", yellow)
+        }
+        settings_icon(s, mut v, "more", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
+    }
+    v.on_click(.Settings(.Expand(kind)))
+    if !expanded { return }
+    if kind != HEALTH_SKIPPED { library_review(s, mut v); return }
+    let start = if s.settings.review_offset >= count { 0u64 } else { s.settings.review_offset }
+    let end = std.num.min<u64>(start + REVIEW_SIZE, count)
+    for i in start..end {
+        let file = s.organize.skipped[i]
+        v.text_box("skip$i", "${file.name}   ${file.reason}", .Fill, .Hug, note)
+    }
+    if count > REVIEW_SIZE {
+        v.row("pages", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if start >= REVIEW_SIZE { settings_button(s, mut v, "back", "Previous", "", false, .Settings(.ReviewOffset(start - REVIEW_SIZE))) }
+            v.text("page", "${start + 1}–$end of $count", note)
+            if end < count { settings_button(s, mut v, "next", "Next", "", false, .Settings(.ReviewOffset(end))) }
         }
     }
 }

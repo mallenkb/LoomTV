@@ -1,36 +1,119 @@
 namespace loom
 
+// Renames and tidies library files through scripts/workers/organize.mjs, which plans from the
+// disk, keeps a crash journal and never replaces a file. Finished moves come back as numbered
+// deliveries. The last one applied is saved together with the profiles it changed.
+@derive(std.Json)
+struct OrganizeFile { path: str, title: i64 = -1, order: u64 = 0, own_title: str = "", own_year: str = "" }
+
+@derive(std.Json)
+struct OrganizeEpisode { order: u64, title: str = "" }
+
+@derive(std.Json)
+struct OrganizeTitle {
+    title: str, year: str = "", kind: str = "Movie", anime: bool = false, runtime: str = "", locked: bool = false,
+    imdb: str = "", tmdb: str = "", tvdb: str = "", anilist: str = "", episodes: Vec<OrganizeEpisode> = []
+}
+
 @derive(std.Json)
 struct OrganizeRequest {
-    path: str = ""
-    roots: Vec<str> = []
-    folder: str = ""
-    title: str = ""
-    year: str = ""
-    episode: str = ""
-    episode_title: str = ""
-    apply: bool = false
-    approval: str = ""
+    mode: str, state: str = "", roots: Vec<str> = [], seen: u64 = 0
+    files: Vec<OrganizeFile> = [], titles: Vec<OrganizeTitle> = [], ids: Vec<str> = []
+    automatic: bool = false, check: bool = false, fresh: bool = false, batch: str = "", item: Option<u64> = .None
 }
 
 @derive(std.Json)
 struct FileMove { from: str, to: str }
 
 @derive(std.Json)
-struct MovePlan {
-    error: str = ""
-    approval: str = ""
-    files: Vec<FileMove> = []
+struct Delivery { id: u64, folders_first: bool = false, files: Vec<FileMove> = [], folders: Vec<FileMove> = [] }
+
+@derive(std.Json)
+struct RenameEntry {
+    id: str, folder: bool = false, title: str = "", kind: str = "", label: str = "", from: str = "", to: str = "",
+    into: str = "", creates: bool = false, sidecars: Vec<str> = [], confirmed: bool = false, conflict: bool = false, note: str = ""
 }
+
+@derive(std.Json)
+struct SkippedFile { title: str = "", name: str = "", reason: str = "" }
+
+@derive(std.Json)
+struct RenameBatch {
+    id: str, when: str = "", undone: bool = false, automatic: bool = false, files: u64 = 0, folders: u64 = 0, names: Vec<FileMove> = []
+}
+
+@derive(std.Json)
+struct ClutterFile { id: str, name: str = "", folder: str = "", reason: str = "", size: u64 = 0 }
+
+@derive(std.Json)
+struct ArchivedFile { name: str = "", folder: str = "", reason: str = "", error: str = "", restored: bool = false }
+
+@derive(std.Json)
+struct CleanupBatch { id: str, when: str = "", restored: bool = false, waiting: u64 = 0, failed: u64 = 0, items: Vec<ArchivedFile> = [] }
+
+@derive(std.Json)
+struct OrganizeReply {
+    error: str = "", blocked: str = "", today: str = ""
+    entries: Vec<RenameEntry> = [], skipped: Vec<SkippedFile> = [], waiting: u64 = 0, retry: u64 = 0, unchecked: u64 = 0
+    renamed: u64 = 0, moved_folders: u64 = 0, left: u64 = 0, restored: u64 = 0, missing: u64 = 0, bare: Vec<str> = []
+    clutter: Vec<ClutterFile> = [], stuck: u64 = 0, partial: bool = false, archived: u64 = 0, kept: u64 = 0
+    deliveries: Vec<Delivery> = [], history: Vec<RenameBatch> = [], cleanups: Vec<CleanupBatch> = []
+}
+
+const ORGANIZE_ASK: u64 = 0
+const ORGANIZE_AUTO: u64 = 1
+const ORGANIZE_OFF: u64 = 2
+const CLEANUP_AUTO: u64 = 0
+const CLEANUP_OFF: u64 = 1
 
 struct Organize {
     running: bool = false
+    // Moving files. Every other change waits, so no saved path goes stale in between.
     applying: bool = false
-    request: OrganizeRequest = OrganizeRequest {}
-    preview: MovePlan = MovePlan {}
+    ready: bool = false          // The first check of this session has finished.
+    mode: str = ""               // The running job.
+    // Work queued by a finished scan, run in this order while nothing else is busy.
+    plan_due: bool = false
+    auto_due: bool = false
+    clean_due: bool = false
+    subtitles_due: bool = false
+    fresh: bool = false
+    unsaved: bool = false
+    last_delivery: u64 = 0
+    history_open: bool = false
+    cleanup_open: bool = false
+    partial: bool = false
+    retry_at: u64 = 0
+    retry: u64 = 0
+
+    entries: Vec<RenameEntry> = []
+    skipped: Vec<SkippedFile> = []
+    waiting: u64 = 0
+    bare: Vec<str> = []
+    today: str = ""
+    history: Vec<RenameBatch> = []
+    cleanups: Vec<CleanupBatch> = []
+
+    // Dialogs.
+    review: bool = false
+    picked: Vec<bool> = []
+    show_skipped: bool = false
+    clutter_review: bool = false
+    clutter: Vec<ClutterFile> = []
+    clutter_picked: Vec<bool> = []
+    clutter_stuck: u64 = 0
+    record: str = ""
+
+    notice: str = ""
+    error: str = ""
+    auto_error: str = ""
 }
 
-enum OrganizeAction { Rename, Folder, Apply, Cancel }
+enum OrganizeAction {
+    Mode(u64), Review, Verify, Pick(u64), PickTitle(u64), PickAll(bool), Skipped, Apply, Close
+    History, CleanupHistory, Record(str), Undo, Check
+    CleanupMode(u64), CleanupReview, CleanupPick(u64), CleanupApply, CleanupRestore(str, Option<u64>)
+}
 
 fn organize_ready(s: State) -> bool {
     !s.locked && !s.prefs.child && s.playing == "" && !s.scan.active &&
@@ -39,138 +122,580 @@ fn organize_ready(s: State) -> bool {
         s.metadata.saved.version == 1 && s.markers.version == 1 && s.titles.version == 1
 }
 
-fn organize_matches(r: OrganizeRequest, item: Media) -> bool {
-    r.path == item.path && r.title == item.title && r.year == item.year &&
-        r.episode == item.episode && r.episode_title == item.episode_title
+priv fn organize_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(std.path.join(base, "loomtv-blood"), "organize")
 }
 
-// Never let a stale grant to a missing file give a child access to a new one.
-fn organize_conflict(s: State, dest: str) -> bool {
-    if find_item(s, dest) is .Some(_) { return true }
-    for p in s.prefs.others {
-        if p.child && approved(p.allowed_paths, dest) { return true }
+// Every local video with its match. Files that belong to the original desktop app's library
+// are managed there, so they are left out.
+fn organize_library(s: State, mut request: OrganizeRequest) {
+    let own = Map.new<str, u64>()
+    for i in 0..s.metadata.saved.entries.len() {
+        if s.metadata.saved.entries[i].confirmed { own.insert(s.metadata.saved.entries[i].path.clone(), i) }
     }
-    for entry in s.metadata.saved.entries { if entry.path == dest { return true } }
-    for marker in s.markers.ranges { if marker.path == dest { return true } }
-    false
+    let places = Map.new<u64, i64>()
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if !is_local_media_path(item.path) || desktop_file(s, item.path) { continue }
+        let file = OrganizeFile { path: item.path.clone(), order: if item.kind == "Series" { item.episode_order } else { 0 } }
+        if own.contains(item.path) { file.own_title = item.title.clone(); file.own_year = item.year.clone() }
+        if title_for_item(s, i) is .Some(t) {
+            if places.get_cloned(t) is .Some(n) { file.title = n }
+            else {
+                file.title = request.titles.len().to_i64()
+                places.insert(t, file.title)
+                request.titles.push(organize_title(s.titles.titles[t]))
+            }
+        }
+        request.files.push(move file)
+    }
+}
+
+priv fn organize_title(info: TitleInfo) -> OrganizeTitle {
+    let row = OrganizeTitle {
+        title: info.title.clone(), year: info.year.clone(), kind: info.kind.clone(), anime: info.anime,
+        runtime: info.runtime.clone(), locked: info.locked, imdb: info.imdb.clone(), tmdb: info.tmdb.clone(),
+        tvdb: info.tvdb.clone(), anilist: info.anilist.clone()
+    }
+    for episode in info.episodes { row.episodes.push(OrganizeEpisode { order: episode.order, title: episode.title.clone() }) }
+    move row
+}
+
+priv fn organize_start(mut s: State, move request: OrganizeRequest) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    // The worker forgets a delivery once it is told the app has it, so never say so before
+    // the new paths are on disk.
+    if s.organize.unsaved {
+        if !save_deliveries(mut s, MovedState { metadata: true, markers: true, titles: true }) { s.organize.error = "LoomTV could not save the last rename. Check access to the preferences folder."; return false }
+        s.organize.unsaved = false
+    }
+    request.state = organize_folder()
+    if request.state == "" { return false }
+    request.roots = s.prefs.roots.clone()
+    request.seen = s.prefs.organize_seen
+    let applying = request.mode == "apply" || request.mode == "undo" || request.mode == "cleanup-apply" ||
+        request.mode == "cleanup-restore" || (request.mode == "cleanup-plan" && request.automatic) ||
+        (request.mode == "plan" && request.automatic)
+    if WorkerHost.start(SLOT_ORGANIZE, "organize", std.json.encode(request)) != 1i32 {
+        s.organize.error = "Could not start the file organizer."
+        return false
+    }
+    s.organize.running = true
+    s.organize.applying = applying
+    s.organize.mode = request.mode.clone()
+    true
+}
+
+// A finished scan makes the last check stale.
+fn organize_scanned(mut s: State) {
+    if s.locked || s.prefs.child { return }
+    s.organize.plan_due = true
+    s.organize.auto_due = s.prefs.organize_mode == ORGANIZE_AUTO
+    s.organize.clean_due = s.prefs.cleanup_mode == CLEANUP_AUTO
+    s.organize.subtitles_due = true
+    s.organize.retry_at = 0
+}
+
+// Start the next queued job when the library is idle and no dialog shows an older plan.
+fn organize_advance(mut s: State, now: u64) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if s.organize.retry_at != 0 && now >= s.organize.retry_at && s.prefs.organize_mode == ORGANIZE_AUTO {
+        s.organize.retry_at = 0
+        s.organize.auto_due = true
+    }
+    if s.organize.retry != 0 {
+        s.organize.retry_at = now + s.organize.retry * 1000
+        s.organize.retry = 0
+    }
+    if !(s.organize.plan_due || s.organize.auto_due || s.organize.clean_due || s.organize.subtitles_due) { return false }
+    if s.organize.review || s.organize.clutter_review || s.organize.record != "" || !organize_ready(s) { return false }
+    if s.prefs.roots.len() == 0 {
+        if s.organize.unsaved { return false }
+        s.organize = Organize { ready: true }
+        return true
+    }
+    let request = OrganizeRequest { mode: "plan" }
+    if s.organize.plan_due { s.organize.plan_due = false; organize_library(s, mut request) }
+    else if s.organize.auto_due {
+        organize_library(s, mut request)
+        // Only locally trusted titles and cached confirmations can run unattended.
+        request.automatic = true
+        s.organize.auto_due = false
+    } else if s.organize.clean_due {
+        s.organize.clean_due = false
+        request.mode = "cleanup-plan"
+        request.automatic = true
+    } else {
+        s.organize.subtitles_due = false
+        request.mode = "subtitles"
+        request.fresh = s.organize.fresh
+        s.organize.fresh = false
+        organize_library(s, mut request)
+        request.titles.clear()
+    }
+    organize_start(mut s, move request)
+}
+
+fn picked_count(picked: Vec<bool>) -> u64 {
+    let count: u64 = 0
+    for on in picked { if on { count += 1 } }
+    count
+}
+
+fn count_label(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+// Files the plan would rename. Folders are counted apart, as in the release.
+fn pending_renames(o: Organize) -> u64 {
+    let count: u64 = 0
+    for entry in o.entries { if !entry.folder { count += 1 } }
+    count
+}
+
+fn organize_summary(s: State) -> str {
+    let o = s.organize
+    if s.prefs.roots.len() == 0 { return "Choose a library folder to organize files." }
+    if s.scan.active { return "Available when the sync finishes." }
+    if s.prefs.organize_mode == ORGANIZE_OFF { return "Files keep their current names." }
+    if !o.ready { return "Checking files…" }
+    let pending = pending_renames(o)
+    if pending == 1 { return "1 file can be renamed to match its title." }
+    if pending > 1 { return "$pending files can be renamed to match their titles." }
+    if o.entries.len() > 0 { return "Review the suggested folder names." }
+    if o.waiting > 0 { return "Waiting for files that are still being copied or downloaded." }
+    if o.skipped.len() > 0 { return "Some files are waiting or need review. Open the preview for details." }
+    "Everything is organized."
+}
+
+fn batch_summary(batch: RenameBatch) -> str {
+    let text = count_label(batch.files, "file", "files")
+    if batch.folders > 0 { text.push(", ${count_label(batch.folders, "folder", "folders")}") }
+    text.push(" · ${batch.when}")
+    if batch.undone { text.push(" · undone") }
+    move text
 }
 
 fn organize_action(mut s: State, move msg: OrganizeAction)
-    needs { WorkerHost, Platform, SettingsHost, std.sys.Fs, std.sys.Env } {
+    needs { WorkerHost, SettingsHost, std.sys.Fs, std.sys.Env } {
     if s.locked || s.prefs.child || s.organize.applying { return }
-    if msg is .Cancel {
-        if s.organize.running { WorkerHost.cancel(SLOT_ORGANIZE) }
-        s.organize = Organize {}
-        s.status = ""
-        return
-    }
-    let .Some(i) = s.detail else { return }
-    if i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
-    if desktop_file(s, s.items[i].path) {
-        s.status = "Use the original desktop app to move files in its library."
-        return
-    }
-    if !organize_ready(s) {
-        s.status = "Stop playback, finish background tasks and check library permissions first."
-        return
-    }
-    let item = s.items[i]
-    let request = OrganizeRequest {
-        path: item.path.clone(), roots: s.prefs.roots.clone(), title: item.title.clone(),
-        year: item.year.clone(), episode: item.episode.clone(), episode_title: item.episode_title.clone()
-    }
-    if msg is .Folder {
-        request.folder = choose_folder()
-        if request.folder == "" { return }
-    }
-    if msg is .Apply {
-        let plan = s.organize.preview
-        if plan.files.len() == 0 || plan.approval == "" || !organize_matches(s.organize.request, item) ||
-                s.organize.request.roots != s.prefs.roots || plan.files[0].from != item.path { return }
-        if organize_conflict(s, plan.files[0].to) {
-            s.status = "This destination already belongs to a library entry. Choose another name or folder."
+    match msg {
+        .Close => {
+            if s.organize.running && (s.organize.mode == "review" || s.organize.mode == "cleanup-review") {
+                WorkerHost.cancel(SLOT_ORGANIZE)
+                s.organize.running = false
+            }
+            s.organize.review = false
+            s.organize.clutter_review = false
+            s.organize.record = ""
+            s.organize.error = ""
             return
         }
-        let count = plan.files.len() - 1
-        let note = "Move the video and $count matching files?\n\n${item.path}\n\nTo\n${plan.files[0].to}\n\nExisting files will stay in place."
-        if SettingsHost.confirm("Apply these file changes?", note) != 1 { return }
-        request.folder = s.organize.request.folder.clone()
-        request.apply = true
-        request.approval = plan.approval.clone()
+        .History => { s.organize.history_open = !s.organize.history_open; return }
+        .CleanupHistory => { s.organize.cleanup_open = !s.organize.cleanup_open; return }
+        .Skipped => { s.organize.show_skipped = !s.organize.show_skipped; return }
+        .Pick(i) => { if i < s.organize.picked.len() { s.organize.picked[i] = !s.organize.picked[i] }; return }
+        .PickTitle(i) => { pick_title(mut s.organize, i); return }
+        .PickAll(on) => { for i in 0..s.organize.picked.len() { s.organize.picked[i] = on }; return }
+        .CleanupPick(i) => { if i < s.organize.clutter_picked.len() { s.organize.clutter_picked[i] = !s.organize.clutter_picked[i] }; return }
+        .Record(id) => { s.organize.record = id.clone(); s.organize.error = ""; return }
+        .Mode(mode) => {
+            if mode > ORGANIZE_OFF || mode == s.prefs.organize_mode { return }
+            s.prefs.organize_mode = mode
+            persist(mut s)
+            s.organize.auto_error = ""
+            s.organize.auto_due = mode == ORGANIZE_AUTO
+            return
+        }
+        .CleanupMode(mode) => {
+            if mode > CLEANUP_OFF || mode == s.prefs.cleanup_mode { return }
+            s.prefs.cleanup_mode = mode
+            persist(mut s)
+            s.organize.clean_due = mode == CLEANUP_AUTO
+            return
+        }
+        .Check => {
+            organize_scanned(mut s)
+            s.organize.auto_due = false
+            s.organize.clean_due = false
+            s.organize.fresh = true
+            s.organize.ready = false
+            return
+        }
+        _ => {}
     }
-    if WorkerHost.start(SLOT_ORGANIZE, "organize", std.json.encode(request)) != 1i32 {
-        s.status = "Could not start the file organizer."
+    s.organize.notice = ""
+    s.organize.error = ""
+    // A background check gives way to something the person asked for.
+    if s.organize.running {
+        WorkerHost.cancel(SLOT_ORGANIZE)
+        if s.organize.mode == "subtitles" { s.organize.subtitles_due = true } else { s.organize.plan_due = true }
+        s.organize.running = false
+    }
+    if !organize_ready(s) {
+        s.organize.error = "Stop playback and wait for the current library task to finish."
         return
     }
-    s.organize = Organize { running: true, applying: request.apply, request: move request }
-    s.status = if s.organize.applying { "Moving files…" } else { "Checking filenames and destinations…" }
+    let request = OrganizeRequest { mode: "plan" }
+    match msg {
+        .Review | .Verify => {
+            if msg is .Verify {
+                if SettingsHost.confirm("Check title matches online?", "Send title searches based on filenames and folder names to Cinemeta, TVmaze or AniList? LoomTV will refresh the suggestions and reset the selection.") != 1 { return }
+                request.check = true
+            }
+            organize_library(s, mut request)
+            if organize_start(mut s, move request) {
+                s.organize.mode = "review"
+                s.organize.show_skipped = false
+            }
+        }
+        .Apply => {
+            let files: u64 = 0
+            let folders: u64 = 0
+            let moves: u64 = 0
+            for i in 0..s.organize.entries.len() {
+                if i >= s.organize.picked.len() || !s.organize.picked[i] { continue }
+                let entry = s.organize.entries[i]
+                request.ids.push(entry.id.clone())
+                if entry.folder { folders += 1 } else { files += 1 }
+                if entry.into != "" { moves += 1 }
+            }
+            if request.ids.len() == 0 { return }
+            let title = if files == 0 { "Rename ${count_label(folders, "folder", "folders")}" }
+                else { "Rename ${count_label(files, "file", "files")}" }
+            if files > 0 && folders > 0 { title.push(" and ${count_label(folders, "folder", "folders")}") }
+            let note = "The files are renamed on disk together with their subtitles"
+            if moves > 0 { note.push(", and $moves ${if moves == 1 { "moves" } else { "move" }} into the right folder") }
+            note.push(". Watch progress, lists, and skip segments move with them, and you can undo the rename afterwards.")
+            if SettingsHost.confirm("$title?", note) != 1 { return }
+            request.mode = "apply"
+            organize_library(s, mut request)
+            let _ = organize_start(mut s, move request)
+        }
+        .Undo => {
+            if s.organize.record == "" { return }
+            if SettingsHost.confirm("Put these names back?", "The files return to the names and folders they had before this rename. Nothing is replaced.") != 1 { return }
+            request.mode = "undo"
+            request.batch = s.organize.record.clone()
+            let _ = organize_start(mut s, move request)
+        }
+        .CleanupReview => {
+            request.mode = "cleanup-plan"
+            if organize_start(mut s, move request) {
+                s.organize.mode = "cleanup-review"
+            }
+        }
+        .CleanupApply => {
+            for i in 0..s.organize.clutter.len() {
+                if i < s.organize.clutter_picked.len() && s.organize.clutter_picked[i] { request.ids.push(s.organize.clutter[i].id.clone()) }
+            }
+            if request.ids.len() == 0 { return }
+            if SettingsHost.confirm("Archive the selected files?", "LoomTV will move them out of the library. You can put them back from cleanup history.") != 1 { return }
+            request.mode = "cleanup-apply"
+            let _ = organize_start(mut s, move request)
+        }
+        .CleanupRestore(batch, item) => {
+            request.mode = "cleanup-restore"
+            request.batch = batch.clone()
+            request.item = item
+            let _ = organize_start(mut s, move request)
+        }
+        _ => {}
+    }
 }
 
-fn move_art(mut path: str, files: Vec<FileMove>) -> bool {
+fn pick_title(mut o: Organize, i: u64) {
+    if i >= o.entries.len() || o.picked.len() != o.entries.len() { return }
+    let on = false
+    for n in 0..o.entries.len() {
+        if o.entries[n].title == o.entries[i].title && o.entries[n].kind == o.entries[i].kind && !o.picked[n] { on = true }
+    }
+    for n in 0..o.entries.len() {
+        if o.entries[n].title == o.entries[i].title && o.entries[n].kind == o.entries[i].kind { o.picked[n] = on }
+    }
+}
+
+// Where one finished batch put things. A folder keeps everything inside it.
+struct PathMoves { files: Map<str, str>, targets: Map<str, bool>, folders: Vec<FileMove>, folders_first: bool }
+
+fn path_moves(delivery: Delivery) -> PathMoves {
+    let moves = PathMoves { files: Map.new<str, str>(), targets: Map.new<str, bool>(), folders: delivery.folders.clone(), folders_first: delivery.folders_first }
+    for file in delivery.files {
+        moves.files.insert(file.from.clone(), file.to.clone())
+        moves.targets.insert(file.to.clone(), true)
+    }
+    move moves
+}
+
+priv fn folder_moved(moves: PathMoves, path: str) -> str {
+    let now = path.clone()
+    for folder in moves.folders {
+        if now == folder.from { now = folder.to.clone() }
+        else if folder_contains(folder.from, now) { now = "${folder.to}${now[folder.from.len()..]}" }
+    }
+    move now
+}
+
+fn moved_path(moves: PathMoves, path: str) -> str {
+    if path == "" { return "" }
+    let start = if moves.folders_first { folder_moved(moves, path) } else { path.clone() }
+    let file = moves.files.get_cloned(start) ?? start
+    if moves.folders_first { file } else { folder_moved(moves, file) }
+}
+
+// Files never land on another file, so an entry that already names a target is left over from
+// a file that is gone. It would double up with the moved one.
+priv fn move_paths(mut paths: Vec<str>, moves: PathMoves) {
+    let arrived = Map.new<str, bool>()
+    for path in paths {
+        let now = moved_path(moves, path)
+        if now != path { arrived.insert(move now, true) }
+    }
+    if arrived.len() == 0 { return }
+    let next = Vec.new<str>()
+    for path in paths {
+        let now = moved_path(moves, path)
+        if now == path && arrived.contains(path) { continue }
+        next.push(move now)
+    }
+    paths = move next
+}
+
+// A child's grant for a file that is gone must not open the file that took its place.
+priv fn move_grants(mut paths: Vec<str>, moves: PathMoves) {
+    let next = Vec.new<str>()
+    for path in paths {
+        let now = moved_path(moves, path)
+        if now == path {
+            if moves.targets.contains(path) { continue }
+            let inside = false
+            for folder in moves.folders { if folder_contains(folder.to, path) { inside = true; break } }
+            if inside { continue }
+        }
+        next.push(move now)
+    }
+    paths = move next
+}
+
+priv fn move_history(mut history: Vec<Watch>, moves: PathMoves) {
+    let paths = Vec.new<str>()
+    for watch in history { paths.push(watch.path.clone()) }
+    let arrived = Map.new<str, bool>()
+    for path in paths { let now = moved_path(moves, path); if now != path { arrived.insert(move now, true) } }
+    if arrived.len() == 0 { return }
+    history.retain(|watch: Watch| -> bool { !arrived.contains(watch.path) || moved_path(moves, watch.path) != watch.path })
+    for watch in mut history { watch.path = moved_path(moves, watch.path) }
+}
+
+priv fn move_sounds(mut sounds: Vec<TitleSound>, moves: PathMoves) {
+    let arrived = Map.new<str, bool>()
+    for sound in sounds { let now = moved_path(moves, sound.key); if now != sound.key { arrived.insert(move now, true) } }
+    if arrived.len() == 0 { return }
+    sounds.retain(|sound: TitleSound| -> bool { !arrived.contains(sound.key) || moved_path(moves, sound.key) != sound.key })
+    for sound in mut sounds { sound.key = moved_path(moves, sound.key) }
+}
+
+priv fn move_profile(mut p: LocalProfile, moves: PathMoves) {
+    move_paths(mut p.favorites, moves)
+    move_paths(mut p.bookmarks, moves)
+    move_paths(mut p.downloads, moves)
+    move_paths(mut p.recent_files, moves)
+    move_paths(mut p.layout.pins, moves)
+    move_paths(mut p.skipping.exclusions, moves)
+    for list in mut p.lists { move_paths(mut list.paths, moves) }
+    move_history(mut p.history, moves)
+    move_sounds(mut p.title_sounds, moves)
+    if p.child { move_grants(mut p.allowed_paths, moves) } else { move_paths(mut p.allowed_paths, moves) }
+}
+
+fn move_preference_paths(mut p: Preferences, old: str, next: str) {
+    let delivery = Delivery { id: 0, files: [FileMove { from: old.clone(), to: next.clone() }] }
+    move_preferences(mut p, path_moves(delivery))
+}
+
+fn move_preferences(mut p: Preferences, moves: PathMoves) {
+    move_paths(mut p.favorites, moves)
+    move_paths(mut p.bookmarks, moves)
+    move_paths(mut p.downloads, moves)
+    move_paths(mut p.recent_files, moves)
+    move_paths(mut p.layout.pins, moves)
+    move_paths(mut p.skipping.exclusions, moves)
+    for list in mut p.lists { move_paths(mut list.paths, moves) }
+    move_history(mut p.history, moves)
+    move_sounds(mut p.title_sounds, moves)
+    if p.child { move_grants(mut p.allowed_paths, moves) } else { move_paths(mut p.allowed_paths, moves) }
+    for other in mut p.others { move_profile(mut other, moves) }
+}
+
+struct MovedState { metadata: bool = false, markers: bool = false, titles: bool = false }
+
+priv fn move_one(mut path: str, moves: PathMoves) -> bool {
     if path == "" { return false }
-    for file in files {
-        if path == file.from { path = file.to.clone(); return true }
-    }
-    false
+    let now = moved_path(moves, path)
+    if now == path { return false }
+    path = move now
+    true
 }
 
-fn update_move_paths(mut s: State, files: Vec<FileMove>) -> bool {
-    let old = files[0].from
-    let next = files[0].to
-    move_preference_paths(mut s.prefs, old, next)
+// Everything outside the profiles that names a file: edits, markers, artwork and server links.
+fn move_library(mut s: State, moves: PathMoves, mut changed: MovedState) {
     for item in mut s.items {
-        if item.path == old { item.path = next.clone() }
-        let _ = move_art(mut item.poster, files)
-        let _ = move_art(mut item.backdrop, files)
-        let _ = move_art(mut item.logo, files)
+        let _ = move_one(mut item.path, moves)
+        let _ = move_one(mut item.poster, moves)
+        let _ = move_one(mut item.backdrop, moves)
+        let _ = move_one(mut item.logo, moves)
     }
+    // Discard stale records for a replaced name. Keep the moved file's own edits and markers.
+    let arrived = Map.new<str, bool>()
+    for entry in s.metadata.saved.entries {
+        let next = moved_path(moves, entry.path)
+        if next != entry.path { arrived.insert(move next, true) }
+    }
+    for marker in s.markers.ranges {
+        let next = moved_path(moves, marker.path)
+        if next != marker.path { arrived.insert(move next, true) }
+    }
+    let edits = s.metadata.saved.entries.len()
+    let ranges = s.markers.ranges.len()
+    s.metadata.saved.entries.retain(|entry: LocalEdit| -> bool { !arrived.contains(entry.path) || moved_path(moves, entry.path) != entry.path })
+    s.markers.ranges.retain(|entry: SkipRange| -> bool { !arrived.contains(entry.path) || moved_path(moves, entry.path) != entry.path })
+    if edits != s.metadata.saved.entries.len() { changed.metadata = true }
+    if ranges != s.markers.ranges.len() { changed.markers = true }
     for entry in mut s.metadata.saved.entries {
-        if entry.path == old { entry.path = next.clone() }
-        let _ = move_art(mut entry.poster, files)
+        if move_one(mut entry.path, moves) { changed.metadata = true }
+        if move_one(mut entry.poster, moves) { changed.metadata = true }
     }
-    for marker in mut s.markers.ranges { if marker.path == old { marker.path = next.clone() } }
-    for link in mut s.server_catalog.links { if link.path == old { link.path = next.clone() } }
-    let changed = false
+    for marker in mut s.markers.ranges { if move_one(mut marker.path, moves) { changed.markers = true } }
+    for link in mut s.server_catalog.links { let _ = move_one(mut link.path, moves) }
     for title in mut s.titles.titles {
-        if move_art(mut title.poster, files) { changed = true }
-        if move_art(mut title.backdrop, files) { changed = true }
-        if move_art(mut title.logo, files) { changed = true }
-        for person in mut title.cast { if move_art(mut person.image, files) { changed = true } }
-        for person in mut title.crew { if move_art(mut person.image, files) { changed = true } }
-        for episode in mut title.episodes { if move_art(mut episode.still, files) { changed = true } }
+        if move_one(mut title.poster, moves) { changed.titles = true }
+        if move_one(mut title.backdrop, moves) { changed.titles = true }
+        if move_one(mut title.logo, moves) { changed.titles = true }
+        for person in mut title.cast { if move_one(mut person.actor_image, moves) { changed.titles = true }; if move_one(mut person.image, moves) { changed.titles = true } }
+        for person in mut title.crew { if move_one(mut person.image, moves) { changed.titles = true } }
+        for episode in mut title.episodes { if move_one(mut episode.still, moves) { changed.titles = true } }
     }
-    changed
+}
+
+// Apply every delivery this profile file has not seen. Returns false when nothing was new.
+fn take_deliveries(mut s: State, deliveries: Vec<Delivery>, mut changed: MovedState) -> bool {
+    let any = false
+    for delivery in deliveries {
+        if delivery.id <= s.prefs.organize_seen { continue }
+        let moves = path_moves(delivery)
+        move_library(mut s, moves, mut changed)
+        move_preferences(mut s.prefs, moves)
+        s.prefs.organize_seen = delivery.id
+        any = true
+    }
+    any
+}
+
+// The profiles go last, with the number of the last delivery. A crash before that repeats the
+// delivery, and paths that already moved stay put.
+priv fn save_deliveries(mut s: State, changed: MovedState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let saved = true
+    if changed.metadata && !save_metadata(s.metadata.saved) { saved = false }
+    if changed.markers && !save_markers(s.markers) { saved = false }
+    if changed.titles && !save_titles(s.titles) { saved = false }
+    if !saved {
+        // Ordinary preference writes can happen between retries. Keep the durable
+        // cursor behind the delivery until all three library files have caught up.
+        s.organize.unsaved = true
+        return false
+    }
+    if s.organize.last_delivery > s.prefs.organize_seen { s.prefs.organize_seen = s.organize.last_delivery }
+    if !save_preferences(s.prefs) { s.organize.unsaved = true; return false }
+    s.organize.unsaved = false
+    true
 }
 
 fn organize_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
     if !s.organize.running { return false }
     let result = worker_poll(SLOT_ORGANIZE)
     if result is .Running { return false }
+    let mode = s.organize.mode.clone()
     let applying = s.organize.applying
     s.organize.running = false
     s.organize.applying = false
-    s.status = if applying { "Could not verify the move. Check both folders and rescan." }
-        else { "Could not preview these files." }
-    let .Done(text) = move result else { return true }
-    let plan = try { std.json.decode<MovePlan>(text)? } catch { _ => return true }
-    if plan.error != "" { s.status = move plan.error; return true }
-    if plan.files.len() == 0 || plan.files[0].from != s.organize.request.path || plan.approval == "" { return true }
-    if !applying {
-        s.organize.preview = move plan
-        s.status = ""
-        return true
+    let reply = match move result {
+        .Done(text) => try { std.json.decode<OrganizeReply>(text)? } catch { _ => OrganizeReply { error: "The file organizer sent an answer LoomTV could not read. Try again." } }
+        _ => OrganizeReply { error: "The file organizer stopped early. Files already renamed are picked up the next time it runs." }
     }
-    if plan.approval != s.organize.request.approval { return true }
-    let artwork = update_move_paths(mut s, plan.files)
-    let saved = save_preferences(s.prefs)
-    if !save_metadata(s.metadata.saved) { saved = false }
-    if !save_markers(s.markers) { saved = false }
-    if artwork && !save_titles(s.titles) { saved = false }
-    s.organize = Organize {}
-    reload(mut s)
-    s.status = if saved { "Moved ${plan.files.len()} files." }
-        else { "Files moved, but some library changes could not be saved. Check permissions." }
+    organize_receive(mut s, mode, applying, move reply)
     true
+}
+
+fn organize_receive(mut s: State, mode: str, applying: bool, move reply: OrganizeReply) needs { std.sys.Fs, std.sys.Env } {
+    let changed = MovedState {}
+    let previous = s.prefs.organize_seen
+    let moved = take_deliveries(mut s, reply.deliveries, mut changed)
+    let saved = !moved || save_deliveries(mut s, changed)
+    if !saved {
+        s.organize.last_delivery = s.prefs.organize_seen
+        s.prefs.organize_seen = previous
+    }
+    let automatic = applying && mode == "plan"
+    if reply.today != "" {
+        s.organize.today = reply.today.clone()
+        s.organize.history = move reply.history
+        s.organize.cleanups = move reply.cleanups
+    }
+    if reply.error != "" {
+        if automatic { s.organize.auto_error = move reply.error }
+        else if mode == "plan" || mode == "subtitles" {
+            s.organize.ready = true
+            s.organize.error = move reply.error
+        }
+        else { s.organize.error = move reply.error }
+    } else if mode == "plan" && automatic {
+        s.organize.auto_error = ""
+        s.organize.waiting = reply.waiting
+        s.organize.retry = reply.retry
+        if reply.renamed > 0 { s.organize.notice = "Organized ${count_label(reply.renamed, "file", "files")} after the last sync." }
+    } else if mode == "plan" || mode == "review" {
+        s.organize.entries = move reply.entries
+        s.organize.skipped = move reply.skipped
+        s.organize.waiting = reply.waiting
+        s.organize.ready = true
+        s.organize.review = mode == "review"
+        s.organize.picked.clear()
+        // Matches the metadata sources have not confirmed wait for a deliberate choice.
+        for entry in s.organize.entries { s.organize.picked.push(entry.confirmed) }
+        if reply.unchecked > 0 {
+            s.organize.notice = "Some titles still need checking. Choose Check matches to continue."
+        }
+    } else if mode == "apply" {
+        s.organize.review = false
+        s.organize.notice = if reply.renamed == 0 { "Renamed ${count_label(reply.moved_folders, "folder", "folders")}." }
+            else { "Renamed ${count_label(reply.renamed, "file", "files")}." }
+    } else if mode == "undo" {
+        s.organize.record = ""
+        s.organize.notice = if reply.restored == 0 { "Restored the previous names." }
+            else { "Put back ${count_label(reply.restored, "file", "files")}." }
+        if reply.missing > 0 { s.organize.notice.push(" ${count_label(reply.missing, "file was", "files were")} no longer there.") }
+    } else if mode == "subtitles" {
+        s.organize.bare = move reply.bare
+        // Each run reads for a minute at most, then lets other work in.
+        s.organize.subtitles_due = reply.left > 0
+    } else if mode == "cleanup-review" {
+        s.organize.clutter_review = true
+        s.organize.clutter = move reply.clutter
+        s.organize.clutter_stuck = reply.stuck
+        s.organize.partial = reply.partial
+        s.organize.clutter_picked.clear()
+        for _ in 0..s.organize.clutter.len() { s.organize.clutter_picked.push(false) }
+    } else if mode == "cleanup-apply" {
+        s.organize.clutter_review = false
+        s.organize.notice = "Archived ${count_label(reply.archived, "file", "files")}."
+        if reply.kept > 0 { s.organize.notice.push(" ${count_label(reply.kept, "file", "files")} stayed in place.") }
+    } else if mode == "cleanup-restore" {
+        let files = count_label(reply.restored, "file", "files")
+        s.organize.notice = if reply.missing > 0 {
+            "Put back $files. ${reply.missing} remain unresolved. Missing files, occupied destinations, or unavailable drives are listed in the cleanup record."
+        } else { "Put back $files. Cleanup will leave them alone from now on." }
+    }
+    if !saved { s.organize.error = "Files moved, but some library changes could not be saved. Check access to the preferences folder." }
+    s.health.stale = true
+    if moved { reload(mut s) }
 }
 
 fn organize_finish(mut s: State) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
@@ -179,36 +704,191 @@ fn organize_finish(mut s: State) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
     let _ = organize_poll(mut s)
 }
 
+// Use the same preview and undo record on title details and in Library sync.
 fn organize_panel(s: State, mut v: ui.View<Msg>) {
-    let .Some(i) = s.detail else { return }
-    if s.locked || s.prefs.child || i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
-    let normal = type_style(mut v, 13.0, ink(), false)
-    if desktop_file(s, s.items[i].path) {
-        v.text("connected", "Manage this file in the original desktop library.", normal)
+    if s.detail is .Some(i) {
+        if i >= s.items.len() || !is_local_media_path(s.items[i].path) || desktop_file(s, s.items[i].path) { return }
+        v.col("file-actions", ui.Box { gap: 10.0, w: .Fill }) { mut v =>
+            organizer_controls(s, mut v)
+        }
+    }
+}
+
+fn organize_settings(s: State, mut v: ui.View<Msg>) {
+    if s.prefs.child || s.locked { return }
+    let label = type_style(mut v, 14.0, ink(), false)
+    let note = type_style(mut v, 13.0, muted(), false)
+    v.col("rename", ui.Box { gap: 11.0, pad: ui.Insets.all(17.0) }) { mut v =>
+        v.row("mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("heading", "Rename files after sync", .Fill, .Fixed(20.0), label)
+            let names: [str; 3] = ["Ask me", "Automatically", "Off"]
+            for i in 0u64..3u64 {
+                settings_button(s, mut v, "mode$i", names[i], "", i == s.prefs.organize_mode, .Organize(.Mode(i)))
+            }
+        }
+        v.text("status", organize_summary(s), note)
+        organizer_controls(s, mut v)
+    }
+    settings_line(mut v, "cleanup-line")
+    v.col("cleanup", ui.Box { gap: 11.0, pad: ui.Insets.all(17.0) }) { mut v =>
+        v.row("mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("heading", "Clean up library folders", .Fill, .Fixed(20.0), label)
+            settings_button(s, mut v, "auto", "Automatically", "", s.prefs.cleanup_mode == CLEANUP_AUTO, .Organize(.CleanupMode(CLEANUP_AUTO)))
+            settings_button(s, mut v, "off", "Off", "", s.prefs.cleanup_mode == CLEANUP_OFF, .Organize(.CleanupMode(CLEANUP_OFF)))
+        }
+        v.text("hint", "Automatic cleanup only archives old Thumbs.db and desktop.ini files.", note)
+        if s.organize.clutter_review { cleanup_preview(s, mut v) }
+        else if !s.organize.review && s.organize.record == "" && !s.organize.applying {
+            v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+                if s.prefs.roots.len() > 0 {
+                    settings_button(s, mut v, "review", if s.organize.mode == "cleanup-review" && s.organize.running { "Checking files…" } else { "Review files" }, "", false, .Organize(.CleanupReview))
+                }
+                if s.organize.cleanups.len() > 0 {
+                    settings_button(s, mut v, "history", "Cleanup history", "", s.organize.cleanup_open, .Organize(.CleanupHistory))
+                }
+            }
+            if s.organize.cleanup_open { cleanup_history(s, mut v) }
+        }
+    }
+}
+
+priv fn organizer_controls(s: State, mut v: ui.View<Msg>) {
+    let o = s.organize
+    let note = type_style(mut v, 13.0, muted(), false)
+    let warning = type_style(mut v, 13.0, ui.Color.from_rgb(0xffab9c, 1.0), false)
+    if o.notice != "" { v.text("result", o.notice, note) }
+    if o.error != "" { v.text("error", o.error, warning) }
+    if o.auto_error != "" { v.text("auto-error", o.auto_error, warning) }
+    if o.applying { v.text("busy", "Updating files…", note); return }
+    if o.review { rename_preview(s, mut v); return }
+    if o.clutter_review { return }
+    if o.record != "" {
+        for batch in o.history {
+            if batch.id != o.record { continue }
+            v.text("summary", batch_summary(batch), note)
+            for i in 0..batch.names.len() {
+                let pair = batch.names[i]
+                v.text_box("pair$i", "${pair.from} → ${pair.to}", .Fill, .Fixed(19.0), note)
+            }
+            if batch.files > batch.names.len() { v.text("more", "Showing the first ${batch.names.len()} files. Undo applies to the full batch.", note) }
+            if !batch.undone { settings_button(s, mut v, "undo", "Undo rename", "", false, .Organize(.Undo)) }
+        }
+        settings_button(s, mut v, "close", "Close", "", false, .Organize(.Close))
         return
     }
-    v.col("organizer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-        let preview = s.organize.preview.files
-        if preview.len() > 0 && organize_matches(s.organize.request, s.items[i]) {
-            let folder_path = std.path.parent(preview[0].to) ?? ""
-            v.text_box("destination", "Destination  $folder_path", .Fill, .Fixed(22.0), normal)
-            for n in 0..preview.len() {
-                let file = preview[n]
-                let source = media_name(file.from)
-                let dest = media_name(file.to)
-                let label = if source == dest { source.clone() } else { "$source → $dest" }
-                v.text_box("move$n", label, .Fill, .Fixed(20.0), normal)
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        if s.prefs.roots.len() > 0 && s.prefs.organize_mode != ORGANIZE_OFF {
+            settings_button(s, mut v, "review", if o.mode == "review" && o.running { "Checking files…" } else { "Review renames" }, "", false, .Organize(.Review))
+        }
+        if o.history.len() > 0 {
+            settings_button(s, mut v, "history", "Rename history", "", o.history_open, .Organize(.History))
+        }
+    }
+    if o.history_open {
+        for batch in o.history {
+            v.row(batch.id, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("summary", batch_summary(batch), .Fill, .Fixed(19.0), note)
+                settings_button(s, mut v, "record", "View names", "", false, .Organize(.Record(batch.id.clone())))
             }
-            v.row("approve", ui.Box { gap: 8.0 }) { mut v =>
-                action(s, mut v, "apply", "Apply changes", true, .Organize(.Apply))
-                action(s, mut v, "cancel", "Cancel", false, .Organize(.Cancel))
+        }
+    }
+}
+
+priv fn rename_preview(s: State, mut v: ui.View<Msg>) {
+    let o = s.organize
+    let label = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 13.0, muted(), false)
+    let picked = picked_count(o.picked)
+    v.row("preview", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("selected", "$picked of ${o.entries.len()} selected", .Fill, .Fixed(20.0), label)
+        if o.entries.len() > 0 {
+            let all = picked == o.entries.len()
+            settings_button(s, mut v, "toggle", if all { "Select none" } else { "Select all" }, "", false, .Organize(.PickAll(!all)))
+        }
+        settings_button(s, mut v, "cancel", "Cancel", "", false, .Organize(.Close))
+        if picked > 0 { settings_button(s, mut v, "apply", "Rename $picked", "", true, .Organize(.Apply)) }
+    }
+    if o.entries.len() == 0 { v.text("empty", "No files need renaming.", note) }
+    if o.skipped.len() > 0 || o.entries.len() > 0 {
+        if o.running { v.text("checking", "Checking matches…", note) }
+        else { settings_button(s, mut v, "verify", "Check matches online", "", false, .Organize(.Verify)) }
+    }
+    for i in 0..o.entries.len() {
+        let entry = o.entries[i]
+        if i == 0 || o.entries[i-1].title != entry.title || o.entries[i-1].kind != entry.kind {
+            v.row("group$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("title", entry.title, .Fill, .Fixed(20.0), label)
+                settings_button(s, mut v, "group", "Select title", "", false, .Organize(.PickTitle(i)))
             }
-        } else if s.organize.running {
-            if !s.organize.applying { action(s, mut v, "stop", "Cancel preview", false, .Organize(.Cancel)) }
-        } else {
-            v.row("preview", ui.Box { gap: 8.0 }) { mut v =>
-                action(s, mut v, "rename", "Preview rename", false, .Organize(.Rename))
-                action(s, mut v, "folder", "Move to library folder…", false, .Organize(.Folder))
+        }
+        v.row("entry$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let on = i < o.picked.len() && o.picked[i]
+            settings_button(s, mut v, "pick", if on { "Selected" } else { "Select" }, "", on, .Organize(.Pick(i)))
+            v.col("file", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let kind = if entry.folder { "Folder" } else { "File" }
+                v.text_box("before", "$kind · ${entry.from}", .Fill, .Fixed(18.0), note)
+                let target = if entry.into != "" { "${entry.into}/${entry.to}" } else { entry.to.clone() }
+                v.text_box("after", target, .Fill, .Fixed(19.0), label)
+                for n in 0..entry.sidecars.len() {
+                    v.text_box("sidecar$n", entry.sidecars[n], .Fill, .Fixed(18.0), note)
+                }
+                if !entry.confirmed {
+                    let risk = if entry.conflict { "Sources disagree." } else { "Match unconfirmed." }
+                    v.text("check", "$risk ${entry.note}", note)
+                }
+            }
+        }
+    }
+    if o.skipped.len() > 0 {
+        settings_button(s, mut v, "skipped", "Skipped files (${o.skipped.len()})", "", o.show_skipped, .Organize(.Skipped))
+        if o.show_skipped {
+            for i in 0..o.skipped.len() {
+                let file = o.skipped[i]
+                v.text("skip$i", "${file.name} · ${file.reason}", note)
+            }
+        }
+    }
+}
+
+priv fn cleanup_preview(s: State, mut v: ui.View<Msg>) {
+    let o = s.organize
+    let note = type_style(mut v, 13.0, muted(), false)
+    if o.clutter.len() == 0 { v.text("empty", "No files to archive.", note) }
+    if o.partial { v.text("partial", "Some subtitles could not be checked.", note) }
+    if o.clutter_stuck > 0 { v.text("stuck", "${o.clutter_stuck} files could not be checked.", note) }
+    for i in 0..o.clutter.len() {
+        let item = o.clutter[i]
+        let on = i < o.clutter_picked.len() && o.clutter_picked[i]
+        v.row("file$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            settings_button(s, mut v, "pick", if on { "Selected" } else { "Select" }, "", on, .Organize(.CleanupPick(i)))
+            v.text_box("name", "${item.folder}/${item.name} · ${item.reason}", .Fill, .Fixed(19.0), note)
+        }
+    }
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        settings_button(s, mut v, "cancel", "Cancel", "", false, .Organize(.Close))
+        let n = picked_count(o.clutter_picked)
+        if n > 0 && !o.applying { settings_button(s, mut v, "archive", "Archive $n", "", true, .Organize(.CleanupApply)) }
+    }
+}
+
+priv fn cleanup_history(s: State, mut v: ui.View<Msg>) {
+    let note = type_style(mut v, 13.0, muted(), false)
+    for batch in s.organize.cleanups {
+        v.col(batch.id, ui.Box { gap: 6.0 }) { mut v =>
+            v.row("batch", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("when", "${batch.when} · ${batch.waiting} archived", .Fill, .Fixed(19.0), note)
+                if batch.waiting > 0 {
+                    settings_button(s, mut v, "restore", "Restore all", "", false, .Organize(.CleanupRestore(batch.id.clone(), .None)))
+                }
+            }
+            for i in 0..batch.items.len() {
+                let item = batch.items[i]
+                v.row("item$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("name", "${item.folder}/${item.name}", .Fill, .Fixed(18.0), note)
+                    if item.restored { v.text("restored", "Restored", note) }
+                    else if batch.waiting > 0 { settings_button(s, mut v, "restore", "Restore", "", false, .Organize(.CleanupRestore(batch.id.clone(), .Some(i)))) }
+                }
+                if item.error != "" { v.text("error$i", item.error, note) }
             }
         }
     }

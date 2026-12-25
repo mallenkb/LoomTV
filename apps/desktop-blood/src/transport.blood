@@ -7,7 +7,7 @@ enum TransportAction {
     VideoTrack(u64), EndMarker(u64)
     Sound(SoundOption)
     Tracks(u64), SelectTrack(bool, u64), ToggleCaptions, AudioOff, Picture(PictureChoice)
-    NavPage(u64), TimeDisplay, Surface, Minute(bool), Scrub(RangeAction)
+    NavPage(u64), TimeDisplay, Surface, Nudge(i64), Scrub(RangeAction)
     Marker(MarkerAction), Detection, Frame(bool), Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
 }
 
@@ -75,7 +75,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             }
             save_progress(mut s)
         }
-        .Minute(forward) => if !live_playback(s) && s.player.duration > 0 { player_seek(forward, 60) }
+        .Nudge(seconds) => if seconds >= -3600 && seconds <= 3600 { nudge_player(mut s, seconds) }
         .EndMarker(kind) => if !s.prefs.child && s.player.section >= 4 && s.player.section <= 6 && kind <= 2 {
             s.player.section = 6
             s.player.end_marker = kind
@@ -159,14 +159,14 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             }
         }
         .CaptionDelay(ms) => {
-            if ms < -30000 || ms > 30000 { return }
+            if ms < -sync_limit(true) || ms > sync_limit(true) { return }
             let value = ms.to_f64() / 1000.0
             if Player.write("{\"command\":[\"set_property\",\"sub-delay\",${value}]}\n") == 1 {
                 s.player.sub_delay = ms
             }
         }
         .AudioDelay(ms) => {
-            if ms < -5000 || ms > 5000 { return }
+            if ms < -sync_limit(false) || ms > sync_limit(false) { return }
             let value = ms.to_f64() / 1000.0
             if Player.write("{\"command\":[\"set_property\",\"audio-delay\",${value}]}\n") == 1 {
                 s.player.audio_delay = ms
@@ -191,8 +191,7 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)), color: .Some(white_overlay(0.0)) })
     v.stack("movie", ui.Box { h: .Fill, w: .Fill, style: bg }) { mut v =>
         v.key(.Space, ui.Mods {}, .Pause)
-        if explicit_preview(s) { v.key(.Escape, ui.Mods {}, .Previews(.Cancel)) }
-        else if s.player.track_picker { v.key(.Escape, ui.Mods {}, .Transport(.Section(s.player.section))) }
+        if s.player.track_picker { v.key(.Escape, ui.Mods {}, .Transport(.Section(s.player.section))) }
         else if s.player.section != PLAYER_BAR { v.key(.Escape, ui.Mods {}, .Transport(.Section(PLAYER_BAR))) }
         else if s.player.fullscreen { v.key(.Escape, ui.Mods {}, .Fullscreen) }
         else { v.key(.Escape, ui.Mods {}, .Stop) }
@@ -216,14 +215,15 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
                     v.key(.Char { ch: 48u32 + digit.to_u32() }, ui.Mods {}, .SeekTo(duration * digit / 10))
                 }
             }
-            v.key(.Left, ui.Mods {}, .Seek(false))
-            v.key(.Right, ui.Mods {}, .Seek(true))
-            v.key(.Left, ui.Mods { shift: true }, .Transport(.Minute(false)))
-            v.key(.Right, ui.Mods { shift: true }, .Transport(.Minute(true)))
+            // Arrows always move 10 or 30 seconds. J and L use the skip intervals.
+            v.key(.Left, ui.Mods {}, .Transport(.Nudge(-10)))
+            v.key(.Right, ui.Mods {}, .Transport(.Nudge(10)))
+            v.key(.Left, ui.Mods { shift: true }, .Transport(.Nudge(-30)))
+            v.key(.Right, ui.Mods { shift: true }, .Transport(.Nudge(30)))
             v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods {}, .Seek(false))
             v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods {}, .Seek(true))
-            v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods { shift: true }, .Transport(.Minute(false)))
-            v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods { shift: true }, .Transport(.Minute(true)))
+            v.key(.Char { ch: keys.byte(1).to_u32() }, ui.Mods { shift: true }, .Transport(.Nudge(-60)))
+            v.key(.Char { ch: keys.byte(2).to_u32() }, ui.Mods { shift: true }, .Transport(.Nudge(60)))
             v.key(.Char { ch: keys.byte(5).to_u32() }, ui.Mods {}, .Transport(.Frame(false)))
             v.key(.Char { ch: keys.byte(6).to_u32() }, ui.Mods {}, .Transport(.Frame(true)))
         }
@@ -240,23 +240,16 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: keys.byte(4).to_u32() }, ui.Mods {}, .Transport(.Speed(100)))
         if !keys.contains("c") { v.key(.Char { ch: 'c' }, ui.Mods {}, .Transport(.ToggleCaptions)) }
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
-        v.key(.Char { ch: 's' }, ui.Mods {}, .Subtitles)
-        v.key(.Char { ch: 'a' }, ui.Mods {}, .Audio)
-        if explicit_preview(s) {
-            v.button_box("movie-toggle", "", .Fill, .Fill, bg, .Previews(.Cancel))
-            v.describe(0u8, "Close preview")
-        } else {
-            v.button_box("movie-toggle", "", .Fill, .Fill, bg, .Transport(.Surface))
-            v.describe(0u8, "Play or pause")
-        }
+        v.button_box("movie-toggle", "", .Fill, .Fill, bg, .Transport(.Surface))
+        v.describe(0u8, "Play or pause")
+        player_overlays(s, mut v)
         if !s.player.controls_hidden {
             v.col("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 player_header(s, mut v)
                 v.space()
                 transport_strip(s, mut v)
             }
-            if s.player.section == PLAYER_BAR || explicit_preview(s) { player_overlays(s, mut v) }
-            else {
+            if s.player.section != PLAYER_BAR {
                 let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.22)), color: .Some(white_overlay(0.0)) })
                 let layer = v.style(ui.Style { overlay: true, fade_enter: true, enter_dy: 6.0 })
                 v.row("panels", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
@@ -265,6 +258,6 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
                     player_tray(s, mut v)
                 }
             }
-        } else { player_overlays(s, mut v) }
+        }
     }
 }

@@ -12,11 +12,11 @@ fn upcoming_episode(s: State) -> Option<u64> {
 // separate timer. A manual advance never depends on the autoplay setting.
 fn next_prompt_progress(s: State) -> Option<f32> {
     let p = s.player
-    if !p.running || p.asking || p.eof || p.duration == 0 || p.section != PLAYER_BAR ||
-        dragging(p, false) || explicit_preview(s) { return .None }
-    let remaining = p.duration - std.num.min<u64>(p.duration, p.seconds)
-    if remaining > 20 || upcoming_episode(s) is .None { return .None }
-    .Some((20 - remaining).to_f32() / 20.0)
+    if !p.running || p.asking || p.eof || p.duration == 0 || dragging(p, false) { return .None }
+    let at = std.num.min<u64>(p.duration * 1000, p.seconds * 1000 + p.millis)
+    let remaining = p.duration * 1000 - at
+    if remaining > 20000 || upcoming_episode(s) is .None { return .None }
+    .Some((20000 - remaining).to_f32() / 20000.0)
 }
 
 fn wait_for_viewer(mut p: PlayerState) -> bool {

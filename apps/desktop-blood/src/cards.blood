@@ -138,7 +138,7 @@ priv fn poster_fallback(s: State, i: u64, mut v: ui.View<Msg>) {
     })
     v.col("fallback", ui.Box { h: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, justify: .Center, align: .Center }) { mut v =>
         glyph(s, mut v, "movie", "film", 24.0)
-        v.text_box("name", s.items[i].title, .Fill, .Hug, label)
+        v.text_box("name", display_title(s, i), .Fill, .Hug, label)
     }
 }
 
@@ -148,7 +148,7 @@ fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
 
 priv fn poster_art(s: State, i: u64, w: f32, zoom: f32, mut v: ui.View<Msg>) {
     let h = w * 1.5
-    let image = poster_id(s.posters, poster_path(s, i))
+    let image = poster_id(s.posters, cover_path(s, i))
     let frame = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
     })
@@ -202,7 +202,6 @@ priv fn play_overlay(s: State, i: u64, strength: f32, hover: bool, mut v: ui.Vie
 }
 
 fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
-    let item = s.items[i]
     let title = type_style(mut v, 14.0, ink(), true)
     let soft = type_style(mut v, 12.0, muted(), false)
     let meta = poster_meta(s, i)
@@ -215,9 +214,19 @@ fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
             poster_art(s, i, width, 1.0 + 0.05*strength, mut v)
             if strength > 0.0 { play_overlay(s, i, strength, hover, mut v) }
             card_badges(s, i, true, mut v)
+            let news = news_badge(s, i)
+            if news != "" {
+                let chip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.84)), radius: 8.0 })
+                let text = type_style(mut v, 11.0, ink(), true)
+                v.col("news", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+                    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 4.0), style: chip }) { mut v =>
+                        v.text("label", news, text)
+                    }
+                }
+            }
         }
         v.col("caption", ui.Box { gap: 6.0 }) { mut v =>
-            v.text_box("title", item.title, .Fill, .Fixed(18.0), title)
+            v.text_box("title", display_title(s, i), .Fill, .Fixed(18.0), title)
             if meta != "" || content != "" {
                 v.row("line", ui.Box { gap: 6.0, align: .Center, h: .Fixed(18.0) }) { mut v =>
                     if meta != "" { v.text("meta", meta, soft) }
@@ -260,7 +269,7 @@ priv fn watching_card(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
         }
         v.col("caption", ui.Box { h: .Fill, justify: .End }) { mut v =>
             v.col("fade", ui.Box { h: .Fixed(79.0), style: shade, justify: .End, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 12.0 } }) { mut v =>
-                v.text_box("title", s.items[i].title, .Fill, .Fixed(20.0), text)
+                v.text_box("title", display_title(s, i), .Fill, .Fixed(20.0), text)
             }
             progress_bar(s, s.items[i].path, width, mut v)
         }

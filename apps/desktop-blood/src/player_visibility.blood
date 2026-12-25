@@ -1,11 +1,11 @@
 namespace loom
 
-// Match Electron's three-second idle delay. Settings, previews and active skip
-// actions stay reachable, and external mpv retains its own window controls.
+// Match Electron's three-second idle delay. Skip and next episode prompts stay
+// on screen without the controls, and external mpv keeps its own window controls.
 fn may_hide_controls(s: State) -> bool {
     !s.locked && s.playing != "" && s.player.running && s.player.embedded &&
         s.player.loaded && !s.player.paused && s.player.section == PLAYER_BAR &&
-        !dragging(s.player, false) && !dragging(s.player, true) && !preview_open(s) && current_skip(s) is .None
+        !dragging(s.player, false) && !dragging(s.player, true) && !preview_open(s)
 }
 
 fn player_control_mode(section: u64, eligible: bool, idle: u64) -> u64 {

@@ -64,3 +64,22 @@ class ProviderKeyTests(unittest.TestCase):
         vault.assert_not_called()
         self.assertEqual(provider_key.configure("tmdb", 0), 0)
         self.assertEqual(json.loads(provider_key.inject(b'{"provider":"tmdb"}', 'details'))["api_key"], "")
+
+    @patch.object(provider_key, "_vault")
+    def test_online_worker_scope(self, vault):
+        vault.return_value.get_password.return_value = None
+        self.path.write_text("TMDB_API_KEY=fixture\nTVDB_API_KEY=series\n")
+        self.path.chmod(0o600)
+        for cmd in ("streams", "addons", "poster"):
+            result = json.loads(provider_key.inject(json.dumps({"cmd": cmd, "tmdb": "discard"}), "discover"))
+            self.assertNotIn("tmdb", result)
+        offline = json.loads(provider_key.inject(b'{"online":false,"keys":{"tmdb":"discard"}}', "lookup"))
+        self.assertEqual(offline["keys"], {})
+        vault.assert_not_called()
+        for cmd in ("options", "browse", "detail"):
+            result = json.loads(provider_key.inject(json.dumps({"cmd": cmd}), "discover"))
+            self.assertEqual(result["tmdb"], "fixture")
+            self.assertNotIn("tvdb", result)
+        keys = json.loads(provider_key.inject(b'{"online":true}', "lookup"))["keys"]
+        self.assertEqual(keys["tvdb"], "series")
+        self.assertEqual(keys["tmdb"], "fixture")

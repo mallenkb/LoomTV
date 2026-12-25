@@ -63,20 +63,6 @@ fn player_menu_header(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn player_delay(s: State, mut v: ui.View<Msg>, subtitle: bool) {
-    if !subtitle { audio_sync_slider(s, mut v); return }
-    let ms = s.player.sub_delay
-    v.col("delay", ui.Box { gap: 8.0 }) { mut v =>
-        tray_heading(mut v, "Subtitle delay")
-        v.row("buttons", ui.Box { gap: 4.0 }) { mut v =>
-            tray_action(mut v, "earlier", "−100 ms", .Transport(.CaptionDelay(ms - 100)))
-            tray_action(mut v, "reset", "$ms ms", .Transport(.CaptionDelay(0)))
-            v.describe(0u8, "Reset delay")
-            tray_action(mut v, "later", "+100 ms", .Transport(.CaptionDelay(ms + 100)))
-        }
-    }
-}
-
 fn player_subtitle_options(s: State, mut v: ui.View<Msg>) {
     player_track_choices(s, s.player.subtitles, true, mut v)
     if !s.prefs.child && !s.locked {

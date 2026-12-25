@@ -1,0 +1,97 @@
+namespace loom
+
+// Pictures taken from the videos, for titles and episodes without artwork. A missing
+// picture is asked for by the page that shows it, under the key "frame|<video path>".
+// The worker keeps the files within Electron's cache limits.
+struct Frames {
+    images: Map<str, str> = Map.new<str, str>()   // empty when the video gave no picture
+    asked: Vec<str> = []
+    running: bool = false
+}
+
+@derive(std.Json)
+struct FrameRequest { folder: str, paths: Vec<str> }
+
+@derive(std.Json)
+struct FrameResult { path: str, image: str }
+
+@derive(std.Json)
+struct FrameReply { results: Vec<FrameResult> }
+
+fn frame_path(s: State, path: str) -> str {
+    if s.locked || s.prefs.child || !is_local_media_path(path) || !video_file(path) { return "" }
+    if s.frames.images.get_cloned(path) is .Some(image) { return move image }
+    "frame|$path"
+}
+
+// The video a texture key is waiting for, or nothing when the key names a real picture.
+fn wanted_frame(key: str) -> str {
+    let rest = if key.starts_with("hero|") || key.starts_with("info|") || key.starts_with("wide|") { key[5..].clone() } else { key.clone() }
+    if !rest.starts_with("frame|") { return "" }
+    rest[6..].clone()
+}
+
+priv fn frames_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(std.path.join(base, "loomtv-blood"), "thumbnails")
+}
+
+// Moves unmade pictures out of the load list, so only real files are decoded.
+fn split_frames(paths: Vec<str>, mut wanted: Vec<str>) -> Vec<str> {
+    let ready = Vec.new<str>()
+    for path in paths {
+        let video = wanted_frame(path)
+        if video == "" { ready.push(path.clone()) }
+        else if !wanted.contains(video) { wanted.push(move video) }
+    }
+    move ready
+}
+
+fn frames_poll(mut s: State, wanted: Vec<str>) -> bool needs { WorkerHost, std.sys.Env } {
+    let changed = false
+    if s.frames.running {
+        let reply = worker_poll(SLOT_FRAMES)
+        if reply is .Running { return false }
+        s.frames.running = false
+        // A failed job leaves its placeholders instead of trying forever.
+        for path in s.frames.asked { s.frames.images.insert(path.clone(), "") }
+        if reply is .Done(text) {
+            let results = std.json.decode<FrameReply>(text) ?? FrameReply { results: [] }
+            for result in results.results {
+                if is_local_media_path(result.image) { s.frames.images.insert(result.path.clone(), result.image.clone()) }
+            }
+        }
+        s.frames.asked.clear()
+        changed = true
+    }
+    if s.locked || s.prefs.child || s.playing != "" || s.organize.applying || wanted.len() == 0 { return changed }
+    let request = FrameRequest { folder: frames_folder(), paths: [] }
+    if request.folder == "" { return changed }
+    for path in wanted {
+        if s.frames.images.contains(path) { continue }
+        request.paths.push(path.clone())
+        if request.paths.len() == 4 { break }
+    }
+    if request.paths.len() == 0 { return changed }
+    if WorkerHost.start(SLOT_FRAMES, "thumbnails", std.json.encode(request)) != 1i32 {
+        for path in request.paths { s.frames.images.insert(path.clone(), "") }
+        return true
+    }
+    s.frames.running = true
+    s.frames.asked = move request.paths
+    changed
+}
+
+// A cached picture may be pruned while the app is open, so a new scan checks again.
+fn frames_reset(mut s: State) needs { WorkerHost } {
+    if s.frames.running { WorkerHost.cancel(SLOT_FRAMES) }
+    s.frames = Frames {}
+}
+
+// The card picture: artwork first, then a frame from the video.
+fn cover_path(s: State, i: u64) -> str {
+    let path = poster_path(s, i)
+    if path != "" || i >= s.items.len() { return move path }
+    frame_path(s, s.items[i].path)
+}

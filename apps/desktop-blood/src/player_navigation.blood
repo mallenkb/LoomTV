@@ -25,12 +25,7 @@ fn player_list(s: State) -> PlayerList {
         let .Some(current) = current_player_channel(s) else { return PlayerList {} }
         if current >= s.hub.channels.len() { return PlayerList {} }
         list.current = .Some(current)
-        let guide = s.hub.guide
-        if guide.lineup.len() > 0 {
-            for i in guide.lineup { if i < s.hub.channels.len() { list.rows.push(i) } }
-        } else {
-            list.rows = matching_channels(s)
-        }
+        list.rows = player_channel_rows(s)
     }
     if list.rows.len() == 0 { return PlayerList {} }
     list.pages = (list.rows.len() - 1) / PLAYER_LIST_SIZE + 1
@@ -50,6 +45,8 @@ fn player_list(s: State) -> PlayerList {
 }
 
 fn visible_player_stills(s: State, mut paths: Vec<str>) {
+    let logo = pause_logo_key(s)
+    if logo != "" { paths.push(move logo) }
     if s.player.section != 8 || s.player.controls_hidden { return }
     let list = player_list(s)
     for i in list.rows {
@@ -109,7 +106,9 @@ priv fn navigation_channel(s: State, i: u64, current: bool, mut v: ui.View<Msg>)
     let label = type_style(mut v, 13.0, if current { accent(s) } else { ink() }, true)
     let note = type_style(mut v, 12.0, muted(), false)
     v.row(key, ui.Box { style, pad: ui.Insets.xy(20.0, 12.0), align: .Center, gap: 12.0 }) { mut v =>
-        glyph(s, mut v, "icon", if current { "volume-2" } else { "tv" }, 20.0)
+        let logo = channel_logo(s, i)
+        if !logo.is_none() { v.image("logo", ui.Size { w: 20.0, h: 20.0 }, logo) }
+        else { glyph(s, mut v, "icon", if current { "volume-2" } else { "tv" }, 20.0) }
         v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
             v.text_box("name", channel.name, .Fill, .Fixed(18.0), label)
             if airing.title != "" {

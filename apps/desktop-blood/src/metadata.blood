@@ -10,6 +10,8 @@ pub extern service MetadataHost {
 @derive(std.Json)
 struct LocalEdit {
     path: str, title: str, year: str, episode: str, kind: str, description: str, poster: str
+    // A poster or synopsis edit alone does not confirm a filename for automatic moves.
+    confirmed: bool = false
 }
 
 @derive(std.Json)
@@ -25,7 +27,7 @@ struct MetadataBook {
 }
 
 enum MetadataAction {
-    Edit(u64), Cover(u64), Info(u64), Reveal(u64), Organize(u64), Reset(u64), MatchTitle(u64)
+    Edit(u64), Cover(u64), Info(u64), Reveal(u64), Reset(u64), MatchTitle(u64)
 }
 
 priv fn edits_folder() -> str needs { std.sys.Env } {
@@ -62,6 +64,7 @@ fn save_metadata(saved: Edits) -> bool needs { std.sys.Fs, std.sys.Env } {
 
 priv fn set_edit(mut item: Media, edit: LocalEdit) {
     item.path = edit.path.clone()
+    item.edited = true
     item.title = edit.title.clone()
     item.year = edit.year.clone()
     item.kind = edit.kind.clone()
@@ -159,10 +162,6 @@ priv fn update_local(mut s: State, i: u64, mode: u64)
             return
         }
     }
-    if mode == 5 && (s.playing != "" || s.prefs.version == 0) {
-        s.status = "Stop playback and check that preferences are writable before moving a file."
-        return
-    }
     let data = std.json.encode(old)
     let roots = std.json.encode(s.prefs.roots)
     provide { std.mem.Arena } {
@@ -178,35 +177,31 @@ priv fn update_local(mut s: State, i: u64, mode: u64)
             s.status = "Could not read the edited details."
             return
         } }
+        // Moving files belongs to the organizer, which records undo and updates every profile.
+        if updated.path != old.path { s.status = "The file changed. Refresh the library and try again."; return }
+        updated.confirmed = mode == 7 || (mode == 1 && (updated.title != old.title || updated.year != old.year))
         let next = s.metadata.saved.clone()
         let cursor = next.entries.len()
         while cursor > 0 {
             cursor -= 1
-            if next.entries[cursor].path == old.path || next.entries[cursor].path == updated.path {
+            if next.entries[cursor].path == old.path {
+                if next.entries[cursor].confirmed { updated.confirmed = true }
                 let _ = next.entries.try_remove(cursor)
             }
         }
         if mode != 6 { next.entries.push(updated.clone()) }
-        let saved = save_metadata(next)
-        // A confirmed exclusive rename already happened on disk. Keep the active
-        // catalog and history pointing at the real file even on a save failure.
-        if saved || mode == 5 {
-            s.metadata.saved = move next
-            if mode == 6 {
-                reload(mut s)
-            } else {
-                set_edit(mut s.items[i], updated)
-                s.status = ""
-                if mode == 5 {
-                    move_preference_paths(mut s.prefs, old.path, updated.path)
-                    persist(mut s)
-                }
-                filter_items(mut s)
-            }
+        if !save_metadata(next) {
+            s.status = "Could not save changes to metadata.json. Check the folder permissions."
+            return
         }
-        if !saved {
-            s.status = if mode == 5 { "The file moved, but LoomTV could not save its details." }
-                else { "Could not save changes to metadata.json. Check the folder permissions." }
+        s.metadata.saved = move next
+        if mode == 6 {
+            reload(mut s)
+        } else {
+            set_edit(mut s.items[i], updated)
+            s.status = ""
+            filter_items(mut s)
+            s.organize.plan_due = true
         }
     }
 }
@@ -218,7 +213,6 @@ fn metadata_action(mut s: State, move msg: MetadataAction)
         .Cover(i) => update_local(mut s, i, 2)
         .Info(i) => update_local(mut s, i, 3)
         .Reveal(i) => update_local(mut s, i, 4)
-        .Organize(i) => update_local(mut s, i, 5)
         .Reset(i) => update_local(mut s, i, 6)
         .MatchTitle(i) => update_local(mut s, i, 7)
     }

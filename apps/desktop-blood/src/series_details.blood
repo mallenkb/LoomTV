@@ -146,9 +146,17 @@ fn still_key(path: str) -> str {
     "wide|$path"
 }
 
+fn episode_image(s: State, i: u64, info: EpisodeInfo) -> str {
+    let still = still_key(info.still)
+    if still != "" { return move still }
+    let frame = frame_path(s, s.items[i].path)
+    if frame == "" { return "" }
+    "wide|$frame"
+}
+
 fn visible_detail_artwork(s: State, mut paths: Vec<str>) {
     let .Some(i) = s.detail else { return }
-    let .Some(t) = title_for_item(s, i) else { return }
+    if i >= s.items.len() || s.locked || s.prefs.child { return }
     if s.items[i].episode == "" || s.items[i].kind != "Series" {
         visible_cast_posters(s, mut paths)
         return
@@ -157,14 +165,13 @@ fn visible_detail_artwork(s: State, mut paths: Vec<str>) {
         visible_cast_posters(s, mut paths)
         return
     }
-    if s.titles.titles[t].episodes.len() == 0 { return }
     let groups = series_groups(s, i)
     let panel = selected_series(s, i, groups)
     let .Some(season) = panel.season else { return }
     for group in groups {
         if group.number != season { continue }
         for n in panel.offset..std.num.min<u64>(panel.offset + EPISODES_PER_PAGE, group.files.len()) {
-            let key = still_key(episode_info(s, group.files[n]).still)
+            let key = episode_image(s, group.files[n], episode_info(s, group.files[n]))
             if key != "" { paths.push(move key) }
         }
     }
@@ -208,7 +215,7 @@ fn episode_still(s: State, j: u64, info: EpisodeInfo, done: bool, resume: bool, 
     let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 4.0, clip_children: true })
     let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.55)) })
     let label = type_style(mut v, 12.0, muted(), false)
-    let image = poster_id(s.posters, still_key(info.still))
+    let image = poster_id(s.posters, episode_image(s, j, info))
     v.stack("still", ui.Box { w: .Fixed(112.0), h: .Fixed(64.0), style: frame }) { mut v =>
         if !image.is_none() { v.image("image", ui.Size { w: 112.0, h: 64.0 }, image) }
         else if !done && !resume {
@@ -350,6 +357,19 @@ fn title_sections(s: State, i: u64, mut v: ui.View<Msg>) {
             v.col("info", ui.Box { style: reveal }) { mut v => details_panel(s, mut v) }
         } else {
             v.col("seasons", ui.Box { gap: 8.0, style: reveal }) { mut v =>
+                if show_news(s, i) is .Some(news) {
+                    let label = type_style(mut v, 14.0, muted(), false)
+                    if news.next.len() > 0 {
+                        let ep = news.next[0]
+                        v.text("next", "Next episode    S${ep.order / 1000} E${ep.order % 1000}    ${ep.air_date}    ${ep.title}", label)
+                    }
+                    if news.missing.len() > 0 {
+                        let ep = news.missing[0]
+                        let count = news.missing.len()
+                        let more = if count > 1 { " and ${count - 1} more" } else { "" }
+                        v.text("missing", "Missing    S${ep.order / 1000} E${ep.order % 1000}$more", label)
+                    }
+                }
                 for group in groups { season_card(s, group, panel, mut v) }
             }
         }

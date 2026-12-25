@@ -372,7 +372,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style { bg: .Some(canvas) })
     v.col("loom", ui.Box { style, h: .Fill }) { mut v =>
         if !s.searching && !settings_search_open(s) && !s.profile_menu && !details_modal_open(s) {
-            if !s.prefs.child { desktop_shortcuts(s, mut v) }
+            if !s.prefs.child && !s.hub.live.editor.open { desktop_shortcuts(s, mut v) }
             else { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Commands(.Find)) }
         }
         if !s.searching && !s.profile_menu && s.detail is .None && has_catalog(s.page) {
@@ -392,6 +392,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             details_modal(s, mut v)
             local_search_dialog(s, mut v)
             settings_palette(s, mut v)
+            if !s.locked && !s.prefs.child { live_dialog(s, mut v) }
         }
         if s.playing != "" && !details_modal_open(s) { player_controls(s, mut v) }
     }

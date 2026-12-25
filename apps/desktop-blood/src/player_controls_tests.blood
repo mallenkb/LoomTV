@@ -123,7 +123,7 @@ test "immersive mode waits three seconds and keeps user actions reachable" {
     s.previews.active = false
     s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "intro", begin: 10, until: 30 })
     s.player.seconds = 10
-    assert !may_hide_controls(s)
+    assert may_hide_controls(s)
     s.player.seconds = 30
     assert may_hide_controls(s)
     s.player.embedded = false
@@ -178,7 +178,7 @@ priv fn player_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
         .Transport(.Speed(rate)) => "speed $rate"
         .Transport(.SelectTrack(false, id)) => "audio $id"
         .Transport(.Section(n)) => "panel $n"
-        .Transport(.Minute(forward)) => if forward { "forward" } else { "back" }
+        .Transport(.Nudge(n)) => if n > 0 { "forward" } else { "back" }
         .Subtitles | .Transport(.ToggleCaptions) => "subtitles"
         .SeekTo(pos) => { s.player.seconds = pos; "seek" }
         _ => "other"
@@ -495,4 +495,21 @@ test "episode controls match the reference layout and leave Space bound to playb
     assert player_tap(mut scene, mut s, 1100.0, 868.0) == "panel 8"
     scene.input_with(mut s, .Key { key: .Space }, player_controls, player_probe)
     assert s.status == "pause"
+}
+
+test "repeated seeks add up in one direction and the readout clears after a second" {
+    let p = new_player()
+    p.running = true
+    show_seek(mut p, 10)
+    show_seek(mut p, 10)
+    assert p.feedback.seconds == 20 && p.feedback.fresh
+    assert expire_feedback(mut p, 500) && !p.feedback.fresh
+    assert !expire_feedback(mut p, 1499)
+    show_seek(mut p, -30)
+    assert p.feedback.seconds == -30
+    assert expire_feedback(mut p, 2000)
+    assert expire_feedback(mut p, 3000) && p.feedback.seconds == 0
+    assert !expire_feedback(mut p, 9000)
+    show_volume(mut p, 140)
+    assert p.feedback.volume == .Some(100) && p.feedback.seconds == 0
 }

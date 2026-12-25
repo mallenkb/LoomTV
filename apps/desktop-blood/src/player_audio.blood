@@ -31,18 +31,6 @@ fn title_sound(prefs: Preferences, playing: str, video: str) -> TitleSound {
     TitleSound { key, dialogue: prefs.dialogue_emphasis, normalize: prefs.normalize_volume, speed: prefs.playback_speed }
 }
 
-fn move_title_sound(mut items: Vec<TitleSound>, before: str, after: str) {
-    if before == after { return }
-    for i in 0..items.len() {
-        if items[i].key != before { continue }
-        items.retain(|item: TitleSound| -> bool { item.key != after })
-        for item in mut items {
-            if item.key == before { item.key = after.clone(); break }
-        }
-        return
-    }
-}
-
 fn remember_title_sound(mut prefs: Preferences, sound: TitleSound) -> bool {
     if sound.key == "" || sound.speed < 25 || sound.speed > 400 { return false }
     if !local_path(sound.key) && !valid_subtitle_target(sound.key) { return false }
@@ -132,21 +120,35 @@ fn sync_offset_text(ms: i64) -> str {
     "${hundredths / 100}.${decimal}s $direction"
 }
 
-fn audio_sync_target(ratio: f32) -> i64 {
-    std.f32.round(ui.clamp01(ratio) * 200.0).to_i64() * 50 - 5000
+// The desktop audio slider covers five seconds in 50 ms increments. Subtitle
+// timing uses quarter-second steps across ten seconds in either direction.
+fn sync_limit(subtitle: bool) -> i64 { if subtitle { 10000 } else { 5000 } }
+fn sync_step(subtitle: bool) -> i64 { if subtitle { 250 } else { 50 } }
+
+fn sync_target(ratio: f32, subtitle: bool) -> i64 {
+    let limit = sync_limit(subtitle)
+    let step = sync_step(subtitle)
+    std.f32.round(ui.clamp01(ratio) * (2 * limit / step).to_f32()).to_i64() * step - limit
 }
 
-fn audio_sync_slider(s: State, mut v: ui.View<Msg>) {
-    let ms = std.num.clamp<i64>(s.player.audio_delay, -5000, 5000)
-    let fraction = (ms + 5000).to_f32() / 10000.0
+priv fn sync_action(subtitle: bool, ms: i64) -> Msg {
+    if subtitle { .Transport(.CaptionDelay(ms)) } else { .Transport(.AudioDelay(ms)) }
+}
+
+fn player_delay(s: State, mut v: ui.View<Msg>, subtitle: bool) {
+    let limit = sync_limit(subtitle)
+    let step = sync_step(subtitle)
+    let title = if subtitle { "Subtitle timing" } else { "Audio delay" }
+    let ms = std.num.clamp<i64>(if subtitle { s.player.sub_delay } else { s.player.audio_delay }, -limit, limit)
+    let fraction = (ms + limit).to_f32() / (limit * 2).to_f32()
     let card = tray_card(mut v)
     let label = type_style(mut v, 14.0, white_overlay(0.70), false)
     let value = type_style(mut v, 14.0, if ms == 0 { ink() } else { accent(s) }, false)
     v.col("delay", ui.Box { gap: 8.0 }) { mut v =>
-        tray_heading(mut v, "Audio delay")
+        tray_heading(mut v, title)
         v.col("sync", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
             v.row("labels", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
-                v.text("caption", "Sync", label)
+                v.text("caption", if subtitle { "Timing" } else { "Sync" }, label)
                 v.space()
                 v.text("value", sync_offset_text(ms), value)
                 if ms != 0 {
@@ -157,29 +159,29 @@ fn audio_sync_slider(s: State, mut v: ui.View<Msg>) {
                     v.row("reset", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: reset }) { mut v =>
                         glyph(s, mut v, "undo", "rotate-ccw", 14.0)
                     }
-                    v.on_click(.Transport(.AudioDelay(0)))
-                    v.describe(0u8, "Reset audio delay")
+                    v.on_click(sync_action(subtitle, 0))
+                    v.describe(0u8, if subtitle { "Reset subtitle timing" } else { "Reset audio delay" })
                 }
             }
             v.stack("slider", ui.Box { w: .Fill, h: .Fixed(24.0) }) { mut v =>
                 let owner = v.scope_id().child("action")
                 let target = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
-                v.button_box("action", "Audio delay", .Fill, .Fill, target, .Transport(.AudioDelay(0)))
+                v.button_box("action", title, .Fill, .Fill, target, sync_action(subtitle, 0))
                 v.describe(0u8, sync_offset_text(ms))
                 v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                     if ev.kind is .Cancel { return .None }
-                    let next = audio_sync_target(ev.ratio_x())
+                    let next = sync_target(ev.ratio_x(), subtitle)
                     if next == ms { return .None }
-                    .Some(.Transport(.AudioDelay(next)))
+                    .Some(sync_action(subtitle, next))
                 })
-                let before = std.num.max<i64>(-5000, ms - 50)
-                let after = std.num.min<i64>(5000, ms + 50)
-                v.on_key(.Left, ui.Mods {}, .Transport(.AudioDelay(before)))
-                v.on_key(.Down, ui.Mods {}, .Transport(.AudioDelay(before)))
-                v.on_key(.Right, ui.Mods {}, .Transport(.AudioDelay(after)))
-                v.on_key(.Up, ui.Mods {}, .Transport(.AudioDelay(after)))
-                v.on_key(.Home, ui.Mods {}, .Transport(.AudioDelay(-5000)))
-                v.on_key(.End, ui.Mods {}, .Transport(.AudioDelay(5000)))
+                let before = std.num.max<i64>(-limit, ms - step)
+                let after = std.num.min<i64>(limit, ms + step)
+                v.on_key(.Left, ui.Mods {}, sync_action(subtitle, before))
+                v.on_key(.Down, ui.Mods {}, sync_action(subtitle, before))
+                v.on_key(.Right, ui.Mods {}, sync_action(subtitle, after))
+                v.on_key(.Up, ui.Mods {}, sync_action(subtitle, after))
+                v.on_key(.Home, ui.Mods {}, sync_action(subtitle, -limit))
+                v.on_key(.End, ui.Mods {}, sync_action(subtitle, limit))
                 v.stack("visual", ui.Box.fill()) { mut v =>
                     v.decorative()
                     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x4b4b4b, 1.0)), corners: .Capsule })

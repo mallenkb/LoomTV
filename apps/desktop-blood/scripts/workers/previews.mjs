@@ -7,7 +7,7 @@ import { isAbsolute, join } from 'node:path';
 
 const bundled = join(import.meta.dirname, '../../ffmpeg/mac/ffmpeg');
 const ffmpeg = process.platform === 'darwin' ? bundled : (process.env.FFMPEG_PATH || 'ffmpeg');
-const pixelBytes = 192 * 108 * 4;
+const pixelBytes = 320 * 180 * 4;
 const formats = 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,mpegvideo,flv,ogg,mxf';
 const abort = new AbortController();
 
@@ -20,7 +20,7 @@ async function preview({ path, seconds }) {
     '-protocol_whitelist', 'file', '-format_whitelist', formats,
     '-threads', '1', '-filter_threads', '1', '-ss', String(seconds), '-i', path,
     '-map', '0:V:0', '-an', '-sn', '-dn', '-frames:v', '1',
-    '-vf', 'scale=192:108:force_original_aspect_ratio=decrease,pad=192:108:(ow-iw)/2:(oh-ih)/2,setsar=1',
+    '-vf', 'scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,setsar=1',
     '-threads', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
   ];
   return new Promise(resolve => {

@@ -49,12 +49,12 @@ uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
             return copyResult(panel.URL.path, out, capacity);
         }
         NSArray *titles = @[@"", @"Open an M3U playlist", @"Play an HTTPS stream", @"Download a video",
-                            @"Browse an add-on", @"Search Cinemeta", @"Search add-on catalog", @"Load an XMLTV guide"];
+                            @"Browse an add-on", @"Search catalogs", @"Search add-on catalog", @"Load an XMLTV guide"];
         if (kind >= titles.count) return 0;
         NSAlert *prompt = NSAlert.new;
         prompt.messageText = titles[kind];
         prompt.informativeText = kind == 6 ? @"Send this search to the selected catalog provider." :
-            kind == 5 ? @"Send this title to Cinemeta to find matching movies or series." :
+            kind == 5 ? @"Send this title to the selected online catalog." :
             kind == 4 ? @"Enter a trusted https:// or stremio:// manifest link. LoomTV uses HTTPS for catalogs and streams." :
             @"Enter an HTTPS address you trust. LoomTV only keeps the address for this session.";
         NSTextField *input = [[LoomFormField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
@@ -78,7 +78,6 @@ uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
                 prompt.informativeText = @"Enter a title to search.";
                 continue;
             }
-            if (titleSearch) text = [text stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
             uint64_t size = copyResult(text, out, capacity);
             if (size) {
                 input.stringValue = @"";

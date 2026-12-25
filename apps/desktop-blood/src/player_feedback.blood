@@ -1,0 +1,87 @@
+namespace loom
+
+const FEEDBACK_MS: u64 = 1000
+
+// Repeated seeks in one direction add up while the last one is on screen.
+fn show_seek(mut p: PlayerState, delta: i64) {
+    if delta == 0 { return }
+    let held = p.feedback.seconds
+    let same = (held > 0 && delta > 0) || (held < 0 && delta < 0)
+    p.feedback = PlayerFeedback { seconds: if same { held + delta } else { delta }, fresh: true }
+}
+
+fn show_volume(mut p: PlayerState, level: u64) {
+    if !p.running { return }
+    p.feedback = PlayerFeedback { volume: .Some(std.num.min<u64>(level, 100)), fresh: true }
+}
+
+// Returns true when the overlay has to be drawn again.
+fn expire_feedback(mut p: PlayerState, now: u64) -> bool {
+    if p.feedback.fresh {
+        p.feedback.fresh = false
+        p.feedback.until_ms = now + FEEDBACK_MS
+        return true
+    }
+    if p.feedback.until_ms == 0 || now < p.feedback.until_ms { return false }
+    p.feedback = PlayerFeedback {}
+    true
+}
+
+// Seek relative to the position on screen, so a burst of key presses lands
+// where the viewer expects even before mpv reports the first jump.
+fn nudge_player(mut s: State, delta: i64) needs { Player } {
+    if live_playback(s) || s.player.duration == 0 || !s.player.running { return }
+    let from = s.player.seconds.to_i64()
+    let target = std.num.clamp<i64>(from + delta, 0, s.player.duration.to_i64())
+    show_seek(mut s.player, target - from)
+    player_seek_to(mut s.player, target.to_u64())
+}
+
+// Keep the clock and the timeline within a quarter second of the picture. The
+// slower rate is enough while no control shows the position.
+fn tick_delay(p: PlayerState) -> std.time.Duration {
+    if p.controls_hidden && p.duration > p.seconds + 25 { return std.time.millis(500) }
+    std.time.millis(200)
+}
+
+fn feedback_overlay(s: State, mut v: ui.View<Msg>) {
+    let f = s.player.feedback
+    if f.volume is .Some(level) {
+        let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.30)), radius: 20.0, shadow_alpha: 0.45, shadow_blur: 28.0, fade_enter: true, fade_exit: true })
+        let text = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(ink()), text_align: .Some(.Center) })
+        v.row("volume-position", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 24.0 } }) { mut v =>
+            v.col("volume-level", ui.Box { w: .Fixed(80.0), h: .Fixed(84.0), align: .Center, justify: .Center, gap: 8.0, style: shade }) { mut v =>
+                glyph(s, mut v, "icon", if level == 0 { "volume-x" } else { "volume-2" }, 20.0)
+                v.text_box("level", "$level%", .Fixed(72.0), .Fixed(22.0), text)
+            }
+        }
+        return
+    }
+    if f.seconds == 0 { return }
+    let forward = f.seconds > 0
+    let size = if forward { f.seconds } else { -f.seconds }
+    let style = v.style(ui.Style { fade_enter: true, fade_exit: true })
+    let pad = ui.Insets { left: 24.0, right: 24.0 }
+    v.row("seek-position", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if forward { .End } else { .Start }, pad }) { mut v =>
+        v.row("seek", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 10.0, style }) { mut v =>
+            if !forward { glyph(s, mut v, "arrow", "chevron-left", 32.0) }
+            shaded_text(mut v, "seconds", "${if forward { "+" } else { "−" }}$size", 24.0, ui.FACE_SEMIBOLD, ink(), .Hug)
+            if forward { glyph(s, mut v, "arrow", "chevron-right", 32.0) }
+        }
+    }
+}
+
+// Text over the picture. The dark copies stand in for the text shadow.
+fn shaded_text(mut v: ui.View<Msg>, key: str, label: str, size: f32, face: u8, color: ui.Color, width: ui.Sizing) {
+    let font = ui.Font.sized(size, face)
+    let front = v.style(ui.Style { font, color: .Some(color), clip_children: true })
+    let near = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0, 0.55)) })
+    let far = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0, 0.25)) })
+    let h = std.f32.round(size * 1.3)
+    let w: ui.Sizing = if width is .Hug { .Fixed(std.f32.ceil(v.measure_text(label, font)) + 2.0) } else { width }
+    v.stack(key, ui.Box { w, h: .Fixed(h + 3.0) }) { mut v =>
+        v.col("far", ui.Box { pad: ui.Insets { top: 3.0 } }) { mut v => v.text_box("text", label, .Fill, .Fixed(h), far) }
+        v.col("near", ui.Box { pad: ui.Insets { top: 1.0 } }) { mut v => v.text_box("text", label, .Fill, .Fixed(h), near) }
+        v.text_box("text", label, .Fill, .Fixed(h), front)
+    }
+}

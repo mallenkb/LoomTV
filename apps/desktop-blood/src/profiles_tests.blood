@@ -65,7 +65,7 @@ test "child approvals gate library actions and cannot authorize arbitrary paths"
     assert !profile_permits(s, .Settings(.Import))
     assert !profile_permits(s, .Import(.Choose))
     assert !profile_permits(s, .Details(.Open))
-    assert !profile_permits(s, .Previews(.Open))
+    assert !profile_permits(s, .Previews(.Hover(1)))
     assert !profile_permits(s, .Captions(.Find))
     assert !profile_permits(s, .Organize(.Apply))
     assert !profile_permits(s, .Settings(.CreateProfile))

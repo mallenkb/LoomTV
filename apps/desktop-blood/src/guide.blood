@@ -44,9 +44,19 @@ const CHANNEL_HISTORY_LIMIT: u64 = 100
 
 // Persist a numeric identity, never a playback URL or playlist path. A TVG
 // identifier survives renames and rotating stream tokens. Some feeds omit it.
-fn channel_key(s: State, i: u64) -> u64 {
-    let entry = s.hub.channels[i]
-    let source = if s.hub.guide.remote { 1u64 } else { std.hash.wyhash(s.prefs.playlist, 2) }
+fn channel_key(s: State, i: u64) -> u64 { station_key(s.hub, s.prefs, i) }
+
+fn station_key(hub: MediaHub, prefs: Preferences, i: u64) -> u64 {
+    let entry = hub.channels[i]
+    let source = if hub.guide.remote { 1u64 } else { std.hash.wyhash(prefs.playlist, 2) }
+    if live_index(prefs, hub.live.source) is .Some(index) {
+        let saved = prefs.live_sources[index]
+        source = if saved.path != "" { std.hash.wyhash(saved.path, 2) } else { std.hash.wyhash(saved.id, 3) }
+        // A guide key can cover several regional stations. Keep the original
+        // playlist identity for old file favorites and the worker key for URLs.
+        if saved.path != "" && entry.station != "" { return std.hash.wyhash(entry.station, source) }
+        if saved.path == "" && entry.key != "" { return std.hash.wyhash(entry.key, source) }
+    }
     if entry.id != "" { return std.hash.wyhash(entry.id, source) }
     std.hash.wyhash(std.text.lower(entry.name.trim()), std.hash.wyhash(entry.info, source))
 }

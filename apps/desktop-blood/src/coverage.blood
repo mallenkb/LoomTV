@@ -1,7 +1,5 @@
 namespace loom
 
-const SLOT_COVERAGE: u64 = 11
-
 struct Coverage {
     running: bool = false
     pending: bool = false

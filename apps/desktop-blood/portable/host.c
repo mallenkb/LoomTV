@@ -277,6 +277,10 @@ uint64_t loom_media_take(uint64_t download,LOOM_OUT){return safe(rpc(14,download
 void loom_media_cancel(uint64_t download){SIMPLE(15,download);}
 void loom_media_shutdown(void){if(connected)SIMPLE(16,0);}
 void loom_media_show(LOOM_INPUT,uint64_t reveal){rpc(17,reveal,a,n,NULL,0,NULL,0);}
+int64_t loom_media_vault_read(LOOM_OUT){return rpc(60,0,NULL,0,NULL,0,dst,cap);}
+int32_t loom_media_vault_write(LOOM_INPUT){return rpc(61,0,a,n,NULL,0,NULL,0)==1;}
+uint64_t loom_media_picture(LOOM_INPUT,uint64_t width,uint64_t fill,LOOM_OUT){return width&&width<=4096&&cap/4/width<=4096&&rpc(63,(uint32_t)(width<<14|(cap/4/width)<<1|(fill&1)),a,n,NULL,0,dst,cap)==(int64_t)cap;}
+uint64_t loom_media_random(LOOM_OUT){return rpc(64,(uint32_t)cap,NULL,0,NULL,0,dst,cap)==(int64_t)cap;}
 int32_t loom_detection_start(LOOM_INPUT){return rpc(18,0,a,n,NULL,0,NULL,0)==1;}
 int32_t loom_detection_read(LOOM_OUT){return (int32_t)rpc(19,0,NULL,0,NULL,0,dst,cap);}
 void loom_detection_cancel(void){if(connected)SIMPLE(20,0);}

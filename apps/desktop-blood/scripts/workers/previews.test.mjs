@@ -44,8 +44,8 @@ test('preview decodes the selected timestamp and preserves pillarboxing', () => 
     const result = request(path, seconds);
     assert.equal(result.status, 0);
     const pixels = Buffer.from(JSON.parse(result.stdout).pixels, 'hex');
-    assert.equal(pixels.length, 192 * 108 * 4);
-    const center = (192 * 54 + 96) * 4;
+    assert.equal(pixels.length, 320 * 180 * 4);
+    const center = (320 * 90 + 160) * 4;
     assert.ok(pixels[center + (seconds === 0 ? 0 : 2)] > 230);
     assert.ok(pixels[center + (seconds === 0 ? 2 : 0)] < 20);
     assert.deepEqual([...pixels.subarray(0, 4)], [0, 0, 0, 255]);

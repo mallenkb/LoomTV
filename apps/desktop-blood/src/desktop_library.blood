@@ -2,7 +2,6 @@ namespace loom
 
 // Keep the canonical desktop source separate from local scan roots. In
 // particular, connecting never starts a recursive scan of a network mount.
-const SLOT_DESKTOP: u64 = 10
 struct DesktopSource {
     running: bool = false
     ready: bool = false
@@ -105,6 +104,8 @@ fn desktop_action(mut s: State, move action: DesktopAction)
         if !s.prefs.desktop_library { return }
         if s.desktop.running { WorkerHost.cancel(SLOT_DESKTOP) }
         s.prefs.desktop_library = false
+        lookup_close(mut s)
+        frames_reset(mut s)
         s.desktop = DesktopSource {}
         clear_desktop_titles(mut s.titles)
         s.items.clear()
@@ -146,6 +147,8 @@ fn desktop_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.En
             _ => "Could not read the desktop library. Try again or import a backup."
         }
         if result.issue == "owner" && s.desktop.ready {
+            lookup_close(mut s)
+            frames_reset(mut s)
             clear_desktop_titles(mut s.titles)
             s.desktop.files.clear()
             s.desktop.folders.clear()

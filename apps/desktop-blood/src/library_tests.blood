@@ -41,3 +41,12 @@ test "fansub names use the number after the dash" {
     let item = named("/anime/[Group] Sample_Show_-_10_[1080p].mkv")
     assert item.title == "Sample Show" && item.episode == "S01E10" && item.kind == "Series"
 }
+
+test "years in parentheses decide between two candidates" {
+    let runner = named("/m/Blade Runner 2049 (2017).mkv")
+    assert runner.title == "Blade Runner 2049" && runner.year == "2017" && runner.kind == "Movie"
+    let folder = named("/m/Wonder Woman 1984 (2020)/Wonder Woman 1984 (2020).mkv")
+    assert folder.title == "Wonder Woman 1984" && folder.year == "2020"
+    let fansub = named("/anime/[Group] Show - 10.mkv")
+    assert fansub.title == "Show" && fansub.episode == "S01E10" && fansub.episode_order == 1010
+}

@@ -10,9 +10,19 @@ pub extern service MediaHost {
     fn show(path: [u8], reveal: u64) = "loom_media_show"
     fn cancel(download: u64) = "loom_media_cancel"
     fn shutdown() = "loom_media_shutdown"
+    fn vault_read(mut bytes: [u8]) -> i64 = "loom_media_vault_read"
+    fn vault_write(text: [u8]) -> i32 = "loom_media_vault_write"
+    fn random(mut bytes: [u8]) -> u64 = "loom_media_random"
+    fn picture(source: [u8], width: u64, fill: u64, mut pixels: [u8]) -> u64 = "loom_media_picture"
 }
 
 struct HubEntry {
+    station: str = ""
+    key: str = ""
+    text: str = ""
+    logo: str = ""
+    listed: bool = false
+    health: u8 = 0
     geo_blocked: bool = false
     genres: Vec<str> = []
     poster: str = ""
@@ -29,6 +39,7 @@ struct HubEntry {
 }
 
 struct MediaHub {
+    live: LiveState = LiveState {}
     playlist_request: str = ""
     discover_kind: str = "movie"
     discover_search: bool = false
@@ -64,6 +75,7 @@ struct MediaHub {
 }
 
 enum MediaOp {
+    Live(LiveOp)
     DiscoverMenu(u64), DiscoverFilter(u64, str)
     Covers, Discovery(str), DiscoverSearch, DiscoverQuery(str), DiscoverPage(u64)
     Archive(ArchiveAction)
@@ -174,16 +186,13 @@ fn import_channel_list(mut s: State, text: str, source: str) {
     s.hub.favorites = false
 }
 
-fn load_hub(mut s: State) needs { std.sys.Fs, MediaHost } {
+fn load_hub(mut s: State) needs { std.sys.Fs, std.sys.Env, MediaHost } {
     if s.prefs.child || s.locked { return }
     scan_photos(mut s)
-    if s.prefs.playlist != "" {
-        let text = media_text(2, s.prefs.playlist)
-        import_channels(mut s, text)
-    }
+    if migrate_playlists(mut s) { persist(mut s) }
 }
 
-fn reset_hub(mut s: State) needs { std.sys.Fs, MediaHost } {
+fn reset_hub(mut s: State) needs { std.sys.Fs, std.sys.Env, MediaHost } {
     MediaHost.shutdown()
     s.hub = MediaHub {}
     load_hub(mut s)
@@ -288,7 +297,7 @@ fn parse_catalog(mut s: State, text: str, purpose: u64) {
 fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs } {
     if s.prefs.child || s.locked { return false }
     let changed = poll_catalog_covers(mut s)
-    if s.page == .Live && s.hub.guide.schedule is .Some(_) {
+    if s.page == .Live && (s.hub.live.source != "" || s.hub.guide.schedule is .Some(_)) {
         let timestamp = MediaHost.poll(2)
         if timestamp > 0 && timestamp.to_u64() / 60 != s.hub.guide.now / 60 {
             s.hub.guide.now = timestamp.to_u64()
@@ -361,21 +370,8 @@ fn launch_provider_stream(mut s: State, url: str, label: str, video: str, mut cm
     cmds.after(std.time.seconds(1), .Tick(s.generation))
 }
 
-fn cinemeta(mut s: State, kind: str, query: str) needs { MediaHost } {
-    s.hub.discover_kind = kind.clone()
-    s.hub.discover_query = ""
-    s.hub.discover_search = false
-    s.hub.provider = ProviderSession { can_skip: query == "", catalog_base: "https://v3-cinemeta.strem.io/catalog/$kind/top" }
-    let extra = if query == "" { "" } else { "/search=$query" }
-    s.hub.endpoint = ""
-    s.hub.catalog.clear()
-    s.hub.catalogs.clear()
-    s.hub.streams.clear()
-    s.hub.heading = if kind == "movie" { "Movies" } else { "Series" }
-    request_feed(mut s, "https://v3-cinemeta.strem.io/catalog/$kind/top${extra}.json", 3)
-}
-
-fn reset_discover_source(mut s: State) needs { MediaHost } {
+fn reset_discover_source(mut s: State) needs { MediaHost, WorkerHost } {
+    discover_cancel(mut s)
     clear_catalog_covers(mut s)
     reset_discover_filters(mut s)
     // Playlists and the TV guide can finish loading while browsing Discover.
@@ -394,11 +390,12 @@ fn reset_discover_source(mut s: State) needs { MediaHost } {
 }
 
 fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
-    needs { Player, Platform, MediaHost, SettingsHost, std.sys.Fs, std.sys.Env } {
+    needs { Player, Platform, MediaHost, SettingsHost, WorkerHost, std.sys.Fs, std.sys.Env } {
     if s.prefs.child || s.locked { return }
     s.status = ""
     if !(op is .DiscoverMenu(_)) { s.hub.discover_menu = 0 }
     match move op {
+        .Live(a) => live_action(mut s, move a, mut cmds)
         .DiscoverMenu(menu) => s.hub.discover_menu = if s.hub.discover_menu == menu { 0 } else { menu }
         .DiscoverFilter(menu, value) => {
             clear_catalog_covers(mut s)
@@ -432,7 +429,9 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .Addon(a) => provider_action(mut s, move a)
         .Guide(a) => {
             let changing = a is .Menu(_) | .Select(_)
+            let selected = a is .Select(_)
             guide_action(mut s, move a)
+            if selected { refresh_matches(mut s.hub, s.prefs) }
             if changing {
                 if s.hub.guide.menu is .Group | .Subcategory { cmds.focus(page_frame_id(s).child("menu").child("find")) }
                 else { cmds.focus(ui.Id.none()) }
@@ -453,16 +452,12 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .Show(i) => if i < s.hub.photos.len() { MediaHost.show(s.hub.photos[i], 0) }
         .Local => {
             let path = media_input(0)
-            if path == "" { return }
-            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
-            let text = media_text(2, path)
-            import_channels(mut s, text)
-            if s.status == "" { remember_playlist(mut s, path); persist(mut s) }
+            if path != "" {
+                s.hub.live.editor = LiveEditor { open: true, adding: true, name: file_stem(media_name(path)), path: move path }
+                cmds.focus(live_editor_id("name"))
+            }
         }
-        .Remote => {
-            let address = media_input(1)
-            if address != "" { request_feed(mut s, address, 1) }
-        }
+        .Remote => live_action(mut s, .Add, mut cmds)
         .Direct => {
             let address = media_input(2)
             launch_stream(mut s, address, "Live TV", mut cmds)
@@ -474,29 +469,40 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             launch_stream(mut s, channel, label, mut cmds)
             if s.status == "" {
                 note_live_channel(mut s, i, stepping)
-                if s.prefs.track_history { record_channel(mut s, i); persist(mut s) }
+                if s.prefs.track_history {
+                    record_channel(mut s, i)
+                    if s.hub.guide.recent_only { refresh_matches(mut s.hub, s.prefs) }
+                    persist(mut s)
+                }
             }
         }
         .Star(i) => if i < s.hub.channels.len() {
             toggle_channel_star(mut s, i)
+            refresh_matches(mut s.hub, s.prefs)
             persist(mut s)
         }
-        .Favorites => { s.hub.favorites = !s.hub.favorites; s.hub.channel_page = 0 }
-        .Filter(text) => { s.hub.filter = move text; s.hub.channel_page = 0 }
+        .Favorites => { s.hub.favorites = !s.hub.favorites; s.hub.channel_page = 0; refresh_matches(mut s.hub, s.prefs) }
+        .Filter(text) => {
+            s.hub.filter = move text
+            s.hub.channel_page = 0
+            s.hub.live.find = if s.hub.guide.schedule is .Some(_) { s.hub.filter.clone() } else { "" }
+            s.hub.live.found = Map.new<str, bool>()
+            refresh_matches(mut s.hub, s.prefs)
+        }
         .Channels(n) => s.hub.channel_page = n
-        .Catalog(kind) => cinemeta(mut s, kind, "")
+        .Catalog(kind) => discover_browse(mut s, kind, "")
         .Search(kind) => {
             let text = ""
             if s.hub.discover_search && s.hub.discover_query.trim() != "" {
                 let query = s.hub.discover_query.trim()
                 if query.len() > 256 { s.status = "Try a shorter title."; return }
-                if SettingsHost.confirm("Search Cinemeta?", "Send your search text and media type to Cinemeta to look for matching titles?") != 1 {
+                if SettingsHost.confirm("Search the online catalog?", "Send your search text and media type to the selected catalog provider?") != 1 {
                     cmds.focus(page_frame_id(s).child("search-box").child("query"))
                     return
                 }
-                std.url.encode_component(mut text, query)
+                text = query.clone()
             } else { text = media_input(5) }
-            if text != "" { cinemeta(mut s, kind, text) }
+            if text != "" { discover_browse(mut s, kind, text) }
         }
         .Manifest => {
             let url = media_input(4)

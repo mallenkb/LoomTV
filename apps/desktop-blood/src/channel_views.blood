@@ -37,7 +37,7 @@ priv fn channel_program(s: State, airing: Airing, width: f32, mut v: ui.View<Msg
 fn channel_card(s: State, i: u64, width: f32, starred: bool, mut v: ui.View<Msg>) {
     let channel = s.hub.channels[i]
     let program = match s.hub.guide.schedule {
-        .Some(schedule) => current_airing(schedule, channel, s.hub.guide.now)
+        .Some(schedule) => current_airing(schedule, channel, s.hub.guide.now + s.hub.live.guide_from)
         .None => Airing {}
     }
     let heading = type_style(mut v, 14.0, ink(), true)
@@ -53,7 +53,9 @@ fn channel_card(s: State, i: u64, width: f32, starred: bool, mut v: ui.View<Msg>
         let hover = v.hover_within(scope)
         v.row("station", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.row("logo", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center, style: logo }) { mut v =>
-                glyph(s, mut v, "television", "television-placeholder", 32.0)
+                let image = channel_logo(s, i)
+                if image.is_none() { glyph(s, mut v, "television", "television-placeholder", 32.0) }
+                else { v.image("picture", ui.Size { w: 48.0, h: 48.0 }, image) }
             }
             v.col("station-name", ui.Box { gap: 1.0 }) { mut v =>
                 v.text_box("name", channel.name, .Fill, .Fixed(20.0), heading)
@@ -82,42 +84,49 @@ fn channel_card(s: State, i: u64, width: f32, starred: bool, mut v: ui.View<Msg>
 }
 
 fn channel_matches(s: State, query: str, i: u64, starred: bool) -> bool {
-    let entry = s.hub.channels[i]
-    let guide = s.hub.guide
-    if s.hub.favorites && !starred { return false }
+    station_matches(s.hub, s.prefs, query, i, starred)
+}
+
+priv fn station_matches(hub: MediaHub, prefs: Preferences, query: str, i: u64, starred: bool) -> bool {
+    let entry = hub.channels[i]
+    let guide = hub.guide
+    if entry.health == 2 { return false }
+    if hub.favorites && !starred { return false }
     if guide.geo == 1 && entry.geo_blocked || guide.geo == 2 && !entry.geo_blocked { return false }
     if guide.recent_only {
         let found = false
-        let key = channel_key(s, i)
-        for item in s.prefs.recent_channels { if item == key { found = true; break } }
+        let key = station_key(hub, prefs, i)
+        for item in prefs.recent_channels { if item == key { found = true; break } }
         if !found { return false }
     }
     if !channel_in_group(entry.info, guide.group) || !channel_in_group(entry.info, guide.subcategory) { return false }
-    if query == "" { return true }
-    let searchable = std.text.lower("${entry.name} ${entry.info} ${entry.id}")
+    if query == "" || hub.live.found.contains(entry.id) { return true }
+    let searchable = if entry.text != "" { entry.text.clone() } else { std.text.lower("${entry.name} ${entry.info} ${entry.id}") }
     for term in std.text.split_whitespace(query) {
         if !searchable.contains(term) { return false }
     }
     true
 }
 
-fn matching_channels(s: State) -> Vec<u64> {
-    let count = s.hub.channels.len()
-    let query = std.text.lower(s.hub.filter.trim())
+fn matching_channels(s: State) -> Vec<u64> { match_channels(s.hub, s.prefs) }
+
+fn match_channels(hub: MediaHub, prefs: Preferences) -> Vec<u64> {
+    let count = hub.channels.len()
+    let query = std.text.lower(hub.filter.trim())
     let stars = Map.new<str, bool>()
-    if s.hub.favorites { for key in s.prefs.channel_favorites { stars.insert(key.clone(), true) } }
+    if hub.favorites { for key in prefs.channel_favorites { stars.insert(key.clone(), true) } }
     let result = Vec.new<u64>()
     for pos in 0..count {
-        let i = if s.hub.guide.order.len() == count { s.hub.guide.order[pos] } else { pos }
-        let starred = s.hub.favorites && (stars.contains(channel_star(s, i)) || stars.contains(s.hub.channels[i].name))
-        if channel_matches(s, query, i, starred) { result.push(i) }
+        let i = if hub.guide.order.len() == count { hub.guide.order[pos] } else { pos }
+        let starred = hub.favorites && (stars.contains("station:${station_key(hub, prefs, i)}") || stars.contains(hub.channels[i].name))
+        if station_matches(hub, prefs, query, i, starred) { result.push(i) }
     }
-    if s.hub.guide.recent_only {
+    if hub.guide.recent_only {
         let ranks = Map.new<u64, u64>()
-        for rank in 0..s.prefs.recent_channels.len() { ranks.insert(s.prefs.recent_channels[rank], rank) }
+        for rank in 0..prefs.recent_channels.len() { ranks.insert(prefs.recent_channels[rank], rank) }
         result.sort_by(|a: u64, b: u64| -> std.Ordering {
-            let left = ranks.get_cloned(channel_key(s, a)) ?? CHANNEL_HISTORY_LIMIT
-            let right = ranks.get_cloned(channel_key(s, b)) ?? CHANNEL_HISTORY_LIMIT
+            let left = ranks.get_cloned(station_key(hub, prefs, a)) ?? CHANNEL_HISTORY_LIMIT
+            let right = ranks.get_cloned(station_key(hub, prefs, b)) ?? CHANNEL_HISTORY_LIMIT
             left.cmp(right).then(a.cmp(b))
         })
     }
@@ -205,12 +214,22 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
     let g = s.hub.guide
     let heading = type_style(mut v, 20.0, ink(), true)
     let soft = type_style(mut v, 14.0, muted(), false)
-    let name = if g.remote || s.prefs.playlist == "" || count == 0 { "Live TV" }
+    let name = if s.hub.live.source != "" { live_title(s) } else if g.remote || s.prefs.playlist == "" || count == 0 { "Live TV" }
         else { file_stem(media_name(s.prefs.playlist)) }
-    let note = if count == 0 { "Add a playlist to watch live channels." }
+    let note = if count == 0 && s.prefs.live_sources.len() > 0 { if s.hub.live.failed { "Channels unavailable" } else { "Loading channels…" } }
+        else if count == 0 { "Add a playlist to watch live channels." }
         else if total == 1 { "1 channel" } else { "$total channels" }
     if count > 0 && s.hub.filter.trim() != "" { note.push(" matching") }
-    if count > 0 && s.prefs.playlist == "" && !g.remote { note.push(" · Never refreshed") }
+    if live_index(s.prefs, s.hub.live.source) is .Some(index) {
+        let source = s.prefs.live_sources[index]
+        if source.refreshed > 0 && s.hub.guide.now >= source.refreshed {
+            let age = s.hub.guide.now - source.refreshed
+            if age < 60 { note.push(" · Updated just now") }
+            else if age < 3600 { note.push(" · Updated ${age / 60} min ago") }
+            else if age < 86400 { note.push(" · Updated ${age / 3600} hr ago") }
+            else { note.push(" · Updated ${age / 86400} d ago") }
+        }
+    }
     let header = v.style(ui.Style { bg: .Some(black()) })
     v.col("header", ui.Box { style: header, gap: 16.0, pad: ui.Insets { top: 12.0, bottom: 17.0 } }) { mut v =>
         v.row("channel-header", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
@@ -220,6 +239,9 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
             }
             v.on_click(.MediaOp(.Guide(.Manage)))
             v.describe(0u8, "Playlists and guide")
+            if count > 0 && s.hub.live.source != "" {
+                action(s, mut v, "manage", if g.showing { "Done" } else { "Sources" }, false, .MediaOp(.Guide(.Manage)))
+            }
             if count > 0 {
                 let field = v.style(ui.Style {
                     bg: .Some(ui.Color.from_rgb(0x0a0a0c, 1.0)), border: .Some(ui.Color.from_rgb(0x222224, 1.0)),
@@ -274,33 +296,80 @@ priv fn live_section(s: State, mut v: ui.View<Msg>, visible: Vec<u64>, start: u6
     }
 }
 
+// Preserve the full scroll extent while drawing only rows near the viewport.
+priv fn live_grid(s: State, mut v: ui.View<Msg>, width: f32) {
+    let live = s.hub.live
+    if live.lines.len() == 0 { return }
+    let (first, end) = live_window(live.lines, live.scroll, live.height)
+    let last = live.lines[live.lines.len() - 1]
+    let columns = std.num.max<u64>(1, live.columns)
+    let cell = (width + 12.0) / columns.to_f32() - 12.0
+    let label = type_style(mut v, 14.0, ink(), true)
+    v.col("grid", ui.Box {}) { mut v =>
+        let y: f32 = 0.0
+        for index in first..end {
+            let line = live.lines[index]
+            if line.y > y { v.spacer("before-$index", .Fill, .Fixed(line.y - y)) }
+            v.row_ix(index, ui.Box { h: .Fixed(line.h), gap: 12.0 }) { mut v =>
+                if line.title {
+                    let first_item = live.matches[line.start]
+                    v.text_box("section", channel_category(s.hub.channels[first_item].info), .Fill, .Fixed(20.0), label)
+                } else {
+                    for pos in line.start..line.start + line.count {
+                        let i = live.matches[pos]
+                        channel_card(s, i, cell, channel_favorite(s, i), mut v)
+                    }
+                }
+            }
+            y = line.y + line.h
+        }
+        if y < last.y + last.h { v.spacer("below", .Fill, .Fixed(last.y + last.h - y)) }
+    }
+}
+
 fn live_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked || s.prefs.child { return }
     let width = catalog_width(mut v)
     let count = s.hub.channels.len()
-    let offset = s.hub.channel_page
-    let matches = matching_channels(s)
-    let total = matches.len()
-    let visible = Vec.new<u64>()
-    for pos in offset..media_end(offset, total, 20) { visible.push(matches[pos]) }
+    let persistent = s.hub.live.source != ""
+    let matches = if persistent { Vec.new<u64>() } else { matching_channels(s) }
+    let total = if persistent { s.hub.live.matches.len() } else { matches.len() }
     live_header(s, mut v, width, total)
     v.col("content", ui.Box { gap: 24.0, pad: ui.Insets { top: 24.0 } }) { mut v =>
         if count == 0 || s.hub.guide.showing {
+            live_settings(s, mut v)
             v.row("sources", ui.Box { gap: 8.0 }) { mut v =>
-                action(s, mut v, "local", "Open playlist", true, .MediaOp(.Local))
-                action(s, mut v, "remote", "Load from HTTPS", false, .MediaOp(.Remote))
                 action(s, mut v, "direct", "Play stream URL", false, .MediaOp(.Direct))
-                if count > 0 { action(s, mut v, "done", "Done", false, .MediaOp(.Guide(.Manage))) }
+                if count > 0 && !persistent { action(s, mut v, "done", "Done", false, .MediaOp(.Guide(.Manage))) }
             }
-            if count > 0 { schedule_controls(s, mut v) }
+            if count > 0 && !persistent { schedule_controls(s, mut v); guide_panel(s, mut v) }
+            pending_feed(s, mut v)
+            return
         }
-        pending_feed(s, mut v)
-        guide_panel(s, mut v)
-        if count == 0 { return }
+        if live_index(s.prefs, s.hub.live.source) is .Some(index) {
+            let source = s.prefs.live_sources[index]
+            let note = type_style(mut v, 14.0, muted(), false)
+            if source.error != "" { v.text_box("error", "${source.error} Showing the last saved channels.", .Fill, .Hug, note) }
+            if source.warning != "" { v.text_box("warning", source.warning, .Fill, .Hug, note) }
+            if source.programs > 0 {
+                let offset = s.hub.live.guide_from
+                v.row("guide-time", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if offset > 0 { action(s, mut v, "earlier", "Earlier", false, .MediaOp(.Live(.Earlier))) }
+                    action(s, mut v, "now", "Now", offset == 0, .MediaOp(.Live(.Now)))
+                    if offset < 28800 { action(s, mut v, "later", "Later", false, .MediaOp(.Live(.Later))) }
+                    if offset > 0 { v.text("time", "In ${offset / 3600} hr", note) }
+                }
+            }
+        }
         if total == 0 {
             let soft = type_style(mut v, 14.0, muted(), false)
             v.text("empty", "No channels match that search.", soft)
+            return
         }
+        if persistent { live_grid(s, mut v, width); return }
+        let offset = s.hub.channel_page
+        let visible = Vec.new<u64>()
+        for pos in offset..media_end(offset, total, 20) { visible.push(matches[pos]) }
         let start: u64 = 0
         while start < visible.len() {
             let title = if s.hub.guide.sort == 0 { channel_category(s.hub.channels[visible[start]].info) } else { "" }

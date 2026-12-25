@@ -207,7 +207,10 @@ priv fn hero_stats(s: State, i: u64, mut v: ui.View<Msg>) {
         let info = s.titles.titles[t]
         if year == "" { year = info.year.clone() }
         score = info.rating
-        if s.detail is .Some(_) { duration = info.runtime.clone() }
+        if s.detail is .Some(_) {
+            duration = info.runtime.clone()
+            if duration == "" && item.kind == "Movie" { duration = hero_runtime(info.media.duration / 60) }
+        }
     }
     if item.kind == "Movie" && s.detail is .Some(_) {
         for record in s.prefs.history {
@@ -247,7 +250,7 @@ priv fn hero_pager(s: State, i: u64, mut v: ui.View<Msg>) {
             let w: f32 = 6.0 + 26.0*weight
             v.row_ix(n, ui.Box { w: .Fixed(w+8.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Hero(target))
-                v.describe(if active { ui.SELECTED } else { 0u8 }, "Show ${s.items[target].title}")
+                v.describe(if active { ui.SELECTED } else { 0u8 }, "Show ${display_title(s, target)}")
                 v.rect("dot", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: mark })
             }
         }
@@ -306,7 +309,7 @@ priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     }
     v.stack("play", ui.Box { w: .Fixed(width), h: .Fixed(56.0), style }) { mut v =>
         v.on_click(.Play(i))
-        v.describe(0u8, "$label ${s.items[i].title}")
+        v.describe(0u8, "$label ${display_title(s, i)}")
         if duration > resume {
             let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.20)) })
             let progress = width * resume.to_f32() / duration.to_f32()
@@ -330,7 +333,7 @@ fn current_heading(s: State) -> str {
     if s.locked || !is_shelf_view(s) || s.detail is .Some(_) { return "" }
     let .Some(i) = s.browse.featured else { return "" }
     if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
-    let title = s.items[i].title
+    let title = display_title(s, i)
     let split = title.find(":") ?? title.len()
     if split > 0 && split+1 < title.len() { return title[..split].trim().clone() }
     title.clone()
@@ -341,7 +344,7 @@ priv fn home_copy(s: State, i: u64, inset: f32, reveal: f32, mut v: ui.View<Msg>
     let title_size = std.num.clamp<f32>(v.width() * 0.042, 36.0, 60.0)
     let summary_size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 24.8)
     let heading = hero_text(mut v, title_size, ui.FACE_BOLD, accent(s))
-    let title = s.items[i].title
+    let title = display_title(s, i)
     let split = title.find(":") ?? title.len()
     let label = current_heading(s)
     let logo = poster_id(s.posters, logo_key(s, i))
@@ -434,8 +437,8 @@ priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
                 let logo = poster_id(s.posters, logo_key(s, i))
                 if !logo.is_none() && v.width() >= 1100.0 {
                     v.image("logo", ui.Size { w: 280.0, h: 90.0 }, logo)
-                    v.describe(0u8, s.items[i].title)
-                } else { v.text_box("title", s.items[i].title, .Fill, .Hug, heading) }
+                    v.describe(0u8, display_title(s, i))
+                } else { v.text_box("title", display_title(s, i), .Fill, .Hug, heading) }
                 hero_metadata(s, i, true, mut v)
                 hero_stats(s, i, mut v)
             }

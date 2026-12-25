@@ -29,7 +29,8 @@ fn sync_icons(mut icons: Vec<ui.ImageId>, mut window: ui.Window) -> bool needs {
         let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
         for i in icons.len()..ICON_COUNT {
             let dark = i == glyph_index("clapperboard-black") || i == glyph_index("play-black") ||
-                i == glyph_index("bookmark-fill-black") || i == glyph_index("folder-plus-black") || i == glyph_index("scan-search-black")
+                i == glyph_index("bookmark-fill-black") || i == glyph_index("folder-plus-black") || i == glyph_index("scan-search-black") ||
+                i == glyph_index("star-black") || i == glyph_index("skip-forward-black")
             let valid = glyph_pixels(glyph_mask(i), dark, mut pixels)
             if i == glyph_index("star") {
                 for j in 0..2304 {

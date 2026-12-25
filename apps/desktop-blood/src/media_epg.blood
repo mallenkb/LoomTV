@@ -3,13 +3,14 @@ namespace loom
 struct Programme {
     channel: str = ""
     title: str = ""
+    about: str = ""
     start: u64 = 0
     stop: u64 = 0
 }
 
 struct Schedule {
     programs: Vec<Programme>
-    aliases: Map<str, str>
+    aliases: Map<str, str> = Map.new<str, str>()
     local_times: Map<u64, str> = Map.new<u64, str>()
 }
 

@@ -79,7 +79,7 @@ fn profile_permits(s: State, msg: Msg) -> bool {
         }
         .Favorite(i) | .Bookmark(i) => child_item(s, i)
         .Watched(i) => child_item(s, i)
-        .Transport(op) => op is .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Minute(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
+        .Transport(op) => op is .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Nudge(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
         .Query(_) | .Clear | .Next | .Previous | .Back | .Sort | .Filter | .Dismiss => true
         .Prompt(_, _) | .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
         _ => false
@@ -164,6 +164,8 @@ fn import_backup(mut s: State) needs { std.sys.Fs, std.sys.Env, Player, Settings
             if has_guardian(p) && !has_guardian(s.prefs) && !authorize(mut s, 1) { return }
             if SettingsHost.confirm("Replace all profiles?", "This replaces local preferences, folders, lists and history. LoomTV will scan the folders in the backup. Media files stay on disk.") == 0 { return }
             finish(mut s)
+            // Moves already taken in must not be applied to these paths again.
+            p.organize_seen = s.prefs.organize_seen
             if !save_preferences(p) { s.status = "Could not save the imported profiles."; return }
             s.prefs = move p
             s.profile_generation += 1

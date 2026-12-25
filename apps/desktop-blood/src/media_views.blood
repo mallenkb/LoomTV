@@ -149,9 +149,22 @@ fn manifest_rows(s: State, entries: Vec<HubEntry>, offset: u64, mut v: ui.View<M
 
 fn discover_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked || s.prefs.child { return }
-    if s.hub.archive.open { archive_panel(s, mut v); return }
-    discover_navigation(s, mut v)
-    pending_feed(s, mut v)
+    if s.page == .Settings {
+        addon_manifest_button(s, mut v)
+    } else {
+        if s.hub.archive.open { archive_panel(s, mut v); return }
+        discover_navigation(s, mut v)
+        pending_feed(s, mut v)
+    }
+    if discover_busy(s) {
+        let label = if s.hub.provider.job == "review" { "Checking add-on…" }
+            else if s.hub.provider.job == "install" { "Installing add-on…" }
+            else if s.hub.provider.job == "sources" { "Finding streams…" }
+            else if s.hub.provider.job == "detail" { "Loading details…" }
+            else { "Loading titles…" }
+        v.text("discover-loading", label, type_style(mut v, 14.0, muted(), false))
+    }
+    if s.page == .Settings { installed_addons(s, mut v); return }
     if s.hub.provider.id != "" { provider_details(s, mut v); return }
     installed_addons(s, mut v)
     v.col("catalog", ui.Box { gap: 20.0 }) { mut v =>
@@ -160,10 +173,10 @@ fn discover_panel(s: State, mut v: ui.View<Msg>) {
             discover_grid(s, mut v)
         }
     }
-    if s.hub.provider.can_skip && s.hub.pending == 0 {
+    if (s.hub.provider.can_skip || s.hub.provider.catalog_offset > 0) && !discover_busy(s) {
         v.row("remote-pages", ui.Box { gap: 10.0 }) { mut v =>
             if s.hub.provider.catalog_offset > 0 { action(s, mut v, "first", "First results", false, .MediaOp(.Addon(.Earlier))) }
-            if s.hub.catalog.len() > 0 { action(s, mut v, "more", "Fetch more titles", false, .MediaOp(.Addon(.More))) }
+            if s.hub.provider.can_skip { action(s, mut v, "more", "Fetch more titles", false, .MediaOp(.Addon(.More))) }
         }
     }
     if s.hub.catalogs.len() > 0 {

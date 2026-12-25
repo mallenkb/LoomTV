@@ -4,7 +4,7 @@ namespace loom
 enum Page { Home, Pinned, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
 
 enum Msg {
-    CoverageScan, CoverageAuto
+    CoverageScan, CoverageAuto, Lookup(LookupAction)
     SeriesOp(SeriesOp)
     Input(InputAction)
     Desktop(DesktopAction)
@@ -28,6 +28,8 @@ struct State {
     profile_generation: u64 = 0
     detection: Detection = Detection {}
     coverage: Coverage = Coverage {}
+    lookup: Lookup = Lookup {}
+    frames: Frames = Frames {}
     server_catalog: ServerCatalog = ServerCatalog {}
     commands: Commands = Commands {}
     settings: SettingsView = SettingsView {}
@@ -52,6 +54,7 @@ struct State {
     desktop: DesktopSource = DesktopSource {}
     details: Details = Details {}
     organize: Organize = Organize {}
+    health: LibraryHealth = LibraryHealth {}
     captions: Captions = Captions {}
     previews: Previews = Previews {}
     scan: Scan = Scan {}
@@ -110,9 +113,14 @@ fn advance_scan(mut s: State) needs { std.sys.Fs } {
     })
     let selected = if s.detail is .Some(i) { s.items[i].path.clone() } else { "" }
     s.items = move scan.found
+    s.browse.order.clear()
+    s.lookup.pending = true
+    s.lookup.complete = scan.skipped == 0
     reset_commands(mut s)
     s.detail = if selected == "" { .None } else { find_item(s, selected) }
     filter_items(mut s)
+    s.health.stale = true
+    organize_scanned(mut s)
 }
 
 fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
@@ -171,7 +179,7 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
     s.generation += 1
     player_volume(s.prefs.volume)
     apply_playback_defaults(mut s)
-    cmds.after(std.time.seconds(1), .Tick(s.generation))
+    cmds.after(tick_delay(s.player), .Tick(s.generation))
 }
 
 // Only natural completion starts automatic playback. The next episode
@@ -202,7 +210,7 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
     apply_track_defaults(mut s)
     let pos = player_position(s.player)
     if pos >= s.last_saved + 15 || pos < s.last_saved { save_progress(mut s) }
-    cmds.after(std.time.seconds(1), .Tick(generation))
+    cmds.after(tick_delay(s.player), .Tick(generation))
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
@@ -211,6 +219,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if s.player.asking && !(msg is .Prompt(_, .KeepWatching) | .Stop) { return }
     if s.playing != "" && !(msg is .Tick(_)) { s.player.unattended = 0 }
     // Keep profile and path references stable until a confirmed file move finishes.
+    if s.organize.unsaved && msg is .Settings(.SwitchProfile(_)) | .Settings(.Import) {
+        s.status = "Save the pending file changes before switching profiles or restoring a backup."
+        return
+    }
     if s.organize.applying && !(msg is .Tick(_)) { return }
     s.hero_started_ms = 0
     if !(msg is .ProfileMenu | .Tick(_)) { s.profile_menu = false }
@@ -244,13 +256,19 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if !s.prefs.analyze_new_media && (s.coverage.automatic || s.coverage.pending) { coverage_stop(mut s) }
             persist(mut s)
         }
-        .Metadata(a) => metadata_action(mut s, move a)
+        .Lookup(a) => lookup_action(mut s, move a)
+        .Metadata(a) => {
+            metadata_action(mut s, move a)
+            s.browse.order.clear()
+        }
         .Settings(a) => {
             if a is .SkipEdit(.Save) | .Skipping(_) | .Exclusion(.Add) | .Exclusion(.Remove(_)) {
                 coverage_stop(mut s)
                 if s.detection.running { DetectionHost.cancel() }
                 s.detection = Detection { enabled: s.detection.enabled, generation: s.generation }
             }
+            if a is .SwitchProfile(_) | .LockNow | .Import | .RefreshMetadata { lookup_close(mut s) }
+            let key_changed = a is .ProviderKey(_, _)
             let profile_generation = s.profile_generation
             let was_locked = s.locked
             let focus_language = a is .Language(.Edit(_))
@@ -259,6 +277,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let close_search = s.settings.searching && a is .CloseSearch | .Tab(_) | .ChooseSetting(_)
             let select_tab = a is .Tab(_)
             settings_action(mut s, move a)
+            if key_changed && s.settings.key_notice.ends_with("key saved.") {
+                lookup_stop(mut s)
+                s.lookup.force = true
+                s.lookup.pending = true
+            }
             if focus_language && s.settings.language_edit != 0 {
                 let row = if s.settings.language_edit == 2 { "caption-default" } else { "audio-default" }
                 let settings = ui.key("loom").child("stage").child("desktop").child("body").child("settings")
@@ -287,10 +310,13 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 MediaHost.shutdown()
                 worker_shutdown()
                 s.titles = TitleBook {}
+                s.lookup = Lookup {}
+                frames_reset(mut s)
                 s.importer = Importer {}
                 s.desktop = DesktopSource {}
                 s.details = Details {}
                 s.organize = Organize {}
+                s.health = LibraryHealth {}
                 s.captions = Captions {}
                 s.previews = Previews {}
                 s.scan = Scan {}
@@ -314,7 +340,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 filter_items(mut s)
             }
         }
-        .MediaOp(a) => media_action(mut s, move a, mut cmds)
+        .MediaOp(a) => {
+            // A manual retry may unlock the credential store. Background polls
+            // must not repeatedly prompt after an access refusal.
+            if s.hub.live.vault.refused { s.hub.live.vault = Vault {} }
+            media_action(mut s, move a, mut cmds)
+        }
         .Import(a) => import_action(mut s, move a)
         .Desktop(a) => desktop_action(mut s, move a)
         .Details(a) => {
@@ -428,7 +459,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Prompt(generation, action) => accept_playback_prompt(mut s, generation, move action, mut cmds)
         .Tick(generation) => poll_video(mut s, generation, mut cmds)
         .Pause => { player_pause(mut s.player, rewind_interval(s.prefs)); save_progress(mut s) }
-        .Seek(forward) => player_seek(forward, skip_interval(s.prefs, forward))
+        .Seek(forward) => {
+            let step = skip_interval(s.prefs, forward).to_i64()
+            nudge_player(mut s, if forward { step } else { -step })
+        }
         .SeekTo(seconds) => player_seek_to(mut s.player, seconds)
         .AddSubtitle => {
             let path = choose_subtitle()
@@ -442,10 +476,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Stop => finish(mut s)
         .Volume(level) => {
             s.prefs.volume = level
+            show_volume(mut s.player, level)
             player_volume(level)
             persist(mut s)
         }
-        .Mute => player_mute()
+        .Mute => {
+            show_volume(mut s.player, if s.player.muted { s.prefs.volume } else { 0u64 })
+            player_mute()
+        }
         .Audio => cycle_preferred_track(mut s, false)
         .Subtitles => cycle_preferred_track(mut s, true)
         .Fullscreen => player_fullscreen()

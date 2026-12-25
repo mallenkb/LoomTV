@@ -25,6 +25,14 @@ fn player_header_label(s: State) -> str {
     let .Some(i) = find_item(s, s.playing) else { return s.playing_title.clone() }
     let item = s.items[i]
     if item.kind != "Series" || item.episode == "" { return s.playing_title.clone() }
+    let (code, name) = player_episode_label(s, i)
+    if name == "" { return move code }
+    "$code – $name"
+}
+
+// The episode code and its title. The title is empty while it is unknown.
+fn player_episode_label(s: State, i: u64) -> (str, str) {
+    let item = s.items[i]
     let order = if item.episode_order != 0 { item.episode_order } else { episode_number(item.episode) }
     let number = order % 1000
     let code = "S${two_digits(order / 1000)}E${two_digits(number)}"
@@ -34,8 +42,8 @@ fn player_header_label(s: State) -> str {
             if ep.order == order && ep.title.trim() != "" { name = ep.title.trim().clone(); break }
         }
     }
-    if name == "" || name == "Episode $number" || name == code { return move code }
-    "$code – $name"
+    if name == "Episode $number" || name == code { return (move code, "") }
+    (move code, move name)
 }
 
 priv fn player_header_live(mut v: ui.View<Msg>) {

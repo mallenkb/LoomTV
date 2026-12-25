@@ -3,6 +3,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #import "../../desktop/native/libmpv/render-bridge/bridge.m"
+#include "player-backdrops.h"
 #pragma clang diagnostic pop
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
@@ -426,6 +427,28 @@ static BOOL attachVideo(BOOL network) {
         loom_player_close();
         return NO;
     }
+    LMView *view = core->view;
+    LoomBackdrops *backdrops = [LoomBackdrops new];
+    backdrops.host = view;
+    dispatch_sync(view->renderQueue, ^{ view.subtitleBlur = backdrops; });
+    return YES;
+}
+
+// Pill shapes in window points as [x, y, width, height, radius], from the top left.
+static BOOL setBackdrops(LMEngine *core, NSArray *shapes) {
+    if (![shapes isKindOfClass:NSArray.class] || shapes.count > LOOM_BACKDROP_LIMIT) return NO;
+    for (NSArray *shape in shapes) {
+        if (![shape isKindOfClass:NSArray.class] || shape.count != 5) return NO;
+        for (NSNumber *value in shape) {
+            if (![value isKindOfClass:NSNumber.class] || !isfinite(value.doubleValue) || fabs(value.doubleValue) > 100000) return NO;
+        }
+    }
+    LMView *view = core->view;
+    if (!view || ![view.subtitleBlur isKindOfClass:LoomBackdrops.class]) return NO;
+    LoomBackdrops *backdrops = (LoomBackdrops *)view.subtitleBlur;
+    backdrops.pointWidth = surface.superview.bounds.size.width;
+    dispatch_async(view->renderQueue, ^{ [backdrops setBackdrops:shapes]; });
+    [view scheduleRender:YES];
     return YES;
 }
 
@@ -521,6 +544,7 @@ static BOOL embeddedCommand(NSDictionary *message) {
         video.fitPending = YES;
         return YES;
     }
+    if ([args[0] isEqual:@"loom-backdrops"] && args.count == 2) return setBackdrops(core, args[1]);
     if ([args[0] isEqual:@"loom-controls"] && args.count == 2) {
         NSView *root = surface.superview;
         if (!root || !NSThread.isMainThread || ![args[1] isKindOfClass:NSNumber.class]) return NO;

@@ -1,0 +1,494 @@
+namespace loom
+
+// Background work for live TV: refreshing sources, loading a channel list, stream
+// checks and guide listings. Each request goes to a Node worker on stdin.
+
+fn live_request(mut s: State, slot: u64, script: str, move request: LiveRequest) -> bool
+    needs { WorkerHost, MediaHost, std.sys.Env } {
+    request.dir = media_folder()
+    request.key = live_key(mut s)
+    if request.dir == "" || request.key == "" { return false }
+    WorkerHost.start(slot, script, std.json.encode(request)) == 1i32
+}
+
+fn live_refresh(mut s: State, id: str) {
+    let live = s.hub.live
+    if live.refreshing == id { return }
+    for waiting in live.queue { if waiting == id { return } }
+    s.hub.live.queue.push(id.clone())
+}
+
+priv fn playlist_request(mut s: State, id: str) -> Option<LiveRequest> needs { MediaHost } {
+    let .Some(i) = live_index(s.prefs, id) else { return .None }
+    if !open_vault(mut s.hub.live.vault) { return .None }
+    if s.prefs.live_sources[i].path != "" {
+        return .Some(LiveRequest { cmd: "playlist", dir: "", id: id.clone(), path: s.prefs.live_sources[i].path.clone(), guide: secret_source(s.hub.live.vault, id).guide })
+    }
+    let secret = secret_source(s.hub.live.vault, id)
+    if secret.playlist == "" { return .None }
+    .Some(LiveRequest { cmd: "playlist", dir: "", id: id.clone(), url: secret.playlist, guide: secret.guide })
+}
+
+priv fn source_error(mut s: State, id: str, message: str) {
+    if s.hub.live.editor.busy && s.hub.live.editor.id == id {
+        s.hub.live.editor.busy = false
+        s.hub.live.editor.error = message.clone()
+    }
+    if live_index(s.prefs, id) is .Some(i) { s.prefs.live_sources[i].error = message.clone() }
+}
+
+priv fn next_refresh(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.hub.live.refreshing != "" { return false }
+    if s.hub.live.forgotten.try_remove(0) is .Some(deleted) {
+        if live_request(mut s, SLOT_MEDIA, "live", LiveRequest { cmd: "forget", dir: "", id: move deleted }) {
+            s.hub.live.refreshing = "-"
+            s.hub.live.guide_stage = false
+        } else { s.status = "Could not clear the saved channel list." }
+        return true
+    }
+    if s.hub.live.queue.len() == 0 { return false }
+    let id = s.hub.live.queue.try_remove(0) ?? ""
+    let editor = s.hub.live.editor
+    let request = if editor.busy && editor.id == id {
+        Option<LiveRequest>.Some(LiveRequest { cmd: "playlist", dir: "", id: id.clone(), url: editor.playlist.trim().clone(), path: editor.path.clone(), guide: editor.guide.trim().clone() })
+    } else { playlist_request(mut s, id) }
+    let started = match move request {
+        .Some(r) => live_request(mut s, SLOT_MEDIA, "live", move r)
+        .None => false
+    }
+    if started { s.hub.live.refreshing = move id; s.hub.live.guide_stage = false }
+    else {
+        source_error(mut s, id, if s.hub.live.vault.refused { VAULT_REFUSED } else { "The playlist link is missing. Edit the source and enter it again." })
+        persist(mut s)
+    }
+    true
+}
+
+// The dialog's entries become a saved source only after its playlist was read.
+priv fn accept_editor(mut s: State, id: str) -> bool needs { MediaHost } {
+    let editor = s.hub.live.editor.clone_entries()
+    put_source(mut s.hub.live.vault, SecretSource { id: id.clone(), playlist: editor.playlist.trim().clone(), guide: editor.guide.trim().clone() })
+    if !save_vault(mut s.hub.live.vault) {
+        s.hub.live.vault = Vault {}
+        s.hub.live.editor.busy = false
+        s.hub.live.editor.error = VAULT_UNSAVED
+        return false
+    }
+    if live_index(s.prefs, id) is .Some(i) {
+        s.prefs.live_sources[i].name = clip_name(editor.name)
+        s.prefs.live_sources[i].icon = editor.icon.clone()
+        s.prefs.live_sources[i].path = editor.path.clone()
+    } else {
+        s.prefs.live_sources.push(LiveSource { id: id.clone(), name: clip_name(editor.name), icon: editor.icon.clone(), path: editor.path.clone() })
+    }
+    if live_index(s.prefs, id) is .Some(index) { s.prefs.live_sources[index].guide_path = editor.guide_path.clone() }
+    if s.page == .Live && s.hub.live.source == "" { s.hub.live.source = id.clone() }
+    s.hub.live.editor = LiveEditor {}
+    true
+}
+
+fn LiveEditor.clone_entries(e: LiveEditor) -> LiveEditor {
+    LiveEditor { id: e.id.clone(), name: e.name.clone(), playlist: e.playlist.clone(), guide: e.guide.clone(), path: e.path.clone(), guide_path: e.guide_path.clone(), icon: e.icon.clone() }
+}
+
+priv fn playlist_done(mut s: State, id: str, text: str) needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    let reply = std.json.decode<PlaylistReply>(text) ?? PlaylistReply { error: LIVE_STOPPED }
+    s.hub.live.refreshing = ""
+    if reply.error != "" { source_error(mut s, id, reply.error); persist(mut s); return }
+    if s.hub.live.editor.busy && s.hub.live.editor.id == id && !accept_editor(mut s, id) { return }
+    let .Some(i) = live_index(s.prefs, id) else { return }
+    s.prefs.live_sources[i].channels = reply.channels
+    s.prefs.live_sources[i].insecure = reply.insecure
+    s.prefs.live_sources[i].invalid = reply.invalid
+    s.prefs.live_sources[i].refreshed = reply.refreshed
+    s.prefs.live_sources[i].guide = reply.guide || s.prefs.live_sources[i].guide_path != ""
+    s.prefs.live_sources[i].error = ""
+    s.prefs.live_sources[i].warning = ""
+    persist(mut s)
+    if s.hub.live.source == id { cancel_live_query(mut s); s.hub.live.loaded = ""; s.hub.live.failed = false }
+    let guide = secret_source(s.hub.live.vault, id).guide
+    let request = LiveRequest { cmd: "guide", dir: "", id: id.clone(), guide, guide_path: s.prefs.live_sources[i].guide_path.clone(), count: s.prefs.live_sources[i].programs }
+    if live_request(mut s, SLOT_MEDIA, "live", move request) { s.hub.live.refreshing = id.clone(); s.hub.live.guide_stage = true }
+    s.hub.live.check_only = id.clone()
+    s.hub.live.check_age = 1800
+    s.hub.live.check_after = live_clock()
+}
+
+priv fn guide_done(mut s: State, id: str, text: str) needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    let reply = std.json.decode<GuideReply>(text) ?? GuideReply { warning: "The guide could not be read." }
+    s.hub.live.refreshing = ""
+    s.hub.live.guide_stage = false
+    let .Some(i) = live_index(s.prefs, id) else { return }
+    s.prefs.live_sources[i].warning = if reply.error != "" { reply.error.clone() } else { reply.warning.clone() }
+    if reply.error == "" { s.prefs.live_sources[i].programs = reply.entries }
+    persist(mut s)
+    if s.hub.live.source == id { cancel_live_query(mut s); s.hub.live.loaded = ""; s.hub.live.failed = false }
+}
+
+priv fn poll_refresh(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.hub.live.refreshing == "" { return next_refresh(mut s) }
+    let id = s.hub.live.refreshing.clone()
+    let text = match worker_poll(SLOT_MEDIA) { .Running => return false, .Failed => "", .Done(text) => move text }
+    if id == "-" {
+        s.hub.live.refreshing = ""
+        if text == "" || text.contains("\"error\"") { s.status = "Could not clear the saved channel list." }
+        return true
+    }
+    if s.hub.live.guide_stage { guide_done(mut s, id, text) } else { playlist_done(mut s, id, text) }
+    true
+}
+
+// Guide listings for the channels on screen, and for those in the player's guide.
+priv fn wanted_programs(s: State) -> Vec<str> {
+    let keys = Vec.new<str>()
+    if !(s.hub.guide.schedule is .Some(_)) { return move keys }
+    let indices = if s.playing != "" { live_player_visible(s) } else if s.page == .Live { live_on_screen(s) } else { Vec.new<u64>() }
+    for i in indices {
+        let channel = s.hub.channels[i]
+        if channel.id == "" || !channel.listed || s.hub.live.asked.contains(channel.id) { continue }
+        if keys.len() < 400 { keys.push(channel.id.clone()) }
+    }
+    move keys
+}
+
+priv fn add_programs(mut s: State, keys: Vec<str>, move reply: WindowReply) needs { MediaHost } {
+    if !(s.hub.guide.schedule is .Some(_)) { return }
+    let programs = Vec.new<Programme>()
+    let fresh = Map.new<str, bool>()
+    for key in keys { fresh.insert(key.clone(), true) }
+    if s.hub.guide.schedule is .Some(old) {
+        for item in old.programs { if !fresh.contains(item.channel) { programs.push(item.clone_item()) } }
+    }
+    for n in 0..std.num.min<u64>(keys.len(), reply.rows.len()) {
+        for row in reply.rows[n] {
+            programs.push(Programme { channel: keys[n].clone(), title: row.title.clone(), about: row.about.clone(), start: row.start, stop: row.end })
+        }
+    }
+    programs.sort_by(|a: Programme, b: Programme| -> std.Ordering { a.channel.cmp(b.channel).then(a.start.cmp(b.start)) })
+    let next = Schedule { programs: move programs }
+    if std.mem.replace(mut s.hub.guide.schedule, .None) is .Some(old) { next.local_times = move old.local_times }
+    localize_guide(mut next)
+    s.hub.guide.schedule = .Some(move next)
+}
+
+fn Programme.clone_item(p: Programme) -> Programme {
+    Programme { channel: p.channel.clone(), title: p.title.clone(), about: p.about.clone(), start: p.start, stop: p.stop }
+}
+
+priv fn ask(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env } {
+    if s.page == .Live && s.hub.live.source == "" && s.prefs.live_sources.len() > 0 { s.hub.live.source = s.prefs.live_sources[0].id.clone() }
+    let id = s.hub.live.source.clone()
+    if id == "" && !s.hub.live.want_states { return false }
+    if id != "" && s.page == .Live && s.playing == "" && s.hub.live.loaded != id && !s.hub.live.failed && s.hub.live.refreshing != id {
+        if live_request(mut s, SLOT_LIVE, "live", LiveRequest { cmd: "load", dir: "", id: id.clone() }) { s.hub.live.asking = .Channels }
+        else { s.hub.live.failed = true; s.status = VAULT_REFUSED }
+        return true
+    }
+    if s.hub.live.want_states {
+        s.hub.live.want_states = false
+        let ids = Vec.new<str>()
+        for source in s.prefs.live_sources { ids.push(source.id.clone()) }
+        if live_request(mut s, SLOT_LIVE, "live", LiveRequest { cmd: "state", dir: "", id, ids: move ids }) { s.hub.live.asking = .States }
+        return true
+    }
+    if id == "" || s.hub.live.loaded != id { return false }
+    let now = s.hub.guide.now
+    if s.hub.live.find != s.hub.live.finding {
+        s.hub.live.finding = s.hub.live.find.clone()
+        if s.hub.live.find.trim() == "" { s.hub.live.found = Map.new<str, bool>(); return true }
+        let query = s.hub.live.find.trim().clone()
+        if live_request(mut s, SLOT_LIVE, "live", LiveRequest { cmd: "find", dir: "", id, query, now }) { s.hub.live.asking = .Find }
+        return true
+    }
+    if now == 0 { return false }
+    if now + s.hub.live.guide_from + 3600 > s.hub.live.asked_until || s.hub.live.asked.len() > 2000 {
+        s.hub.live.asked = Map.new<str, bool>()
+        s.hub.live.asked_until = now + 43200
+    }
+    let keys = wanted_programs(s)
+    if keys.len() == 0 { return false }
+    for key in keys { s.hub.live.asked.insert(key.clone(), true) }
+    let to = s.hub.live.asked_until
+    let from = if now < 3600 { 0u64 } else { now - now % 3600 - 3600 }
+    let request = LiveRequest { cmd: "window", dir: "", id, from, to, keys: keys.clone() }
+    if live_request(mut s, SLOT_LIVE, "live", move request) { s.hub.live.window_keys = move keys; s.hub.live.asking = .Programs }
+    true
+}
+
+priv fn poll_answers(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env } {
+    if s.hub.live.asking == .Nothing { return ask(mut s) }
+    let text = match worker_poll(SLOT_LIVE) { .Running => return false, .Failed => "", .Done(text) => move text }
+    let asking = s.hub.live.asking
+    s.hub.live.asking = .Nothing
+    match asking {
+        .Channels => {
+            let reply = std.json.decode<LoadReply>(text) ?? LoadReply { error: "Channels could not be loaded." }
+            let id = s.hub.live.source.clone()
+            if reply.missing || reply.error != "" {
+                clear_channels(mut s)
+                s.hub.live.failed = true
+                // The list on disk was removed or cannot be read, so fetch it again.
+                if reply.missing { s.hub.live.failed = false; s.hub.live.loaded = id.clone(); live_refresh(mut s, id) } else { s.status = reply.error.clone() }
+                return true
+            }
+            let now = live_clock()
+            apply_channels(mut s, move reply)
+            s.hub.live.loaded = move id
+            s.hub.guide.now = now
+            s.hub.live.want_states = true
+        }
+        .States => {
+            let reply = std.json.decode<StateReply>(text) ?? StateReply { error: "stopped" }
+            if reply.error != "" { return false }
+            if s.hub.live.loaded == s.hub.live.source { let _ = apply_states(mut s, reply.states) }
+            if reply.progress is .Some(progress) { s.hub.live.progress = LiveProgress { id: progress.id.clone(), checked: progress.checked, total: progress.total } }
+            else { s.hub.live.progress = LiveProgress {} }
+            s.hub.live.counts = move reply.sources
+        }
+        .Programs => {
+            let reply = std.json.decode<WindowReply>(text) ?? WindowReply {}
+            let keys = std.mem.replace(mut s.hub.live.window_keys, Vec.new<str>())
+            add_programs(mut s, keys, move reply)
+        }
+        .Find => {
+            let reply = std.json.decode<FindReply>(text) ?? FindReply {}
+            let found = Map.new<str, bool>()
+            for key in reply.keys { found.insert(key.clone(), true) }
+            if s.hub.live.find == s.hub.live.finding {
+                s.hub.live.found = move found
+                refresh_matches(mut s.hub, s.prefs)
+            }
+        }
+        .Nothing => {}
+    }
+    true
+}
+
+// Stream checks follow Electron: shortly after launch, after a refresh and once an
+// hour. They never compete with playback.
+priv fn poll_checks(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env } {
+    let now = live_clock()
+    if now == 0 || s.prefs.live_sources.len() == 0 { return false }
+    if s.hub.live.check_after == 0 { s.hub.live.check_after = now + 10 }
+    if s.hub.live.checking {
+        if s.playing != "" {
+            WorkerHost.cancel(SLOT_HEALTH)
+            s.hub.live.checking = false
+            s.hub.live.progress = LiveProgress {}
+            s.hub.live.check_after = now + 5
+            return true
+        }
+        let text = match worker_poll(SLOT_HEALTH) {
+            .Running => {
+                if now >= s.hub.live.polled + 6 { s.hub.live.polled = now; s.hub.live.want_states = true }
+                return false
+            }
+            .Failed => ""
+            .Done(text) => move text
+        }
+        let reply = std.json.decode<HealthReply>(text) ?? HealthReply {}
+        s.hub.live.checking = false
+        s.hub.live.want_states = true
+        s.hub.live.check_only = ""
+        s.hub.live.check_age = if reply.transient > 0 { 600 } else { 86400 }
+        s.hub.live.check_after = now + (if reply.transient > 0 { 600u64 } else { 3600u64 })
+        if reply.unavailable != s.hub.live.unchecked { s.hub.live.unchecked = reply.unavailable; refresh_matches(mut s.hub, s.prefs) }
+        return true
+    }
+    if s.playing != "" || now < s.hub.live.check_after || s.hub.live.refreshing != "" || s.hub.live.queue.len() > 0 { return false }
+    let ids = Vec.new<str>()
+    for source in s.prefs.live_sources {
+        if source.channels > 0 && (s.hub.live.check_only == "" || s.hub.live.check_only == source.id) { ids.push(source.id.clone()) }
+    }
+    s.hub.live.check_after = now + 3600
+    if ids.len() == 0 { return false }
+    let fresh = s.hub.live.check_age
+    if live_request(mut s, SLOT_HEALTH, "live-health", LiveRequest { cmd: "check", dir: "", ids: move ids, fresh }) {
+        s.hub.live.checking = true
+        s.hub.live.polled = now
+        s.hub.live.want_states = true
+    }
+    true
+}
+
+@derive(std.Json)
+struct ArtRequest { dir: str, urls: Vec<str> }
+@derive(std.Json)
+struct ArtFile { url: str, path: str = "" }
+@derive(std.Json)
+struct ArtReply { error: str = "", files: Vec<ArtFile> = [] }
+
+// Pictures load by themselves for what is on screen. The worker accepts public
+// HTTPS addresses only and keeps a bounded folder of files.
+priv fn poll_art(mut s: State) -> bool needs { WorkerHost, std.sys.Env } {
+    if s.hub.live.art_busy {
+        let text = match worker_poll(SLOT_MEDIA_ART) { .Running => return false, .Failed => "", .Done(text) => move text }
+        s.hub.live.art_busy = false
+        let reply = std.json.decode<ArtReply>(text) ?? ArtReply {}
+        for file in reply.files { s.hub.live.art.insert(file.url.clone(), file.path.clone()) }
+        return true
+    }
+    let urls = Vec.new<str>()
+    let queued = Map.new<str, bool>()
+    for url in wanted_art(s) {
+        if urls.len() == 64 { break }
+        if !media_https(url) || s.hub.live.art.contains(url) || queued.contains(url) { continue }
+        queued.insert(url.clone(), true)
+        urls.push(url.clone())
+    }
+    if urls.len() == 0 { return false }
+    if s.hub.live.art.len() > 4000 { s.hub.live.art = Map.new<str, str>() }
+    // A picture that fails is not asked for again in this session.
+    for url in urls { s.hub.live.art.insert(url.clone(), "") }
+    let dir = media_folder()
+    if dir == "" { return false }
+    s.hub.live.art_busy = WorkerHost.start(SLOT_MEDIA_ART, "live-art", std.json.encode(ArtRequest { dir, urls: move urls })) == 1i32
+    false
+}
+
+priv fn wanted_art(s: State) -> Vec<str> {
+    let urls = Vec.new<str>()
+    let indices = if s.playing != "" { live_player_visible(s) } else if s.page == .Live { live_on_screen(s) } else { Vec.new<u64>() }
+    for i in indices { if s.hub.channels[i].logo != "" { urls.push(s.hub.channels[i].logo.clone()) } }
+    move urls
+}
+
+fn live_poll(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.locked || s.prefs.child { return false }
+    let changed = poll_refresh(mut s)
+    if poll_answers(mut s) { changed = true }
+    if poll_checks(mut s) { changed = true }
+    if poll_art(mut s) { changed = true }
+    changed
+}
+
+fn live_working(s: State) -> bool {
+    let live = s.hub.live
+    live.refreshing != "" || live.queue.len() > 0 || live.forgotten.len() > 0 || live.asking != .Nothing || live.art_busy
+}
+
+// Actions
+
+fn live_editor_id(field: str) -> ui.Id {
+    ui.key("loom").child("stage").child("live-dialog").child("center").child("dialog").child(field).child("value")
+}
+
+priv fn cancel_live_query(mut s: State) needs { WorkerHost } {
+    if s.hub.live.asking != .Nothing { WorkerHost.cancel(SLOT_LIVE) }
+    s.hub.live.asking = .Nothing
+    s.hub.live.window_keys.clear()
+}
+
+fn live_action(mut s: State, move op: LiveOp, mut cmds: ui.Cmds<Msg>) needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.hub.live.editor.busy { return }
+    match move op {
+        .Open(id) => {
+            if live_index(s.prefs, id) is .None { return }
+            if s.hub.live.source != id {
+                cancel_live_query(mut s)
+                clear_channels(mut s)
+            }
+            s.hub.guide.showing = false
+            s.hub.live.source = move id
+            s.hub.live.failed = false
+            cmds.send(.Go(.Live))
+        }
+        .Add => {
+            s.hub.live.editor = LiveEditor { open: true, adding: true }
+            cmds.focus(live_editor_id("name"))
+        }
+        .Edit(id) => {
+            let .Some(i) = live_index(s.prefs, id) else { return }
+            if !open_vault(mut s.hub.live.vault) { s.status = VAULT_REFUSED; return }
+            let secret = secret_source(s.hub.live.vault, id)
+            let source = s.prefs.live_sources[i]
+            s.hub.live.editor = LiveEditor { open: true, id: move id, name: source.name.clone(), icon: source.icon.clone(), path: source.path.clone(), guide_path: source.guide_path.clone(), playlist: secret.playlist, guide: secret.guide }
+            cmds.focus(live_editor_id("name"))
+        }
+        .Close => { if !s.hub.live.editor.busy { s.hub.live.editor = LiveEditor {}; cmds.focus(ui.Id.none()) } }
+        .Name(text) => s.hub.live.editor.name = move text
+        .Playlist(text) => { s.hub.live.editor.path = ""; s.hub.live.editor.playlist = move text; s.hub.live.editor.error = "" }
+        .Guide(text) => { s.hub.live.editor.guide_path = ""; s.hub.live.editor.guide = move text; s.hub.live.editor.error = "" }
+        .Icon(text) => s.hub.live.editor.icon = move text
+        .File => {
+            let path = media_input(0)
+            if path != "" { s.hub.live.editor.path = move path; s.hub.live.editor.playlist = ""; s.hub.live.editor.error = "" }
+        }
+        .GuideFile => {
+            let path = media_input(8)
+            if path != "" { s.hub.live.editor.guide_path = move path; s.hub.live.editor.guide = ""; s.hub.live.editor.error = "" }
+        }
+        .Save => save_editor(mut s)
+        .Refresh(id) => live_refresh(mut s, id)
+        .AskRemove => s.hub.live.editor.removing = !s.hub.live.editor.removing
+        .Remove(id) => remove_source(mut s, id)
+        .Move(id, up) => {
+            let .Some(i) = live_index(s.prefs, id) else { return }
+            if up && i == 0 || !up && i + 1 >= s.prefs.live_sources.len() { return }
+            if s.prefs.live_sources.try_remove(i) is .Some(source) {
+                s.prefs.live_sources.insert(if up { i - 1 } else { i + 1 }, move source) ?? ()
+            }
+            persist(mut s)
+        }
+        .Check(id) => {
+            if s.hub.live.checking { return }
+            s.hub.live.check_only = move id
+            s.hub.live.check_age = 0
+            s.hub.live.check_after = live_clock()
+        }
+        .Search(text) => { s.hub.live.find = move text; s.hub.guide.group_page = 0 }
+        .Earlier => if s.hub.live.guide_from >= 3600 { s.hub.live.guide_from -= 3600 }
+        .Later => if s.hub.live.guide_from < 28800 { s.hub.live.guide_from += 3600 }
+        .Now => s.hub.live.guide_from = 0
+    }
+}
+
+priv fn save_editor(mut s: State) needs { MediaHost, std.sys.Env, std.sys.Fs } {
+    let editor = s.hub.live.editor
+    if !editor.open || editor.busy { return }
+    if editor.id != "" && s.hub.live.refreshing == editor.id {
+        s.hub.live.editor.error = "Wait for the current refresh to finish."
+        return
+    }
+    let playlist = editor.playlist.trim().clone()
+    let guide = editor.guide.trim().clone()
+    let problem = if editor.path == "" && playlist == "" { "Enter a playlist URL." }
+        else if editor.path == "" && !media_https(playlist) { "The playlist URL must start with https://." }
+        else if guide != "" && !media_https(guide) { "The guide URL must start with https://." }
+        else if editor.adding && s.prefs.live_sources.len() >= LIVE_LIMIT { "Remove a source before adding another." } else { "" }
+    if problem != "" { s.hub.live.editor.error = problem.clone(); return }
+    if !open_vault(mut s.hub.live.vault) { s.hub.live.editor.error = VAULT_REFUSED; return }
+    if !s.hub.live.editor.adding {
+        let id = s.hub.live.editor.id.clone()
+        let .Some(i) = live_index(s.prefs, id) else { return }
+        let secret = secret_source(s.hub.live.vault, id)
+        if secret.playlist == playlist && secret.guide == guide && s.prefs.live_sources[i].path == s.hub.live.editor.path && s.prefs.live_sources[i].guide_path == s.hub.live.editor.guide_path {
+            s.prefs.live_sources[i].name = clip_name(s.hub.live.editor.name)
+            s.prefs.live_sources[i].icon = s.hub.live.editor.icon.clone()
+            s.hub.live.editor = LiveEditor {}
+            persist(mut s)
+            return
+        }
+    } else if s.hub.live.editor.id == "" { s.hub.live.editor.id = live_new_id() }
+    if s.hub.live.editor.id == "" { return }
+    s.hub.live.editor.busy = true
+    s.hub.live.editor.error = ""
+    let id = s.hub.live.editor.id.clone()
+    live_refresh(mut s, id)
+}
+
+priv fn remove_source(mut s: State, id: str) needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    let .Some(i) = live_index(s.prefs, id) else { return }
+    if !open_vault(mut s.hub.live.vault) { s.status = VAULT_REFUSED; return }
+    if s.hub.live.refreshing == id { WorkerHost.cancel(SLOT_MEDIA); s.hub.live.refreshing = "" }
+    if s.hub.live.checking { WorkerHost.cancel(SLOT_HEALTH); s.hub.live.checking = false; s.hub.live.check_only = "" }
+    s.hub.live.queue.retain(|item: str| -> bool { item != id })
+    let _ = s.prefs.live_sources.try_remove(i)
+    prune_vault(mut s)
+    if !save_vault(mut s.hub.live.vault) { s.status = VAULT_UNSAVED }
+    if s.hub.live.source == id { cancel_live_query(mut s); clear_channels(mut s); s.hub.live.source = ""; s.hub.live.failed = false }
+    s.hub.live.editor = LiveEditor {}
+    s.hub.live.forgotten.push(id.clone())
+    let _ = next_refresh(mut s)
+    persist(mut s)
+}

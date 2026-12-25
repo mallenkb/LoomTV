@@ -6,7 +6,7 @@
 // Background jobs run a bundled Node script. The request goes in on stdin and one
 // JSON document comes back on stdout, so paths and keys never reach a command line.
 // Every entry point is called from the UI thread. Pipes drain on their own queue.
-enum { SLOTS = 12 };
+enum { SLOTS = 18 };
 @interface LoomJob : NSObject
 @property NSTask *task;
 @property (atomic) BOOL finished;
@@ -38,6 +38,28 @@ int32_t loom_worker_start(uint64_t slot, const uint8_t *name, size_t name_length
             NSString *provider = payload[@"provider"];
             BOOL supplemental = [provider isEqual:@"fanart"] || [provider isEqual:@"mdblist"];
             if (supplemental == [script isEqual:@"enrich"] && LoomKeyQuery(provider)) payload[@"api_key"] = LoomReadKey(provider) ?: @"";
+            request = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!request) return 0;
+        }
+        // Automatic lookups run unasked, so they skip a key that macOS would ask about.
+        if ([script isEqual:@"lookup"]) {
+            id raw = [NSJSONSerialization JSONObjectWithData:request options:NSJSONReadingMutableContainers error:nil];
+            if (![raw isKindOfClass:NSMutableDictionary.class]) return 0;
+            NSMutableDictionary *payload = raw, *keys = [NSMutableDictionary dictionary];
+            if ([payload[@"online"] isEqual:@YES]) {
+                for (NSString *provider in @[@"tmdb", @"tvdb", @"omdb", @"fanart", @"mdblist"])
+                    keys[provider] = LoomReadKeyQuietly(provider) ?: @"";
+            }
+            payload[@"keys"] = keys;
+            request = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!request) return 0;
+        }
+        // Discover gets the TMDB key for its fixed catalog hosts, never an add-on.
+        if ([script isEqual:@"discover"]) {
+            NSMutableDictionary *payload = [NSJSONSerialization JSONObjectWithData:request options:NSJSONReadingMutableContainers error:nil];
+            if (![payload isKindOfClass:NSMutableDictionary.class]) return 0;
+            [payload removeObjectForKey:@"tmdb"];
+            if ([@[@"browse", @"options", @"detail"] containsObject:payload[@"cmd"] ?: payload[@"do"] ?: @""]) payload[@"tmdb"] = LoomReadKeyQuietly(@"tmdb") ?: @"";
             request = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
             if (!request) return 0;
         }
@@ -120,6 +142,8 @@ int64_t loom_worker_take(uint64_t slot, uint8_t *out, size_t capacity) {
     memcpy(out, data.bytes, data.length);
     return (int64_t)data.length;
 }
+
+uint64_t loom_worker_now(void) { return (uint64_t)time(NULL); }
 
 // Opens trailers and provider pages in the default browser.
 void loom_worker_open(const uint8_t *text, size_t length) {

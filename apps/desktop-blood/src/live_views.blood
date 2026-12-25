@@ -1,0 +1,149 @@
+namespace loom
+
+fn live_source_glyph(id: str) -> str {
+    match id {
+        "entertainment" => "tv"
+        "movies" => "film"
+        "series" => "clapperboard"
+        "kids" => "smile"
+        "news" => "list"
+        "sports" => "star"
+        _ => "radio"
+    }
+}
+
+priv fn live_source_note(s: State, source: LiveSource) -> str {
+    let live = s.hub.live
+    if live.refreshing == source.id {
+        if live.guide_stage { return "Updating guide…" }
+        return "Reading playlist…"
+    }
+    for id in live.queue { if source.id == id { return "Waiting to refresh…" } }
+    let note = if source.channels == 1 { "1 channel" } else { "${source.channels} channels" }
+    if source.programs > 0 { note.push(" · ${source.programs} guide entries") }
+    if live.checking && live.progress.id == source.id {
+        note.push(" · Checked ${live.progress.checked} of ${live.progress.total}")
+    } else {
+        for counts in live.counts {
+            if counts.id != source.id { continue }
+            if counts.hidden > 0 { note.push(" · ${counts.hidden} hidden") }
+            if counts.waiting > 0 { note.push(" · ${counts.waiting} unchecked") }
+        }
+    }
+    if source.invalid + source.insecure > 0 { note.push(" · ${source.invalid + source.insecure} skipped") }
+    move note
+}
+
+fn live_settings(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    let count = s.prefs.live_sources.len()
+    let title = type_style(mut v, 20.0, ink(), true)
+    let note = type_style(mut v, 13.0, muted(), false)
+    v.col("live-sources", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("title", "Live TV sources", .Fill, .Fixed(28.0), title)
+            if count < LIVE_LIMIT { action(s, mut v, "add", "Add source", true, .MediaOp(.Live(.Add))) }
+        }
+        if count == 0 {
+            v.text_box("hint", "Add an M3U playlist from a file or an HTTPS link. You can include an XMLTV program guide.", .Fill, .Hug, note)
+        }
+        for i in 0..count {
+            let source = s.prefs.live_sources[i]
+            let id = source.id
+            let card = settings_card(mut v, 16.0)
+            v.col_ix(i, ui.Box { style: card, gap: 10.0 }) { mut v =>
+                v.row("source", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    glyph(s, mut v, "icon", live_source_glyph(source.icon), 22.0)
+                    media_caption(mut v, live_name(source), live_source_note(s, source))
+                    if i > 0 { action(s, mut v, "up", "Move up", false, .MediaOp(.Live(.Move(id.clone(), true)))) }
+                    if i + 1 < count { action(s, mut v, "down", "Move down", false, .MediaOp(.Live(.Move(id.clone(), false)))) }
+                }
+                if source.error != "" { v.text_box("error", source.error, .Fill, .Hug, note) }
+                if source.warning != "" { v.text_box("warning", source.warning, .Fill, .Hug, note) }
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action(s, mut v, "open", "Watch", false, .MediaOp(.Live(.Open(id.clone()))))
+                    action(s, mut v, "edit", "Edit", false, .MediaOp(.Live(.Edit(id.clone()))))
+                    if s.hub.live.refreshing != id {
+                        action(s, mut v, "refresh", "Refresh", false, .MediaOp(.Live(.Refresh(id.clone()))))
+                        if !s.hub.live.checking && source.channels > 0 {
+                            action(s, mut v, "check", "Check streams", false, .MediaOp(.Live(.Check(id.clone()))))
+                        }
+                    }
+                }
+            }
+        }
+        if s.hub.live.unchecked { v.text_box("unchecked", "Stream checks are unavailable. You can still play channels.", .Fill, .Hug, note) }
+    }
+}
+
+fn live_dialog(s: State, mut v: ui.View<Msg>) {
+    let editor = s.hub.live.editor
+    if !editor.open || s.locked || s.prefs.child { return }
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.72)) })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x161618, 1.0)),
+        border_w: 1.0, border: .Some(white_overlay(0.14)), radius: 20.0,
+        shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.56
+    })
+    let title = type_style(mut v, 21.0, ink(), true)
+    let note = type_style(mut v, 14.0, muted(), false)
+    let width = std.num.min<f32>(560.0, v.width() - 48.0)
+    let heading = if editor.removing { "Remove this source?" } else if editor.adding { "Add Live TV source" } else { "Edit Live TV source" }
+    v.stack("live-dialog", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.MediaOp(.Live(.Close)))
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("dialog", ui.Box { w: .Fixed(width), style: card, gap: 14.0, pad: ui.Insets.all(24.0) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .MediaOp(.Live(.Close)))
+                v.text("title", heading, title)
+                if editor.busy {
+                    v.text("busy", "Reading playlist…", note)
+                } else if editor.removing {
+                    v.text_box("warning", "This removes the channel list and guide from this profile. Your original playlist stays in place.", .Fill, .Hug, note)
+                    v.row("confirm", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        action(s, mut v, "cancel", "Cancel", false, .MediaOp(.Live(.AskRemove)))
+                        action(s, mut v, "remove", "Remove source", true, .MediaOp(.Live(.Remove(editor.id.clone()))))
+                    }
+                } else {
+                    v.col("name", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("label", "Name", note)
+                        text_input(mut v, "value", "IPTV", editor.name, .Fill, 38.0, .Form, |move q| .MediaOp(.Live(.Name(move q))))
+                    }
+                    v.row("icons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        for kind in ["general", "entertainment", "movies", "series", "kids", "news", "sports"] {
+                            let chip = v.style(ui.Style { radius: 10.0, bg: .Some(if editor.icon == kind { accent(s) } else { white_overlay(0.07) }), hover_bg: .Some(white_overlay(0.18)) })
+                            v.row(kind, ui.Box { style: chip, w: .Fixed(36.0), h: .Fixed(36.0), justify: .Center, align: .Center }) { mut v =>
+                                glyph(s, mut v, "icon", live_source_glyph(kind), 18.0)
+                            }
+                            v.on_click(.MediaOp(.Live(.Icon(kind.clone()))))
+                            v.describe(if editor.icon == kind { ui.SELECTED } else { 0u8 }, kind)
+                        }
+                    }
+                    v.col("playlist", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("label", "M3U playlist", note)
+                        let hint = if editor.path == "" { "HTTPS playlist URL" } else { media_name(editor.path) }
+                        text_input(mut v, "value", hint, editor.playlist, .Fill, 38.0, .Form, |move q| .MediaOp(.Live(.Playlist(move q))))
+                        action(s, mut v, "choose", "Choose file", false, .MediaOp(.Live(.File)))
+                    }
+                    v.col("guide", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("label", "XMLTV guide (optional)", note)
+                        let hint = if editor.guide_path == "" { "HTTPS guide URL" } else { media_name(editor.guide_path) }
+                        text_input(mut v, "value", hint, editor.guide, .Fill, 38.0, .Form, |move q| .MediaOp(.Live(.Guide(move q))))
+                        v.on_key(.Enter, ui.Mods {}, .MediaOp(.Live(.Save)))
+                        v.row("files", ui.Box { gap: 8.0 }) { mut v =>
+                            action(s, mut v, "choose", "Choose guide file", false, .MediaOp(.Live(.GuideFile)))
+                            if editor.guide_path != "" { action(s, mut v, "clear", "Clear", false, .MediaOp(.Live(.Guide("")))) }
+                        }
+                    }
+                    if editor.error != "" { v.text_box("error", editor.error, .Fill, .Hug, note) }
+                    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        if !editor.adding { action(s, mut v, "remove", "Remove", false, .MediaOp(.Live(.AskRemove))) }
+                        v.space()
+                        action(s, mut v, "cancel", "Cancel", false, .MediaOp(.Live(.Close)))
+                        action(s, mut v, "save", if editor.adding { "Add source" } else { "Save" }, true, .MediaOp(.Live(.Save)))
+                    }
+                }
+            }
+        }
+    }
+}

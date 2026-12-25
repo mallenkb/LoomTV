@@ -107,6 +107,9 @@ def handle(op, mode, a, b):
     if op == 39:
         from provider_key import configure
         return configure(a.decode(), mode)
+    if 60 <= op <= 64:
+        import vault
+        return vault.handle(op, mode, a, b)
     if 32 <= op <= 38:
         import worker
         return worker.handle(op, mode, a, b)

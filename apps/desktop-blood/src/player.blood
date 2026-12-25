@@ -14,6 +14,16 @@ pub extern service Player {
     fn close() = "loom_player_close"
 }
 
+// Electron's one-second confirmation of a seek or volume change. The runner
+// stamps a new entry with its own clock and clears it, so nothing here waits.
+@derive(Copy)
+struct PlayerFeedback {
+    seconds: i64 = 0
+    volume: Option<u64> = .None
+    fresh: bool = false
+    until_ms: u64 = 0
+}
+
 pub struct PlayerState {
     unattended: u64 = 0,
     asking: bool = false,
@@ -21,6 +31,8 @@ pub struct PlayerState {
     scrub: Scrub = Scrub {},
     embedded: bool = false,
     controls_hidden: bool = false,
+    feedback: PlayerFeedback = PlayerFeedback {},
+    backdrops: str = "",
     sleep_started_ms: u64 = 0,
     sleep_minutes: u64 = 0,
     sleep_requested: bool = false,
@@ -281,6 +293,8 @@ fn mpv_event(mut p: PlayerState, frame: [u8]) {
         p.running = false
         return
     }
+    // A preview pauses mpv and seeks without changing the saved position.
+    if p.scrub.preview_at is .Some(_) && (name == "pause" || name == "time-pos") { return }
     if name == "pause" {
         p.paused = value.as_bool() ?? false
         if p.paused { p.sleep_minutes = 0 }

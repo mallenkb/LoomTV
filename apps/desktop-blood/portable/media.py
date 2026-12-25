@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 FEED_LIMIT = 4 * 1024 * 1024
@@ -54,15 +54,13 @@ def _prompt(mode):
             2: ("Play a stream", "Enter a direct HTTPS stream address."),
             3: ("Download a video", "Enter a direct HTTPS video address."),
             4: ("Open an add-on", "Enter a trusted https:// or stremio:// link ending in /manifest.json."),
-            5: ("Search Cinemeta", "Which title should LoomTV send to Cinemeta?"),
+            5: ("Search catalogs", "Send this title to the selected online catalog."),
             6: ("Search add-on", "Which title should LoomTV send to this catalog provider?"),
             7: ("Load XMLTV guide", "Enter an HTTPS XMLTV address."),
         }
         if mode not in choices:
             return b""
         text = (simpledialog.askstring(*choices[mode]) or "").strip()
-        if mode in (5, 6):
-            text = quote(text, safe="")
     result = text.encode("utf-8")
     return result if len(result) <= TEXT_LIMIT else b""
 

@@ -41,6 +41,15 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(data), size)
         return data
 
+    def test_background_jobs_have_distinct_slots_in_both_hosts(self):
+        import re
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "src/worker.blood").read_text()
+        slots = dict(re.findall(r"const SLOT_(\w+): u64 = (\d+)", source))
+        self.assertEqual(int(slots.pop("COUNT")), worker._SLOTS)
+        self.assertEqual(sorted(map(int, slots.values())), list(range(worker._SLOTS)))
+        self.assertIn(f"SLOTS = {worker._SLOTS} ", (root / "native/worker.m").read_text())
+
     def test_parallel_slots_and_consumption(self):
         data = json.dumps({'caption': 'x' * 200000}).encode()
         self.assertEqual(self.rpc(32, 0, b'idle'), 1)
@@ -55,7 +64,8 @@ class WorkerTests(unittest.TestCase):
 
     def test_replacement_and_failure(self):
         self.assertEqual(self.rpc(32, 3, b'../echo'), 0)
-        self.assertEqual(self.rpc(32, 12, b'echo'), -1)
+        self.assertEqual(self.rpc(32, worker._SLOTS - 1, b'echo'), 1)
+        self.assertEqual(self.rpc(32, worker._SLOTS, b'echo'), -1)
         self.assertEqual(self.rpc(32, 3, b'idle'), 1)
         self.assertEqual(self.rpc(32, 3, b'fail'), 1)
         self.rpc(38, 3)

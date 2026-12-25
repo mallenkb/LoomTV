@@ -11,8 +11,8 @@ test "audio effect changes compose and remove the desktop mpv filters" {
     assert sync_offset_text(0) == "In sync"
     assert sync_offset_text(-50) == "0.05s earlier"
     assert sync_offset_text(2500) == "2.50s later"
-    assert audio_sync_target(0.0) == -5000 && audio_sync_target(1.0) == 5000
-    assert audio_sync_target(0.5) == 0 && audio_sync_target(0.504) == 50
+    assert sync_target(0.0, false) == -5000 && sync_target(1.0, false) == 5000
+    assert sync_target(0.5, false) == 0 && sync_target(0.504, false) == 50
 }
 
 priv fn audio_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -20,6 +20,7 @@ priv fn audio_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
         .Transport(.Sound(.Dialogue)) => s.player.sound.dialogue = !s.player.sound.dialogue
         .Transport(.Sound(.Normalize)) => s.player.sound.normalize = !s.player.sound.normalize
         .Transport(.AudioDelay(ms)) => s.player.audio_delay = ms
+        .Transport(.CaptionDelay(ms)) => s.player.sub_delay = ms
         _ => {}
     }
     cmds
@@ -98,4 +99,33 @@ test "stream preferences keep only validated title IDs and distinguish episodes"
     assert !valid_title_sounds([sound.clone(), sound.clone()])
     assert valid_title_sounds(p.title_sounds)
     assert !std.json.encode(p).contains("live.example")
+}
+
+priv fn subtitle_timing_test(s: State, mut v: ui.View<Msg>) {
+    player_delay(s, mut v, true)
+}
+
+test "subtitle timing uses quarter-second steps, resets and leaves audio unchanged" {
+    assert sync_target(-0.1, true) == -10000 && sync_target(1.1, true) == 10000
+    assert sync_target(0.5, true) == 0 && sync_target(0.514, true) == 250
+    let s = addon_fixture()
+    s.player.audio_delay = 200
+    let scene = ui.Scene.open<Msg>(512, 319.0, 200.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, subtitle_timing_test)
+    let sync = ui.key("delay").child("sync")
+    let .Some(rail) = scene.rect_of(sync.child("slider").child("action")) else { assert false; return }
+    let y = rail.y + rail.h / 2.0
+    scene.input_with(mut s, .Down { x: rail.x + rail.w * 0.5, y }, subtitle_timing_test, audio_test_on)
+    scene.input_with(mut s, .Up { x: rail.x, y }, subtitle_timing_test, audio_test_on)
+    assert s.player.sub_delay == -10000
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, subtitle_timing_test)
+    scene.input_with(mut s, .Key { key: .Right }, subtitle_timing_test, audio_test_on)
+    assert s.player.sub_delay == -9750
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, subtitle_timing_test)
+    let .Some(reset) = scene.rect_of(sync.child("labels").child("reset")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: reset.x + 12.0, y: reset.y + 12.0 }, subtitle_timing_test, audio_test_on)
+    scene.input_with(mut s, .Up { x: reset.x + 12.0, y: reset.y + 12.0 }, subtitle_timing_test, audio_test_on)
+    assert s.player.sub_delay == 0 && s.player.audio_delay == 200
 }

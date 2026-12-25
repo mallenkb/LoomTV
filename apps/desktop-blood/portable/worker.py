@@ -9,7 +9,7 @@ import threading
 from urllib.parse import urlsplit
 
 _CONTENTS = Path(sys.executable).parent / 'Contents'
-_SLOTS = 12
+_SLOTS = 18
 _jobs = {}
 
 
@@ -68,7 +68,7 @@ def handle(op, slot, a, b):
         script = a.decode()
         if not re.fullmatch('[a-z-]{1,40}', script):
             return 0
-        if script in ('details', 'enrich'):
+        if script in ('details', 'enrich', 'discover', 'lookup'):
             from provider_key import inject
             b = inject(b, script)
         _jobs[slot] = _Job(script, b)

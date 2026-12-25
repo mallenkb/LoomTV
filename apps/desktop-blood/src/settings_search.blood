@@ -30,11 +30,16 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("Review files and background tasks", "libraries/tools", "folders missing"),
             ("Compare editions", "libraries/tools", "different versions"),
             ("Not matched", "libraries/health-heading", "unmatched fix match library health"),
+            ("Not added yet", "libraries/health-heading", "missing episodes"),
+            ("Shows in more than one folder", "libraries/health-heading", "split series"),
+            ("No subtitles", "libraries/health-heading", "missing captions"),
+            ("Left out of renaming", "libraries/health-heading", "skipped files"),
             ("Quick sync", "sync/heading", "refresh files"),
             ("Full scan", "sync/heading", "rescan"),
             ("Automatic sync", "sync/sync/automatic", "schedule quick interval hours"),
             ("Refresh metadata", "sync/sync/metadata", "reload matches artwork details"),
-            ("Rename files after sync", "sync/sync/rename", "organise organize"),
+            ("Rename files after sync", "sync/sync/rename/mode", "organise organize undo history"),
+            ("Clean up library folders", "sync/sync/cleanup/mode", "archive cleanup restore history"),
             ("Backups and restore", "advanced", "advanced desktop electron import")
         ]
         1 => [
@@ -63,6 +68,7 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("Subtitle language", "playback/caption-default", "captions default")
         ]
         2 => [
+            ("Get details automatically", "lookup/automatic", "metadata posters artwork after sync"),
             ("TMDB API Key", "keys/tmdb", "the movie database read token"),
             ("TheTVDB API Key", "keys/tvdb", "series episodes"),
             ("Fanart.tv API Key", "keys/fanart", "posters backdrops logos"),
@@ -70,6 +76,10 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("OMDb API Key", "keys/omdb", "ratings"),
             ("Edit metadata and locks", "metadata", "cinemeta tvmaze artwork match")
         ]
+        4 => [("Live TV sources", "live-sources/heading", "m3u playlist xmltv guide add source")],
+        7 => [("Player controls", "controls", "pill classic style"),
+              ("Accent color", "theme", "color theme"),
+              ("Home banner", "hero", "featured continue watching")],
         8 => [("Check for updates", "updates", "version")]
         _ => []
     }
@@ -117,7 +127,17 @@ fn open_setting_hit(mut s: State, hit: SettingHit) {
     s.settings.locate = hit.path.clone()
     if hit.path == "" { return }
     s.settings.query = hit.title.clone()
-    if hit.path == "libraries/health-heading" { s.settings.query = "unmatched" }
+    if hit.path == "libraries/health-heading" {
+        s.settings.query = ""
+        s.settings.review_offset = 0
+        s.settings.expanded = match hit.title {
+            "Not added yet" => HEALTH_MISSING
+            "Shows in more than one folder" => HEALTH_SPLIT
+            "No subtitles" => HEALTH_NO_CAPTIONS
+            "Left out of renaming" => HEALTH_SKIPPED
+            _ => UNMATCHED
+        }
+    }
     if hit.path.starts_with("advanced-skipping/") { s.settings.query = "advanced skipping" }
     if hit.path.starts_with("skipping/") || hit.path.starts_with("playback/") ||
         hit.path == "sync/heading" || hit.path == "sync/sync/metadata" {

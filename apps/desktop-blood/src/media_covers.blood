@@ -1,6 +1,6 @@
 namespace loom
 
-// No poster fetch runs until the user chooses Load posters for this page.
+// Discover queues the visible page once. The user can cancel or hide posters.
 // Empty paths fall back to the title. Never use a provider value as a file path.
 struct CatalogCover {
     source: str
@@ -34,12 +34,14 @@ fn queue_catalog_covers(mut s: State) {
         let source = s.hub.catalog[indices[i]].poster
         s.hub.covers.push(CatalogCover { source: source.clone(), slot: if trusted_cover(source) { 0 } else { 1 } })
     }
-    s.hub.covers_loading = s.hub.covers.len() > 0
+    s.hub.covers_loading = false
+    for item in s.hub.covers { if item.slot == 0 { s.hub.covers_loading = true; break } }
 }
 
 fn poll_catalog_covers(mut s: State) -> bool needs { MediaHost } {
     if s.hub.covers.len() == 0 { return false }
     if s.hub.catalog.len() == 0 || s.page != .Discover || s.hub.archive.open {
+        s.hub.provider.covers_pending = true
         clear_catalog_covers(mut s)
         return true
     }

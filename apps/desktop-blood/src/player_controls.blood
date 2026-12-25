@@ -258,12 +258,11 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
         player_button(s, mut v, "Guide", "layout-grid", 20.0, false, .Transport(.Section(10)))
     } else if playing_series(s) {
         if find_item(s, s.playing) is .Some(i) {
-            if nearby_episode(s, i, false) is .Some(previous) {
-                player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, .Play(previous))
-            }
-            if nearby_episode(s, i, true) is .Some(next) {
-                player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, .Play(next))
-            }
+            // Both arrows stay in place at either end of the series.
+            let previous: Msg = if nearby_episode(s, i, false) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }
+            let next: Msg = if nearby_episode(s, i, true) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }
+            player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, move previous)
+            player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, move next)
         }
         transport_divider(s, mut v)
         player_button(s, mut v, "Episode list", "list-ordered", 20.0, false, .Transport(.Section(8)))
@@ -302,11 +301,6 @@ fn player_tray(s: State, mut v: ui.View<Msg>) {
 
 fn transport_strip(s: State, mut v: ui.View<Msg>) {
     if !s.player.embedded { player_header(s, mut v) }
-    if !s.player.embedded && preview_open(s) {
-        let layer = v.style(ui.Style { overlay: s.player.embedded, blocks_input: false })
-        v.col("preview-overlay", ui.Box { h: .Fixed(204.0), style: layer }) { mut v => previews_panel(s, mut v) }
-        return
-    }
     let section = s.player.section
     let expanded = section != PLAYER_BAR
     let live = live_playback(s)

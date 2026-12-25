@@ -1,0 +1,270 @@
+namespace loom
+
+@derive(std.Json)
+struct DiscoverRequest {
+    cmd: str
+    dir: str = ""
+    key: str = ""
+    id: str = ""
+    url: str = ""
+    approval: str = ""
+    kind: str = ""
+    section: str = ""
+    genre: str = ""
+    year: str = ""
+    query: str = ""
+    catalog: str = ""
+    offset: u64 = 0
+    title_id: str = ""
+    title: str = ""
+    imdb: str = ""
+    video: str = ""
+}
+
+@derive(std.Json)
+struct DiscoverRow {
+    id: str = ""
+    kind: str = ""
+    name: str = ""
+    info: str = ""
+    url: str = ""
+    poster: str = ""
+    year: str = ""
+    rating: str = ""
+    genres: Vec<str> = []
+    search: bool = false
+    skip: bool = false
+}
+
+@derive(std.Json)
+struct DiscoverReply {
+    error: str = ""
+    rows: Vec<DiscoverRow> = []
+    next: u64 = 0
+    more: bool = false
+    info: str = ""
+    imdb: str = ""
+    origin: str = ""
+    name: str = ""
+    approval: str = ""
+    warning: str = ""
+    configured: bool = false
+    metadata: bool = false
+    streams: bool = false
+    catalogs: bool = false
+    ok: bool = false
+}
+
+fn discover_busy(s: State) -> bool { s.hub.provider.job != "" }
+
+fn discover_slot(cmd: str) -> u64 { if cmd == "sources" { SLOT_STREAMS } else { SLOT_DISCOVER } }
+
+fn discover_cancel(mut s: State) needs { WorkerHost } {
+    if discover_busy(s) { WorkerHost.cancel(discover_slot(s.hub.provider.job)) }
+    s.hub.provider.job = ""
+}
+
+fn discover_start(mut s: State, move req: DiscoverRequest) needs { WorkerHost, std.sys.Env } {
+    discover_cancel(mut s)
+    req.dir = media_folder()
+    if WorkerHost.start(discover_slot(req.cmd), "discover", std.json.encode(req)) == 1i32 {
+        s.hub.provider.job = req.cmd.clone()
+    } else { s.status = "Could not start Discover. Try again." }
+}
+
+fn addon_request(mut s: State, addon: Addon, move req: DiscoverRequest) needs { WorkerHost, MediaHost, std.sys.Env } {
+    req.id = addon.id.clone()
+    if addon.configured {
+        req.key = live_key(mut s)
+        if req.key == "" { s.status = VAULT_REFUSED; return }
+        req.url = if req.cmd == "install" { s.hub.provider.review_url.clone() } else { secret_addon(s.hub.live.vault, addon.id) }
+        if req.url == "" { s.status = "Open the manifest again to restore this add-on."; return }
+    } else { req.url = "${addon.endpoint}/manifest.json" }
+    discover_start(mut s, move req)
+}
+
+fn open_addon(mut s: State, addon: Addon) needs { WorkerHost, MediaHost, std.sys.Env } {
+    reset_discover_source(mut s)
+    s.hub.discover_search = false
+    s.hub.provider.owner = .Some(addon.clone())
+    s.hub.endpoint = addon.endpoint.clone()
+    s.hub.heading = addon.name.clone()
+    s.hub.manifest_page = 0
+    if addon.catalogs { addon_request(mut s, addon, DiscoverRequest { cmd: "catalogs" }) }
+    else { s.status = "Select a title in Discover to use this provider." }
+}
+
+fn install_addon(mut s: State) needs { WorkerHost, MediaHost, std.sys.Env } {
+    let .Some(preview) = s.hub.provider.preview else { return }
+    if !public_endpoint(preview.endpoint) || s.hub.provider.approval == "" { return }
+    let addon = preview.clone()
+    if addon.configured && !open_vault(mut s.hub.live.vault) { s.status = VAULT_REFUSED; return }
+    let replacing = false
+    for old in s.prefs.addons {
+        if old.endpoint != addon.endpoint || old.configured != addon.configured { continue }
+        if old.configured && secret_addon(s.hub.live.vault, old.id) != s.hub.provider.review_url { continue }
+        addon.id = old.id.clone()
+        replacing = true
+        break
+    }
+    if !replacing && s.prefs.addons.len() >= 24 { s.status = "Remove an add-on before installing another."; return }
+    if addon.id == "" { addon.id = live_new_id() }
+    if addon.id == "" { s.status = "Could not create an add-on ID."; return }
+    s.hub.provider.preview = .Some(addon.clone())
+    let req = DiscoverRequest { cmd: "install", approval: s.hub.provider.approval.clone() }
+    addon_request(mut s, addon, move req)
+}
+
+fn accept_addon(mut s: State) needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    let .Some(preview) = s.hub.provider.preview else { return }
+    let addon = preview.clone()
+    if addon.configured {
+        put_addon(mut s.hub.live.vault, addon.id, s.hub.provider.review_url)
+        if !save_vault(mut s.hub.live.vault) {
+            s.hub.live.vault = Vault {}
+            s.status = VAULT_UNSAVED
+            return
+        }
+        // A provider can echo the configured path in its display name.
+        addon.name = "Configured add-on"
+    }
+    let index = s.prefs.addons.len()
+    for i in 0..s.prefs.addons.len() {
+        let old = s.prefs.addons[i]
+        if old.id == addon.id || (!old.configured && !addon.configured && old.endpoint == addon.endpoint) {
+            index = i
+            break
+        }
+    }
+    if index < s.prefs.addons.len() { s.prefs.addons[index] = addon.clone() }
+    else { s.prefs.addons.push(addon.clone()) }
+    persist(mut s)
+    s.status = "Add-on installed for this profile."
+    if s.page == .Settings || !addon.catalogs {
+        reset_discover_source(mut s)
+        s.hub.provider.manager = s.page == .Discover
+    } else { open_addon(mut s, addon) }
+}
+
+fn remove_addon(mut s: State, i: u64) needs { WorkerHost, MediaHost, std.sys.Env } {
+    let addon = s.prefs.addons[i].clone()
+    if addon.configured && !open_vault(mut s.hub.live.vault) { s.status = VAULT_REFUSED; return }
+    let _ = s.prefs.addons.try_remove(i)
+    if addon.configured {
+        prune_vault(mut s)
+        if !save_vault(mut s.hub.live.vault) {
+            s.hub.live.vault = Vault {}
+            s.prefs.addons.insert(i, addon.clone()) ?? ()
+            s.status = VAULT_UNSAVED
+            return
+        }
+    }
+    if addon.id == "" { return }
+    for other in s.prefs.others {
+        for entry in other.addons { if entry.id == addon.id { return } }
+    }
+    let req = DiscoverRequest { cmd: "forget", id: addon.id.clone(), dir: media_folder() }
+    let _ = WorkerHost.start(SLOT_DISCOVER, "discover", std.json.encode(req))
+}
+
+fn discover_browse(mut s: State, kind: str, query: str) needs { WorkerHost, MediaHost, std.sys.Env } {
+    reset_discover_source(mut s)
+    s.hub.discover_kind = kind.clone()
+    s.hub.discover_search = false
+    s.hub.heading = if kind == "movie" { "Movies" } else if kind == "anime" { "Anime" } else { "Series" }
+    s.hub.provider.online = true
+    s.hub.provider.catalog_query = query.clone()
+    discover_fetch(mut s)
+}
+
+fn discover_fetch(mut s: State) needs { WorkerHost, MediaHost, std.sys.Env } {
+    let sort = s.hub.discover_sort
+    let section = if sort == "Latest" { "new" } else if sort == "Top Rated" { "top_rated" } else if sort == "Trending" { "trending" } else { "popular" }
+    let req = DiscoverRequest { cmd: "browse", kind: s.hub.discover_kind.clone(), section: move section,
+        query: s.hub.provider.catalog_query.clone(), genre: s.hub.discover_genre.clone(), year: s.hub.discover_year.clone() }
+    s.hub.provider.refresh = false
+    clear_catalog_covers(mut s)
+    discover_start(mut s, move req)
+}
+
+fn discover_rows(reply: DiscoverReply, cmd: str) -> Vec<HubEntry> {
+    let rows = Vec.new<HubEntry>()
+    for row in reply.rows {
+        if cmd == "sources" {
+            if !media_https(row.url) { continue }
+        } else if row.id == "" || row.id.len() > 512 { continue }
+        let poster = if trusted_cover(row.poster) { row.poster.clone() } else { "" }
+        rows.push(HubEntry { name: row.name.clone(), id: row.id.clone(), info: row.info.clone(), kind: row.kind.clone(),
+            url: row.url.clone(), year: row.year.clone(), rating: row.rating.clone(), genres: row.genres.clone(),
+            search: row.search, skip: row.skip, poster: move poster })
+    }
+    move rows
+}
+
+fn discover_content(mut s: State, cmd: str, reply: DiscoverReply) {
+    let rows = discover_rows(reply, cmd)
+    if cmd == "review" {
+        if !public_endpoint(reply.origin) || reply.name == "" || !(reply.catalogs || reply.metadata || reply.streams) {
+            s.status = "This add-on has no supported catalogs, title details or streams."
+            return
+        }
+        s.hub.provider.preview = .Some(Addon { name: reply.name.clone(), endpoint: reply.origin.clone(),
+            configured: reply.configured, streams: reply.streams, metadata: reply.metadata, catalogs: reply.catalogs })
+        s.hub.provider.approval = reply.approval.clone()
+        s.hub.provider.warning = reply.warning.clone()
+    } else if cmd == "catalogs" {
+        s.hub.catalogs = move rows
+    } else if cmd == "detail" {
+        if reply.info != "" { s.hub.provider.details = reply.info.clone() }
+        s.hub.provider.imdb = reply.imdb.clone()
+        if s.hub.provider.kind == "movie" && reply.imdb != "" { s.hub.provider.video = reply.imdb.clone() }
+        s.hub.provider.episodes = move rows
+        s.hub.provider.episode_page = 0
+    } else if cmd == "sources" {
+        if rows.len() == 0 { s.status = "No direct HTTPS streams are available from this provider." }
+        s.hub.streams = move rows
+    } else {
+        s.hub.catalog = move rows
+        s.hub.provider.catalog_next = reply.next
+        s.hub.provider.can_skip = reply.more
+        s.hub.provider.covers_pending = true
+        if s.hub.catalog.len() == 0 { s.status = "No matching titles." }
+    }
+}
+
+fn discover_queue_art(mut s: State) -> bool {
+    if s.hub.catalog.len() == 0 || s.hub.provider.id != "" || s.hub.covers.len() > 0 { return false }
+    if !s.hub.provider.covers_pending && s.hub.catalog_page == s.hub.provider.cover_page { return false }
+    s.hub.provider.covers_pending = false
+    s.hub.provider.cover_page = s.hub.catalog_page
+    queue_catalog_covers(mut s)
+    s.hub.covers_loading
+}
+
+fn discover_poll(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.locked || s.prefs.child { return false }
+    if discover_busy(s) {
+        let text = match worker_poll(discover_slot(s.hub.provider.job)) {
+            .Running => return false
+            .Failed => ""
+            .Done(value) => move value
+        }
+        let cmd = std.mem.replace(mut s.hub.provider.job, "")
+        let reply = std.json.decode<DiscoverReply>(text) ?? DiscoverReply { error: "Could not load this request. Try again." }
+        if reply.error != "" {
+            s.status = if reply.error == "offline" { "No internet connection. Connect and try again." } else { reply.error.clone() }
+            if cmd == "browse" && s.hub.catalog.len() == 0 { s.hub.provider.local = true; s.hub.heading = "" }
+        } else if cmd == "install" {
+            if reply.ok { accept_addon(mut s) }
+        } else { discover_content(mut s, cmd, reply) }
+        return true
+    }
+    if s.page != .Discover || s.hub.archive.open || s.hub.discover_search || s.hub.provider.local || s.hub.provider.manager { return false }
+    if s.hub.heading == "" {
+        let kind = s.hub.discover_kind.clone()
+        discover_browse(mut s, kind, "")
+        return true
+    }
+    if s.hub.provider.refresh && s.hub.provider.id == "" { discover_fetch(mut s); return true }
+    discover_queue_art(mut s)
+}

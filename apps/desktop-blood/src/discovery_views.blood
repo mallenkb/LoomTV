@@ -71,8 +71,8 @@ fn discover_navigation(s: State, mut v: ui.View<Msg>) {
             discover_tab(s, mut v, "series", "Series")
             discover_tab(s, mut v, "movie", "Movies")
         }
-        if s.hub.heading != "" && kind != "anime" {
-            header_button(s, mut v, "Search Cinemeta", "search", .MediaOp(.Search(kind.clone())))
+        if s.hub.heading != "" {
+            header_button(s, mut v, "Search online", "search", .MediaOp(.Search(kind.clone())))
         } else {
             header_button(s, mut v, "Search library", "search", .MediaOp(.DiscoverSearch))
         }
@@ -87,15 +87,17 @@ fn discover_navigation(s: State, mut v: ui.View<Msg>) {
             if s.hub.discover_query != "" {
                 action(s, mut v, "clear", "Clear", false, .MediaOp(.DiscoverQuery("")))
             }
-            if kind != "anime" { action(s, mut v, "remote", "Search Cinemeta", false, .MediaOp(.Search(kind.clone()))) }
+            action(s, mut v, "remote", "Search online", false, .MediaOp(.Search(kind.clone())))
             action(s, mut v, "cancel", "Cancel", false, .MediaOp(.DiscoverSearch))
         }
     }
-    if s.hub.provider.manager {
-        v.row("manifest", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            media_caption(mut v, "Stremio add-on", "Use a trusted HTTPS manifest with direct HTTPS streams.")
-            action(s, mut v, "add", "Open manifest", true, .MediaOp(.Manifest))
-        }
+    if s.hub.provider.manager { addon_manifest_button(s, mut v) }
+}
+
+fn addon_manifest_button(s: State, mut v: ui.View<Msg>) {
+    v.row("manifest", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        media_caption(mut v, "Stremio add-on", "Use a trusted HTTPS manifest with direct HTTPS streams.")
+        action(s, mut v, "add", "Open manifest", true, .MediaOp(.Manifest))
     }
 }
 
