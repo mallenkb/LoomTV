@@ -135,7 +135,23 @@ async function search(request, fetcher, signal, apiRead) {
     matches.push({ title, year: year(maze ? { year: item.premiered } : item), id });
     if (matches.length === 10) break;
   }
-  return { matches };
+  // Only an explicit, field-specific search requests previews. Keep the
+  // ordinary title search lightweight and isolate failures to one result.
+  const { target, folder } = request;
+  if (!['summary', 'poster', 'backdrop', 'logo'].includes(target)) return { matches };
+  const description = target === 'summary';
+  if (!description && (!folder || !isAbsolute(folder))) throw new Error('Invalid artwork folder');
+  const choices = await Promise.all(matches.slice(0, description ? 6 : 4).map(async match => {
+    try {
+      const result = await lookup({
+        operation: description ? 'metadata' : target, provider, kind, id: match.id,
+        folder: description ? '' : folder, portraits: false, seasons: [],
+      }, fetcher, Boolean(apiRead), signal);
+      if (description) return result.summary?.trim() ? { ...match, summary: result.summary } : null;
+      return result.path ? { ...match, preview: result.path } : null;
+    } catch { return null; }
+  }));
+  return { matches: choices.filter(Boolean) };
 }
 
 // Use the selected show's fixed API endpoints. Never follow URLs returned in
@@ -172,9 +188,8 @@ async function tvmazeRecord(id, operation, fetcher, signal) {
   };
 }
 
-async function lookup(request, fetcher, keyed) {
+async function lookup(request, fetcher, keyed, signal = AbortSignal.timeout(18_000)) {
   const { operation, kind, id, folder, provider = 'cinemeta' } = request;
-  const signal = AbortSignal.timeout(18_000);
   const maze = provider === 'tvmaze';
   const tmdb = provider === 'tmdb';
   const tvdb = provider === 'tvdb';

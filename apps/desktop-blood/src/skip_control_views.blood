@@ -102,16 +102,17 @@ fn skip_manual_controls(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.row("times", ui.Box { gap: 10.0 }) { mut v =>
-                skip_input(mut v, "start", "Start seconds", p.start)
-                skip_input(mut v, "end", "End seconds", p.end)
+                skip_input(mut v, "start", "Start in seconds (e.g. 12.345)", p.start)
+                skip_input(mut v, "end", "End in seconds (optional)", p.end)
             }
             v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                let saved = marker_range(s.markers, p.path, p.kind, 86401)
-                if saved.0 < 86401 {
-                    v.text("saved", "${clock_text(saved.0)} to ${clock_text(saved.1)}", style)
+                let saved = stored_marker_ms(s.markers, p.path, p.kind)
+                if saved.0 < MARKER_DAY_MS {
+                    let start = marker_clock_text(saved.0)
+                    let text = if saved.1 == 0 { "Starts at $start" } else { "$start to ${marker_clock_text(saved.1)}" }
+                    v.text_box("saved", text, .Fill, .Fixed(20.0), style)
                     settings_button(s, mut v, "delete", "Delete", "", false, .SkipControl(.Delete))
-                }
-                v.space()
+                } else { v.space() }
                 settings_button(s, mut v, "preview", "Preview", "", false, .SkipControl(.Preview))
                 settings_button(s, mut v, "save", "Save marker", "", true, .SkipControl(.Save))
             }
@@ -131,7 +132,7 @@ fn skip_manual_controls(s: State, mut v: ui.View<Msg>) {
                 if status == "review" { reviews += 1 }
                 let source = if r.source == "skipdb" { "SkipDB" } else { "Local" }
                 v.row("candidate-$n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    let name = "$source · ${r.kind} · ${clock_text(r.begin)} to ${clock_text(r.until)} · $status"
+                    let name = "$source · ${r.kind} · ${marker_clock_text(detected_begin_ms(r))} to ${marker_clock_text(detected_until_ms(r))} · $status"
                     v.text_box("name", name, .Fill, .Fixed(20.0), style)
                     if status == "review" {
                         settings_button(s, mut v, "use", "Edit", "", false, .SkipControl(.Use(n)))

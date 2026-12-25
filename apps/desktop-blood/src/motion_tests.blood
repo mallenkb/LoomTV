@@ -226,3 +226,111 @@ test "hero rotation waits a full interval after pointer and keyboard interaction
     assert !advance_hero(mut s, 17999)
     assert advance_hero(mut s, 18000)
 }
+
+test "player controls, side panel and feedback run on independent desktop clocks" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.embedded = true
+    s.playing = "/fixture/item.mkv"
+    let _ = advance_player_motion(mut s, 100)
+    s.player.controls_hidden = true
+    assert advance_player_motion(mut s, 200)
+    assert advance_player_motion(mut s, 300)
+    assert s.player.visuals.top > 0.22 && s.player.visuals.top < 0.23
+    assert s.player.visuals.bar > s.player.visuals.top
+    assert advance_player_motion(mut s, 400)
+    assert s.player.visuals.top == 0.0 && s.player.visuals.bar > 0.0
+    assert advance_player_motion(mut s, 500)
+    assert s.player.visuals.bar == 0.0 && s.player.visuals.next == 0.0
+    s.player.section = 2
+    s.player.controls_hidden = false
+    show_volume(mut s.player, 57)
+    assert advance_player_motion(mut s, 600) && s.player.visuals.tray == 0.0
+    assert advance_player_motion(mut s, 710)
+    assert s.player.visuals.tray > 0.9 && s.player.visuals.tray < 1.0
+    assert advance_player_motion(mut s, 750) && s.player.visuals.feedback_alpha == 1.0
+    s.player.feedback = PlayerFeedback {}
+    assert advance_player_motion(mut s, 800)
+    assert advance_player_motion(mut s, 820) && s.player.visuals.tray == 1.0
+    assert s.player.visuals.feedback.volume == .Some(57)
+    assert advance_player_motion(mut s, 950) && s.player.visuals.feedback_alpha == 0.0
+    assert !feedback_visible(s.player.visuals.feedback) && !advance_player_motion(mut s, 980)
+    s.posters.motion.reduced = true
+    s.player.controls_hidden = true
+    assert advance_player_motion(mut s, 1000) && s.player.visuals.bar == 0.0
+}
+
+test "home copy waits for the previous title and cancels on profile changes" {
+    let s = addon_fixture()
+    s.browse.featured = .Some(1)
+    let _ = advance_home_motion(mut s, "hero|one", 100, true)
+    let _ = advance_home_motion(mut s, "hero|one", 120, true)
+    s.browse.featured = .Some(2)
+    assert advance_home_motion(mut s, "hero|two", 200, true)
+    assert s.posters.motion.previous_item == .Some(1)
+    assert advance_home_motion(mut s, "hero|two", 620, true)
+    assert s.posters.motion.previous_item is .None && s.posters.motion.copy == 0.0
+    assert advance_home_motion(mut s, "hero|two", 1000, true)
+    assert s.posters.motion.outgoing == "" && s.posters.motion.copy < 1.0
+    assert advance_home_motion(mut s, "hero|two", 1040, true)
+    assert s.posters.motion.copy == 1.0
+    s.browse.featured = .Some(3)
+    let _ = advance_home_motion(mut s, "hero|three", 1200, true)
+    s.profile_generation += 1
+    let _ = advance_home_motion(mut s, "hero|new", 1250, true)
+    assert s.posters.motion.previous_item is .None && s.posters.motion.outgoing == ""
+}
+
+test "player blur follows the control geometry and fades each row independently" {
+    let s = addon_fixture()
+    s.playing = "/fixture/item.mkv"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 3600
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let shapes = player_backdrops(s, scene)
+    let areas = try { std.json.decode<Vec<Vec<f64>>>(shapes)? } catch { _ => { assert false; return } }
+    assert areas.len() >= 9 && areas[0].len() == 7
+    assert areas[0][4] == 14.0 && areas[0][5] == 24.0 && areas[0][6] == 1.0
+    s.player.visuals.ready = true
+    s.player.controls_hidden = true
+    s.player.visuals.top = 0.0
+    s.player.visuals.bar = 0.5
+    let fading = player_backdrops(s, scene)
+    let visible = try { std.json.decode<Vec<Vec<f64>>>(fading)? } catch { _ => { assert false; return } }
+    assert visible.len() == areas.len() - 3
+    for area in visible { assert area[4] == 20.0 && area[6] == 0.5 }
+    s.player.visuals.bar = 0.0
+    assert player_backdrops(s, scene) == "[]"
+}
+
+test "tray starts 28 points to the right without squeezing the controls and pause metadata fades in" {
+    let s = addon_fixture()
+    s.playing = "/fixture/item.mkv"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 3600
+    let _ = advance_player_motion(mut s, 100)
+    s.player.section = 2
+    s.player.paused = true
+    show_volume(mut s.player, 77)
+    let _ = advance_player_motion(mut s, 120)
+    assert player_motion_running(s.player)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let tray = ui.key("movie").child("panels").child("panel").child("settings")
+    let .Some(start) = scene.rect_of(tray) else { assert false; return }
+    assert start.x == 948.0 && start.w == 360.0
+    assert advance_player_motion(mut s, 195) && s.player.visuals.pause_alpha > 0.5 && s.player.visuals.pause_alpha < 1.0
+    assert advance_player_motion(mut s, 340) && s.player.visuals.pause_alpha == 1.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let .Some(end) = scene.rect_of(tray) else { assert false; return }
+    assert end.x == 920.0 && end.w == 360.0 && !player_motion_running(s.player)
+}

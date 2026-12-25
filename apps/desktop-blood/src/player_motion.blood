@@ -1,0 +1,142 @@
+namespace loom
+
+// CSS transitions solve x(t) first. Reversals start at the currently painted
+// value so a pointer movement during the idle fade never flashes the controls.
+fn player_curve(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let a: f32 = 0.0
+    let b: f32 = 1.0
+    for _ in 0..14 {
+        let t = (a + b) * 0.5
+        let u = 1.0 - t
+        if t * (3.0*x1*u*u + 3.0*x2*u*t + t*t) < x { a = t } else { b = t }
+    }
+    let t = (a + b) * 0.5
+    let u = 1.0 - t
+    t * (3.0*y1*u*u + 3.0*y2*u*t + t*t)
+}
+
+fn player_fade(x: f32) -> f32 { player_curve(x, 0.4, 0.0, 0.2, 1.0) }
+fn player_panel_ease(x: f32) -> f32 { player_curve(x, 0.2, 0.85, 0.25, 1.0) }
+fn player_ease_out(x: f32) -> f32 { player_curve(x, 0.0, 0.0, 0.58, 1.0) }
+
+@derive(Copy)
+pub struct PlayerMotion {
+    ready: bool = false
+    hidden: bool = false
+    frame: u64 = 0
+    changed: u64 = 0
+    top: f32 = 1.0
+    bar: f32 = 1.0
+    next: f32 = 1.0
+    top_start: f32 = 1.0
+    bar_start: f32 = 1.0
+    next_start: f32 = 1.0
+    expanded: bool = false
+    opened: u64 = 0
+    tray: f32 = 1.0
+    feedback: PlayerFeedback = PlayerFeedback {}
+    feedback_at: u64 = 0
+    feedback_start: f32 = 0.0
+    feedback_alpha: f32 = 0.0
+    showing_feedback: bool = false
+    paused: bool = false
+    paused_at: u64 = 0
+    pause_start: f32 = 0.0
+    pause_alpha: f32 = 0.0
+}
+
+fn feedback_visible(f: PlayerFeedback) -> bool { f.seconds != 0 || f.volume is .Some(_) }
+
+fn advance_player_motion(mut s: State, now: u64) -> bool {
+    if !s.player.running || !s.player.embedded { return false }
+    let m = s.player.visuals
+    let hidden = s.player.controls_hidden
+    let expanded = s.player.section != PLAYER_BAR
+    let paused = player_paused_details(s)
+    let feedback = s.player.feedback
+    let showing = feedback_visible(feedback)
+    let target: f32 = if hidden { 0.0 } else { 1.0 }
+    let changed = m.hidden != hidden || m.expanded != expanded || m.showing_feedback != showing || m.paused != paused
+    if !m.ready || s.posters.motion.reduced || now < m.frame {
+        s.player.visuals = PlayerMotion { ready: true, hidden, expanded, frame: now, top: target, bar: target, next: target,
+            paused, pause_alpha: if paused { 1.0 } else { 0.0 }, feedback, showing_feedback: showing, feedback_alpha: if showing { 1.0 } else { 0.0 } }
+        return changed || m.changed != 0 || m.opened != 0 || m.feedback_at != 0 || m.paused_at != 0
+    }
+    if showing { s.player.visuals.feedback = feedback }
+    if !changed && (m.changed == 0 && m.opened == 0 && m.feedback_at == 0 && m.paused_at == 0 || now - m.frame < 12) { return false }
+    m.frame = now
+    if m.hidden != hidden {
+        m.hidden = hidden
+        m.changed = now
+        m.top_start = m.top
+        m.bar_start = m.bar
+        m.next_start = m.next
+    }
+    if m.changed != 0 {
+        let elapsed = (now - m.changed).to_f32()
+        m.top = m.top_start + (target - m.top_start) * player_fade(elapsed / 200.0)
+        m.bar = m.bar_start + (target - m.bar_start) * player_fade(elapsed / 300.0)
+        m.next = m.next_start + (target - m.next_start) * player_ease_out(elapsed / 300.0)
+        if elapsed >= 300.0 { m.changed = 0 }
+    }
+    if m.expanded != expanded {
+        m.expanded = expanded
+        m.opened = if expanded { now } else { 0 }
+        m.tray = 1.0
+    }
+    if m.opened != 0 {
+        m.tray = player_panel_ease((now - m.opened).to_f32() / 220.0)
+        if now - m.opened >= 220 { m.opened = 0 }
+    }
+    if m.showing_feedback != showing {
+        m.showing_feedback = showing
+        m.feedback_start = m.feedback_alpha
+        m.feedback_at = now
+    }
+    if showing { m.feedback = feedback }
+    if m.feedback_at != 0 {
+        let progress = player_fade((now - m.feedback_at).to_f32() / 150.0)
+        let end: f32 = if showing { 1.0 } else { 0.0 }
+        m.feedback_alpha = m.feedback_start + (end - m.feedback_start)*progress
+        if now - m.feedback_at >= 150 { m.feedback_at = 0; m.feedback = feedback }
+    }
+    if m.paused != paused {
+        m.paused = paused
+        m.paused_at = now
+        m.pause_start = m.pause_alpha
+    }
+    if m.paused_at != 0 {
+        let progress = modern_ease(now - m.paused_at, 150)
+        let end: f32 = if paused { 1.0 } else { 0.0 }
+        m.pause_alpha = m.pause_start + (end - m.pause_start)*progress
+        if now - m.paused_at >= 150 { m.paused_at = 0 }
+    }
+    s.player.visuals = m
+    true
+}
+
+// Keep volume geometry and alpha on separate clocks. A critically damped
+// spring has response 1-(1+t)*exp(-t), so recover the elapsed fraction and
+// sample the CSS ease-out instead of using the spring as a visual curve.
+fn volume_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32) -> f32 {
+    let spring = ui.motion.Spring { duration: seconds, bounce: 0.0 }
+    let level = ui.clamp01(v.spring(name, goal, ui.motion.Token { enter: spring, exit: spring }))
+    if level == 0.0 || level == 1.0 { return level }
+    let progress = if goal > 0.0 { level } else { 1.0 - level }
+    let a: f32 = 0.0
+    let b: f32 = 1.0
+    for _ in 0..10 {
+        let t = (a + b) * 0.5
+        let x = 6.2831855 * t
+        if 1.0 - (1.0+x)*std.f32.exp(-x) < progress { a = t } else { b = t }
+    }
+    let phase = player_ease_out((a + b)*0.5)
+    if goal > 0.0 { phase } else { 1.0 - phase }
+}
+
+fn player_motion_running(p: PlayerState) -> bool {
+    p.running && p.embedded && (p.visuals.opened != 0 || p.visuals.changed != 0 ||
+        p.visuals.feedback_at != 0 || p.visuals.paused_at != 0 || p.visuals.showing_feedback != feedback_visible(p.feedback))
+}

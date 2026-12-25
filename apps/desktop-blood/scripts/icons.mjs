@@ -29,6 +29,7 @@ const names = [...Object.keys(vectors),
   'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward', 'minimize', 'list-ordered', 'layout-grid', 'chevron-up', 'subtitles', 'play-outline', 'pause-fill', 'scan-search', 'scan-search-black',
   'library', 'key-round', 'puzzle', 'users', 'wifi', 'palette', 'info', 'corner-down-left', 'arrow-up', 'arrow-down',
   'star-black', 'undo-2', 'skip-forward-black', 'scan-line',
+  'file-text', 'image', 'panels-top-left', 'type', 'folder-open',
 ];
 
 function svg(name) {

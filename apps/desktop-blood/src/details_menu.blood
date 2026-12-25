@@ -1,0 +1,155 @@
+namespace loom
+
+fn detail_scroll(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let .Some(i) = s.detail else { return false }
+    let id = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("detail$i")
+    let offset = scene.scroll_of(id)
+    let dismiss = s.title_actions && offset != s.detail_offset
+    s.detail_offset = offset
+    if dismiss { s.title_actions = false }
+    let collapsed = offset > 24.0
+    if collapsed == s.detail_scrolled { return dismiss }
+    s.detail_scrolled = collapsed
+    true
+}
+
+fn artwork_trigger() -> ui.Id {
+    ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("toolbar").child("more")
+}
+
+fn artwork_choice(n: u64) -> ui.Id {
+    ui.key("loom").child("stage").child("artwork").child("anchor").child("menu").child("item$n")
+}
+
+priv fn artwork_enabled(s: State, i: u64, row: u64) -> bool {
+    if row == 6 { return is_local_media_path(s.items[i].path) }
+    !s.details.running && !s.importer.running && s.titles.version == 1 && (row != 5 || !updating_title(s, i))
+}
+
+priv fn artwork_next(s: State, i: u64, n: u64, delta: u64) -> u64 {
+    let row = n
+    for _ in 0..7 {
+        row = (row + delta) % 7
+        if artwork_enabled(s, i, row) { return row }
+    }
+    n
+}
+
+fn toggle_artwork_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.detail else { return }
+    if s.locked || s.prefs.child || i >= s.items.len() || details_modal_open(s) { return }
+    s.hero_more = !s.hero_more
+    cmds.focus(if s.hero_more { artwork_choice(artwork_next(s, i, 6, 1)) } else { artwork_trigger() })
+}
+
+fn detail_toolbar(s: State, i: u64, mut v: ui.View<Msg>) {
+    if i >= s.items.len() || s.locked { return }
+    let inset = frame_inset(mut v)
+    let back_text = !s.detail_scrolled && !compact_detail(mut v)
+    let expanded = !s.detail_scrolled && v.width() > 1180.0
+    let amount = v.spring("detail-label", if expanded { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(ink()), clip_children: true })
+    let button = v.style(ui.Style {
+        overlay: true, blocks_input: false, frost: 0.46, radius: 20.0,
+        bg: .Some(ui.Color.from_rgb(0x000004, 0.61)), border: .Some(white_overlay(0.10)), border_w: 0.5,
+        hover_bg: .Some(ui.Color.from_rgb(0x323238, 0.90)), pressed_opacity: .Some(0.80)
+    })
+    v.row("toolbar", ui.Box { pad: ui.Insets { top: 28.0, left: inset, right: inset }, gap: 8.0, align: .Center }) { mut v =>
+        v.row("back", ui.Box { w: .Fixed(if back_text { 86.0 } else { 40.0 }), h: .Fixed(40.0), style: button, gap: 8.0, justify: .Center, align: .Center }) { mut v =>
+            glyph(s, mut v, "arrow", "arrow-left", 20.0)
+            if back_text { v.text("label", "Back", label) }
+        }
+        v.on_click(.Back)
+        v.describe(0u8, "Back")
+        v.space()
+        if !s.prefs.child {
+            if v.width() > 1180.0 {
+                v.row("metadata", ui.Box { w: .Fixed(40.0 + 124.0*amount), h: .Fixed(40.0), style: button, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    glyph(s, mut v, "refresh", "refresh-cw", 16.0)
+                    if amount > 0.15 {
+                        let fade = v.style(ui.Style { opacity: amount })
+                        v.row("caption", ui.Box { w: .Fixed(116.0*amount), style: fade }) { mut v =>
+                            v.text_box("label", "Update Metadata", .Fill, .Fixed(20.0), label)
+                        }
+                    }
+                }
+                if !s.details.running { v.on_click(.Details(.Open)) }
+                v.describe(0u8, "Update metadata")
+            }
+            v.row("more", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: button, justify: .Center, align: .Center }) { mut v =>
+                glyph(s, mut v, "dots", "ellipsis", 20.0)
+            }
+            v.on_click(.HeroMore)
+            v.on_key(.Down, ui.Mods {}, .HeroMore)
+            v.describe(if s.hero_more { ui.SELECTED } else { 0u8 }, "More artwork options")
+        }
+    }
+}
+
+fn artwork_menu(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.detail else { return }
+    if !s.hero_more || i >= s.items.len() || s.locked || s.prefs.child || details_modal_open(s) { return }
+    let right = frame_inset(mut v)
+    let reveal = if std.os.target() is .MacOs { "Reveal in Finder" } else if std.os.target() is .Windows { "Show in Explorer" } else { "Show in File Manager" }
+    let names = ["Update Metadata", "Update description", "Choose poster image", "Choose background image", "Choose logo image", if updating_title(s, i) { "Refreshing missing…" } else { "Refresh Missing" }, reveal]
+    let icons = ["refresh-cw", "file-text", "image", "panels-top-left", "type", "refresh-cw", "folder-open"]
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, enter_dy: -4.0, transition: .Curve(ui.motion.SWIFT.enter) })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: false, frost: 1.0, radius: 12.0, clip_children: true,
+        bg: .Some(ui.Color.from_rgb(0x05090c, 0.80))
+    })
+    let label = type_style(mut v, 14.0, ink(), false)
+    // Metal combines shadow and frost only when they occupy separate layers.
+    let cast = v.style(ui.Style { radius: 12.0, shadow_blur: 38.0, shadow_dy: 25.0, shadow_alpha: 0.43 })
+    let divider = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
+    v.stack("artwork", ui.Box { style: overlay, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .HeroMore)
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.HeroMore)
+        v.row("shadow", ui.Box { justify: .End, pad: ui.Insets { top: 76.0, right } }) { mut v =>
+            v.rect("cast", ui.Box { style: cast, w: .Fixed(288.0), h: .Fixed(269.0) })
+        }
+        v.row("anchor", ui.Box { justify: .End, pad: ui.Insets { top: 76.0, right } }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed(288.0), style: card, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                for n in 0..7 {
+                    if n == 6 {
+                        v.row("divider", ui.Box { h: .Fixed(9.0), align: .Center }) { mut v =>
+                            v.rect("line", ui.Box { style: divider, h: .Fixed(1.0) })
+                        }
+                    }
+                    let key = "item$n"
+                    let disabled = !artwork_enabled(s, i, n)
+                    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.09)), opacity: if disabled { 0.60 } else { 1.0 } })
+                    v.row(key, ui.Box { style, h: .Fixed(36.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        glyph(s, mut v, "icon", icons[n], 16.0)
+                        v.text("label", names[n], label)
+                    }
+                    if !disabled {
+                        let command: Msg = match n {
+                            0 => .Details(.Open)
+                            1 => .Details(.Candidates("summary"))
+                            2 => .Details(.Candidates("poster"))
+                            3 => .Details(.Candidates("backdrop"))
+                            4 => .Details(.Candidates("logo"))
+                            5 => .Details(.RefreshMissing)
+                            _ => .Metadata(.Reveal(i))
+                        }
+                        v.on_click(move command)
+                        v.on_key(.Down, ui.Mods {}, .ArtworkFocus(artwork_next(s, i, n, 1)))
+                        v.on_key(.Up, ui.Mods {}, .ArtworkFocus(artwork_next(s, i, n, 6)))
+                        v.describe(0u8, names[n])
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn personal_title_actions(s: State, i: u64, mut v: ui.View<Msg>) {
+    let path = s.items[i].path
+    v.row("personal", ui.Box { gap: 8.0 }) { mut v =>
+        if resume_seconds(s.prefs, path) > 0 { action(s, mut v, "restart", "Start over", false, .Restart(i)) }
+        action(s, mut v, "pin", if is_pinned(s.prefs.layout, path) { "Unpin" } else { "Pin to Home" }, false, .Settings(.TogglePin(i)))
+        action(s, mut v, "favorite", if is_favorite(s.prefs, path) { "Unfavorite" } else { "Favorite" }, false, .Favorite(i))
+    }
+}

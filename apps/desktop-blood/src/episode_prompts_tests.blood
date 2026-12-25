@@ -61,12 +61,12 @@ test "skip target crosses overlapping enabled opening markers but stops before c
         SkipRange { path: s.playing.clone(), kind: "credits", begin: 65, until: 600 },
     ]
     let .Some(offer) = current_skip(s) else { assert false; return }
-    assert offer.kind == "recap" && offer.until == 85
+    assert offer.kind == "recap" && offer.until_ms == 85000
     s.prefs.skipping.prompt_intro = false
-    assert skip_target(s, 20) == 20
+    assert skip_target_ms(s, 20000) == 20000
     s.prefs.skipping.prompt_intro = true
     s.markers.ranges[1].begin = 20
-    assert skip_target(s, 20) == 20
+    assert skip_target_ms(s, 20000) == 20000
 }
 
 priv fn episode_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -129,11 +129,56 @@ test "outro and preview chapters take priority over broad credits and respect pr
     s.markers.ranges = [SkipRange { path: s.playing.clone(), kind: "credits", begin: 440, until: 600 }]
     s.player.seconds = 480
     let .Some(ending) = current_skip(s) else { assert false; return }
-    assert ending.kind == "outro" && ending.until == 515
+    assert ending.kind == "outro" && ending.until_ms == 515000
     s.player.seconds = 516
     let .Some(preview) = current_skip(s) else { assert false; return }
-    assert preview.kind == "preview" && preview.until == 545
+    assert preview.kind == "preview" && preview.until_ms == 545000
     toggle_skipping(mut s.prefs.skipping, .PromptPreview)
     let .Some(credits) = current_skip(s) else { assert false; return }
-    assert credits.kind == "credits" && credits.until == 600
+    assert credits.kind == "credits" && credits.until_ms == 600000
+}
+
+test "fractional chapters, playhead and countdown use the same millisecond clock" {
+    let s = episode_fixture()
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"duration","data":600.725}"#)
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"chapter-list","data":[{"title":"Intro","time":10.321},{"title":"Story","time":46.123}]}"#)
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"time-pos","data":10.9996}"#)
+    assert s.player.seconds == 11 && s.player.millis == 0
+    assert player_duration_ms(s.player) == 600725
+    assert s.player.chapter_times_ms[0] == 10321 && s.player.chapter_times_ms[1] == 46123
+    s.player.seconds = 580
+    s.player.millis = 724
+    assert next_prompt_progress(s) is .None
+    s.player.millis = 725
+    assert (next_prompt_progress(s) ?? 1.0) == 0.0
+    s.player.seconds = 590
+    assert (next_prompt_progress(s) ?? 0.0) == 0.5
+}
+
+test "skip visibility and overlap extension honor the last 250 milliseconds" {
+    let s = episode_fixture()
+    s.markers.ranges = [skip_range_ms(s.playing, "intro", 10321, 46123)]
+    s.player.seconds = 10
+    s.player.millis = 320
+    assert current_skip(s) is .None
+    s.player.millis = 321
+    let .Some(offer) = current_skip(s) else { assert false; return }
+    assert offer.until_ms == 46123
+    s.player.seconds = 45
+    s.player.millis = 872
+    assert current_skip(s) is .Some(_)
+    s.player.millis = 873
+    assert current_skip(s) is .None
+    s.markers.ranges = [skip_range_ms(s.playing, "intro", 18500, 20250)]
+    assert skip_target_ms(s, 20000) == 20000
+    s.markers.ranges[0].until_ms = 20251
+    assert skip_target_ms(s, 20000) == 20251
+}
+
+test "a blank end resolves during playback even at the editor time limit" {
+    let s = episode_fixture()
+    s.markers.ranges = [skip_range_ms(s.playing, "intro", 10321, 0)]
+    s.markers.ranges[0].through_end = true
+    assert stored_marker_ms(s.markers, s.playing, "intro").1 == 0
+    assert marker_range_ms(s.markers, s.playing, "intro", MARKER_DAY_MS).1 == MARKER_DAY_MS
 }

@@ -8,38 +8,21 @@
 @interface LoomBackdrops : LMSubtitleBlur {
     GLuint pass, vertexArray, chain[4], targets[4];
     int chainWidth, chainHeight;
-    BOOL broken, shown;
+    BOOL broken;
     size_t count;
-    float rects[LOOM_BACKDROP_LIMIT][5];
-    NSTimeInterval changedAt;
-    float fromOpacity;
+    float rects[LOOM_BACKDROP_LIMIT][7];
 }
-@property(nonatomic, weak) LMView *host;
 @property(atomic) double pointWidth;
 - (void)setBackdrops:(NSArray *)values;
 @end
 
-static const NSTimeInterval backdropFade = 0.16;
-
 @implementation LoomBackdrops
-- (float)opacityAt:(NSTimeInterval)now {
-    float target = shown ? 1 : 0;
-    float t = (float)MIN(1, MAX(0, (now - changedAt) / backdropFade));
-    return fromOpacity + (target - fromOpacity) * t;
-}
-// Keep the last shapes while they fade out with the controls.
+// Each control carries its own presentation opacity. A shared native fade
+// would double the transition and make a visible skip button hold bars open.
 - (void)setBackdrops:(NSArray *)values {
-    BOOL next = values.count > 0;
-    if (next != shown) {
-        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-        fromOpacity = [self opacityAt:now];
-        shown = next;
-        changedAt = now;
-    }
-    if (!next) return;
     count = MIN(values.count, (NSUInteger)LOOM_BACKDROP_LIMIT);
     for (size_t i = 0; i < count; i++)
-        for (size_t j = 0; j < 5; j++) rects[i][j] = [values[i][j] floatValue];
+        for (size_t j = 0; j < 7; j++) rects[i][j] = [values[i][j] floatValue];
 }
 - (BOOL)preparePass {
     if (pass) return YES;
@@ -53,12 +36,12 @@ static const NSTimeInterval backdropFade = 0.16;
     // over the blurred picture, with an antialiased rounded edge.
     const char *fragment = "#version 150\n"
         "uniform sampler2D picture; uniform vec2 stepUV; uniform int stage; uniform vec2 size;"
-        "uniform float radius, opacity; in vec2 uv; in vec2 corner; out vec4 result;"
+        "uniform float radius, opacity, saturation; in vec2 uv; in vec2 corner; out vec4 result;"
         "void main(){ if(stage==0){ vec4 sum=vec4(0); float total=0;"
         "for(int i=-16;i<=16;i++){ float d=float(i)/5.5; float w=exp(-0.5*d*d);"
         "sum+=texture(picture,uv+float(i)*stepUV)*w; total+=w; } result=sum/total; return; }"
         "vec3 c=texture(picture,uv).rgb; float g=dot(c,vec3(0.2126,0.7152,0.0722));"
-        "c=clamp(mix(vec3(g),c,1.3),0.0,1.0);"
+        "c=clamp(mix(vec3(g),c,saturation),0.0,1.0);"
         "vec2 p=abs((corner-0.5)*size)-size*0.5+radius;"
         "float d=length(max(p,0.0))+min(max(p.x,p.y),0.0)-radius;"
         "result=vec4(c,clamp(0.5-d,0.0,1.0)*opacity); }";
@@ -83,18 +66,7 @@ static const NSTimeInterval backdropFade = 0.16;
 }
 - (void)renderWidth:(int)width height:(int)height {
     [super renderWidth:width height:height];
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    float opacity = [self opacityAt:now];
-    if (!count || width < 16 || height < 16) return;
-    if (now - changedAt < backdropFade) {
-        // A paused video sends no more frames, so finish the fade ourselves.
-        __weak LMView *view = self.host;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            LMView *strong = view;
-            if (strong && !atomic_load(&strong->disposed)) [strong scheduleRender:YES];
-        });
-    }
-    if (opacity <= 0.003 || ![self preparePass]) return;
+    if (!count || width < 16 || height < 16 || ![self preparePass]) return;
     glActiveTexture(GL_TEXTURE0);
     if (chainWidth != width || chainHeight != height) {
         chainWidth = width; chainHeight = height;
@@ -116,7 +88,7 @@ static const NSTimeInterval backdropFade = 0.16;
         }
     }
     glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, i ? targets[i - 1] : 0);
         glReadBuffer(i ? GL_COLOR_ATTACHMENT0 : GL_BACK);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets[i]);
@@ -125,33 +97,44 @@ static const NSTimeInterval backdropFade = 0.16;
                           GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
     float scale = self.pointWidth > 0 ? width / self.pointWidth : 1;
-    float reach = 24 * scale / 8 / 5.5f;
     int w = MAX(1, width >> 3), h = MAX(1, height >> 3);
     glUseProgram(pass); glBindVertexArray(vertexArray);
     glUniform1i(glGetUniformLocation(pass, "picture"), 0);
-    glUniform1i(glGetUniformLocation(pass, "stage"), 0);
-    glUniform4f(glGetUniformLocation(pass, "area"), 0, 0, 1, 1);
-    glViewport(0, 0, w, h);
-    glBindFramebuffer(GL_FRAMEBUFFER, targets[3]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glBindTexture(GL_TEXTURE_2D, chain[2]);
-    glUniform2f(glGetUniformLocation(pass, "stepUV"), reach / w, 0);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindFramebuffer(GL_FRAMEBUFFER, targets[2]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glBindTexture(GL_TEXTURE_2D, chain[3]);
-    glUniform2f(glGetUniformLocation(pass, "stepUV"), 0, reach / h);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0); glDrawBuffer(GL_BACK);
-    glViewport(0, 0, width, height);
-    glBindTexture(GL_TEXTURE_2D, chain[2]);
-    glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-    glUniform1i(glGetUniformLocation(pass, "stage"), 1);
-    glUniform1f(glGetUniformLocation(pass, "opacity"), opacity);
-    for (size_t i = 0; i < count; i++) {
-        float x = rects[i][0] * scale, y = rects[i][1] * scale, rw = rects[i][2] * scale, rh = rects[i][3] * scale;
-        glUniform4f(glGetUniformLocation(pass, "area"), x / width, 1 - (y + rh) / height, rw / width, rh / height);
-        glUniform2f(glGetUniformLocation(pass, "size"), rw, rh);
-        glUniform1f(glGetUniformLocation(pass, "radius"), MIN(rects[i][4] * scale, MIN(rw, rh) / 2));
+    // Sample both kernels from the same untouched quarter-size video.
+    // The horizontal pass also downsamples to eighth-size. Only build the
+    // lighter, unsaturated pass while a preview or skip button needs it.
+    for (int sigma = 24; sigma >= 12; sigma -= 12) {
+        BOOL needed = NO;
+        for (size_t i = 0; i < count; i++) if (rects[i][5] == sigma) { needed = YES; break; }
+        if (!needed) continue;
+        float reach = sigma * scale / 8 / 5.5f;
+        glDisable(GL_BLEND);
+        glUniform1i(glGetUniformLocation(pass, "stage"), 0);
+        glUniform4f(glGetUniformLocation(pass, "area"), 0, 0, 1, 1);
+        glViewport(0, 0, w, h);
+        glBindFramebuffer(GL_FRAMEBUFFER, targets[3]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glBindTexture(GL_TEXTURE_2D, chain[1]);
+        glUniform2f(glGetUniformLocation(pass, "stepUV"), reach / w, 0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindFramebuffer(GL_FRAMEBUFFER, targets[2]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glBindTexture(GL_TEXTURE_2D, chain[3]);
+        glUniform2f(glGetUniformLocation(pass, "stepUV"), 0, reach / h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0); glDrawBuffer(GL_BACK);
+        glViewport(0, 0, width, height);
+        glBindTexture(GL_TEXTURE_2D, chain[2]);
+        glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glUniform1i(glGetUniformLocation(pass, "stage"), 1);
+        glUniform1f(glGetUniformLocation(pass, "saturation"), sigma == 24 ? 1.3f : 1.0f);
+        for (size_t i = 0; i < count; i++) {
+            if (rects[i][5] != sigma) continue;
+            glUniform1f(glGetUniformLocation(pass, "opacity"), rects[i][6]);
+            float x = rects[i][0] * scale, y = rects[i][1] * scale, rw = rects[i][2] * scale, rh = rects[i][3] * scale;
+            glUniform4f(glGetUniformLocation(pass, "area"), x / width, 1 - (y + rh) / height, rw / width, rh / height);
+            glUniform2f(glGetUniformLocation(pass, "size"), rw, rh);
+            glUniform1f(glGetUniformLocation(pass, "radius"), MIN(rects[i][4] * scale, MIN(rw, rh) / 2));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
     }
     glDisable(GL_BLEND);
     glBindVertexArray(0); glUseProgram(0); glBindTexture(GL_TEXTURE_2D, 0);

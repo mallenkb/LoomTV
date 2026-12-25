@@ -45,7 +45,7 @@ namespace loom
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-const ICON_COUNT: u64 = 86
+const ICON_COUNT: u64 = 91
 fn glyph_index(name: str) -> u64 {
     match name {
         "house" => 0
@@ -134,6 +134,11 @@ fn glyph_index(name: str) -> u64 {
         "undo-2" => 83
         "skip-forward-black" => 84
         "scan-line" => 85
+        "file-text" => 86
+        "image" => 87
+        "panels-top-left" => 88
+        "type" => 89
+        "folder-open" => 90
         _ => ICON_COUNT
     }
 }
@@ -226,6 +231,11 @@ fn glyph_mask(index: u64) -> str {
         83 => r#"FFFFFFFFF@jrriF3jIrF2jJrF1jKjF0jKjF0jKjF0jKjF0jKjF0jKjF0jKjF0m\srplg;bph9dn8mdpf7jKj6fgkpKp8jKj9irJn8jKj9fpJh8jKj9frIp9jKj9iJg9jKj9pIl:jKj8kIp;jJr8gIr<jIr8fIs=jrri8fIsF3gIrF3kIpF3pIlF2iJgF1frIpF1fpJhF0irJmF-fgkpKpDirUpfDrUmFrSphF(irMsrplgFFFFFFFFF>"#
         84 => r#"FFFFFFFFF7kqssqkBirri0gqLri@rHr0qOog>J/kQsm=J/qSri;J/sUog9J/Wsm8J/Yri6J/[pg4J/\sm3J/^ri1J/`pg/J/asl.J/cqg,J/dq,J/ek+J/eq+J/es+J/es+J/eq+J/ek+J/dq,J/cqf,J/asl.J/`pg/J/^ri1J/\sm3J/[pg4J/Yri6J/Wsm8J/sUog9J/qSri;J/kQsm=J0qOog>J0gqLri@rHr2kqssqkBirriFFFFFFFFF4"#
         85 => r#"FFFFFF4kqsJri7irJsqk3gpNr7rNqg1pOr7rOp0kOri7irOk/qIpfCfpIq/sIfEfIs/JF(J/JF(J/JF(J/JF(J/rHrF(rHr/irriF(irriFFFFFFFFF@irZri?r\r?r\r?irZriFFFFFFFFF@irriF(irri/rHrF(rHr/JF(J/JF(J/JF(J/JF(J/sIfEgIs/qIofCfpIq/kOri7irOk0qOr7rOp1gpNr7rNpf3kqsJri7irJsqkFFFFFF4"#
+        86 => r#"FFF3kqsWrmf>gp\si=p_j;kaj:qIpf5Oj9sIf6JjKj8J7J(jKj7J7J)jKj6J7J*jKj5J7J+jKi4J7J,jJsf3J7J-jJl3J7sTr3J7oU3J+irJri+gsT3J+rLr,gorR3J+rLr7J3J+irJri7J3JCJ3JCJ3JCJ3JCJ3J+irVri+J3J+rXr+J3J+rXr+J3J+irVri+J3JCJ3JCJ3JCJ3JCJ3J+irVri+J3J+rXr+J3J+rXr+J3J+irVri+J3JCJ3JCJ3JCJ3JCJ3sIfAgIs3qIof?fpIq3keIk4qeGp5gpdpf7kqs^sqkFFF3"#
+        87 => r#"FFFFFF4kqsbsqk3gpeIqg1peKp0keMk/qIpfCfpIq/sIfEfIs/JF(J/JF(J/J.kqssqk:J/J,gpLqg8J/J,pNp8J/J+kPk7J/J+qIpffpIq7J/J+sIf)fIs7J/J+sIf)gIs7J/J+qIoffpIq7J/J+kPk.fiif,J/J,qNp-hqJph*J/J,gpLpf,jNj)J/J.kqssqk-jPj(J/J9jKppKjJ/J8jKj)jO/J7jKj+jN/J6jKj-jM/J5jKj/jL/J4jKj1jK/J3jKj3jJ/J2jKj5J/J1jKj6J/J0jKj7J/J/jKj8J/J.jKj9J/J-jKj:J/J,jKj;J/sIf*jKj;gIs/qIof(jKj;fpIq/keMk0qeKp1gpeIpf3kqsbsqkFFFFFF4"#
+        88 => r#"FFFFFF4kqsbsqk3gpeIqg1peKp0keMk/qIpfCfpIq/sIfEfIs/JF(J/JF(J/JF(J/JF(J/JF(J/JF(J/eO/eO/eO/eO/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/J/J;J/sIf.J:gIs/qIof-J9fpIq/keMk0qeKp1gpeIpf3kqsbsqkFFFFFF4"#
+        89 => r#"FFFFFFFFF7gosbsog4gseGsg3oeIo3seIs3J3J3J3J3J3J3J3J3J3J3J3J3rHr3J3rHr3irri3J3irriCJF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF4JF.irRriF(rTrF(rTrF(irRriFFFFFFFFF@"#
+        90 => r#"FFFFFF2kqsNspjF(gpTpfEpVoDkXkCqIpf/gqIsgBsIf1gsIqgAJ3kWsqk2J4oYqg0J4fpYp0J6jpsWk/JEfpIq/JFfIs/JF(J/JF(J/J0gnr^k.J/jbqf,J.idq,J.rek+J-kJj=foIq+J-rIn?fIs+J,lIsf?fIs+J+fsIm@jIq+J+lIsf@nIm+J+rImAqIj+J+rHsf@fJf+J+irrjAjIq,JF*nIm,JF*rIi,JF)gJf,JF)kIp-JF)nIm-JF)rIi-sIfFgIs.qIofDgpIp.keNi/qeLp0gpeJpf2kqscrpjFFFFFFFFF8"#
         _ => ""
     }
 }

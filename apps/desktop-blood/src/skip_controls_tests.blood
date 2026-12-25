@@ -1,0 +1,113 @@
+namespace loom
+
+test "decimal seconds round to milliseconds and round-trip through the marker editor" {
+    assert parse_marker_ms(" .0045 ") == .Some(5)
+    assert parse_marker_ms("1.9995") == .Some(2000)
+    assert parse_marker_ms("12.34549") == .Some(12345)
+    assert parse_marker_ms("86400") == .Some(86400000)
+    for bad in ["-10", "", ".", "1:12", "20..3", "2.1s", "86400.001", "9999999999999999999999"] {
+        assert parse_marker_ms(bad) is .None
+    }
+    for ms in 0..1000 {
+        assert parse_marker_ms(marker_seconds_text(12000 + ms)) == .Some(12000 + ms)
+    }
+    assert marker_seconds_text(10010) == "10.01" && marker_seconds_text(10000) == "10"
+    assert marker_clock_text(3723004) == "1:02:03.004"
+}
+
+test "timestamp previews use exact points, a one second minimum and a ninety second fallback" {
+    let p = SkipPanel { start: "15.007", end: "90.123" }
+    let .Some(full) = manual_times(p, true) else { assert false; return }
+    assert full.begin == 15007 && full.until == 90123
+    p.end = "15.125"
+    let .Some(short) = manual_times(p, true) else { assert false; return }
+    assert short.until == 16007 && manual_times(p, false) is .None
+    p.end = ""
+    let .Some(open) = manual_times(p, true) else { assert false; return }
+    assert open.until == 105007
+    p.end = "bad"
+    assert manual_times(p, true) is .None
+    p.preview_end = 91
+    assert preview_until_ms(p) == 91000
+    p.preview_end_ms = full.until
+    assert preview_until_ms(p) == 90123
+}
+
+test "manual marker edits preserve fractions across reload and never replace good data on a bad edit" {
+    let s = local_coverage_sample()
+    let path = s.items[0].path.clone()
+    skip_marker_select(mut s, path, "intro")
+    s.settings.skip.start = "10.001"
+    s.settings.skip.end = "50.555"
+    assert skip_marker_change(mut s, false)
+    s.markers = std.json.decode<Markers>(std.json.encode(s.markers))?
+    skip_marker_select(mut s, path, "intro")
+    assert s.settings.skip.start == "10.001" && s.settings.skip.end == "50.555"
+    s.settings.skip.end = "11"
+    assert !skip_marker_change(mut s, false)
+    assert range_until_ms(s.markers.ranges[0]) == 50555
+    s.settings.skip.end = "11.001"
+    assert skip_marker_change(mut s, false)
+    assert s.markers.ranges.len() == 1 && range_until_ms(s.markers.ranges[0]) == 11001
+    s.settings.skip.end = ""
+    assert skip_marker_change(mut s, false)
+    skip_marker_select(mut s, path, "intro")
+    assert s.settings.skip.start == "10.001" && s.settings.skip.end == ""
+    assert s.markers.ranges[0].through_end && marker_range_ms(s.markers, path, "intro", 90123).1 == 90123
+    assert skip_marker_change(mut s, true) && s.markers.ranges.len() == 0
+}
+
+test "suggestion edits, rejection, length filters and approvals compare precise boundaries" {
+    let s = local_coverage_sample()
+    let path = s.items[0].path.clone()
+    skip_marker_select(mut s, path, "intro")
+    let r = DetectedRange { kind: "intro", begin: 10, until: 26, begin_ms: 10111, until_ms: 25110 }
+    assert !review_visible(s, r)
+    r.until_ms = 25111
+    assert review_allowed(s, r)
+    edit_suggestion(mut s.settings.skip, r)
+    assert s.settings.skip.start == "10.111" && s.settings.skip.end == "25.111"
+    s.prefs.skipping.rejected.push(skip_range_ms(path, r.kind, 10111, 25111))
+    assert candidate_status(s, r) == "rejected"
+    r.until_ms += 1
+    assert candidate_status(s, r) == "review"
+    s.settings.skip.candidates.push(move r)
+    assert approve_markers(mut s) == 1 && approve_markers(mut s) == 0
+    assert range_begin_ms(s.markers.ranges[0]) == 10111
+    assert range_until_ms(s.markers.ranges[0]) == 25112
+    skip_marker_select(mut s, path, "intro")
+    assert s.settings.skip.end == "25.112"
+}
+
+test "manual saves clamp only small runtime differences and retain the one second minimum" {
+    let s = local_coverage_sample()
+    let path = s.items[0].path.clone()
+    skip_marker_select(mut s, path, "credits")
+    s.playing = path
+    s.player.duration = 100
+    s.player.duration_ms = 100567
+    s.settings.skip.start = "99.567"
+    s.settings.skip.end = "105.222"
+    assert skip_marker_change(mut s, false)
+    assert range_until_ms(s.markers.ranges[0]) == 100567
+    s.settings.skip.start = "99.568"
+    assert !skip_marker_change(mut s, false)
+    s.settings.skip.start = "88.5"
+    s.settings.skip.end = "130.568"
+    assert !skip_marker_change(mut s, false)
+    assert range_begin_ms(s.markers.ranges[0]) == 99567
+}
+
+test "fractional saved ranges and review rows fit the manual marker settings" {
+    let s = local_coverage_sample()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.settings.expanded = SKIPPING_GROUP
+    s.settings.skip.manual = true
+    let path = s.items[0].path.clone()
+    s.markers.ranges.push(skip_range_ms(path, "intro", 3123, 59345))
+    skip_marker_select(mut s, path, "intro")
+    s.settings.skip.candidates.push(DetectedRange { kind: "recap", begin: 100, until: 161, begin_ms: 100045, until_ms: 160777 })
+    check_layout(s, 920.0, 640.0)
+    check_layout(s, 1280.0, 900.0)
+}

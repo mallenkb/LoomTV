@@ -16,8 +16,8 @@ struct SkipDBLookup {
 
 priv fn missing_marker(s: State, i: u64, kind: str, playback: bool) -> bool {
     if !analyze_kind(s, kind) || (kind == "intro" && !analyze_intro(s, i)) { return false }
-    if playback { return known_range(s, kind).0 == s.player.duration }
-    marker_range(s.markers, s.items[i].path, kind, 86401).0 == 86401
+    if playback { return known_range_ms(s, kind).0 == player_duration_ms(s.player) }
+    marker_range_ms(s.markers, s.items[i].path, kind, 86401000).0 == 86401000
 }
 
 fn skipdb_lookup(s: State, i: u64, playback: bool) -> SkipDBLookup {

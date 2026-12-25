@@ -13,8 +13,9 @@ fn upcoming_episode(s: State) -> Option<u64> {
 fn next_prompt_progress(s: State) -> Option<f32> {
     let p = s.player
     if !p.running || p.asking || p.eof || p.duration == 0 || dragging(p, false) { return .None }
-    let at = std.num.min<u64>(p.duration * 1000, p.seconds * 1000 + p.millis)
-    let remaining = p.duration * 1000 - at
+    let duration = player_duration_ms(p)
+    let at = std.num.min<u64>(duration, player_position_ms(p))
+    let remaining = duration - at
     if remaining > 20000 || upcoming_episode(s) is .None { return .None }
     .Some((20000 - remaining).to_f32() / 20000.0)
 }
@@ -61,9 +62,9 @@ fn accept_playback_prompt(mut s: State, generation: u64, move action: PlaybackPr
         .Skip(kind, target) => {
             if !s.player.running || s.player.asking || s.player.eof { return }
             let .Some(offer) = current_skip(s) else { return }
-            if offer.kind != kind || offer.until != target || target <= s.player.seconds { return }
-            if s.player.duration - target > 1 {
-                player_seek_to(mut s.player, target)
+            if offer.kind != kind || offer.until_ms != target || target <= player_position_ms(s.player) { return }
+            if player_duration_ms(s.player) - target > TERMINAL_MARGIN_MS {
+                player_seek_to_ms(mut s.player, target)
                 return
             }
             // The explicit end-marker action finishes this item even if

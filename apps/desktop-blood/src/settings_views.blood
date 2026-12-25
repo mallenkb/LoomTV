@@ -97,11 +97,11 @@ priv fn settings_disclosure(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
 priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
     let compact = v.width() < 1140.0
     let small = v.width() < 1000.0
-    let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 16.75 }
+    let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 15.94 }
     let font = if small { 13.0 } else { 14.0 }
     let glass = ui.Style {
-        overlay: true, blocks_input: false, frost: 1.0,
-        bg: .Some(ui.Color.from_rgb(0x0a0a0c, 0.94)), radius: 23.0, pad: ui.Insets.all(5.0),
+        overlay: true, blocks_input: false, frost: 0.35,
+        bg: .Some(ui.Color.from_rgb(0x09090b, 0.94)), radius: 23.0, pad: ui.Insets.all(5.0),
         border: .Some(ui.Color.from_rgb(0x171719, 1.0)), border_w: 1.0
     }
     let bar = v.style(glass)
@@ -111,7 +111,7 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
                 let selected = s.settings.tab == i
                 let label = settings_title(i, compact)
                 let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-                let text = type_style(mut v, font, muted().mix_srgb(black(), weight), false)
+                let text = medium_text(mut v, font, muted().mix_srgb(black(), weight))
                 let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
                 v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
                     if selected { selection_capsule(mut v, "settings-tab", 18.0) }
@@ -212,7 +212,7 @@ fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, symbol: 
         border_w: 1.0, border: .Some(if primary { bg } else { ui.Color.from_rgb(0x191919, 1.0) }),
         pad: ui.Insets.xy(13.0, 0.0)
     })
-    let text = type_style(mut v, 14.0, if primary { accent_label(s.prefs.accent_rgb) } else { ink() }, false)
+    let text = medium_text(mut v, 14.0, if primary { accent_label(s.prefs.accent_rgb) } else { ink() })
     v.row(key, ui.Box { style, w: .Hug, h: .Fixed(36.0), align: .Center, gap: 6.0 }) { mut v =>
         if symbol == "plus" && primary {
             v.row("icon", ui.Box { w: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
@@ -260,7 +260,7 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
     let title = folder_kind_name(i)
     let symbol = match i { 0 => "movie", 1 => "series", 2 => "anime", _ => "folder" }
     let expanded = s.settings.expanded == i + 1
-    let label = type_style(mut v, 14.0, ink(), true)
+    let label = medium_text(mut v, 14.0, ink())
     let note = type_style(mut v, 12.0, muted(), false)
     let badge = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.from_rgb(0x232325, 1.0)) })
     let count_roots = row.folders.len() + row.connected.len()
@@ -273,7 +273,7 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
                 v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: badge, align: .Center, justify: .Center }) { mut v =>
                     settings_icon(s, mut v, "type", symbol, 20.0)
                 }
-                v.col("labels", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.col("labels", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
                     v.text("name", title, label)
                     v.text("count", "$folders · $count", note)
                 }
@@ -441,9 +441,25 @@ priv fn settings_tools(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+// The desktop uses 0.08em tracking on short uppercase section labels.
+// Keep the complete accessible name on the group.
+fn settings_heading(mut v: ui.View<Msg>, key: str, title: str) {
+    let font = type_style(mut v, 12.0, muted(), true)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, gap: 0.96, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+        let index: u64 = 0
+        for scalar in title.chars() {
+            let letter = ""
+            std.text.push_scalar(mut letter, scalar)
+            v.text("letter-$index", letter, font)
+            v.decorative()
+            index += 1
+        }
+    }
+    v.describe(0u8, title)
+}
+
 priv fn settings_library(s: State, mut v: ui.View<Msg>) {
-    let headline = type_style(mut v, 12.0, muted(), true)
-    let label = type_style(mut v, 14.0, ink(), false)
+    let label = medium_text(mut v, 14.0, ink())
     let note = type_style(mut v, 12.0, muted(), false)
     let card = settings_card(mut v, 0.0)
     let inset = settings_card(mut v, 16.0)
@@ -455,7 +471,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
     let items = if total == 1 { "1 item" } else { "$total items" }
     v.col("libraries", ui.Box {}) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-            v.text("heading", "LIBRARIES", headline)
+            settings_heading(mut v, "heading", "LIBRARIES")
             v.space()
             settings_button(s, mut v, "new", "New library", "plus", true, .Settings(.Expand(NEW_LIBRARY)))
         }
@@ -495,7 +511,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
         }
         settings_tools(s, mut v)
         v.row("health-heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-            v.text("heading", "LIBRARY HEALTH", headline)
+            settings_heading(mut v, "heading", "LIBRARY HEALTH")
             v.space()
             if !s.scan.active { settings_button(s, mut v, "check", "Check again", "refresh-cw", false, .Refresh) }
         }
@@ -524,7 +540,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
     v.col("sync", ui.Box { gap: 8.0 }) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.col("summary", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("heading", "SYNC AND ORGANISE", headline)
+                settings_heading(mut v, "heading", "SYNC AND ORGANISE")
                 v.text("count", "$folders · $items", note)
             }
             if !s.scan.active && !s.desktop.running {
@@ -537,7 +553,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
         }
         v.col("sync", ui.Box { style: card, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
             v.row("automatic", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
-                v.col("sync", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.col("sync", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
                     v.text("heading", "Automatic sync", label)
                     v.text("hint", "Runs a quick sync on a schedule.", note)
                 }
@@ -561,7 +577,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             }
             settings_line(mut v, "refresh-line")
             v.row("metadata", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
-                v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.col("details", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
                     v.text("heading", "Refresh metadata", label)
                     v.text("hint", "Reloads saved title matches, artwork and file details.", note)
                 }
@@ -646,8 +662,8 @@ priv fn health_section(s: State, mut v: ui.View<Msg>, kind: u64, name: str, hint
     let expanded = s.settings.expanded == kind
     let badge = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x332910, 1.0)) })
     let yellow = type_style(mut v, 12.0, ui.Color.from_rgb(0xffdf88, 1.0), true)
-    let label = type_style(mut v, 14.0, ink(), true)
-    let note = type_style(mut v, 13.0, muted(), false)
+    let label = medium_text(mut v, 14.0, ink())
+    let note = type_style(mut v, 12.0, muted(), false)
     let style = settings_disclosure(mut v, "issue$kind")
     v.row("issue$kind", ui.Box { style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
         v.col("details", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>

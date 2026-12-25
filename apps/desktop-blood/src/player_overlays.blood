@@ -22,20 +22,22 @@ fn player_skip_label(kind: str) -> str {
     }
 }
 
-priv fn player_skip_prompt(mut v: ui.View<Msg>, generation: u64, offer: SkipOffer, bottom: f32) {
+fn player_skip_radius(s: State) -> f32 { if s.prefs.layout.classic_home { 10.0 } else { 21.0 } }
+
+priv fn player_skip_prompt(mut v: ui.View<Msg>, s: State, offer: SkipOffer) {
     v.col("skip-position", ui.Box {
-        h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom }
+        h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom: 128.0 }
     }) { mut v =>
         let active = v.hover_within(v.scope_id().child("skip"))
         let button = v.style(control_motion(ui.Style {
-            radius: 21.0, border_w: 1.0, border: .Some(white_overlay(0.25)),
+            radius: player_skip_radius(s), border_w: 1.0, border: .Some(white_overlay(0.25)),
             pad: ui.Insets.xy(20.0, 12.0), frost: 1.0,
             color: .Some(if active { black() } else { ink() }),
             bg: .Some(if active { ink() } else { ui.Color.from_rgb(0, 0.75) }),
-            shadow_alpha: 0.30, shadow_blur: 20.0, shadow_dy: 10.0,
-            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), fade_enter: true
+            shadow_alpha: 0.10, shadow_blur: 25.0, shadow_dy: 20.0,
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
         }))
-        v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .Prompt(generation, .Skip(offer.kind.clone(), offer.until)))
+        v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .Prompt(s.generation, .Skip(offer.kind.clone(), offer.until_ms)))
     }
 }
 
@@ -43,9 +45,9 @@ priv fn player_skip_prompt(mut v: ui.View<Msg>, generation: u64, offer: SkipOffe
 priv fn player_preview_frame(s: State, mut v: ui.View<Msg>, bounds: ui.Rect, target: u64, picture: bool) {
     let frame = v.style(ui.Style {
         radius: 8.0, clip_children: true, border_w: 2.0, border: .Some(white_overlay(0.8)),
-        bg: .Some(ui.Color.from_rgb(0, 0.8)), shadow_alpha: 0.30, shadow_blur: 15.0, shadow_dy: 8.0
+        bg: .Some(ui.Color.from_rgb(0, 0.8)), shadow_alpha: 0.10, shadow_blur: 15.0, shadow_dy: 10.0
     })
-    let pill = v.style(ui.Style { radius: 12.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.55)) })
+    let pill = v.style(ui.Style { radius: 12.0, frost: 1.0, shadow_alpha: 0.10, shadow_blur: 6.0, shadow_dy: 4.0, bg: .Some(ui.Color.from_rgb(0, 0.55)) })
     let time = type_style(mut v, 12.0, ink(), true)
     v.col("preview-position", ui.Box { h: .Fill, pad: ui.Insets { left: bounds.x, top: bounds.y } }) { mut v =>
         v.col("preview", ui.Box { w: .Fixed(bounds.w), align: .Center, gap: 8.0 }) { mut v =>
@@ -71,11 +73,10 @@ fn timeline_preview_bounds(width: f32, height: f32, seconds: u64, duration: u64,
 }
 
 priv fn next_episode_button(s: State, progress: f32, mut v: ui.View<Msg>) {
-    let bottom = if s.player.controls_hidden { 64.0f32 } else { player_transport_height(s) + 18.0 }
+    let bottom = 64.0 + 64.0 * (if s.player.visuals.ready { s.player.visuals.next } else if s.player.controls_hidden { 0.0 } else { 1.0 })
     let button = v.style(ui.Style {
-        radius: 28.0, clip_children: true, bg: .Some(ink()), fade_enter: true, enter_dy: 6.0,
-        shadow_alpha: 0.36, shadow_blur: 24.0, shadow_dy: 8.0,
-        transition: .Curve(ui.motion.SWIFT.enter)
+        radius: if s.prefs.layout.classic_home { 12.0 } else { 28.0 }, clip_children: true, bg: .Some(ink()),
+        shadow_alpha: 0.36, shadow_blur: 24.0, shadow_dy: 8.0
     })
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.18)) })
     let font = ui.Font.sized(16.0, ui.FACE_BOLD)
@@ -135,8 +136,10 @@ priv fn pause_overlay(s: State, mut v: ui.View<Msg>) {
         if rating == 0 && title_for_item(s, i) is .Some(t) { rating = s.titles.titles[t].rating }
     }
     let width = std.num.min<f32>(672.0, v.width() - 48.0)
-    let style = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, blocks_input: false })
-    v.col("pause-position", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 144.0 } }) { mut v =>
+    let opacity: f32 = if s.player.visuals.ready && !s.posters.motion.reduced { s.player.visuals.pause_alpha } else { 1.0 }
+    let offset = (1.0 - opacity) * (if s.player.paused { 6.0 } else { 4.0 })
+    let style = v.style(ui.Style { opacity, blocks_input: false })
+    v.col("pause-position", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 144.0 - offset } }) { mut v =>
         v.col("pause", ui.Box { w: .Fixed(width), style }) { mut v =>
             if !logo.is_none() {
                 let size = logo_size(s.posters, pause_logo_key(s))
@@ -170,8 +173,8 @@ fn player_overlays(s: State, mut v: ui.View<Msg>) {
     let next = next_prompt_progress(s)
     let preview = !s.player.controls_hidden && s.player.section == PLAYER_BAR && preview_open(s)
     let skip: Option<SkipOffer> = if next is .None && !s.player.asking && s.player.section < 4 || next is .None && s.player.section >= PLAYER_BAR { current_skip(s) } else { .None }
-    let paused = player_paused_details(s)
-    let feedback = s.player.feedback.seconds != 0 || s.player.feedback.volume is .Some(_)
+    let paused = player_paused_details(s) || (!s.locked && !s.player.asking && !s.player.eof && s.player.visuals.pause_alpha > 0.0)
+    let feedback = feedback_visible(s.player.feedback) || feedback_visible(s.player.visuals.feedback)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     // An empty layer would keep a full window plane alive over the video.
     if !preview && skip is .None && next is .None && !paused && !feedback { return }
@@ -184,7 +187,7 @@ fn player_overlays(s: State, mut v: ui.View<Msg>) {
         if preview { player_preview_frame(s, mut v, bounds, target, !dragged) }
         if next is .Some(progress) { next_episode_button(s, progress, mut v) }
         else if skip is .Some(offer) {
-            player_skip_prompt(mut v, s.generation, offer, player_transport_height(s) + 18.0)
+            player_skip_prompt(mut v, s, offer)
         }
     }
 }

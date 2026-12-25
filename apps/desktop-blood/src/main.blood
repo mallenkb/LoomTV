@@ -9,7 +9,7 @@ enum Msg {
     Input(InputAction)
     Desktop(DesktopAction)
     LocalSearch(SearchAction), Commands(CommandAction), PlayPath(str), RevealPath(str)
-    ProfileMenu, ManageProfiles, Hero(u64), HeroMore, Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
+    ProfileMenu, ManageProfiles, Hero(u64), HeroMore, TitleActions(bool), ArtworkFocus(u64), Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
     Favorite(u64), Bookmark(u64), Watched(u64), Play(u64), Restart(u64)
@@ -37,6 +37,9 @@ struct State {
     sync_schedule: SyncSchedule = SyncSchedule {}
     profile_menu: bool = false
     hero_more: bool = false
+    title_actions: bool = false
+    detail_scrolled: bool = false
+    detail_offset: f32 = 0.0
     hero_started_ms: u64 = 0
     searching: bool = false
     search: LocalSearch = LocalSearch {}
@@ -180,7 +183,7 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
     s.generation += 1
     player_volume(s.prefs.volume)
     apply_playback_defaults(mut s)
-    cmds.after(tick_delay(s.player), .Tick(s.generation))
+    cmds.after(marker_tick_delay(s), .Tick(s.generation))
 }
 
 // Only natural completion starts automatic playback. The next episode
@@ -208,12 +211,12 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
         }
         return
     }
-    if marker_preview(s) && s.player.seconds >= s.settings.skip.preview_end { finish(mut s); return }
+    if marker_preview(s) && player_position_ms(s.player) >= preview_until_ms(s.settings.skip) { finish(mut s); return }
     check_sleep_timer(mut s.player, s.prefs.display_awake_minutes, Platform.monotonic_ms())
     apply_track_defaults(mut s)
     let pos = player_position(s.player)
     if pos >= s.last_saved + 15 || pos < s.last_saved { save_progress(mut s) }
-    cmds.after(tick_delay(s.player), .Tick(generation))
+    cmds.after(marker_tick_delay(s), .Tick(generation))
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
@@ -237,7 +240,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         s.filters = false
         if s.searching { finish_search(mut s, false, mut cmds) }
     }
-    if msg is .Detail(_) | .Go(_) | .Back { s.series_panel = SeriesPanel {} }
+    if msg is .Detail(_) | .Go(_) | .Back { s.series_panel = SeriesPanel {}; s.detail_scrolled = false; s.detail_offset = 0.0 }
+    if s.title_actions && !(msg is .TitleActions(_) | .Tick(_)) { s.title_actions = false }
+    if s.hero_more && !(msg is .HeroMore | .ArtworkFocus(_) | .Tick(_)) { s.hero_more = false }
     match move msg {
         .SeriesOp(a) => series_action(mut s, move a)
         .Input(a) => if input_target(s, a) is .Some(target) { cmds.send(move target) }
@@ -352,7 +357,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Import(a) => import_action(mut s, move a)
         .Desktop(a) => desktop_action(mut s, move a)
         .Details(a) => {
-            let opening = a is .Open | .Provider(_)
+            let opening = a is .Open | .Provider(_) | .Candidates(_)
             let closing = a is .Cancel
             details_action(mut s, move a)
             if opening && details_modal_open(s) { cmds.focus(details_query_id()) }
@@ -370,7 +375,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             cmds.send(.Go(.Settings))
         }
         .Hero(i) => hero_select(mut s, i)
-        .HeroMore => s.hero_more = !s.hero_more
+        .TitleActions(open) => s.title_actions = open
+        .HeroMore => toggle_artwork_menu(mut s, mut cmds)
+        .ArtworkFocus(n) => if s.hero_more && n < 7 { cmds.focus(artwork_choice(n)) }
         .Rail(page, offset) => move_rail(mut s, page, offset)
         .ToggleFilters => s.filters = !s.filters
         .WatchMode(mode) => if mode < 8 {

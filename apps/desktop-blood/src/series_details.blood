@@ -157,6 +157,12 @@ fn episode_image(s: State, i: u64, info: EpisodeInfo) -> str {
 fn visible_detail_artwork(s: State, mut paths: Vec<str>) {
     let .Some(i) = s.detail else { return }
     if i >= s.items.len() || s.locked || s.prefs.child { return }
+    if details_modal_open(s) && image_target(s.details.target) {
+        for match_ in s.details.matches {
+            let image = candidate_preview(s.details.target, match_.preview)
+            if image != "" { paths.push(move image) }
+        }
+    }
     if s.items[i].episode == "" || s.items[i].kind != "Series" {
         visible_cast_posters(s, mut paths)
         return

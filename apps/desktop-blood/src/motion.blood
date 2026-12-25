@@ -39,6 +39,9 @@ struct LibraryMotion {
     since: u64 = 0
     artwork: f32 = 1.0
     copy: f32 = 1.0
+    item: Option<u64> = .None
+    previous_item: Option<u64> = .None
+    copy_at: u64 = 0
     slide: Option<RailSlide> = .None
 }
 
@@ -84,7 +87,7 @@ fn animate_shelf(mut motion: LibraryMotion, page: Page, first: u64, next: u64) {
 // Runner.invalidate requests immediate work. Schedule the next custom frame
 // on the idle wait instead of redrawing continuously between display frames.
 fn motion_wait_ms(motion: LibraryMotion, now: u64) -> u64 {
-    if motion.outgoing == "" && motion.slide is .None { return 0 }
+    if motion.outgoing == "" && motion.copy_at == 0 && motion.slide is .None { return 0 }
     if now < motion.frame_ms || now-motion.frame_ms >= 16 { return 0 }
     16 - (now-motion.frame_ms)
 }
@@ -184,4 +187,36 @@ fn advance_route(mut s: State, now: u64, focused: bool) -> bool {
     s.posters.route.opacity = 0.82 + 0.18*modern_ease(elapsed, 140)
     if elapsed >= 140 { s.posters.route.started = 0 }
     true
+}
+
+// ModernHome waits for the departing copy (420ms) before mounting its
+// replacement. Artwork crossfades concurrently for the first 800ms.
+fn advance_home_motion(mut s: State, key: str, now: u64, animate: bool) -> bool {
+    let before = s.posters.motion.item
+    let active = s.browse.featured
+    let previous = s.posters.motion.generation == s.profile_generation && s.posters.motion.live
+    let tick = advance_motion(mut s.posters.motion, key, s.profile_generation, now, animate)
+    s.posters.motion.item = active
+    if !animate || s.posters.motion.reduced || !previous || active is .None {
+        let changed = s.posters.motion.copy_at != 0
+        s.posters.motion.copy_at = 0
+        s.posters.motion.previous_item = .None
+        return tick || changed
+    }
+    if active != before && before is .Some(_) {
+        s.posters.motion.previous_item = before
+        s.posters.motion.copy_at = now
+    }
+    let started = s.posters.motion.copy_at
+    if started == 0 { return tick }
+    if now < started || now - started >= 840 {
+        s.posters.motion.copy_at = 0
+        s.posters.motion.previous_item = .None
+        s.posters.motion.copy = 1.0
+        return true
+    }
+    let elapsed = now - started
+    if elapsed >= 420 { s.posters.motion.previous_item = .None }
+    s.posters.motion.copy = modern_ease(elapsed % 420, 420)
+    tick || s.posters.motion.frame_ms == now
 }

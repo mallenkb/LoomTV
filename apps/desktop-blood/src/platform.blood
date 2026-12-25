@@ -18,6 +18,8 @@ priv fn choose_path(mode: u64) -> str needs { Platform } {
     }
 }
 
+fn choose_title_image() -> str needs { Platform } { choose_path(3) }
+
 pub fn choose_folder() -> str needs { Platform } { choose_path(1) }
 pub fn choose_video() -> str needs { Platform } { choose_path(0) }
 pub fn choose_subtitle() -> str needs { Platform } { choose_path(2) }

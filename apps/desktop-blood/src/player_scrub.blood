@@ -10,6 +10,7 @@ struct Scrub {
     kind: ui.DragKind = .End
     volume: bool = false
     value: u64 = 0
+    position_ms: Option<u64> = .None
     was_muted: bool = false
     preview_at: Option<u64> = .None
     preview_ms: u64 = 0
@@ -35,8 +36,9 @@ fn scrub_preview_mode(edit: Scrub, target: u64, now: u64) -> str {
 
 fn refresh_scrub(mut p: PlayerState, now: u64) needs { Player } {
     if !dragging(p, false) || !p.embedded || !p.loaded || !p.running || p.duration == 0 { return }
-    let target = preview_time(p.scrub.value, p.duration)
-    let mode = scrub_preview_mode(p.scrub, target, now)
+    let ms = std.num.min<u64>(p.scrub.position_ms ?? (p.scrub.value * 1000), player_duration_ms(p) - 1)
+    let target = ms.to_f64() / 1000.0
+    let mode = scrub_preview_mode(p.scrub, ms, now)
     if mode == "" { return }
     // Hold playback during a drag so a preview near the end cannot advance
     // to the next episode. Keep the saved playhead unchanged until release.
@@ -46,7 +48,7 @@ fn refresh_scrub(mut p: PlayerState, now: u64) needs { Player } {
         if first && !p.paused { let _ = Player.write("{\"command\":[\"set_property_async\",\"pause\",false]}\n") }
         return
     }
-    p.scrub.preview_at = .Some(target)
+    p.scrub.preview_at = .Some(ms)
     p.scrub.refined = mode == "absolute+exact"
     if !p.scrub.refined { p.scrub.preview_ms = now }
 }
@@ -74,10 +76,10 @@ fn scrub_player(mut s: State, action: RangeAction) needs { Player, WorkerHost, P
     if !edit.volume {
         if edit.kind is .End | .Cancel {
             leave_preview(mut s)
-            if edit.kind is .End { player_seek_to(mut s.player, edit.value) }
+            if edit.kind is .End { player_seek_to_ms(mut s.player, edit.position_ms ?? (edit.value * 1000)) }
             else if previous.preview_at is .Some(_) {
-                let origin = s.player.seconds
-                player_seek_to(mut s.player, origin)
+                let origin = player_position_ms(s.player)
+                player_seek_to_ms(mut s.player, origin)
             }
             if previous.preview_at is .Some(_) && !s.player.paused {
                 let _ = Player.write("{\"command\":[\"set_property_async\",\"pause\",false]}\n")
@@ -125,7 +127,10 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
     let active = dragging(s.player, volume)
     let level = if s.player.muted { 0u64 } else { s.prefs.volume }
     let value = if active { s.player.scrub.value } else if volume { level } else { s.player.seconds }
-    let ratio = ui.clamp01(value.to_f32() / limit.to_f32())
+    let duration_ms = player_duration_ms(s.player)
+    let playhead_ms = if active { s.player.scrub.position_ms ?? (value * 1000) } else { player_position_ms(s.player) }
+    let ratio = if volume || sample { ui.clamp01(value.to_f32() / limit.to_f32()) }
+        else { ui.clamp01(playhead_ms.to_f32() / duration_ms.to_f32()) }
     let color = accent(s)
     let focused = s.player.scrub.focus == .Some(volume)
     let label = if volume { "Volume" } else { "Playback position" }
@@ -133,52 +138,58 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(24.0) }) { mut v =>
         let scope = v.scope_id()
         let owner = scope.child("action")
-        let visible = volume || active || focused || v.hover_within(scope)
+        let visible = volume || (!s.player.controls_hidden && (active || focused || v.hover_within(scope)))
         let alpha = ui.clamp01(v.spring("thumb", if visible { 1.0 } else { 0.0 }, ui.motion.SWIFT))
-        let target = v.style(ui.Style {
-            font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
-        })
-        let next = scrub_step(value, limit, 5, true)
-        let action: Msg = if volume { volume_change(next) } else { .Seek(true) }
-        v.button_box("action", label, .Fill, .Fill, target, control_message(sample, move action))
-        v.describe_u64(0u8, std.f32.round(ratio * 100.0).to_u64())
-        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
-            let raw = ev.ratio_x() * limit.to_f32()
-            let scaled = if volume { std.f32.round(raw / 5.0) * 5.0 } else { std.f32.round(raw) }
-            let target = std.num.min<u64>(scaled.to_u64(), limit)
-            if ev.kind is .Move && active && target == value { return .None }
-            .Some(control_message(sample, .Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target })))))
-        })
-        if volume {
-            let prev = scrub_step(value, limit, 5, false)
-            v.on_key(.Left, ui.Mods {}, control_message(sample, volume_change(prev)))
-            v.on_key(.Down, ui.Mods {}, control_message(sample, volume_change(prev)))
-            v.on_key(.Right, ui.Mods {}, control_message(sample, volume_change(next)))
-            v.on_key(.Up, ui.Mods {}, control_message(sample, volume_change(next)))
-            v.on_key(.Home, ui.Mods {}, control_message(sample, volume_change(0)))
-            v.on_key(.End, ui.Mods {}, control_message(sample, volume_change(100)))
-        } else {
-            if sample {
-                v.on_key(.Left, ui.Mods {}, control_message(true, .Seek(false)))
-                v.on_key(.Right, ui.Mods {}, control_message(true, .Seek(true)))
+        // Keep the rail in the fading layer without a drag, focus or
+        // preview target. The video surface owns these coordinates now.
+        if !s.player.controls_hidden {
+            let target = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+            })
+            let next = scrub_step(value, limit, 5, true)
+            let action: Msg = if volume { volume_change(next) } else { .Seek(true) }
+            v.button_box("action", label, .Fill, .Fill, target, control_message(sample, move action))
+            v.describe_u64(0u8, std.f32.round(ratio * 100.0).to_u64())
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                let raw = ev.ratio_x() * limit.to_f32()
+                let scaled = if volume { std.f32.round(raw / 5.0) * 5.0 } else { std.f32.round(raw) }
+                let target = std.num.min<u64>(scaled.to_u64(), limit)
+                let position_ms: Option<u64> = if volume || sample { .None }
+                    else { .Some(std.num.min<u64>(duration_ms, std.f32.round(ev.ratio_x() * duration_ms.to_f32()).to_u64())) }
+                if ev.kind is .Move && active && target == value && position_ms == s.player.scrub.position_ms { return .None }
+                .Some(control_message(sample, .Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target, position_ms })))))
+            })
+            if volume {
+                let prev = scrub_step(value, limit, 5, false)
+                v.on_key(.Left, ui.Mods {}, control_message(sample, volume_change(prev)))
+                v.on_key(.Down, ui.Mods {}, control_message(sample, volume_change(prev)))
+                v.on_key(.Right, ui.Mods {}, control_message(sample, volume_change(next)))
+                v.on_key(.Up, ui.Mods {}, control_message(sample, volume_change(next)))
+                v.on_key(.Home, ui.Mods {}, control_message(sample, volume_change(0)))
+                v.on_key(.End, ui.Mods {}, control_message(sample, volume_change(100)))
+            } else {
+                if sample {
+                    v.on_key(.Left, ui.Mods {}, control_message(true, .Seek(false)))
+                    v.on_key(.Right, ui.Mods {}, control_message(true, .Seek(true)))
+                }
+                let page = std.num.max<u64>(1, limit / 10)
+                v.on_key(.PageDown, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, false))))
+                v.on_key(.PageUp, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, true))))
             }
-            let page = std.num.max<u64>(1, limit / 10)
-            v.on_key(.PageDown, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, false))))
-            v.on_key(.PageUp, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, true))))
-        }
 
-        v.on_input(|move ev| {
-            if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, true))))) }
-            if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, false))))) }
-            if volume || sample { return .Pass }
-            if ev.kind is .Leave { return .Send(.Previews(.Leave)) }
-            if ev.kind is .Move && !active && ev.rect.w > 0.0 {
-                let ratio = ui.clamp01(ev.x / ev.rect.w)
-                let target = std.f32.round(ratio * limit.to_f32()).to_u64()
-                return .Send(.Previews(.Hover(target)))
-            }
-            .Pass
-        })
+            v.on_input(|move ev| {
+                if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, true))))) }
+                if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, false))))) }
+                if volume || sample { return .Pass }
+                if ev.kind is .Leave { return .Send(.Previews(.Leave)) }
+                if ev.kind is .Move && !active && ev.rect.w > 0.0 {
+                    let ratio = ui.clamp01(ev.x / ev.rect.w)
+                    let target = std.f32.round(ratio * limit.to_f32()).to_u64()
+                    return .Send(.Previews(.Hover(target)))
+                }
+                .Pass
+            })
+        }
 
         // A full-width target keeps both timeline endpoints reachable.
         let diameter = std.num.min<f32>(width, if classic { 10.0 } else { 12.0 })
@@ -202,7 +213,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
                         v.row("buffer", ui.Box { h: .Fill, pad: ui.Insets { left: width * ratio } }) { mut v =>
                             v.rect("extent", ui.Box { style: band, h: .Fill, w: .Fixed(width * (buffered - value).to_f32() / limit.to_f32()) })
                         }
-                    } else if !volume { player_marker_bands(s, mut v, width, value) }
+                    } else if !volume { player_marker_bands(s, mut v, width, playhead_ms) }
                 }
             }
             v.row("grip", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
@@ -215,16 +226,26 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
 
 
 // A manual range takes precedence over analysis, including an unfinished edit.
-fn player_marker_bands(s: State, mut v: ui.View<Msg>, width: f32, position: u64) {
+struct MarkerBand { kind: str, start: u64, end: u64 }
+
+fn player_marker_bands(s: State, mut v: ui.View<Msg>, width: f32, position_ms: u64) {
     if s.locked || s.prefs.child || !is_local_media_path(s.playing) || s.player.duration == 0 { return }
-    let duration = s.player.duration
+    let duration = player_duration_ms(s.player)
+    let bands = Vec.new<MarkerBand>()
     let scale = width / duration.to_f32()
     let color = accent(s).mix_srgb(ink(), 0.55)
     for kind in ["recap", "intro", "outro", "preview", "credits"] {
-        let saved = marker_range(s.markers, s.playing, kind, duration)
-        let (start, end) = if saved.0 < duration { saved } else { suggestion(s, kind, 0) }
+        let saved = marker_range_ms(s.markers, s.playing, kind, duration)
+        let (start, end) = if saved.0 < duration { saved } else { suggestion_ms(s, kind, 0) }
         if end <= start || end > duration { continue }
-        let played = std.num.clamp<u64>(position, start, end) - start
+        bands.push(MarkerBand { kind: kind.clone(), start, end })
+    }
+    bands.sort_by(|a: MarkerBand, b: MarkerBand| -> std.Ordering { (b.end - b.start).cmp(a.end - a.start) })
+    for band in bands {
+        let kind = band.kind
+        let start = band.start
+        let end = band.end
+        let played = std.num.clamp<u64>(position_ms, start, end) - start
         let left = start.to_f32() * scale
         v.row(kind, ui.Box { h: .Fill, pad: ui.Insets { left } }) { mut v =>
             if played > 0 {

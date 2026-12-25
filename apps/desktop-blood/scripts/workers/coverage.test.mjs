@@ -115,9 +115,9 @@ test('SkipDB fills gaps only and shares its bounded cache between coverage and p
   assert.deepEqual(await coverage(req, async () => ranges, probe, undefined, deps), { found: 4, cached: false });
   assert.deepEqual(playbackCoverage(req), ranges);
   assert.deepEqual(await play(), [...ranges,
-    { kind: 'recap', begin: 0, until: 24, source: 'skipdb' },
-    { kind: 'outro', begin: 1301, until: 1450, source: 'skipdb' },
-    { kind: 'preview', begin: 1460, until: 1500, source: 'skipdb' },
+    { kind: 'recap', begin: 0, until: 24, begin_ms: 0, until_ms: 24000, source: 'skipdb' },
+    { kind: 'outro', begin: 1300, until: 1451, begin_ms: 1300100, until_ms: 1450999, source: 'skipdb' },
+    { kind: 'preview', begin: 1460, until: 1500, begin_ms: 1460000, until_ms: 1500000, source: 'skipdb' },
   ]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://api.skipdb.tv/api/segments?imdb_id=tt1234567&season=1&episode=2&duration=1500&adjust=none');
@@ -153,8 +153,8 @@ test('SkipDB movie lookups omit episode fields and enforce current length settin
   req.movie = true;
   req.intro = req.recap = req.credits = false;
   req.skipdb.recap = false;
-  req.limits = { preview: { minimum: 15, maximum: 30 }, outro: { minimum: 150, maximum: 300 } };
-  assert.deepEqual(await play(), [{ kind: 'intro', begin: 11, until: 91, source: 'skipdb' }]);
+  req.limits = { preview: { minimum: 15, maximum: 30 }, outro: { minimum: 151, maximum: 300 } };
+  assert.deepEqual(await play(), [{ kind: 'intro', begin: 11, until: 91, begin_ms: 11000, until_ms: 91000, source: 'skipdb' }]);
   assert.equal(calls[0].url, 'https://api.skipdb.tv/api/segments?imdb_id=tt1234567&duration=1500&adjust=none');
   req.limits = {};
   assert.equal((await play()).length, 3);
@@ -264,4 +264,48 @@ test('erasing a season targets only the matching profile, local files and provid
   assert.equal(playbackCoverage(req), null);
   assert.deepEqual(playbackCoverage(other), ranges);
   assert.deepEqual(playbackCoverage({ ...req, profile: 'Other' }), ranges);
+});
+
+test('fractional openings, duration, and cached ranges retain every millisecond', async t => {
+  const req = { ...fixture(t), opening: 30, opening_ms: 30501 };
+  const precise = [{ kind: 'intro', begin: 30, until: 66, begin_ms: 30501, until_ms: 65500 }];
+  await coverage(req, async input => {
+    assert.equal(input.duration_ms, 1500789);
+    return precise;
+  }, async () => 1500.789);
+  assert.deepEqual(playbackCoverage(req), precise);
+  assert.deepEqual((await reviewCoverage(req)).ranges, precise);
+  assert.equal(playbackCoverage({ ...req, opening_ms: 30502 }), null);
+  assert.equal(playbackCoverage({ ...req, limits: { intro: { minimum: 35 } } }), null);
+  const corrupt = [{ ...precise[0], until_ms: 66600 }];
+  await assert.rejects(coverage({ ...req, automatic: false }, async () => corrupt, probe));
+});
+
+test('SkipDB uses exact durations, clamps open ends and filters exact lengths', async t => {
+  const { req, calls, deps } = community(t);
+  req.limits = { outro: { minimum: 150, maximum: 151 } };
+  const probeMs = async () => 1500.678;
+  await coverage(req, async () => [], probeMs, undefined, deps);
+  const { ranges } = await reviewCoverage(req);
+  assert.equal(ranges.find(r => r.kind === 'outro').begin_ms, 1300100);
+  assert.equal(ranges.find(r => r.kind === 'preview').until_ms, 1500678);
+  assert.equal(new URL(calls[0].url).searchParams.get('duration'), '1501');
+  req.limits.outro.maximum = 150;
+  assert.equal((await reviewCoverage(req)).ranges.some(r => r.kind === 'outro'), false);
+});
+
+test('old coverage records load and exact final credits remain within legacy cache bounds', async t => {
+  const req = fixture(t);
+  await coverage(req, async () => ranges, probe);
+  const file = join(req.cache, readdirSync(req.cache)[0]);
+  const legacy = JSON.parse(readFileSync(file, 'utf8'));
+  delete legacy.duration_ms;
+  delete legacy.owner;
+  writeFileSync(file, JSON.stringify(legacy));
+  assert.deepEqual(playbackCoverage(req), ranges);
+  const final = [{ kind: 'credits', begin: 1450, until: 1501, begin_ms: 1450625, until_ms: 1500789 }];
+  await coverage({ ...req, automatic: false }, async () => final, async () => 1500.789);
+  const cached = JSON.parse(readFileSync(file, 'utf8'));
+  assert.ok(cached.ranges[0].until <= cached.duration);
+  assert.deepEqual(playbackCoverage({ ...req, duration: 1500, duration_ms: 1500789 }), final);
 });

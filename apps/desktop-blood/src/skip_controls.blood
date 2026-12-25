@@ -18,6 +18,7 @@ struct SkipPanel {
     notice: str = ""
     preview_generation: u64 = 0
     preview_end: u64 = 0
+    preview_end_ms: u64 = 0
     filter: str = ""
     candidates: Vec<DetectedRange> = []
 }
@@ -47,6 +48,64 @@ fn skip_ids(text: str) -> Vec<str> {
     move ids
 }
 
+// Settings use decimal seconds. Read the digits directly so editing and
+// saving an existing marker never loses a millisecond to binary rounding.
+const MARKER_DAY_MS: u64 = 86400000
+
+fn parse_marker_ms(text: str) -> Option<u64> {
+    let value = text.trim()
+    if value == "" { return .None }
+    let point = digit_end(value, 0)
+    let whole = if point == 0 { 0u64 } else { std.num.parse_u64(value[..point]) ?? 86401 }
+    if whole > 86400 { return .None }
+    let ms = whole * 1000
+    if point < value.len() {
+        if value.byte(point) != '.' || digit_end(value, point + 1) != value.len() { return .None }
+        let digits = value[point + 1..]
+        if digits.len() == 0 && point == 0 { return .None }
+        if digits.len() > 0 {
+            let count = std.num.min<u64>(digits.len(), 3)
+            let part = std.num.parse_u64(digits[..count]) ?? 0
+            ms += part * (if count == 1 { 100u64 } else if count == 2 { 10u64 } else { 1u64 })
+            if digits.len() > 3 && digits.byte(3) >= '5' { ms += 1 }
+        }
+    }
+    if ms > MARKER_DAY_MS { return .None }
+    .Some(ms)
+}
+
+priv fn marker_fraction(ms: u64) -> str {
+    let n = ms % 1000
+    if n == 0 { return "" }
+    if n % 100 == 0 { return ".${n / 100}" }
+    if n % 10 == 0 { return if n < 100 { ".0${n / 10}" } else { ".${n / 10}" } }
+    if n < 10 { ".00$n" } else if n < 100 { ".0$n" } else { ".$n" }
+}
+
+fn marker_seconds_text(ms: u64) -> str { "${ms / 1000}${marker_fraction(ms)}" }
+fn marker_clock_text(ms: u64) -> str { "${clock_text(ms / 1000)}${marker_fraction(ms)}" }
+
+struct ManualTimes { begin: u64, until: u64 }
+
+fn manual_times(p: SkipPanel, preview: bool) -> Option<ManualTimes> {
+    let begin = if p.start.trim() == "" { 0u64 } else { parse_marker_ms(p.start) ?? MARKER_DAY_MS }
+    if begin >= MARKER_DAY_MS { return .None }
+    let until: u64 = 0
+    if p.end.trim() != "" {
+        let .Some(end) = parse_marker_ms(p.end) else { return .None }
+        if !preview && end < begin + 1000 { return .None }
+        until = std.num.max<u64>(begin + 1000, end)
+    } else if preview { until = begin + 90000 }
+    .Some(ManualTimes { begin, until })
+}
+
+fn edit_suggestion(mut panel: SkipPanel, r: DetectedRange) {
+    panel.kind = r.kind.clone()
+    panel.start = marker_seconds_text(detected_begin_ms(r))
+    panel.end = marker_seconds_text(detected_until_ms(r))
+    panel.notice = "Preview the times or choose Save marker to keep them."
+}
+
 fn skip_marker_select(mut s: State, path: str, kind: str) {
     if coverage_root(s, path) == "" { return }
     let .Some(i) = find_item(s, path) else { return }
@@ -54,9 +113,9 @@ fn skip_marker_select(mut s: State, path: str, kind: str) {
     if s.settings.skip.path != path { s.settings.skip.candidates.clear() }
     s.settings.skip.path = path.clone()
     s.settings.skip.kind = kind.clone()
-    let (begin, until) = marker_range(s.markers, path, kind, 86401)
-    s.settings.skip.start = if begin < 86401 { "$begin" } else { "0" }
-    s.settings.skip.end = if begin < 86401 { "$until" } else { "90" }
+    let (begin, until) = stored_marker_ms(s.markers, path, kind)
+    s.settings.skip.start = if begin < MARKER_DAY_MS { marker_seconds_text(begin) } else { "0" }
+    s.settings.skip.end = if begin == MARKER_DAY_MS { "90" } else if until == 0 { "" } else { marker_seconds_text(until) }
     s.settings.skip.media_id = title_key(s.items[i])
     s.settings.skip.season = "${episode_number(s.items[i].episode) / 1000}"
 }
@@ -64,27 +123,46 @@ fn skip_marker_select(mut s: State, path: str, kind: str) {
 fn skip_marker_change(mut s: State, remove: bool) -> bool {
     let p = s.settings.skip
     if s.markers.version != 1 || coverage_root(s, p.path) == "" || find_item(s, p.path) is .None { return false }
-    let begin = std.num.parse_u64(p.start.trim()) ?? 86401
-    let until = std.num.parse_u64(p.end.trim()) ?? 0
-    if !remove && (until <= begin || until > 86400 || (s.playing == p.path && s.player.duration > 0 && until > s.player.duration)) {
-        s.settings.skip.notice = "Enter whole seconds. The end must come after the start and fit within the video."
+    if remove {
+        s.markers.ranges.retain(|r: SkipRange| -> bool { r.path != p.path || r.kind != p.kind })
+        return true
+    }
+    let .Some(times) = manual_times(p, false) else {
+        s.settings.skip.notice = "Enter seconds, such as 12.345. The end must be at least one second after the start."
         return false
     }
+    if s.playing == p.path && player_duration_ms(s.player) > 0 {
+        let duration = player_duration_ms(s.player)
+        // Electron clamps a small runtime mismatch between releases, then
+        // rechecks the one-second minimum against the actual file end.
+        let tolerance = std.num.max<u64>(30000, duration / 50)
+        if times.begin >= duration || times.until > duration + tolerance ||
+            (times.until != 0 && times.begin + 1000 > duration) {
+            s.settings.skip.notice = "Choose times within the video."
+            return false
+        }
+        if times.until > duration { times.until = duration }
+    }
     s.markers.ranges.retain(|r: SkipRange| -> bool { r.path != p.path || r.kind != p.kind })
-    if !remove { s.markers.ranges.push(SkipRange { path: p.path.clone(), kind: p.kind.clone(), begin, until }) }
+    let range = skip_range_ms(p.path, p.kind, times.begin, times.until)
+    range.through_end = times.until == 0
+    s.markers.ranges.push(move range)
     true
 }
 
 fn rejected_range(options: SkipOptions, path: str, r: DetectedRange) -> bool {
     for dismissed in options.rejected {
-        if dismissed.path == path && dismissed.kind == r.kind && dismissed.begin == r.begin && dismissed.until == r.until { return true }
+        if dismissed.path == path && dismissed.kind == r.kind && range_begin_ms(dismissed) == detected_begin_ms(r) &&
+            range_until_ms(dismissed) == detected_until_ms(r) { return true }
     }
     false
 }
 
 fn review_visible(s: State, r: DetectedRange) -> bool {
     if r.source == "skipdb" && !s.prefs.skipping.skipdb { return false }
-    if r.until <= r.begin || r.until > 86400 || !analyze_kind(s, r.kind) { return false }
+    let begin = detected_begin_ms(r)
+    let until = detected_until_ms(r)
+    if until <= begin || until > MARKER_DAY_MS || !analyze_kind(s, r.kind) { return false }
     let .Some(i) = find_item(s, s.settings.skip.path) else { return false }
     if coverage_root(s, s.settings.skip.path) == "" || !analyze_episode(s, i) { return false }
     if r.kind == "intro" && !analyze_intro(s, i) { return false }
@@ -92,12 +170,12 @@ fn review_visible(s: State, r: DetectedRange) -> bool {
     if mode == "chapter-only" || (mode == "providers-only" && r.source != "skipdb") { return false }
     let key = if r.kind == "credits" && s.items[i].kind == "Movie" { "movieCredits" } else { r.kind.clone() }
     let limits = skip_length(s.prefs.skipping.limits, key)
-    r.until - r.begin >= limits.minimum && r.until - r.begin <= limits.maximum
+    skip_length_permits_ms(limits, begin, until)
 }
 
 fn candidate_status(s: State, r: DetectedRange) -> str {
     if rejected_range(s.prefs.skipping, s.settings.skip.path, r) { return "rejected" }
-    if marker_range(s.markers, s.settings.skip.path, r.kind, 86401).0 < 86401 { return "saved" }
+    if stored_marker_ms(s.markers, s.settings.skip.path, r.kind).0 < MARKER_DAY_MS { return "saved" }
     "review"
 }
 
@@ -119,14 +197,17 @@ fn approve_markers(mut s: State) -> u64 {
     let before = s.markers.ranges.len()
     for r in s.settings.skip.candidates {
         if !review_allowed(s, r) || !candidate_matches(r, "review", s.settings.skip.filter) { continue }
-        s.markers.ranges.push(SkipRange { path: s.settings.skip.path.clone(), kind: r.kind.clone(),
-            begin: r.begin, until: r.until })
+        s.markers.ranges.push(skip_range_ms(s.settings.skip.path, r.kind, detected_begin_ms(r), detected_until_ms(r)))
     }
     s.markers.ranges.len() - before
 }
 
+fn preview_until_ms(panel: SkipPanel) -> u64 {
+    if panel.preview_end_ms != 0 { panel.preview_end_ms } else { panel.preview_end * 1000 }
+}
+
 fn marker_preview(s: State) -> bool {
-    s.settings.skip.preview_end != 0 && s.settings.skip.preview_generation == s.generation && s.playing != ""
+    preview_until_ms(s.settings.skip) != 0 && s.settings.skip.preview_generation == s.generation && s.playing != ""
 }
 
 fn skip_control(mut s: State, move action: SkipControl, mut cmds: ui.Cmds<Msg>) needs { WorkerHost, std.sys.Fs, std.sys.Env, DetectionHost, Player, SettingsHost } {
@@ -211,7 +292,8 @@ fn skip_control(mut s: State, move action: SkipControl, mut cmds: ui.Cmds<Msg>) 
             if reject && review_visible(s, r) && candidate_status(s, r) == "rejected" {
                 let path = s.settings.skip.path.clone()
                 s.prefs.skipping.rejected.retain(|other: SkipRange| -> bool {
-                    other.path != path || other.kind != r.kind || other.begin != r.begin || other.until != r.until
+                    other.path != path || other.kind != r.kind || range_begin_ms(other) != detected_begin_ms(r) ||
+                        range_until_ms(other) != detected_until_ms(r)
                 })
                 persist(mut s)
                 return
@@ -219,38 +301,34 @@ fn skip_control(mut s: State, move action: SkipControl, mut cmds: ui.Cmds<Msg>) 
             if !review_allowed(s, r) { return }
             if reject {
                 let path = s.settings.skip.path.clone()
-                s.prefs.skipping.rejected.push(SkipRange { path, kind: r.kind.clone(), begin: r.begin, until: r.until })
+                s.prefs.skipping.rejected.push(skip_range_ms(path, r.kind, detected_begin_ms(r), detected_until_ms(r)))
                 persist(mut s)
             } else {
-                s.settings.skip.kind = r.kind.clone()
-                s.settings.skip.start = "${r.begin}"
-                s.settings.skip.end = "${r.until}"
-                s.settings.skip.notice = "Preview the times or choose Save marker to keep them."
+                edit_suggestion(mut s.settings.skip, r)
             }
         }
         .Preview => {
             let p = s.settings.skip
             if s.playing != "" || coverage_root(s, p.path) == "" { return }
             let .Some(i) = find_item(s, p.path) else { return }
-            let begin = std.num.parse_u64(p.start.trim()) ?? 86401
-            let until = std.num.parse_u64(p.end.trim()) ?? 0
-            if until <= begin || until > 86400 {
-                s.settings.skip.notice = "Enter a start and end time in whole seconds."
+            let .Some(times) = manual_times(p, true) else {
+                s.settings.skip.notice = "Enter times in seconds, such as 12.345."
                 return
             }
             let path = p.path.clone()
-            let error = player_play(mut s.player, path, begin, s.prefs)
+            let error = player_play_ms(mut s.player, path, times.begin, s.prefs)
             if error != "" { s.settings.skip.notice = error; return }
             s.playing = path
             s.playing_title = s.items[i].title.clone()
             s.generation += 1
             s.settings.skip.preview_generation = s.generation
-            s.settings.skip.preview_end = until
-            s.last_saved = begin
+            s.settings.skip.preview_end_ms = times.until
+            s.settings.skip.preview_end = (times.until + 999) / 1000
+            s.last_saved = times.begin / 1000
             player_volume(s.prefs.volume)
             apply_playback_defaults(mut s)
             s.detection.enabled = false
-            cmds.after(tick_delay(s.player), .Tick(s.generation))
+            cmds.after(marker_tick_delay(s), .Tick(s.generation))
         }
         .Stop => coverage_stop(mut s)
         .Scan => coverage_scan(mut s, false)

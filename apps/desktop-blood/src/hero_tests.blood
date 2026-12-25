@@ -209,3 +209,71 @@ test "Classic Home keeps search and shelf controls while suppressing featured ar
     select_heroes(mut s)
     assert hero_key(s) == "hero|/fixture/home.jpg"
 }
+
+priv fn title_action_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .TitleActions(open) => s.title_actions = open
+        .Bookmark(i) => s.status = "list $i"
+        .Watched(i) => s.status = "watched $i"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "Compact title controls sit below the poster and preserve both actions" {
+    let s = hero_fixture()
+    s.page = .Movies
+    s.detail = .Some(0)
+    let hero = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("detail0").child("hero")
+    let content = hero.child("content")
+    let identity = content.child("identity")
+    let controls = content.child("controls")
+    let menu = ui.key("loom").child("stage").child("title-actions").child("anchor").child("menu")
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let .Some(row) = scene.rect_of(identity) else { assert false; return }
+    let .Some(play) = scene.rect_of(controls.child("play")) else { assert false; return }
+    assert play.y == row.y + row.h + 16.0
+    assert play.x == 232.0 && play.w == 600.0 && play.h == 56.0
+    assert scene.rect_of(controls.child("actions").child("more")) is .Some(_)
+    assert scene.rect_of(menu) is .None
+    scene.input_with(mut s, .Down { x: 196.0, y: 548.0 }, draw, title_action_probe)
+    scene.input_with(mut s, .Up { x: 196.0, y: 548.0 }, draw, title_action_probe)
+    assert s.title_actions
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    for key in ["list", "watched"] {
+        let .Some(action) = scene.rect_of(menu.child(key)) else { assert false; return }
+        let x = action.x + action.w * 0.5
+        let y = action.y + action.h * 0.5
+        scene.input_with(mut s, .Down { x, y }, draw, title_action_probe)
+        scene.input_with(mut s, .Up { x, y }, draw, title_action_probe)
+        assert s.status == "$key 0"
+    }
+    let wide = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    wide.prefer(.Instant)
+    let _ = wide.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert wide.rect_of(menu) is .None
+    assert wide.rect_of(identity.child("controls").child("play")) is .Some(_)
+}
+
+test "Stage dismisses title actions on blank space below the hero and on small scrolls" {
+    let s = hero_fixture()
+    s.page = .Movies
+    s.detail = .Some(0)
+    s.title_actions = true
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x: 112.0, y: 622.0 }, draw, title_action_probe)
+    scene.input_with(mut s, .Up { x: 112.0, y: 622.0 }, draw, title_action_probe)
+    assert !s.title_actions
+    s.title_actions = true
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Wheel { x: 450.0, y: 230.0, dy: 12.0 }, draw, title_action_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert detail_scroll(mut s, scene)
+    assert !s.title_actions && !s.detail_scrolled && s.detail_offset > 0.0
+}

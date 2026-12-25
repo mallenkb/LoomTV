@@ -1,7 +1,7 @@
 // Local files only. The queue supplies paths from the completed folder scan,
 // never a URL, playlist or a path supplied by a connected catalog.
 import { withSkipDB } from './skip-providers.mjs';
-import { acceptsRange, durationLimit } from '../skip-limits.mjs';
+import { acceptsRange, beginMs, durationLimit, durationMs, openingMs, untilMs } from '../skip-limits.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -79,15 +79,23 @@ function identity(request, create = false) {
   const file = media(root, path);
   const other = request.intro && peer ? media(root, peer) : null;
   validateCache(cache, create);
-  const opening = request.opening === request.duration ? 0 : request.opening;
+  // Integral openings retain the original signature so old caches remain usable.
+  const opening = openingMs(request) === durationMs(request) ? 0 : openingMs(request) / 1000;
   const signature = digest([2, file, other, opening, ...kinds.map(kind => request[kind] && durationLimit(request, kind))]);
   return { file: join(cache, digest([profile, path]) + '.json'), signature };
 }
 
-function valid(ranges, duration, request) {
-  return Array.isArray(ranges) && ranges.length <= 8 && ranges.every(r =>
-    kinds.includes(r?.kind) && !r.source && request[r.kind] === true && Number.isInteger(r.begin) && Number.isInteger(r.until)
-    && r.begin >= 0 && r.until > r.begin && r.until <= duration);
+function valid(ranges, runtime, request) {
+  return Array.isArray(ranges) && ranges.length <= 8 && ranges.every(r => {
+    if (!kinds.includes(r?.kind) || r.source || request[r.kind] !== true ||
+        !Number.isSafeInteger(r.begin) || !Number.isSafeInteger(r.until)) return false;
+    const start = beginMs(r), end = untilMs(r);
+    if (r.begin_ms || r.until_ms) {
+      if (!Number.isSafeInteger(r.begin_ms) || !Number.isSafeInteger(r.until_ms) ||
+          r.until_ms <= 0 || Math.floor(start / 1000) !== r.begin || Math.ceil(end / 1000) !== r.until) return false;
+    }
+    return start >= 0 && end > start && end <= runtime;
+  });
 }
 
 function cached(request, key) {
@@ -95,9 +103,11 @@ function cached(request, key) {
     const file = lstatSync(key.file);
     if (!file.isFile() || file.size > 4096) return null;
     const data = JSON.parse(readFileSync(key.file, 'utf8'));
-    if (data.signature !== key.signature || !Number.isInteger(data.duration) ||
-        (request.duration && Math.abs(request.duration - data.duration) > 2) ||
-        !valid(data.ranges, data.duration, request) || !data.ranges.every(range => acceptsRange(request, range))) return null;
+    const runtime = durationMs(data);
+    if (data.signature !== key.signature || !Number.isSafeInteger(runtime) || runtime < 300000 || runtime > 86400000 ||
+        data.duration !== Math.ceil(runtime / 1000) ||
+        (request.duration && Math.abs(durationMs(request) - runtime) > 2000) ||
+        !valid(data.ranges, runtime, request) || !data.ranges.every(range => acceptsRange(request, range))) return null;
     return data;
   } catch { return null; }
 }
@@ -122,7 +132,7 @@ export async function playbackRanges(request, analyze, signal, deps) {
 // requesting new provider data or overwriting the analysis cache.
 export async function reviewCoverage(request, signal) {
   const saved = cached(request, identity(request, true));
-  const ranges = saved ? await withSkipDB({ ...request, duration: saved.duration }, saved.ranges, signal,
+  const ranges = saved ? await withSkipDB({ ...request, duration: saved.duration, duration_ms: durationMs(saved) }, saved.ranges, signal,
     { cacheOnly: true }) : [];
   return { found: ranges.length, cached: !!saved, ranges };
 }
@@ -134,7 +144,7 @@ function durationOf(path, signal) {
       '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', '-i', path,
     ], { signal, timeout: 20000, killSignal: 'SIGKILL', maxBuffer: 65536 }, (error, stdout) => {
       if (error) reject(error);
-      else resolve(Math.floor(Number(stdout.trim())));
+      else resolve(Number(stdout.trim()));
     });
     if (child.pid) { try { setPriority(child.pid, 10); } catch { /* Optional. */ } }
   });
@@ -145,23 +155,27 @@ export async function coverage(request, analyze, probe = durationOf, signal, dep
   if (request.automatic) {
     const saved = cached(request, key);
     if (saved) {
-      const ranges = await withSkipDB({ ...request, duration: saved.duration }, saved.ranges, signal, deps);
+      const ranges = await withSkipDB({ ...request, duration: saved.duration, duration_ms: durationMs(saved) }, saved.ranges, signal, deps);
       return { found: ranges.length, cached: true };
     }
   }
-  const duration = await probe(request.path, signal);
-  if (!Number.isInteger(duration) || duration < 300 || duration > 86400) return { found: 0, cached: false };
+  const duration_ms = Math.round((await probe(request.path, signal)) * 1000);
+  if (!Number.isSafeInteger(duration_ms) || duration_ms < 300000 || duration_ms > 86400000) return { found: 0, cached: false };
+  // Older readers check range.until <= duration before accepting a cache.
+  // Enclose a fractional final frame with the same upper bound as its marker.
+  const duration = Math.ceil(duration_ms / 1000);
+  const input = { ...request, duration, duration_ms };
   signal?.throwIfAborted();
-  const detected = await analyze({ ...request, duration });
+  const detected = await analyze(input);
   signal?.throwIfAborted();
-  if (!valid(detected, duration, request) || identity(request).signature !== key.signature) throw new Error('Stale analysis');
+  if (!valid(detected, duration_ms, request) || identity(request).signature !== key.signature) throw new Error('Stale analysis');
   const ranges = detected.filter(range => acceptsRange(request, range));
   const temp = key.file + '.' + randomUUID();
   try {
-    writeFileSync(temp, JSON.stringify({ owner: digest(request.profile), signature: key.signature, duration, ranges }), { flag: 'wx', mode: 0o600 });
+    writeFileSync(temp, JSON.stringify({ owner: digest(request.profile), signature: key.signature, duration, duration_ms, ranges }), { flag: 'wx', mode: 0o600 });
     renameSync(temp, key.file);
   } finally { rmSync(temp, { force: true }); }
-  const combined = await withSkipDB({ ...request, duration }, ranges, signal, deps);
+  const combined = await withSkipDB(input, ranges, signal, deps);
   return { found: combined.length, cached: false };
 }
 

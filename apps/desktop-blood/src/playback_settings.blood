@@ -17,22 +17,21 @@ fn preference_switch(s: State, mut v: ui.View<Msg>, key: str, name: str, active:
 }
 
 fn playback_caption(mut v: ui.View<Msg>, name: str, hint: str) {
-    let title = type_style(mut v, 14.0, ink(), false)
+    let title = medium_text(mut v, 14.0, ink())
     let note = type_style(mut v, 12.0, muted(), false)
-    v.col("labels", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+    v.col("labels", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets { bottom: 3.0 } }) { mut v =>
         v.text_box("title", name, .Fill, .Fixed(20.0), title)
         v.text_box("description", hint, .Fill, .Fixed(17.0), note)
     }
 }
 
 fn playback_row() -> ui.Box {
-    ui.Box { h: .Fixed(70.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0) }
+    ui.Box { h: .Fixed(70.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(17.0, 0.0) }
 }
 
 priv fn playback_group(mut v: ui.View<Msg>, title: str) {
-    let heading = type_style(mut v, 12.0, muted(), true)
-    v.row("heading", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-        v.text("section", title, heading)
+    v.row("heading", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 4.0, right: 4.0, top: 4.0 } }) { mut v =>
+        settings_heading(mut v, "section", title)
     }
     v.spacer("before", .Fill, .Fixed(12.0))
 }

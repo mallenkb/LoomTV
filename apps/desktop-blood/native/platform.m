@@ -65,7 +65,10 @@ uint64_t loom_choose_path(uint64_t mode, uint8_t *output, size_t size) {
         picker.canChooseFiles = !folder;
         picker.allowsMultipleSelection = NO;
         picker.prompt = folder ? @"Add Folder" : @"Play";
-        if (mode == 2) {
+        if (mode == 3) {
+            picker.prompt = @"Choose Image";
+            picker.allowedContentTypes = @[UTTypeImage];
+        } else if (mode == 2) {
             picker.prompt = @"Add Subtitles";
             NSMutableArray *types = [NSMutableArray array];
             for (NSString *ext in @[@"srt", @"ass", @"ssa", @"vtt", @"sub", @"idx"]) {

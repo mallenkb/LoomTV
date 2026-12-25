@@ -44,15 +44,45 @@ fn tick_delay(p: PlayerState) -> std.time.Duration {
     std.time.millis(200)
 }
 
+// Three radial stops under the 80 x 84 volume indicator. The canvas
+// interpolates alpha between adjacent rings without a visible panel edge.
+priv fn volume_feedback_shadow(mut v: ui.View<Msg>) {
+    v.canvas("shadow", ui.Size { w: 120.0, h: 124.0 }) { mut ctx, _time =>
+        let center = ui.canvas.Pt.new(60.0, 62.0)
+        let dark = ui.Color.from_rgb(0, 0.55)
+        let mid = ui.Color.from_rgb(0, 0.28)
+        let clear = ui.Color.from_rgb(0, 0.0)
+        let x: f32 = 1.0
+        let y: f32 = 0.0
+        for _ in 0..32 {
+            let nx = 0.9807853*x - 0.1950903*y
+            let ny = 0.1950903*x + 0.9807853*y
+            let a = ui.canvas.Pt.new(60.0 + x*27.0, 62.0 + y*27.9)
+            let b = ui.canvas.Pt.new(60.0 + nx*27.0, 62.0 + ny*27.9)
+            let c = ui.canvas.Pt.new(60.0 + x*60.0, 62.0 + y*62.0)
+            let d = ui.canvas.Pt.new(60.0 + nx*60.0, 62.0 + ny*62.0)
+            ctx.tri(center, a, b, dark, mid, mid, 0)
+            ctx.tri(a, c, b, mid, clear, mid, 0)
+            ctx.tri(b, c, d, mid, clear, clear, 0)
+            x = nx
+            y = ny
+        }
+    }
+}
+
 fn feedback_overlay(s: State, mut v: ui.View<Msg>) {
-    let f = s.player.feedback
+    let f = if feedback_visible(s.player.feedback) { s.player.feedback } else { s.player.visuals.feedback }
+    let alpha: f32 = if s.player.visuals.ready && !s.posters.motion.reduced { s.player.visuals.feedback_alpha } else { 1.0 }
     if f.volume is .Some(level) {
-        let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.30)), radius: 20.0, shadow_alpha: 0.45, shadow_blur: 28.0, fade_enter: true, fade_exit: true })
+        let shade = v.style(ui.Style { opacity: alpha })
         let text = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(ink()), text_align: .Some(.Center) })
-        v.row("volume-position", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 24.0 } }) { mut v =>
-            v.col("volume-level", ui.Box { w: .Fixed(80.0), h: .Fixed(84.0), align: .Center, justify: .Center, gap: 8.0, style: shade }) { mut v =>
-                glyph(s, mut v, "icon", if level == 0 { "volume-x" } else { "volume-2" }, 20.0)
-                v.text_box("level", "$level%", .Fixed(72.0), .Fixed(22.0), text)
+        v.row("volume-position", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 4.0 } }) { mut v =>
+            v.stack("volume-level", ui.Box { w: .Fixed(120.0), h: .Fixed(124.0), style: shade }) { mut v =>
+                volume_feedback_shadow(mut v)
+                v.col("value", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    glyph(s, mut v, "icon", if level == 0 { "volume-x" } else { "volume-2" }, 20.0)
+                    v.text_box("level", "$level%", .Fixed(72.0), .Fixed(22.0), text)
+                }
             }
         }
         return
@@ -60,7 +90,7 @@ fn feedback_overlay(s: State, mut v: ui.View<Msg>) {
     if f.seconds == 0 { return }
     let forward = f.seconds > 0
     let size = if forward { f.seconds } else { -f.seconds }
-    let style = v.style(ui.Style { fade_enter: true, fade_exit: true })
+    let style = v.style(ui.Style { opacity: alpha })
     let pad = ui.Insets { left: 24.0, right: 24.0 }
     v.row("seek-position", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if forward { .End } else { .Start }, pad }) { mut v =>
         v.row("seek", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 10.0, style }) { mut v =>

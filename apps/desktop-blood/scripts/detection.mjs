@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { acceptsRange, durationLimit } from './skip-limits.mjs';
+import { acceptsRange, durationLimit, durationMs, openingMs, timedRange } from './skip-limits.mjs';
 import { bestFingerprintMatch } from './fingerprintMatcher.mjs';
 import { detectMovieCreditIntervals, MOVIE_CREDIT_FRAME_WIDTH as W, MOVIE_CREDIT_FRAME_HEIGHT as H } from './movieCreditsDetector.mjs';
 
@@ -66,49 +66,53 @@ export function matchTheme(first, second, limits = durationLimit({}, 'intro')) {
   if (!match) return null;
   const segment = first.slice(match.startFrame, match.endFrame);
   if (new Set(segment).size < 50 || segment.filter(x => !x).length > segment.length / 10) return null;
-  return { kind: 'intro', begin: Math.ceil(match.startFrame / 8), until: Math.floor(match.endFrame / 8) };
+  return timedRange('intro', match.startFrame * 125, match.endFrame * 125);
 }
 
 export function recapFromCaptions(subtitles, intro) {
-  const captions = [...subtitles.matchAll(/(\d+):(\d+):(\d+),\d+ --> .*?\r?\n([^\r\n]+)/g)];
-  const time = m => +m[1] * 3600 + +m[2] * 60 + +m[3];
-  const cue = captions.find(m => time(m) < 25 && /\b(previously on|in the last episode|last time on)\b/i.test(m[4]));
+  return captionRange(subtitles, Math.round(intro * 1000));
+}
+
+function captionRange(subtitles, introMs) {
+  const captions = [...subtitles.matchAll(/(\d+):(\d+):(\d+),(\d{1,3}) --> .*?\r?\n([^\r\n]+)/g)];
+  const time = m => (+m[1] * 3600 + +m[2] * 60 + +m[3]) * 1000 + Number(m[4].padEnd(3, '0'));
+  const cue = captions.find(m => time(m) < 25000 && /\b(previously on|in the last episode|last time on)\b/i.test(m[5]));
   // A cue alone says nothing about when the recap ends. Require an independent
   // opening boundary, and leave titles without one to chapter or manual edits.
-  if (!cue || intro < time(cue) + 10 || intro > 180 || !Number.isFinite(intro)) return null;
-  return { kind: 'recap', begin: time(cue), until: intro };
+  if (!cue || introMs < time(cue) + 10000 || introMs > 180000 || !Number.isSafeInteger(introMs)) return null;
+  return timedRange('recap', time(cue), introMs);
 }
 
 export async function analyze(request) {
-  const { path, peer, duration, intro, recap, credits } = request;
-  let { opening } = request;
+  const { path, peer, intro, recap, credits } = request;
+  const runtime = durationMs(request);
+  let opening = openingMs(request);
   const ranges = [];
-  if (!Number.isSafeInteger(duration) || duration < 300 || duration > 86400 || !isAbsolute(path)) return ranges;
+  if (!Number.isSafeInteger(runtime) || runtime < 300000 || runtime > 86400000 || !isAbsolute(path)) return ranges;
   if (intro && peer && isAbsolute(peer) && peer !== path) {
-    const seconds = Math.min(360, Math.floor(duration / 4));
+    const seconds = Math.min(360000, Math.floor(runtime / 4)) / 1000;
     const audio = ['-map', '0:a:0', '-vn', '-ac', '1', '-ar', '2048', '-f', 's16le'];
-    const left = await decode(path, 0, seconds, audio, seconds * 4096 + 65536);
-    const right = left && await decode(peer, 0, seconds, audio, seconds * 4096 + 65536);
+    const left = await decode(path, 0, seconds, audio, Math.ceil(seconds * 4096) + 65536);
+    const right = left && await decode(peer, 0, seconds, audio, Math.ceil(seconds * 4096) + 65536);
     if (right) {
       const theme = matchTheme(signature(left), signature(right), durationLimit(request, 'intro'));
-      if (theme && acceptsRange(request, theme)) { opening = theme.begin; ranges.push(theme); }
+      if (theme && acceptsRange(request, theme)) { opening = theme.begin_ms; ranges.push(theme); }
     }
   }
-  if (recap && opening >= 10 && opening <= 180) {
+  if (recap && opening >= 10000 && opening <= 180000) {
     const text = await decode(path, 0, 30, ['-map', '0:s:0', '-f', 'srt'], 65536);
-    const range = text && recapFromCaptions(text.toString('utf8'), opening);
+    const range = text && captionRange(text.toString('utf8'), opening);
     if (range) ranges.push(range);
   }
   if (credits) {
-    const seconds = Math.min(Math.max(600, durationLimit(request, 'credits').maximum), Math.floor(duration / 4));
-    const start = duration - seconds;
-    const raw = await decode(path, start, seconds, ['-map', '0:v:0', '-an',
+    const lengthMs = Math.min(Math.max(600, durationLimit(request, 'credits').maximum) * 1000, Math.floor(runtime / 4));
+    const startMs = runtime - lengthMs;
+    const raw = await decode(path, startMs / 1000, lengthMs / 1000, ['-map', '0:v:0', '-an',
       '-vf', 'fps=1,scale=' + W + ':' + H + ':flags=fast_bilinear,format=rgb24', '-pix_fmt', 'rgb24', '-f', 'rawvideo'
-    ], (seconds + 2) * W * H * 3);
+    ], (Math.ceil(lengthMs / 1000) + 2) * W * H * 3);
     if (raw) {
-      for (const segment of detectMovieCreditIntervals(raw, start * 1000, duration * 1000, 3).slice(0, 6)) {
-        ranges.push({ kind: 'credits', begin: Math.ceil(segment.startMs / 1000),
-          until: segment.endMs == null ? duration : Math.floor(segment.endMs / 1000) });
+      for (const segment of detectMovieCreditIntervals(raw, startMs, runtime, 3).slice(0, 6)) {
+        ranges.push(timedRange('credits', segment.startMs, segment.endMs ?? runtime));
       }
     }
   }

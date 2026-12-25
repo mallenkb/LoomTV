@@ -71,7 +71,7 @@ fn profile_permits(s: State, msg: Msg) -> bool {
     if !s.prefs.child { return true }
     match msg {
         .Go(page) => page is .Home | .Pinned | .Movies | .Series | .Favorites | .History | .Settings
-        .ProfileMenu | .Settings(.SwitchProfile(_)) => true
+        .ProfileMenu | .TitleActions(_) | .Settings(.SwitchProfile(_)) => true
         .LocalSearch(_) => s.searching
         .Settings(.TogglePin(i)) => child_item(s, i)
         .Hero(i) => child_item(s, i)

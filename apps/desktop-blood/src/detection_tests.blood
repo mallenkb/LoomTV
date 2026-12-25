@@ -1,0 +1,51 @@
+namespace loom
+
+test "millisecond chapter starts and ends survive playback and duration limits" {
+    let p = new_player()
+    p.duration = 1500
+    p.duration_ms = 1500789
+    p.chapter_titles = ["Intro", "Story", "Credits"]
+    p.chapter_times = [1, 50, 1465]
+    p.chapter_times_ms = [1125, 50678, 1465723]
+    let intro = chapter_marker_ms(p, "intro", 50677)
+    assert intro.0 == 1125 && intro.1 == 50678
+    assert chapter_marker_ms(p, "intro", 50678).1 == 0
+    let credits = chapter_marker_ms(p, "credits", 1470000)
+    assert credits.0 == 1465723 && credits.1 == 1500789
+    p.chapter_times_ms[1] = 16124
+    assert chapter_marker_ms(p, "intro", 1125).1 == 0
+    p.chapter_times_ms[1] = 16125
+    assert chapter_marker_ms(p, "intro", 1125).1 == 16125
+    p.chapter_times_ms.clear()
+    assert chapter_marker_ms(p, "intro", 1000).1 == 50000
+}
+
+test "precision overrides survive JSON and old detection records still use seconds" {
+    let s = local_coverage_sample()
+    s.playing = s.items[0].path.clone()
+    s.player.duration = 1500
+    s.player.duration_ms = 1500789
+    s.prefs.skipping.skipdb = true
+    let reply = std.json.decode<DetectionResult>(r#"{"ranges":[{"kind":"intro","begin":12,"until":43,"begin_ms":12125,"until_ms":42125,"source":"skipdb"},{"kind":"recap","begin":0,"until":20}]}"#)?
+    s.detection = Detection { enabled: true, generation: s.generation, suggestions: move reply.ranges }
+    let intro = suggestion_ms(s, "intro", 42124)
+    assert intro.0 == 12125 && intro.1 == 42125
+    assert suggestion(s, "intro", 12).1 == 43
+    assert suggestion_ms(s, "intro", 42125).1 == 0
+    assert suggestion_ms(s, "recap", 19999).1 == 20000
+    assert suggestion_ms(s, "recap", 20000).1 == 0
+    let sent = std.json.decode<DetectedRange>(std.json.encode(s.detection.suggestions[0]))?
+    assert detected_begin_ms(sent) == 12125 && detected_until_ms(sent) == 42125
+}
+
+test "a manual intro passes its exact opening time to the coverage worker" {
+    let s = local_coverage_sample()
+    s.markers.ranges.push(SkipRange { path: s.items[0].path.clone(), kind: "intro", begin: 35, until: 96,
+        begin_ms: 35987, until_ms: 95012 })
+    let .Some(job) = coverage_request(s, 0) else { assert false; return }
+    assert job.recap && !job.intro && job.opening == 35 && job.opening_ms == 35987
+    s.markers.ranges[0].begin = 9
+    s.markers.ranges[0].begin_ms = 9999
+    let .Some(early) = coverage_request(s, 0) else { assert false; return }
+    assert !early.recap
+}

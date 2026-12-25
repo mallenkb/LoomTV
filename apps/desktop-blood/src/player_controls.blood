@@ -2,12 +2,12 @@ namespace loom
 
 // Blood paints overlay subtrees into its transparent Metal layer above the
 // hosted mpv surface. Keep these control heights in sync with the inset fallback.
-fn player_bar_style(mut v: ui.View<Msg>, embedded: bool, top: bool, classic: bool) -> ui.StyleId {
+fn player_bar_style(mut v: ui.View<Msg>, embedded: bool, top: bool, classic: bool, opacity: f32) -> ui.StyleId {
     let dark = ui.Color.from_rgb(0, if classic && !top { 0.95 } else { 0.55 })
     let clear = ui.Color.from_rgb(0, 0.0)
     if !embedded { return v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }
     v.style(ui.Style {
-        overlay: true, blocks_input: false, fade_enter: true, fade_exit: true,
+        overlay: true, blocks_input: false, opacity,
         gradient: .Some(ui.Gradient { from: if top { dark } else { clear }, to: if top { clear } else { dark }, vertical: true })
     })
 }
@@ -51,16 +51,19 @@ fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32
                 v.text("name", if label == "Channel list" { "Channels" } else { "Episodes" }, text)
             }
         }
-        // Render only the icon. Keep the accessible name on the hit target.
-        let target = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), pressed_bg: .Some(white_overlay(0.10)) })
-        v.button_box("target", "", .Fill, .Fill, target, control_message(sample, move msg))
-        v.describe(if active { ui.SELECTED } else { 0u8 }, label)
-        if sound {
-            v.on_input(|move ev| {
-                if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, true))))) }
-                if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, false))))) }
-                .Pass
-            })
+        // During the idle fade the icon remains visible, but a click
+        // already belongs to the video underneath it.
+        if !s.player.controls_hidden {
+            let target = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), pressed_bg: .Some(white_overlay(0.10)) })
+            v.button_box("target", "", .Fill, .Fill, target, control_message(sample, move msg))
+            v.describe(if active { ui.SELECTED } else { 0u8 }, label)
+            if sound {
+                v.on_input(|move ev| {
+                    if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, true))))) }
+                    if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, false))))) }
+                    .Pass
+                })
+            }
         }
     }
 }
@@ -107,7 +110,7 @@ fn nearby_episode(s: State, index: u64, forward: bool) -> Option<u64> {
 }
 
 fn player_header(s: State, mut v: ui.View<Msg>) {
-    let bg = player_bar_style(mut v, s.player.embedded, true, s.prefs.classic_controls)
+    let bg = player_bar_style(mut v, s.player.embedded, true, s.prefs.classic_controls, s.player.visuals.top)
     let height = player_header_height(s)
     let edge = ui.Insets { top: player_header_top(s), left: 24.0, right: 24.0 }
     v.stack("player-header", ui.Box { h: .Fixed(height), style: bg, pad: edge }) { mut v =>
@@ -123,15 +126,19 @@ fn player_header(s: State, mut v: ui.View<Msg>) {
                 glyph(s, mut v, "icon", "chevron-left", 16.0)
                 v.text("label", "Back", label)
             }
-            v.on_click(.Stop)
-            v.describe(0u8, "Back")
+            if !s.player.controls_hidden {
+                v.on_click(.Stop)
+                v.describe(0u8, "Back")
+            }
             v.space()
             let close = player_header_button(mut v, "close")
             v.row("close", ui.Box { style: close, w: .Fixed(40.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 glyph(s, mut v, "icon", "x", 16.0)
             }
-            v.on_click(.Stop)
-            v.describe(0u8, "Close player")
+            if !s.player.controls_hidden {
+                v.on_click(.Stop)
+                v.describe(0u8, "Close player")
+            }
         }
     }
 }
@@ -173,8 +180,10 @@ fn player_time_display(s: State, mut v: ui.View<Msg>) {
         v.text("divider", "/", slash)
         if classic { v.text("duration", total, soft) } else { v.text_box("duration", total, .Fixed(right), .Fixed(18.0), soft) }
     }
-    v.on_click(control_message(s.settings.sample_width > 0.0, .Transport(.TimeDisplay)))
-    v.describe(0u8, if s.player.remaining_time { "Show elapsed time" } else { "Show remaining time" })
+    if !s.player.controls_hidden {
+        v.on_click(control_message(s.settings.sample_width > 0.0, .Transport(.TimeDisplay)))
+        v.describe(0u8, if s.player.remaining_time { "Show elapsed time" } else { "Show remaining time" })
+    }
 }
 
 priv fn player_clock_width(value: str, size: f32) -> f32 {
@@ -216,15 +225,17 @@ fn player_volume_controls(s: State, mut v: ui.View<Msg>) {
     let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
     v.row("volume", ui.Box { w: .Hug, h: .Fixed(if classic { 44.0 } else { 40.0 }), align: .Center, style: pill }) { mut v =>
         let scope = v.scope_id()
-        let hover = v.hover_within(scope) || dragging(s.player, true) || s.player.scrub.focus == .Some(true)
-        let phase = if classic { 1.0 } else { ui.clamp01(v.spring("volume-open", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT)) }
+        let hover = !s.player.controls_hidden && (v.hover_within(scope) || dragging(s.player, true) || s.player.scrub.focus == .Some(true))
+        let goal: f32 = if hover { 1.0 } else { 0.0 }
+        let phase = if classic { 1.0 } else { volume_transition(mut v, "volume-open", goal, 0.18) }
+        let alpha = if classic { 1.0 } else { volume_transition(mut v, "volume-alpha", goal, 0.12) }
         if s.prefs.volume == 0 {
             player_button(s, mut v, "Raise volume", "volume-x", 20.0, false, volume_change(5))
         } else {
             player_button(s, mut v, if muted { "Unmute" } else { "Mute" }, if muted { "volume-x" } else { "volume-2" }, 20.0, false, .Mute)
         }
         if phase > 0.02 {
-            let reveal = v.style(ui.Style { opacity: phase })
+            let reveal = v.style(ui.Style { opacity: alpha })
             v.row("level", ui.Box { w: .Hug, pad: ui.Insets { left: if classic { 8.0 } else { 4.0 * phase }, right: if classic { 0.0 } else { 14.0 * phase } }, align: .Center, style: reveal }) { mut v =>
                 player_range(s, mut v, true, if classic { 112.0 } else { 65.0 * phase })
             }
@@ -277,7 +288,7 @@ fn player_settings(s: State, mut v: ui.View<Msg>) {
     let section = s.player.section
     let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), clip_children: true })
     let border = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
-    v.row("settings", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+    v.row("settings", ui.Box { style: bg, w: .Fixed(360.0), h: .Fill }) { mut v =>
         v.rect("border", ui.Box { style: border, w: .Fixed(1.0), h: .Fill })
         v.col("tray", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             player_menu_header(s, mut v)
@@ -297,7 +308,11 @@ fn playing_series(s: State) -> bool {
 }
 
 fn player_tray(s: State, mut v: ui.View<Msg>) {
-    v.col("panel", ui.Box { w: .Fixed(360.0), h: .Fill }) { mut v =>
+    let motion = s.player.visuals
+    let phase: f32 = if !motion.ready || s.posters.motion.reduced { 1.0 } else if !motion.expanded { 0.0 } else { motion.tray }
+    let offset = 28.0 * (1.0 - phase)
+    let panel = v.style(ui.Style { opacity: phase, bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), shadow_alpha: 0.25, shadow_dy: 25.0, shadow_blur: 50.0 })
+    v.col("panel", ui.Box { w: .Fixed(360.0 - offset), h: .Fill, style: panel }) { mut v =>
         if s.player.section > PLAYER_BAR { player_navigation(s, mut v) }
         else { player_settings(s, mut v) }
     }
@@ -309,7 +324,7 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
     let expanded = section != PLAYER_BAR
     let live = live_playback(s)
     let paused = s.player.paused
-    let fill = player_bar_style(mut v, s.player.embedded, false, s.prefs.classic_controls)
+    let fill = player_bar_style(mut v, s.player.embedded, false, s.prefs.classic_controls, s.player.visuals.bar)
     let classic = s.prefs.classic_controls
     let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
     let side: f32 = if classic { 24.0 } else { 12.0 }

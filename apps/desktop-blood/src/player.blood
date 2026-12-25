@@ -29,6 +29,7 @@ pub struct PlayerState {
     asking: bool = false,
     end_marker: u64 = 0,
     scrub: Scrub = Scrub {},
+    visuals: PlayerMotion = PlayerMotion {},
     embedded: bool = false,
     controls_hidden: bool = false,
     feedback: PlayerFeedback = PlayerFeedback {},
@@ -49,6 +50,7 @@ pub struct PlayerState {
     chapter: u64 = 0,
     chapter_titles: Vec<str> = [],
     chapter_times: Vec<u64> = [],
+    chapter_times_ms: Vec<u64> = [],
     video: Vec<PlaybackTrack> = [],
     video_specs: VideoSpecs = VideoSpecs {},
     audio: Vec<PlaybackTrack> = [],
@@ -82,6 +84,7 @@ pub struct PlayerState {
     paused: bool,
     seconds: u64,
     duration: u64,
+    duration_ms: u64 = 0,
     error: str,
 }
 
@@ -92,6 +95,20 @@ pub fn new_player() -> PlayerState {
 pub fn player_embedded(p: PlayerState) -> bool { p.embedded }
 pub fn player_position(p: PlayerState) -> u64 { p.seconds }
 pub fn player_duration(p: PlayerState) -> u64 { p.duration }
+// libmpv provides fractional seconds. Round once, including a carry into
+// the next second, then use integer milliseconds throughout the marker path.
+fn timestamp_ms(seconds: f64) -> u64 {
+    if seconds >= 0.0 && seconds <= 9007199254740.0 { (seconds * 1000.0 + 0.5).to_u64() } else { 0 }
+}
+
+fn player_duration_ms(p: PlayerState) -> u64 {
+    if p.duration_ms > 0 { p.duration_ms } else { p.duration * 1000 }
+}
+
+fn player_position_ms(p: PlayerState) -> u64 {
+    if p.eof && player_duration_ms(p) > 0 { player_duration_ms(p) } else { p.seconds * 1000 + p.millis }
+}
+
 pub fn player_paused(p: PlayerState) -> bool { p.paused }
 pub fn player_error(p: PlayerState) -> str { p.error.clone() }
 
@@ -111,8 +128,12 @@ pub fn is_local_media_path(path: str) -> bool {
 }
 
 pub fn player_play(mut p: PlayerState, path: str, resume_seconds: u64, prefs: Preferences) -> str needs { Player } {
+    player_play_ms(mut p, path, resume_seconds * 1000, prefs)
+}
+
+fn player_play_ms(mut p: PlayerState, path: str, resume_ms: u64, prefs: Preferences) -> str needs { Player } {
     if !is_local_media_path(path) { return "Choose a local video file." }
-    launch_player(mut p, path, resume_seconds, 0, prefs)
+    launch_player(mut p, path, resume_ms, 0, prefs)
 }
 
 pub fn player_stream(mut p: PlayerState, url: str, prefs: Preferences) -> str needs { Player } {
@@ -120,7 +141,7 @@ pub fn player_stream(mut p: PlayerState, url: str, prefs: Preferences) -> str ne
     launch_player(mut p, url, 0, 1, prefs)
 }
 
-priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, network: u64, prefs: Preferences) -> str needs { Player } {
+priv fn launch_player(mut p: PlayerState, path: str, resume_ms: u64, network: u64, prefs: Preferences) -> str needs { Player } {
     player_stop(mut p)
     p = new_player()
     let status = Player.open(network)
@@ -155,7 +176,8 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
     let chapters = "{\"command\":[\"observe_property\",6,\"chapter-list\"]}\n{\"command\":[\"observe_property\",7,\"chapter\"]}\n"
     let speed = "{\"command\":[\"observe_property\",8,\"speed\"]}\n"
     let secondary = "{\"command\":[\"observe_property\",9,\"secondary-sid\"]}\n"
-    let start = if resume_seconds > 0 {
+    let start = if resume_ms > 0 {
+        let resume_seconds = resume_ms.to_f64() / 1000.0
         "{\"command\":[\"set_property\",\"options/start\",\"${resume_seconds}\"]}\n"
     } else { "" }
     let load = "{\"command\":[\"loadfile\",${file}],\"request_id\":1}\n"
@@ -164,7 +186,8 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
         return "Could not open the video in mpv."
     }
     p.running = true
-    p.seconds = resume_seconds
+    p.seconds = resume_ms / 1000
+    p.millis = resume_ms % 1000
     ""
 }
 
@@ -190,10 +213,16 @@ pub fn player_seek(forward: bool, seconds: u64) needs { Player } {
 }
 
 pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {
-    if seconds > p.duration || !p.running { return }
+    if seconds > p.duration { return }
+    player_seek_to_ms(mut p, seconds * 1000)
+}
+
+fn player_seek_to_ms(mut p: PlayerState, ms: u64) needs { Player } {
+    if ms > player_duration_ms(p) || !p.running { return }
+    let seconds = ms.to_f64() / 1000.0
     if Player.write("{\"command\":[\"seek\",${seconds},\"absolute+exact\"]}\n") == 1 {
-        p.seconds = seconds
-        p.millis = 0
+        p.seconds = ms / 1000
+        p.millis = ms % 1000
         p.stepping = false
     }
 }
@@ -278,10 +307,13 @@ priv fn selected_tracks(mut p: PlayerState, tracks: std.json.Value) {
 priv fn chapter_names(mut p: PlayerState, chapters: std.json.Value) {
     p.chapter_titles.clear()
     p.chapter_times.clear()
+    p.chapter_times_ms.clear()
     for i in 0..chapters.len() {
         let .Some(entry) = chapters.at_view(i) else { continue }
         let time = if entry.get_view("time") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }
-        p.chapter_times.push(if time >= 0.0 && time < 9007199254740991.0 { time.to_u64() } else { 0u64 })
+        let ms = timestamp_ms(time)
+        p.chapter_times.push(ms / 1000)
+        p.chapter_times_ms.push(ms)
         let title = mpv_text(entry, "title")
         if title == "" { p.chapter_titles.push("Chapter ${i + 1}") }
         else { p.chapter_titles.push(move title) }
@@ -330,11 +362,11 @@ fn mpv_event(mut p: PlayerState, frame: [u8]) {
     let .Some(seconds) = value.as_f64() else { return }
     if seconds < 0.0 || seconds > 9007199254740991.0 { return }
     if name == "speed" && seconds <= 100.0 { p.speed = (seconds * 100.0).to_u64() }
-    if name == "duration" { p.duration = seconds.to_u64() }
+    if name == "duration" { p.duration_ms = timestamp_ms(seconds); p.duration = p.duration_ms / 1000 }
     if name == "time-pos" {
-        p.seconds = seconds.to_u64()
-        p.millis = ((seconds - p.seconds.to_f64()) * 1000.0 + 0.5).to_u64()
-        if p.millis >= 1000 { p.millis = 999 }
+        let ms = timestamp_ms(seconds)
+        p.seconds = ms / 1000
+        p.millis = ms % 1000
     }
 }
 

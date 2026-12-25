@@ -32,6 +32,10 @@ struct EpisodeInfo {
 
 @derive(std.Json)
 struct TitleInfo {
+    custom_summary: bool = false
+    custom_poster: bool = false
+    custom_backdrop: bool = false
+    custom_logo: bool = false
     from_desktop: bool = false
     metadata_source: str = ""  // identifies the chosen source even when IMDb IDs overlap
     key: str = ""              // computed locally after an import
@@ -198,6 +202,10 @@ fn rating_text(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
 
 fn poster_path(s: State, i: u64) -> str {
     if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return "" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.custom_poster && is_local_media_path(info.poster) { return info.poster.clone() }
+    }
     if s.items[i].poster != "" { return s.items[i].poster.clone() }
     if title_for_item(s, i) is .Some(t) {
         let path = s.titles.titles[t].poster

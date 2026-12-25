@@ -70,17 +70,18 @@ fn coverage_request(s: State, i: u64) -> Option<DetectionRequest> {
     if root == "" { return .None }
     let mode = skip_season_mode(s, i)
     if mode == "chapter-only" { return .None }
-    let unknown: u64 = 86401
-    let opening = marker_range(s.markers, path, "intro", unknown).0
+    let unknown: u64 = 86401000
+    let opening = marker_range_ms(s.markers, path, "intro", unknown).0
     let peer = if mode == "full" && opening == unknown && analyze_intro(s, i) { detection_peer(s, i, root) } else { "" }
     let intro = peer != ""
-    let recap = mode == "full" && analyze_kind(s, "recap") && (intro || (opening >= 10 && opening <= 180)) &&
-        marker_range(s.markers, path, "recap", unknown).0 == unknown
-    let credits = mode == "full" && analyze_kind(s, "credits") && marker_range(s.markers, path, "credits", unknown).0 == unknown
+    let recap = mode == "full" && analyze_kind(s, "recap") && (intro || (opening >= 10000 && opening <= 180000)) &&
+        marker_range_ms(s.markers, path, "recap", unknown).0 == unknown
+    let credits = mode == "full" && analyze_kind(s, "credits") && marker_range_ms(s.markers, path, "credits", unknown).0 == unknown
     let skipdb = skipdb_lookup(s, i, false)
     if !(intro || recap || credits || skipdb.enabled) { return .None }
+    let opening_ms = if opening == unknown { 0u64 } else { opening }
     .Some(DetectionRequest { path: path.clone(), root, peer, skipdb, duration: 0, intro, recap, credits,
-        opening: if opening == unknown { 0 } else { opening }, profile: s.prefs.profile.clone(),
+        opening_ms, opening: opening_ms / 1000, profile: s.prefs.profile.clone(),
         automatic: s.coverage.automatic, limits: s.prefs.skipping.limits.clone(), movie: s.items[i].kind == "Movie" })
 }
 

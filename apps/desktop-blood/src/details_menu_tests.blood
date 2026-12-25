@@ -1,0 +1,145 @@
+namespace loom
+
+// Route real menu intents without opening a picker or contacting a provider.
+priv fn artwork_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .HeroMore => toggle_artwork_menu(mut s, mut cmds)
+        .ArtworkFocus(n) => cmds.focus(artwork_choice(n))
+        .Details(.Candidates(target)) => { s.status = move target; s.hero_more = false }
+        .Details(.RefreshMissing) => { s.status = "missing"; s.hero_more = false }
+        .Details(.Open) => { s.status = "all"; s.hero_more = false }
+        .Metadata(.Reveal(_)) => { s.status = "reveal"; s.hero_more = false }
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+priv fn artwork_click(mut w: ui.Scene<Msg>, mut s: State, x: f32, y: f32) {
+    w.input_with(mut s, .Down { x, y }, draw, artwork_test_on)
+    w.input_with(mut s, .Up { x, y }, draw, artwork_test_on)
+}
+
+test "Movie and series artwork menus open at the fixed toolbar and route every row" {
+    for series in [false, true] {
+        let s = detail_fixture()
+        if !series { s.items[0] = describe_video("/fixture/Movie.mkv", "Movie.mkv", "") }
+        if std.path.host_flavor() is .Windows { s.items[0].path = "C:\\fixture\\video.mkv" }
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+        w.prefer(.Instant)
+        let host = ui.Window.headless(.Dark)
+        let names = ["all","summary","poster","backdrop","logo","missing","reveal"]
+        for n in 0..7 {
+            s.status = ""
+            let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+            artwork_click(mut w, mut s, 1190.0, 48.0)
+            assert s.hero_more
+            let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+            let menu = ui.key("loom").child("stage").child("artwork").child("anchor").child("menu")
+            let .Some(box) = w.rect_of(menu) else { assert false; return }
+            assert box.x > 925.0 && box.x < 926.0 && box.y == 76.0 && box.w == 288.0 && box.h == 269.0
+            let y = 98.0 + 36.0*n.to_f32() + if n == 6 { 9.0 } else { 0.0 }
+            artwork_click(mut w, mut s, 1020.0, y)
+            assert s.status == names[n] && !s.hero_more
+        }
+    }
+}
+
+test "Artwork menu Escape and outside click dismiss without playing or navigating away" {
+    let s = detail_fixture()
+    let w = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    w.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+    artwork_click(mut w, mut s, 836.0, 48.0)
+    assert s.hero_more
+    let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: artwork_choice(0) }, draw, artwork_test_on)
+    w.input_with(mut s, .Key { key: .Down }, draw, artwork_test_on)
+    assert w.eph.focus == artwork_choice(1)
+    w.input_with(mut s, .Key { key: .Escape }, draw, artwork_test_on)
+    assert !s.hero_more && s.status == ""
+    let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+    artwork_click(mut w, mut s, 836.0, 48.0)
+    let _ = w.step_with(s, mut host, ui.OutlineText {}, draw)
+    artwork_click(mut w, mut s, 190.0, 48.0)
+    assert !s.hero_more && s.status == ""
+    s.prefs.child = true
+    let v = ui.View.new<Msg>(4096, 920.0, 640.0)
+    draw(s, mut v)
+    assert v.decl.find(artwork_trigger()) is .None
+}
+
+test "Empty title choices preserve the current match and each custom field applies alone" {
+    let s = detail_fixture()
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture\\" } else { "/fixture/" }
+    let art = "${root}chosen.jpg"
+    let original = "${root}original.jpg"
+    s.items[0].poster = original.clone()
+    s.items[0].backdrop = original.clone()
+    s.items[0].logo = original.clone()
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", title: "Sample", locked: true, summary: "Original", rating: 83 })
+    index_titles(mut s.titles)
+    for target in ["poster", "backdrop", "logo", "summary"] {
+        assert !apply_title_choice(mut s.titles, s.items[0], target, "")
+    }
+    assert poster_path(s, 0) == original && s.titles.titles[0].summary == "Original"
+    assert apply_title_choice(mut s.titles, s.items[0], "poster", art)
+    assert poster_path(s, 0) == art && backdrop_path(s, 0) == original && logo_key(s, 0) == "logo|$original"
+    assert apply_title_choice(mut s.titles, s.items[0], "backdrop", art)
+    assert apply_title_choice(mut s.titles, s.items[0], "logo", art)
+    assert apply_title_choice(mut s.titles, s.items[0], "summary", "Updated")
+    assert backdrop_path(s, 0) == art && logo_key(s, 0) == "logo|$art"
+    assert s.titles.titles[0].summary == "Updated" && s.titles.titles[0].rating == 83 && s.titles.titles[0].locked
+}
+
+test "Scoped pickers keep the provider search first and load only the requested artwork crop" {
+    let s = detail_fixture()
+    s.items[0] = describe_video("/fixture/Movie.mkv", "Movie.mkv", "")
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture\\" } else { "/fixture/" }
+    let picker = ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog")
+    let fields = ["summary", "poster", "backdrop", "logo"]
+    let captions = ["Choose Description", "Choose Poster", "Choose Background", "Choose Logo"]
+    for n in 0..fields.len() {
+        let target = fields[n]
+        let art = "${root}${target}.jpg"
+        s.details = Details { key: title_key(s.items[0]), provider: "tmdb", tmdb_ready: true, target: target.clone(),
+            query: "Sample", matches: [DetailsMatch { title: "Sample", year: "2024", id: "17", summary: "An example.", preview: art.clone() }] }
+        assert candidate_caption(target) == captions[n]
+        let w = ui.Scene.open<Msg>(1024, 1280.0, 900.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
+        let .Some(frame) = w.rect_of(picker) else { assert false; return }
+        let .Some(heading) = w.rect_of(picker.child("heading").child("title")) else { assert false; return }
+        assert frame.w == 896.0 && frame.x == 192.0 && heading.x == 209.0 && heading.h == 24.0
+        assert w.rect_of(details_query_id()) is .Some(_)
+        assert w.rect_of(picker.child("description")) is .None
+        let previews = Vec.new<str>()
+        visible_detail_artwork(s, mut previews)
+        if n == 0 { assert previews.len() == 0 && w.rect_of(picker.child("manual")) is .Some(_) }
+        else {
+            let path = if n == 1 { art.clone() } else if n == 2 { "wide|$art" } else { "logo|$art" }
+            assert previews == [path]
+        }
+    }
+}
+
+test "the minimum desktop width keeps Update Metadata in the overflow menu" {
+    let s = detail_fixture()
+    let more = artwork_trigger()
+    let update = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("toolbar").child("metadata")
+    let small = ui.Scene.open<Msg>(4096, 1180.0, 768.0)
+    small.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = small.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert small.rect_of(update) is .None
+    let .Some(button) = small.rect_of(more) else { assert false; return }
+    artwork_click(mut small, mut s, button.x + 20.0, button.y + 20.0)
+    assert s.hero_more
+    let _ = small.step_with(s, mut host, ui.OutlineText {}, draw)
+    let .Some(first) = small.rect_of(artwork_choice(0)) else { assert false; return }
+    artwork_click(mut small, mut s, first.x + 20.0, first.y + 18.0)
+    assert s.status == "all" && !s.hero_more
+    let normal = ui.View.new<Msg>(4096, 1280.0, 800.0)
+    draw(s, mut normal)
+    assert normal.decl.find(update) is .Some(_) && normal.decl.find(more) is .Some(_)
+}

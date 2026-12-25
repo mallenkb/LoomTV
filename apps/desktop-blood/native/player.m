@@ -427,19 +427,21 @@ static BOOL attachVideo(BOOL network) {
     }
     LMView *view = core->view;
     LoomBackdrops *backdrops = [LoomBackdrops new];
-    backdrops.host = view;
     dispatch_sync(view->renderQueue, ^{ view.subtitleBlur = backdrops; });
     return YES;
 }
 
-// Pill shapes in window points as [x, y, width, height, radius], from the top left.
+// Control backdrops in window points: [x, y, width, height, radius, blur, opacity].
 static BOOL setBackdrops(LMEngine *core, NSArray *shapes) {
     if (![shapes isKindOfClass:NSArray.class] || shapes.count > LOOM_BACKDROP_LIMIT) return NO;
     for (NSArray *shape in shapes) {
-        if (![shape isKindOfClass:NSArray.class] || shape.count != 5) return NO;
+        if (![shape isKindOfClass:NSArray.class] || shape.count != 7) return NO;
         for (NSNumber *value in shape) {
             if (![value isKindOfClass:NSNumber.class] || !isfinite(value.doubleValue) || fabs(value.doubleValue) > 100000) return NO;
         }
+        if ([shape[2] doubleValue] <= 0 || [shape[3] doubleValue] <= 0 || [shape[4] doubleValue] < 0 ||
+            ([shape[5] doubleValue] != 12 && [shape[5] doubleValue] != 24) ||
+            [shape[6] doubleValue] < 0 || [shape[6] doubleValue] > 1) return NO;
     }
     LMView *view = core->view;
     if (!view || ![view.subtitleBlur isKindOfClass:LoomBackdrops.class]) return NO;

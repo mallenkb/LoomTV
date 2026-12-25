@@ -513,3 +513,55 @@ test "repeated seeks add up in one direction and the readout clears after a seco
     show_volume(mut p, 140)
     assert p.feedback.volume == .Some(100) && p.feedback.seconds == 0
 }
+
+test "the video receives taps on fading header, controls and ranges as soon as idle starts" {
+    let s = addon_fixture()
+    s.playing = "/fixture/movie.mp4"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 600
+    s.player.seconds = 73
+    s.prefs.volume = 80
+    let chrome = ui.key("movie").child("chrome")
+    let header = chrome.child("player-header").child("controls")
+    let controls = chrome.child("controls")
+    let row = controls.child("transport")
+    for classic in [false, true] {
+        s.prefs.classic_controls = classic
+        s.player.visuals = PlayerMotion {}
+        s.player.controls_hidden = false
+        let _ = advance_player_motion(mut s, 100)
+        let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+        let host = ui.FakeShell {}
+        scene.prefer(.Instant)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let line = if classic { controls.child("timeline") } else { controls }
+        let clock = if classic { line.child("time") } else { row.child("time") }
+        let targets = [header.child("back"), header.child("close"), clock, row.child("play"),
+            row.child("volume").child("sound"), line.child("position"), row.child("options").child("Fullscreen")]
+        s.player.controls_hidden = true
+        for now in [200u64, 400, 485] {
+            let _ = advance_player_motion(mut s, now)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+            assert s.player.visuals.bar > 0.0
+            for id in targets {
+                let .Some(area) = scene.rect_of(id) else { assert false; return }
+                assert player_tap(mut scene, mut s, area.x + area.w*0.5, area.y + area.h*0.5) == "surface"
+            }
+            if classic {
+                let .Some(slider) = scene.rect_of(row.child("volume").child("level").child("range")) else { assert false; return }
+                assert player_tap(mut scene, mut s, slider.x + 10.0, slider.y + 12.0) == "surface"
+            }
+            assert s.player.seconds == 73 && s.prefs.volume == 80
+        }
+        s.player.controls_hidden = false
+        let _ = advance_player_motion(mut s, 490)
+        let _ = advance_player_motion(mut s, 510)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let .Some(close) = scene.rect_of(header.child("close")) else { assert false; return }
+        assert player_tap(mut scene, mut s, close.x + 20.0, close.y + 20.0) == "close"
+    }
+}

@@ -26,7 +26,7 @@ test('a repeated 30-second theme matches at different offsets', () => {
   const theme = vectors(61, 240);
   const first = [...vectors(23, 96), ...theme, ...vectors(199, 200)];
   const second = [...vectors(311, 120), ...theme, ...vectors(991, 120)];
-  assert.deepEqual(matchTheme(first, second), { kind: 'intro', begin: 12, until: 42 });
+  assert.deepEqual(matchTheme(first, second), { kind: 'intro', begin: 12, until: 42, begin_ms: 12000, until_ms: 42000 });
 });
 
 test('short, flat and unrelated signatures do not produce skip prompts', () => {
@@ -38,7 +38,7 @@ test('short, flat and unrelated signatures do not produce skip prompts', () => {
 
 test('a recap cue needs an independent, plausible end', () => {
   const cue = '1\r\n00:00:04,000 --> 00:00:06,000\r\nPreviously on Example\r\n';
-  assert.deepEqual(recapFromCaptions(cue, 85), { kind: 'recap', begin: 4, until: 85 });
+  assert.deepEqual(recapFromCaptions(cue, 85), { kind: 'recap', begin: 4, until: 85, begin_ms: 4000, until_ms: 85000 });
   for (const end of [undefined, NaN, 0, 11, 181]) assert.equal(recapFromCaptions(cue, end), null);
   assert.equal(recapFromCaptions(cue.replace('Previously on', 'Welcome to'), 75), null);
   assert.equal(recapFromCaptions(cue.replace('00:00:04', '00:00:30'), 75), null);
@@ -51,4 +51,21 @@ test('remote, relative, too short and invalid sources never invoke a decoder', a
   for (const duration of [-1, 50, 299, NaN, 90000]) {
     assert.deepEqual(await analyze({ path: join(stage, 'none'), duration, credits: true }), []);
   }
+});
+
+test('fingerprint matches keep frame boundaries instead of trimming both ends', () => {
+  const theme = vectors(61, 240);
+  const first = [...vectors(23, 97), ...theme, ...vectors(199, 200)];
+  const second = [...vectors(311, 121), ...theme, ...vectors(991, 120)];
+  assert.deepEqual(matchTheme(first, second), {
+    kind: 'intro', begin: 12, until: 43, begin_ms: 12125, until_ms: 42125,
+  });
+});
+
+test('subtitle cue and exact intro boundary both survive recap detection', () => {
+  const cue = '1\r\n00:00:04,876 --> 00:00:06,000\r\nPreviously on Example\r\n';
+  assert.deepEqual(recapFromCaptions(cue, 85.125), {
+    kind: 'recap', begin: 4, until: 86, begin_ms: 4876, until_ms: 85125,
+  });
+  assert.equal(recapFromCaptions(cue, 14.875), null);
 });

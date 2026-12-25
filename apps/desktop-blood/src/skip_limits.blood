@@ -26,6 +26,10 @@ fn skip_length(limits: SkipLimits, kind: str) -> SkipLength {
     SkipLength { minimum, maximum: std.num.clamp<u64>(current.maximum, minimum, 1800) }
 }
 
+fn skip_length_permits_ms(length: SkipLength, begin: u64, until: u64) -> bool {
+    until > begin && until - begin >= length.minimum * 1000 && until - begin <= length.maximum * 1000
+}
+
 fn set_skip_limit(mut limits: SkipLimits, kind: str, upper: bool, seconds: u64) {
     let length = skip_length(limits, kind)
     if upper { length.maximum = std.num.clamp<u64>(seconds, length.minimum, 1800) }

@@ -110,7 +110,7 @@ test "preview follows the timeline without covering its edges or the skip prompt
         let .Some(skip) = scene.rect_of(button) else { assert false; return }
         assert skip.x + skip.w == width - 32.0 && skip.y + skip.h == height - 128.0
         scene.input_with(mut s, .Activate { id: button }, preview_probe, preview_probe_action)
-        assert s.status == "skip 46"
+        assert s.status == "skip 46000"
         s.previews = Previews { active: true, generation: s.generation, selected: 199, running: true }
         scene.invalidate()
         let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)

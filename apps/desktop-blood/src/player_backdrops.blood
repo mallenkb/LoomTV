@@ -3,34 +3,40 @@ namespace loom
 // Blood's frosted glass cannot see the video, which plays in its own surface.
 // Send the shapes of the visible pills to the video renderer, which blurs the
 // picture inside them before this window draws the pills on top.
-priv fn backdrop_shape(scene: ui.Scene<Msg>, id: ui.Id, radius: f32, mut shapes: str) {
+priv fn backdrop_shape(scene: ui.Scene<Msg>, id: ui.Id, radius: f32, sigma: u64, opacity: f32, mut shapes: str) {
+    if opacity <= 0.001 { return }
     let .Some(area) = scene.rect_of(id) else { return }
     if area.w < 2.0 || area.h < 2.0 { return }
     let comma = if shapes == "" { "" } else { "," }
-    shapes = "$shapes$comma[${area.x},${area.y},${area.w},${area.h},$radius]"
+    shapes = "$shapes$comma[${area.x},${area.y},${area.w},${area.h},$radius,$sigma,$opacity]"
 }
 
 fn player_backdrops(s: State, scene: ui.Scene<Msg>) -> str {
     let shapes = ""
     let movie = ui.key("movie")
     let overlays = movie.child("player-overlays")
-    if !s.player.controls_hidden {
+    let visual = s.player.visuals
+    if !s.player.controls_hidden || (visual.ready && visual.bar > 0.0) {
         let header = movie.child("chrome").child("player-header")
-        backdrop_shape(scene, header.child("center").child("title"), 14.0, mut shapes)
-        backdrop_shape(scene, header.child("controls").child("back"), 20.0, mut shapes)
-        backdrop_shape(scene, header.child("controls").child("close"), 20.0, mut shapes)
+        backdrop_shape(scene, header.child("center").child("title"), 14.0, 24, visual.top, mut shapes)
+        backdrop_shape(scene, header.child("controls").child("back"), 20.0, 24, visual.top, mut shapes)
+        backdrop_shape(scene, header.child("controls").child("close"), 20.0, 24, visual.top, mut shapes)
         if !s.prefs.classic_controls {
             let bar = movie.child("chrome").child("controls").child("transport")
             for key in ["play", "time", "volume", "Previous episode", "Next episode", "Episode list",
                 "Previous channel", "Next channel", "Last watched channel", "Channel list", "Guide", "options"] {
-                backdrop_shape(scene, bar.child(key), 20.0, mut shapes)
+                backdrop_shape(scene, bar.child(key), 20.0, 24, visual.bar, mut shapes)
             }
-            backdrop_shape(scene, bar.child("Skip back ${skip_interval(s.prefs, false)} s"), 20.0, mut shapes)
-            backdrop_shape(scene, bar.child("Skip forward ${skip_interval(s.prefs, true)} s"), 20.0, mut shapes)
+            backdrop_shape(scene, bar.child("Skip back ${skip_interval(s.prefs, false)} s"), 20.0, 24, visual.bar, mut shapes)
+            backdrop_shape(scene, bar.child("Skip forward ${skip_interval(s.prefs, true)} s"), 20.0, 24, visual.bar, mut shapes)
         }
-        backdrop_shape(scene, overlays.child("preview-position").child("preview").child("timestamp"), 12.0, mut shapes)
+        if !s.player.controls_hidden && preview_open(s) && s.player.section == PLAYER_BAR {
+            backdrop_shape(scene, overlays.child("preview-position").child("preview").child("timestamp"), 12.0, 12, 1.0, mut shapes)
+        }
     }
-    backdrop_shape(scene, overlays.child("skip-position").child("skip"), 21.0, mut shapes)
+    if !s.player.asking && next_prompt_progress(s) is .None && current_skip(s) is .Some(_) {
+        backdrop_shape(scene, overlays.child("skip-position").child("skip"), player_skip_radius(s), 12, 1.0, mut shapes)
+    }
     "[$shapes]"
 }
 

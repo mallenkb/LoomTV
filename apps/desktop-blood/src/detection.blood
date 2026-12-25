@@ -7,7 +7,20 @@ pub extern service DetectionHost {
 }
 
 @derive(std.Json)
-struct DetectedRange { kind: str, begin: u64, until: u64, source: str = "" }
+struct DetectedRange {
+    kind: str, begin: u64, until: u64, source: str = ""
+    begin_ms: u64 = 0, until_ms: u64 = 0
+}
+
+// Old analysis caches contain only whole seconds. New intervals always carry
+// both exact endpoints, including a valid opening at zero.
+fn detected_begin_ms(r: DetectedRange) -> u64 {
+    if r.begin_ms > 0 { r.begin_ms } else if r.begin <= 9007199254740 { r.begin * 1000 } else { 9007199254740991 }
+}
+
+fn detected_until_ms(r: DetectedRange) -> u64 {
+    if r.until_ms > 0 { r.until_ms } else if r.until <= 9007199254740 { r.until * 1000 } else { 0 }
+}
 
 @derive(std.Json)
 struct DetectionResult { ranges: Vec<DetectedRange> }
@@ -15,6 +28,7 @@ struct DetectionResult { ranges: Vec<DetectedRange> }
 @derive(std.Json)
 struct DetectionRequest {
     path: str, peer: str, duration: u64, intro: bool, recap: bool, credits: bool, opening: u64
+    duration_ms: u64 = 0, opening_ms: u64 = 0
     cache: str = "", root: str = "", profile: str = "", automatic: bool = false
     limits: SkipLimits = SkipLimits {}, movie: bool = false
     skipdb: SkipDBLookup = SkipDBLookup {}, review: bool = false
@@ -44,21 +58,30 @@ priv fn chapter_kind(title: str) -> str {
 }
 
 fn chapter_marker(p: PlayerState, kind: str, now: u64) -> (u64, u64) {
-    chapter_with_limits(p, kind, now, skip_length(SkipLimits {}, kind))
+    let pair = chapter_marker_ms(p, kind, now * 1000)
+    (pair.0 / 1000, (pair.1 + 999) / 1000)
 }
 
-priv fn chapter_with_limits(p: PlayerState, kind: str, now: u64, length: SkipLength) -> (u64, u64) {
-    if p.chapter_titles.len() != p.chapter_times.len() { return (p.duration, 0u64) }
-    for i in 0..p.chapter_times.len() {
+fn chapter_marker_ms(p: PlayerState, kind: str, now_ms: u64) -> (u64, u64) {
+    chapter_with_limits_ms(p, kind, now_ms, skip_length(SkipLimits {}, kind))
+}
+
+priv fn chapter_with_limits_ms(p: PlayerState, kind: str, now_ms: u64, length: SkipLength) -> (u64, u64) {
+    let duration = player_duration_ms(p)
+    let precise = p.chapter_times_ms.len() > 0
+    let count = if precise { p.chapter_times_ms.len() } else { p.chapter_times.len() }
+    if p.chapter_titles.len() != count { return (duration, 0u64) }
+    for i in 0..count {
         if chapter_kind(p.chapter_titles[i]) != kind { continue }
-        let begin = p.chapter_times[i]
-        let until = if i + 1 < p.chapter_times.len() { p.chapter_times[i+1] } else { p.duration }
-        if until <= begin || until > p.duration || until <= now { continue }
+        let begin = if precise { p.chapter_times_ms[i] } else { p.chapter_times[i] * 1000 }
+        let until = if i + 1 == count { duration }
+            else if precise { p.chapter_times_ms[i+1] } else { p.chapter_times[i+1] * 1000 }
+        if until <= begin || until > duration || until <= now_ms { continue }
         // A chapter named "Opening" can cover the entire film in sparse chapter lists.
-        if until - begin > length.maximum || until - begin < length.minimum || until - begin >= p.duration { continue }
+        if until - begin >= duration || !skip_length_permits_ms(length, begin, until) { continue }
         return (begin, until)
     }
-    (p.duration, 0u64)
+    (duration, 0u64)
 }
 
 priv fn playing_movie(s: State) -> bool {
@@ -71,30 +94,36 @@ priv fn playing_limit(s: State, kind: str) -> SkipLength {
     skip_length(s.prefs.skipping.limits, key)
 }
 
-priv fn eligible_chapter(s: State, kind: str, now: u64) -> (u64, u64) {
-    if s.player.chapter_titles.len() == 0 || playing_skip_mode(s) == "providers-only" { return (s.player.duration, 0u64) }
-    chapter_with_limits(s.player, kind, now, playing_limit(s, kind))
+priv fn eligible_chapter_ms(s: State, kind: str, now_ms: u64) -> (u64, u64) {
+    if s.player.chapter_titles.len() == 0 || playing_skip_mode(s) == "providers-only" {
+        return (player_duration_ms(s.player), 0u64)
+    }
+    chapter_with_limits_ms(s.player, kind, now_ms, playing_limit(s, kind))
 }
 
-priv fn suggestion(s: State, kind: str, now: u64) -> (u64, u64) {
-    if !s.detection.enabled || s.locked || s.prefs.child || !analyze_kind(s, kind) { return (s.player.duration, 0u64) }
-    let chapter = eligible_chapter(s, kind, now)
+fn suggestion(s: State, kind: str, now: u64) -> (u64, u64) {
+    let pair = suggestion_ms(s, kind, now * 1000)
+    (pair.0 / 1000, (pair.1 + 999) / 1000)
+}
+
+fn suggestion_ms(s: State, kind: str, now_ms: u64) -> (u64, u64) {
+    let duration = player_duration_ms(s.player)
+    if !s.detection.enabled || s.locked || s.prefs.child || !analyze_kind(s, kind) { return (duration, 0u64) }
+    let chapter = eligible_chapter_ms(s, kind, now_ms)
     if chapter.1 > 0 && analyze_current(s, kind) { return chapter }
     let mode = playing_skip_mode(s)
     if s.detection.generation == s.generation && mode != "chapter-only" {
         for r in s.detection.suggestions {
-            if mode == "providers-only" && r.source != "skipdb" { continue }
+            if r.kind != kind || (mode == "providers-only" && r.source != "skipdb") { continue }
             if rejected_range(s.prefs.skipping, s.playing, r) { continue }
             if r.source == "skipdb" && !s.prefs.skipping.skipdb { continue }
-            if r.kind == kind && r.until > now && r.begin < r.until && r.until <= s.player.duration && analyze_current(s, kind) {
-                let length = playing_limit(s, kind)
-                if r.until - r.begin >= length.minimum && r.until - r.begin <= length.maximum {
-                    return (r.begin, r.until)
-                }
-            }
+            let begin = detected_begin_ms(r)
+            let until = detected_until_ms(r)
+            if until > now_ms && until <= duration && analyze_current(s, kind) &&
+                skip_length_permits_ms(playing_limit(s, kind), begin, until) { return (begin, until) }
         }
     }
-    (s.player.duration, 0u64)
+    (duration, 0u64)
 }
 
 fn detection_peer(s: State, i: u64, root: str) -> str {
@@ -116,32 +145,34 @@ fn detection_peer(s: State, i: u64, root: str) -> str {
     move closest
 }
 
-priv fn known_range(s: State, kind: str) -> (u64, u64) {
-    let pair = marker_range(s.markers, s.playing, kind, s.player.duration)
-    if pair.0 < s.player.duration { return pair }
-    eligible_chapter(s, kind, 0)
+fn known_range_ms(s: State, kind: str) -> (u64, u64) {
+    let duration = player_duration_ms(s.player)
+    let pair = marker_range_ms(s.markers, s.playing, kind, duration)
+    if pair.0 < duration { return pair }
+    eligible_chapter_ms(s, kind, 0)
 }
 
 priv fn begin_detection(mut s: State) needs { DetectionHost, std.sys.Env } {
     s.detection.started = true
-    let duration = s.player.duration
-    if duration < 300 || duration > 86400 { return }
+    let duration_ms = player_duration_ms(s.player)
+    if duration_ms < 300000 || duration_ms > 86400000 { return }
     let mode = playing_skip_mode(s)
     if mode == "chapter-only" { return }
-    let opening = known_range(s, "intro").0
+    let opening_ms = known_range_ms(s, "intro").0
     let root = coverage_root(s, s.playing)
-    let peer = if mode == "full" && opening == duration && find_item(s, s.playing) is .Some(i) {
+    let peer = if mode == "full" && opening_ms == duration_ms && find_item(s, s.playing) is .Some(i) {
         detection_peer(s, i, root)
     } else { "" }
     let intro = peer != ""
-    let recap = mode == "full" && analyze_current(s, "recap") && (intro || (opening >= 10 && opening <= 180)) && known_range(s, "recap").0 == duration
-    let credits = mode == "full" && analyze_current(s, "credits") && known_range(s, "credits").0 == duration
+    let recap = mode == "full" && analyze_current(s, "recap") && (intro || (opening_ms >= 10000 && opening_ms <= 180000)) && known_range_ms(s, "recap").0 == duration_ms
+    let credits = mode == "full" && analyze_current(s, "credits") && known_range_ms(s, "credits").0 == duration_ms
     let skipdb = if root != "" && find_item(s, s.playing) is .Some(i) {
         skipdb_lookup(s, i, true)
     } else { SkipDBLookup {} }
     if !intro && !recap && !credits && !skipdb.enabled { return }
     let cache = if root == "" { "" } else { coverage_cache() }
-    let request = DetectionRequest { path: s.playing.clone(), peer: move peer, duration, intro, recap, credits, opening,
+    let request = DetectionRequest { path: s.playing.clone(), peer: move peer, duration_ms, opening_ms,
+        duration: duration_ms / 1000, opening: opening_ms / 1000, intro, recap, credits,
         cache, root, skipdb, profile: s.prefs.profile.clone(), limits: s.prefs.skipping.limits.clone(), movie: playing_movie(s) }
     s.detection.running = DetectionHost.start(std.json.encode(request)) == 1i32
     s.detection.failed = !s.detection.running
@@ -157,7 +188,7 @@ fn poll_detection(mut s: State) -> bool needs { DetectionHost, std.sys.Env } {
         }
         if !allowed { return false }
     }
-    if !s.detection.started && s.player.loaded && s.player.duration > 0 {
+    if !s.detection.started && s.player.loaded && player_duration_ms(s.player) > 0 {
         begin_detection(mut s)
         return true
     }

@@ -1,6 +1,23 @@
 // Exercise the exact client, render context and JSON bridge used by the app.
 // Render only to an OpenGL framebuffer. No NSWindow, key events or media session.
+#import <Cocoa/Cocoa.h>
+#import <OpenGL/gl3.h>
+
+// The production post-process reads and draws the window's back buffer.
+// Give only that pass our RGBA attachment as its default target. Shader,
+// geometry, blending and all intermediate textures stay on the real GPU.
+static _Thread_local GLuint sampleTarget;
+static GLuint outputFramebuffer(GLuint fb) { return fb ? fb : sampleTarget; }
+static GLenum outputBuffer(GLenum buffer) {
+    return sampleTarget && buffer == GL_BACK ? GL_COLOR_ATTACHMENT0 : buffer;
+}
+#define glBindFramebuffer(target, fb) glBindFramebuffer((target), outputFramebuffer(fb))
+#define glDrawBuffer(buffer) glDrawBuffer(outputBuffer(buffer))
+#define glReadBuffer(buffer) glReadBuffer(outputBuffer(buffer))
 #import "../native/player.m"
+#undef glReadBuffer
+#undef glDrawBuffer
+#undef glBindFramebuffer
 
 static void require(BOOL ok, const char *step) {
     if (!ok) { fprintf(stderr, "Failed: %s\n", step); exit(1); }
@@ -47,7 +64,7 @@ static void until(BOOL (^done)(void), const char *step) {
     while (!done() && NSProcessInfo.processInfo.systemUptime<deadline) pump();
     require(done(),step);
 }
-static uint64_t sampleFrame(LMView *view) {
+static uint64_t readFrame(LMView *view, uint8_t *copy) {
     __block uint64_t checksum=0;
     dispatch_sync(view->renderQueue,^{
         NSOpenGLContext *context=view.renderContext;
@@ -63,12 +80,18 @@ static uint64_t sampleFrame(LMView *view) {
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
         require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"offscreen target");
         mpv_opengl_fbo fbo={(int)fb,320,180,GL_RGBA8};
-        int block=0;
-        mpv_render_param params[]={{LM_GL_FBO,&fbo},{LM_BLOCK_FOR_TARGET_TIME,&block},{0,NULL}};
+        int block=0, flip=1;
+        mpv_render_param params[]={{LM_GL_FBO,&fbo},{LM_FLIP_Y,&flip},{LM_BLOCK_FOR_TARGET_TIME,&block},{0,NULL}};
         require(view->api.mpv_render_context_render(view->renderer,params)>=0,"render");
         glBindFramebuffer(GL_FRAMEBUFFER,fb);
+        sampleTarget = fb;
+        [view.subtitleBlur renderWidth:320 height:180];
+        sampleTarget = 0;
+        glBindFramebuffer(GL_FRAMEBUFFER,fb);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
         uint8_t pixels[320*180*4];
         glReadPixels(0,0,320,180,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        if (copy) memcpy(copy, pixels, sizeof pixels);
         for(int i=0;i<sizeof pixels;i+=4) checksum+=(i+1ULL)*(pixels[i]+pixels[i+1]+pixels[i+2]);
         glBindFramebuffer(GL_FRAMEBUFFER,0);
         glDeleteTextures(1,&texture);
@@ -78,6 +101,45 @@ static uint64_t sampleFrame(LMView *view) {
     require(checksum>0,"nonblack decoded frame");
     return checksum;
 }
+static uint64_t sampleFrame(LMView *view) { return readFrame(view, NULL); }
+
+static void controlBackdrops(LMEngine *core) {
+    LMView *view = core->view;
+    dispatch_sync(view->renderQueue, ^{ view.subtitleBlur = [LoomBackdrops new]; });
+    require(paused && !surface.window, "paused offscreen control fixture");
+    require(sendPlayer(@[@"seek", @3.375, @"absolute+exact"]), "fractional seek accepted");
+    until(^BOOL{ return fabs(position - 3.375) < 0.045; }, "fractional seek within one video frame");
+    static uint8_t raw[320*180*4], half[320*180*4], full[320*180*4];
+    uint64_t before = readFrame(view, raw);
+    // Use both CSS blur strengths on distinct rows and a rounded outline.
+    for (NSNumber *alpha in @[@0, @0.5, @1]) {
+        NSArray *shapes = @[@[@24, @16, @272, @60, @20, @24, alpha],
+                            @[@24, @104, @272, @60, @12, @12, alpha]];
+        require(sendPlayer(@[@"loom-backdrops", shapes]), "set player control blur");
+        uint64_t checksum = readFrame(view, alpha.doubleValue == 1 ? full : half);
+        require(alpha.doubleValue == 0 ? checksum == before : checksum != before,
+                "paused frame checksum follows control opacity");
+    }
+    unsigned top = 0, bottom = 0;
+    for (int y=0; y<180; ++y) for (int x=0; x<320; ++x) {
+        int i = ((179-y)*320 + x)*4;
+        BOOL outside = x < 24 || x >= 296 || y < 16 || y >= 164 ||
+                       (y >= 76 && y < 104) || (x < 27 && y < 19);
+        for (int c=0; c<3; ++c) {
+            int delta = abs(full[i+c] - raw[i+c]);
+            if (outside) require(delta == 0, "uncovered video and rounded corners unchanged");
+            require(abs(2*half[i+c] - full[i+c] - raw[i+c]) <= 3, "half-opacity pixel blend");
+            if (delta > 5) {
+                if (y < 90) ++top; else ++bottom;
+            }
+        }
+    }
+    require(top > 1000 && bottom > 1000, "both control blur kernels affect the video");
+    require(sendPlayer(@[@"loom-backdrops", @[]]), "remove control blur");
+    require(sampleFrame(view) == before && paused && !surface.window, "unblurred frame restored");
+    puts("GPU control blur, rounded clipping, opacity and removal passed on a paused 3.375s frame.");
+}
+
 // Read back the live decoder/filter state, not only command acceptance.
 static id property(LMEngine *core, const char *key) {
     int (*get)(mpv_handle *, const char *, mpv_format, void *) = dlsym(core->library, "mpv_get_property");
@@ -196,6 +258,7 @@ int main(int argc,char **argv) {
         uint64_t first=sampleFrame(core->view);
         require(sendPlayer(@[@"set_property",@"pause",@YES]), "pause");
         until(^BOOL{return paused;},"paused event");
+        controlBackdrops(core);
         require(sendPlayer(@[@"seek",@3,@"absolute+exact"]), "seek");
         until(^BOOL{return position>2.9 && position<3.1;},"seek on the timeline");
         require(first!=sampleFrame(core->view),"changing video frames");

@@ -234,3 +234,21 @@ test('TVmaze downloads poster, backdrop and portraits only through explicit choi
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('scoped searches preview only the chosen description or artwork for an eligible title', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'loom-picker-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const query = { operation: 'search', kind: 'series', query: 'Fiction', folder };
+  const fetcher = async url => {
+    if (String(url).includes('/catalog/')) return Response.json({ metas: [meta] });
+    if (String(url).includes('/meta/')) return Response.json({ meta });
+    assert.equal(String(url), meta.poster);
+    return new Response(Uint8Array.from([255, 216, 255, 0]));
+  };
+  const description = await details({ ...query, target: 'summary' }, fetcher);
+  assert.deepEqual(description.matches, [{ title: 'Fiction', year: '2024', id, summary: 'First line' }]);
+  const poster = await details({ ...query, target: 'poster' }, fetcher);
+  assert.equal(poster.matches[0].id, id);
+  assert.match(poster.matches[0].preview, /poster\.jpg$/);
+  assert.deepEqual(await details({ ...query, target: 'backdrop' }, fetcher), { matches: [] });
+});

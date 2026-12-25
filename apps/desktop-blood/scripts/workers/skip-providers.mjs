@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { acceptsRange } from '../skip-limits.mjs';
+import { acceptsRange, durationMs, timedRange } from '../skip-limits.mjs';
 import { electron } from './live-lib.mjs';
 
 const types = ['intro', 'recap', 'outro', 'preview'];
@@ -35,9 +35,10 @@ function valid(segment, now) {
 
 function query(request) {
   const q = request.skipdb;
+  const runtime = durationMs(request);
   if (q?.enabled !== true || typeof q.imdb !== 'string' || !/^tt\d{5,12}$/.test(q.imdb) ||
-      !Number.isSafeInteger(request.duration) || request.duration < 300 || request.duration > 86400) return null;
-  const input = { ids: { imdbId: q.imdb }, durationMs: request.duration * 1000 };
+      !Number.isSafeInteger(runtime) || runtime < 300000 || runtime > 86400000) return null;
+  const input = { ids: { imdbId: q.imdb }, durationMs: runtime };
   if (request.movie === true) return input;
   if (request.movie !== false || !Number.isSafeInteger(q.season) || q.season < 0 || q.season > 99 ||
       !Number.isSafeInteger(q.episode) || q.episode < 1 || q.episode > 999) return null;
@@ -81,8 +82,7 @@ async function lookup(request, input, signal, deps) {
   return next;
 }
 
-// Called only after coverage validates the local file, root and cache. The
-// playback clock uses whole seconds, so trim fractional boundaries inward.
+// Called only after coverage validates the local file, root and cache.
 export async function withSkipDB(request, local, signal, deps = {}) {
   const input = query(request);
   if (!input) return local;
@@ -94,10 +94,9 @@ export async function withSkipDB(request, local, signal, deps = {}) {
     const ranges = [...local];
     for (const { type, startMs, endMs } of segments) {
       if (!missing.includes(type)) continue;
-      const begin = Math.ceil(startMs / 1000);
-      const until = Math.min(request.duration, Math.floor((endMs ?? input.durationMs) / 1000));
-      const range = { kind: type, begin, until, source: 'skipdb' };
-      if (begin < until && acceptsRange(request, range)) ranges.push(range);
+      const until = Math.min(input.durationMs, endMs ?? input.durationMs);
+      const range = timedRange(type, startMs, until);
+      if (startMs < until && acceptsRange(request, range)) ranges.push({ ...range, source: 'skipdb' });
     }
     return ranges;
   } catch {
