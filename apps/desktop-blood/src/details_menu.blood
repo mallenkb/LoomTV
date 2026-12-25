@@ -48,38 +48,62 @@ fn detail_toolbar(s: State, i: u64, mut v: ui.View<Msg>) {
     let back_text = !s.detail_scrolled && !compact_detail(mut v)
     let expanded = !s.detail_scrolled && v.width() > 1180.0
     let amount = v.spring("detail-label", if expanded { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let back = v.spring("back-label", if back_text { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let back_w = 40.0 + 46.0*back
+    let update_w = 40.0 + 124.0*amount
+    let bar = ui.Insets { top: 28.0, left: inset, right: inset }
+    // Paint shadows below the frosted buttons, using the same animated
+    // widths so the shadow stays attached as the labels collapse.
+    let shadow = v.style(ui.Style { radius: 20.0, shadow_blur: 38.0, shadow_dy: 16.0, shadow_alpha: 0.32 })
+    v.row("toolbar-cast", ui.Box { pad: bar, gap: 8.0 }) { mut v =>
+        v.rect("back", ui.Box { style: shadow, w: .Fixed(back_w), h: .Fixed(40.0) })
+        v.space()
+        if !s.prefs.child {
+            if v.width() > 1180.0 { v.rect("metadata", ui.Box { style: shadow, w: .Fixed(update_w), h: .Fixed(40.0) }) }
+            v.rect("more", ui.Box { style: shadow, w: .Fixed(40.0), h: .Fixed(40.0) })
+        }
+    }
     let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(ink()), clip_children: true })
-    let button = v.style(ui.Style {
-        overlay: true, blocks_input: false, frost: 0.46, radius: 20.0,
-        bg: .Some(ui.Color.from_rgb(0x000004, 0.61)), border: .Some(white_overlay(0.10)), border_w: 0.5,
+    let button = ui.Style {
+        overlay: true, blocks_input: false, frost: 0.16, radius: 20.0,
+        bg: .Some(ui.Color.from_rgb(0x010609, 0.57)), border: .Some(white_overlay(0.10)), border_w: 0.5,
         hover_bg: .Some(ui.Color.from_rgb(0x323238, 0.90)), pressed_opacity: .Some(0.80)
-    })
-    v.row("toolbar", ui.Box { pad: ui.Insets { top: 28.0, left: inset, right: inset }, gap: 8.0, align: .Center }) { mut v =>
-        v.row("back", ui.Box { w: .Fixed(if back_text { 86.0 } else { 40.0 }), h: .Fixed(40.0), style: button, gap: 8.0, justify: .Center, align: .Center }) { mut v =>
+    }
+    v.row("toolbar", ui.Box { pad: bar, gap: 8.0, align: .Center }) { mut v =>
+        let previous = control_style(mut v, "back", button)
+        v.row("back", ui.Box { w: .Fixed(back_w), h: .Fixed(40.0), style: previous, gap: 8.0*back, justify: .Center, align: .Center }) { mut v =>
             glyph(s, mut v, "arrow", "arrow-left", 20.0)
-            if back_text { v.text("label", "Back", label) }
+            if back > 0.0 {
+                let fade = v.style(ui.Style { opacity: back, clip_children: true })
+                v.row("caption", ui.Box { w: .Fixed(32.0*back), style: fade }) { mut v =>
+                    v.text_box("label", "Back", .Fixed(38.0), .Fixed(20.0), label)
+                }
+            }
         }
         v.on_click(.Back)
         v.describe(0u8, "Back")
         v.space()
         if !s.prefs.child {
             if v.width() > 1180.0 {
-                v.row("metadata", ui.Box { w: .Fixed(40.0 + 124.0*amount), h: .Fixed(40.0), style: button, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                let update = control_style(mut v, "metadata", button)
+                v.row("metadata", ui.Box { w: .Fixed(update_w), h: .Fixed(40.0), style: update, gap: 8.0*amount, align: .Center, justify: .Center }) { mut v =>
                     glyph(s, mut v, "refresh", "refresh-cw", 16.0)
-                    if amount > 0.15 {
-                        let fade = v.style(ui.Style { opacity: amount })
-                        v.row("caption", ui.Box { w: .Fixed(116.0*amount), style: fade }) { mut v =>
-                            v.text_box("label", "Update Metadata", .Fill, .Fixed(20.0), label)
+                    if amount > 0.0 {
+                        let fade = v.style(ui.Style { opacity: amount, clip_children: true })
+                        v.row("caption", ui.Box { w: .Fixed(114.0*amount), style: fade }) { mut v =>
+                            v.text_box("label", "Update Metadata", .Fixed(114.0), .Fixed(20.0), label)
                         }
                     }
                 }
                 if !s.details.running { v.on_click(.Details(.Open)) }
                 v.describe(0u8, "Update metadata")
             }
-            v.row("more", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: button, justify: .Center, align: .Center }) { mut v =>
+            let more = control_style(mut v, "more", button)
+            v.row("more", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: more, justify: .Center, align: .Center }) { mut v =>
                 glyph(s, mut v, "dots", "ellipsis", 20.0)
             }
             v.on_click(.HeroMore)
+            v.on_input(|move _| .Pass)
             v.on_key(.Down, ui.Mods {}, .HeroMore)
             v.describe(if s.hero_more { ui.SELECTED } else { 0u8 }, "More artwork options")
         }
@@ -93,14 +117,14 @@ fn artwork_menu(s: State, mut v: ui.View<Msg>) {
     let reveal = if std.os.target() is .MacOs { "Reveal in Finder" } else if std.os.target() is .Windows { "Show in Explorer" } else { "Show in File Manager" }
     let names = ["Update Metadata", "Update description", "Choose poster image", "Choose background image", "Choose logo image", if updating_title(s, i) { "Refreshing missing…" } else { "Refresh Missing" }, reveal]
     let icons = ["refresh-cw", "file-text", "image", "panels-top-left", "type", "refresh-cw", "folder-open"]
-    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, enter_dy: -4.0, transition: .Curve(ui.motion.SWIFT.enter) })
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true, enter_dy: -2.0, transition: .Curve(ui.motion.LEAD.enter) })
     let card = v.style(ui.Style {
         overlay: true, blocks_input: false, frost: 1.0, radius: 12.0, clip_children: true,
-        bg: .Some(ui.Color.from_rgb(0x05090c, 0.80))
+        bg: .Some(ui.Color.from_rgb(0x0e1619, 0.90))
     })
     let label = type_style(mut v, 14.0, ink(), false)
     // Metal combines shadow and frost only when they occupy separate layers.
-    let cast = v.style(ui.Style { radius: 12.0, shadow_blur: 38.0, shadow_dy: 25.0, shadow_alpha: 0.43 })
+    let cast = v.style(ui.Style { radius: 12.0, shadow_blur: 38.0, shadow_dy: 25.0, shadow_alpha: 0.31 })
     let divider = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
     v.stack("artwork", ui.Box { style: overlay, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, .HeroMore)
@@ -109,8 +133,16 @@ fn artwork_menu(s: State, mut v: ui.View<Msg>) {
         v.row("shadow", ui.Box { justify: .End, pad: ui.Insets { top: 76.0, right } }) { mut v =>
             v.rect("cast", ui.Box { style: cast, w: .Fixed(288.0), h: .Fixed(269.0) })
         }
+        // The Metal frosted pane lifts the top edge. Fade that highlight
+        // before drawing the icons so it does not wash out the first row.
+        let veil = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000, 0.23), to: ui.Color.from_rgb(0x000000, 0.0), vertical: true }) })
+        v.row("glass", ui.Box { justify: .End, pad: ui.Insets { top: 76.0, right } }) { mut v =>
+            v.col("surface", ui.Box { style: card, w: .Fixed(288.0), h: .Fixed(269.0) }) { mut v =>
+                v.rect("top", ui.Box { style: veil, h: .Fixed(55.0) })
+            }
+        }
         v.row("anchor", ui.Box { justify: .End, pad: ui.Insets { top: 76.0, right } }) { mut v =>
-            v.col("menu", ui.Box { w: .Fixed(288.0), style: card, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed(288.0), pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                 for n in 0..7 {
                     if n == 6 {
                         v.row("divider", ui.Box { h: .Fixed(9.0), align: .Center }) { mut v =>
@@ -119,8 +151,8 @@ fn artwork_menu(s: State, mut v: ui.View<Msg>) {
                     }
                     let key = "item$n"
                     let disabled = !artwork_enabled(s, i, n)
-                    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.09)), opacity: if disabled { 0.60 } else { 1.0 } })
-                    v.row(key, ui.Box { style, h: .Fixed(36.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.09)), opacity: if disabled { 0.45 } else { 1.0 } })
+                    v.row(key, ui.Box { style, h: .Fixed(36.0), gap: 12.85, align: .Center, pad: ui.Insets.xy(11.5, 0.0) }) { mut v =>
                         glyph(s, mut v, "icon", icons[n], 16.0)
                         v.text("label", names[n], label)
                     }
@@ -135,6 +167,7 @@ fn artwork_menu(s: State, mut v: ui.View<Msg>) {
                             _ => .Metadata(.Reveal(i))
                         }
                         v.on_click(move command)
+                        v.on_input(|move _| .Pass)
                         v.on_key(.Down, ui.Mods {}, .ArtworkFocus(artwork_next(s, i, n, 1)))
                         v.on_key(.Up, ui.Mods {}, .ArtworkFocus(artwork_next(s, i, n, 6)))
                         v.describe(0u8, names[n])

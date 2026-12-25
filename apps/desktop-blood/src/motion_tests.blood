@@ -327,10 +327,92 @@ test "tray starts 28 points to the right without squeezing the controls and paus
     let tray = ui.key("movie").child("panels").child("panel").child("settings")
     let .Some(start) = scene.rect_of(tray) else { assert false; return }
     assert start.x == 948.0 && start.w == 360.0
+    assert tray_blur_radius(s.player) == 8.0 && tray_visible_width(s.player) == 1280.0 - start.x
     assert advance_player_motion(mut s, 195) && s.player.visuals.pause_alpha > 0.5 && s.player.visuals.pause_alpha < 1.0
+    let blur = tray_blur_radius(s.player)
+    assert blur > 0.0 && blur < 8.0 && tray_visible_width(s.player) == 360.0 - 3.5 * blur
+    s.player.section = 1
+    assert tray_blur_radius(s.player) == blur
     assert advance_player_motion(mut s, 340) && s.player.visuals.pause_alpha == 1.0
+    assert tray_blur_radius(s.player) == 0.0 && tray_visible_width(s.player) == 360.0
     scene.invalidate()
     let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
     let .Some(end) = scene.rect_of(tray) else { assert false; return }
     assert end.x == 920.0 && end.w == 360.0 && !player_motion_running(s.player)
+}
+
+test "a dismissed tray and reduced motion never leave a blur over the movie" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.embedded = true
+    let _ = advance_player_motion(mut s, 100)
+    s.player.section = 1
+    assert tray_blur_radius(s.player) == 8.0
+    let _ = advance_player_motion(mut s, 120)
+    let _ = advance_player_motion(mut s, 160)
+    assert tray_blur_radius(s.player) > 0.0
+    s.player.section = PLAYER_BAR
+    assert tray_blur_radius(s.player) == 0.0
+    let _ = advance_player_motion(mut s, 170)
+    s.posters.motion.reduced = true
+    s.player.section = 2
+    let _ = advance_player_motion(mut s, 180)
+    assert tray_blur_radius(s.player) == 0.0 && tray_visible_width(s.player) == 360.0
+}
+
+test "the classic rail expands on focus and both bottom gradients meet halfway" {
+    let s = addon_fixture()
+    s.playing = "/fixture/item.mkv"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 3600
+    s.prefs.classic_controls = true
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let root = ui.key("movie")
+    let id = root.child("chrome").child("controls").child("timeline").child("position").child("visual").child("line").child("track")
+    let bottom = root.child("control-fades").child("bottom")
+    let .Some(classic) = scene.rect_of(bottom) else { assert false; return }
+    let .Some(track) = scene.rect_of(id) else { assert false; return }
+    assert track.h == 6.0 && classic.h == 70.0 && classic.y == 830.0
+    s.player.scrub.focus = .Some(false)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let .Some(focused) = scene.rect_of(id) else { assert false; return }
+    assert focused.h == 10.0
+    s.prefs.classic_controls = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let .Some(pill) = scene.rect_of(bottom) else { assert false; return }
+    assert pill.h == 55.0 && pill.y == 845.0
+}
+
+test "desktop category selection follows the overdamped physical spring" {
+    let move_right = ui.motion.segment(CATEGORY_SPRING, 0.0, 0.0, 1.0)
+    assert (ui.motion.pose(move_right, 0.05).x - 0.37454).abs() < 0.0001
+    assert (ui.motion.pose(move_right, 0.10).x - 0.71403).abs() < 0.0001
+    assert (ui.motion.pose(move_right, 0.20).x - 0.94854).abs() < 0.0001
+    let current = ui.motion.pose(move_right, 0.08)
+    let reverse = ui.motion.retarget_at(CATEGORY_SPRING, move_right, 0.08, 0.0)
+    assert (ui.motion.pose(reverse, 0.0).x - current.x).abs() < 0.0001
+    assert (ui.motion.pose(reverse, 0.0).v - current.v).abs() < 0.0001
+}
+
+test "hovering classic play and pause preserves the original mask in the profile color" {
+    provide { std.mem.Arena } {
+        let normal: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        let accent: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        for symbol in ["play", "pause-fill"] {
+            assert glyph_pixels(glyph_mask(glyph_index(symbol)), false, mut normal)
+            assert player_accent_pixels(symbol, 0x3872bd, mut accent)
+            for i in 0..2304 {
+                let p = i * 4
+                assert accent[p] == 56 && accent[p+1] == 114 && accent[p+2] == 189
+                assert accent[p+3] == normal[p+3]
+            }
+        }
+    }
 }

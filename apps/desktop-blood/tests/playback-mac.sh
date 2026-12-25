@@ -50,7 +50,7 @@ CFG
   -keyout "$tmp/other-key.pem" -out "$tmp/other.pem" 2>>"$tmp/openssl.log"
 
 xcrun clang -std=c17 -fobjc-arc -Wno-deprecated-declarations -I native/mpv-headers -framework AppKit \
-  -framework QuartzCore -framework OpenGL -framework IOKit -framework MediaPlayer -framework CoreMedia \
+  -framework CoreImage -framework QuartzCore -framework OpenGL -framework IOKit -framework MediaPlayer -framework CoreMedia \
   -framework AVFoundation tests/playback-mac.m -o "$tmp/probe"
 cd "$tmp"
 # Use the kernel's ephemeral port allocation. The handler can serve only the

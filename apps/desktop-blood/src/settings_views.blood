@@ -99,19 +99,29 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
     let small = v.width() < 1000.0
     let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 15.94 }
     let font = if small { 13.0 } else { 14.0 }
+    let modern = !s.prefs.layout.classic_home
+    // The modern strip has a solid backing. Metal's frost would add a
+    // bright rim to it even though there is no artwork to blur.
     let glass = ui.Style {
-        overlay: true, blocks_input: false, frost: 0.35,
-        bg: .Some(ui.Color.from_rgb(0x09090b, 0.94)), radius: 23.0, pad: ui.Insets.all(5.0),
-        border: .Some(ui.Color.from_rgb(0x171719, 1.0)), border_w: 1.0
+        overlay: true, blocks_input: false, frost: if modern { 0.0 } else { 0.35 },
+        bg: .Some(if modern { ui.Color.from_rgb(0x0c0c11, 0.60) } else { ui.Color.from_rgb(0x09090b, 0.94) }),
+        radius: 23.0, pad: ui.Insets.all(5.0),
+        border: .Some(ui.Color.from_rgb(if modern { 0x151518 } else { 0x171719 }, 1.0)), border_w: 1.0,
+        shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if modern { 0.30 } else { 0.0 }
     }
     let bar = v.style(glass)
-    v.row("tabs", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
+    let inset = frame_inset(mut v)
+    let header = v.style(ui.Style { bg: .Some(if modern { black() } else { ui.Color.clear() }) })
+    v.row("tabs", ui.Box { h: .Fixed(70.0), gap: 8.0, align: .Center, style: header,
+        pad: ui.Insets { left: inset, right: inset, top: 24.0 } }) { mut v =>
         v.row("sections", ui.Box { w: .Hug, h: .Fixed(46.0), style: bar, align: .Center }) { mut v =>
             for i in 0..9 {
                 let selected = s.settings.tab == i
                 let label = settings_title(i, compact)
                 let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-                let text = medium_text(mut v, font, muted().mix_srgb(black(), weight))
+                let hot = v.hover_within(v.scope_id().index(i))
+                let hover = v.spring("label-$i", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+                let text = medium_text(mut v, font, muted().mix_srgb(ink(), hover).mix_srgb(black(), weight))
                 let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
                 v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
                     if selected { selection_capsule(mut v, "settings-tab", 18.0) }
@@ -624,12 +634,15 @@ priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
 fn settings_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked { return }
     let inset = frame_inset(mut v)
-    v.col("settings", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: inset, right: inset, top: 24.0 } }) { mut v =>
+    v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if !s.prefs.child {
             settings_tabs(s, mut v)
-            v.spacer("after-tabs", .Fill, .Fixed(50.0))
-        }
-        v.scroll("section-${s.settings.tab}-false", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
+            let edge = if s.prefs.layout.classic_home { ui.Color.clear() } else { ui.Color.from_rgb(0x030404, 1.0) }
+            let fade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge, to: ui.Color.clear(), vertical: true }) })
+            v.rect("after-tabs", ui.Box { h: .Fixed(24.0), style: fade })
+            v.spacer("before-section", .Fill, .Fixed(26.0))
+        } else { v.spacer("before-profile", .Fill, .Fixed(24.0)) }
+        v.scroll("section-${s.settings.tab}-false", ui.Box { h: .Fill, gap: 32.0, pad: ui.Insets.xy(inset, 0.0) }) { mut v =>
             if s.prefs.child { settings_profiles(s, mut v) }
             else {
                 match s.settings.tab {

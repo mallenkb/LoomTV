@@ -28,12 +28,12 @@ priv fn player_skip_prompt(mut v: ui.View<Msg>, s: State, offer: SkipOffer) {
     v.col("skip-position", ui.Box {
         h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom: 128.0 }
     }) { mut v =>
-        let active = v.hover_within(v.scope_id().child("skip"))
+        let hover = player_hover(mut v, "skip", 0.15)
         let button = v.style(control_motion(ui.Style {
             radius: player_skip_radius(s), border_w: 1.0, border: .Some(white_overlay(0.25)),
             pad: ui.Insets.xy(20.0, 12.0), frost: 1.0,
-            color: .Some(if active { black() } else { ink() }),
-            bg: .Some(if active { ink() } else { ui.Color.from_rgb(0, 0.75) }),
+            color: .Some(ink().mix_srgb(black(), hover)),
+            bg: .Some(ui.Color.from_rgb(0, 0.75).mix_srgb(ink(), hover)),
             shadow_alpha: 0.10, shadow_blur: 25.0, shadow_dy: 20.0,
             font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
         }))

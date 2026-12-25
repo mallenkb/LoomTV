@@ -139,7 +139,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
         let scope = v.scope_id()
         let owner = scope.child("action")
         let visible = volume || (!s.player.controls_hidden && (active || focused || v.hover_within(scope)))
-        let alpha = ui.clamp01(v.spring("thumb", if visible { 1.0 } else { 0.0 }, ui.motion.SWIFT))
+        let alpha = player_transition(mut v, "thumb", if visible { 1.0 } else { 0.0 }, 0.15, false)
         // Keep the rail in the fading layer without a drag, focus or
         // preview target. The video surface owns these coordinates now.
         if !s.player.controls_hidden {
@@ -197,7 +197,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
         v.stack("visual", ui.Box.fill()) { mut v =>
             v.decorative()
             v.row("line", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
-                let rail: f32 = if !classic { 5.0 } else if volume { 10.0 } else { 6.0 }
+                let rail: f32 = if !classic { 5.0 } else if volume { 10.0 } else { 6.0 + 4.0 * alpha }
                 let track = v.style(ui.Style {
                     corners: .Capsule, bg: .Some(white_overlay(if classic { 0.15 } else { 0.40 })),
                     shadow_alpha: if volume { 0.0 } else { 0.60 }, shadow_dy: 1.0, shadow_blur: 2.0, clip_children: true
@@ -217,7 +217,10 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
                 }
             }
             v.row("grip", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
-                let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(if volume { ink() } else { color }), opacity: alpha, focus_for: owner })
+                let thumb = v.style(ui.Style {
+                    corners: .Capsule, bg: .Some(if volume { ink() } else { color }), opacity: alpha, focus_for: owner,
+                    shadow_dy: 1.0, shadow_blur: 3.0, shadow_alpha: if classic && !volume { 0.5 } else { 0.0 }
+                })
                 v.col("thumb", ui.Box { h: .Fixed(if classic { 16.0 } else { diameter }), w: .Fixed(diameter), style: thumb }) { mut _v => }
             }
         }

@@ -833,11 +833,11 @@ fn details_modal(s: State, mut v: ui.View<Msg>) {
     let provider = provider_name(s.details.provider)
     let overlay = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.96)),
-        fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter)
+        fade_enter: true, fade_exit: true, snap_children: true, transition: .Curve(ui.motion.LEAD.enter)
     })
     let card = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x161618, 1.0)),
-        border_w: 1.0, border: .Some(white_overlay(0.10)), radius: 12.0
+        overlay: true, blocks_input: true, bg: .Some(panel()),
+        border_w: 1.0, border: .Some(white_overlay(0.05)), radius: 20.0
     })
     let title = type_style(mut v, 16.0, ink(), true)
     let note = type_style(mut v, 14.0, muted(), false)

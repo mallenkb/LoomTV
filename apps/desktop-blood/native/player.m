@@ -4,6 +4,7 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #import "../../desktop/native/libmpv/render-bridge/bridge.m"
 #include "player-backdrops.h"
+#include "player-tray.h"
 #pragma clang diagnostic pop
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
@@ -153,6 +154,7 @@ static void endMediaSession(void) {
 static void restoreVideoWindow(void);
 
 void loom_player_close(void) {
+    loomSetTrayBlur(nil, 0, 0);
     endMediaSession();
     restoreVideoWindow();
     if (embedded) {
@@ -280,7 +282,7 @@ static NSRect videoRect(NSView *root, NSUInteger mode, BOOL classic) {
 // Blood mounts a transparent Metal view above a hosted NSView when it has
 // overlay paint. Use the whole viewport there. Retain the inset fallback for
 // hosts without this plane, including an overlay lost during a display change.
-static BOOL hasControlOverlay(LoomMovieSurface *video) {
+static CALayer *controlOverlay(LoomMovieSurface *video) {
     NSView *root = video.superview;
     BOOL above = NO;
     for (NSView *sibling in root.subviews) {
@@ -288,9 +290,15 @@ static BOOL hasControlOverlay(LoomMovieSurface *video) {
         if (!above || sibling.hidden || sibling.alphaValue == 0) continue;
         CALayer *layer = sibling.layer;
         if ([layer isKindOfClass:NSClassFromString(@"CAMetalLayer")] && !layer.opaque &&
-            NSContainsRect(sibling.frame, NSInsetRect(root.bounds, 1, 1))) return YES;
+            NSContainsRect(sibling.frame, NSInsetRect(root.bounds, 1, 1))) return layer;
     }
-    return NO;
+    return nil;
+}
+
+void loom_player_tray_blur(uint64_t width, uint64_t radius) {
+    if (!NSThread.isMainThread) return;
+    CALayer *overlay = radius && surface ? controlOverlay((LoomMovieSurface *)surface) : nil;
+    loomSetTrayBlur(overlay, width / 1000.0, radius / 1000.0);
 }
 
 static void syncVideoFrame(LoomMovieSurface *video, NSTimeInterval now) {
@@ -299,7 +307,7 @@ static void syncVideoFrame(LoomMovieSurface *video, NSTimeInterval now) {
     BOOL hidden = video.controlMode == 2;
     // The overlay is released when idle. Give the next Blood frame time to
     // mount it again without shrinking and stretching the picture on motion.
-    if (hidden || hasControlOverlay(video)) video.overlayDeadline = now + 0.35;
+    if (hidden || controlOverlay(video)) video.overlayDeadline = now + 0.35;
     NSRect target = (hidden || now < video.overlayDeadline)
         ? root.bounds : videoRect(root, video.controlMode, video.classicControls);
     if (!NSEqualRects(video.frame, target)) video.frame = target;

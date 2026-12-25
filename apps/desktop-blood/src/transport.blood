@@ -249,9 +249,12 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.button_box("movie-toggle", "", .Fill, .Fill, bg, .Transport(.Surface))
         v.describe(0u8, "Play or pause")
+        let chrome = !s.player.controls_hidden || (s.player.visuals.ready && s.player.visuals.bar > 0.0)
+        if chrome { player_control_gradients(s, mut v) }
         player_overlays(s, mut v)
-        if !s.player.controls_hidden || (s.player.visuals.ready && s.player.visuals.bar > 0.0) {
-            v.col("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if chrome {
+            let controls = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("chrome", ui.Box { w: .Fill, h: .Fill, style: controls }) { mut v =>
                 player_header(s, mut v)
                 v.space()
                 transport_strip(s, mut v)

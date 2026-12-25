@@ -36,13 +36,14 @@
     // over the blurred picture, with an antialiased rounded edge.
     const char *fragment = "#version 150\n"
         "uniform sampler2D picture; uniform vec2 stepUV; uniform int stage; uniform vec2 size;"
-        "uniform float radius, opacity, saturation; in vec2 uv; in vec2 corner; out vec4 result;"
+        "uniform float radius, opacity, saturation, sigma; in vec2 uv; in vec2 corner; out vec4 result;"
         "void main(){ if(stage==0){ vec4 sum=vec4(0); float total=0;"
-        "for(int i=-16;i<=16;i++){ float d=float(i)/5.5; float w=exp(-0.5*d*d);"
+        "int extent=min(32,int(ceil(3.25*sigma)));"
+        "for(int i=-extent;i<=extent;i++){ float d=float(i)/sigma; float w=exp(-0.5*d*d);"
         "sum+=texture(picture,uv+float(i)*stepUV)*w; total+=w; } result=sum/total; return; }"
-        "vec3 c=texture(picture,uv).rgb; float g=dot(c,vec3(0.2126,0.7152,0.0722));"
+        "vec3 c=texture(picture,uv).rgb; float g=dot(c,vec3(0.213,0.715,0.072));"
         "c=clamp(mix(vec3(g),c,saturation),0.0,1.0);"
-        "vec2 p=abs((corner-0.5)*size)-size*0.5+radius;"
+        "vec2 p=abs((corner-0.5)*(size+1.0))-size*0.5+radius;"
         "float d=length(max(p,0.0))+min(max(p.x,p.y),0.0)-radius;"
         "result=vec4(c,clamp(0.5-d,0.0,1.0)*opacity); }";
     GLuint vs = lmBlurShader(GL_VERTEX_SHADER, vertex), fs = lmBlurShader(GL_FRAGMENT_SHADER, fragment);
@@ -75,8 +76,10 @@
             glBindTexture(GL_TEXTURE_2D, chain[i]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            // Reflect at the video boundary. Clamping repeats a single edge
+            // texel through half the kernel, pulling a bright stripe inward.
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, MAX(1, width >> shift), MAX(1, height >> shift), 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
             glBindFramebuffer(GL_FRAMEBUFFER, targets[i]);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, chain[i], 0);
@@ -101,24 +104,31 @@
     glUseProgram(pass); glBindVertexArray(vertexArray);
     glUniform1i(glGetUniformLocation(pass, "picture"), 0);
     // Sample both kernels from the same untouched quarter-size video.
-    // The horizontal pass also downsamples to eighth-size. Only build the
-    // lighter, unsaturated pass while a preview or skip button needs it.
+    // Only build the lighter pass while a preview or skip button needs it.
     for (int sigma = 24; sigma >= 12; sigma -= 12) {
         BOOL needed = NO;
         for (size_t i = 0; i < count; i++) if (rects[i][5] == sigma) { needed = YES; break; }
         if (!needed) continue;
-        float reach = sigma * scale / 8 / 5.5f;
+        // Use consecutive texels so a Retina kernel cannot skip narrow stripes.
+        // Each axis has its own reduction factor for odd framebuffer dimensions.
+        float sx = sigma * scale * w / width, sy = sigma * scale * h / height;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, targets[1]); glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets[2]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glBlitFramebuffer(0, 0, width >> 2, height >> 2, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         glDisable(GL_BLEND);
         glUniform1i(glGetUniformLocation(pass, "stage"), 0);
         glUniform4f(glGetUniformLocation(pass, "area"), 0, 0, 1, 1);
         glViewport(0, 0, w, h);
         glBindFramebuffer(GL_FRAMEBUFFER, targets[3]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        glBindTexture(GL_TEXTURE_2D, chain[1]);
-        glUniform2f(glGetUniformLocation(pass, "stepUV"), reach / w, 0);
+        glBindTexture(GL_TEXTURE_2D, chain[2]);
+        // Box reduction and linear reconstruction add 1/12 + 1/6 texel².
+        glUniform1f(glGetUniformLocation(pass, "sigma"), sqrtf(fmaxf(0.25f, sx*sx - 0.25f)));
+        glUniform2f(glGetUniformLocation(pass, "stepUV"), 1.0f / w, 0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindFramebuffer(GL_FRAMEBUFFER, targets[2]); glDrawBuffer(GL_COLOR_ATTACHMENT0);
         glBindTexture(GL_TEXTURE_2D, chain[3]);
-        glUniform2f(glGetUniformLocation(pass, "stepUV"), 0, reach / h);
+        glUniform1f(glGetUniformLocation(pass, "sigma"), sqrtf(fmaxf(0.25f, sy*sy - 0.25f)));
+        glUniform2f(glGetUniformLocation(pass, "stepUV"), 0, 1.0f / h);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindFramebuffer(GL_FRAMEBUFFER, 0); glDrawBuffer(GL_BACK);
         glViewport(0, 0, width, height);
@@ -130,7 +140,10 @@
             if (rects[i][5] != sigma) continue;
             glUniform1f(glGetUniformLocation(pass, "opacity"), rects[i][6]);
             float x = rects[i][0] * scale, y = rects[i][1] * scale, rw = rects[i][2] * scale, rh = rects[i][3] * scale;
-            glUniform4f(glGetUniformLocation(pass, "area"), x / width, 1 - (y + rh) / height, rw / width, rh / height);
+            // Include the outer half-pixel of the signed-distance coverage.
+            // Otherwise fractional bounds cut off the antialiasing ramp.
+            glUniform4f(glGetUniformLocation(pass, "area"), (x - 0.5f) / width, 1 - (y + rh + 0.5f) / height,
+                        (rw + 1) / width, (rh + 1) / height);
             glUniform2f(glGetUniformLocation(pass, "size"), rw, rh);
             glUniform1f(glGetUniformLocation(pass, "radius"), MIN(rects[i][4] * scale, MIN(rw, rh) / 2));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);

@@ -24,6 +24,7 @@ struct Posters {
     entries: Vec<Cover> = []
     previews: Vec<PreviewTile> = []
     icons: Vec<ui.ImageId> = []
+    player_accent: PlayerAccent = PlayerAccent {}
 }
 
 fn poster_id(cache: Posters, path: str) -> ui.ImageId {
@@ -164,6 +165,7 @@ fn jobs_running(s: State) -> bool {
 fn run_desktop(move s: State) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost, SubtitlePicker } {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    let tray_blurred = false
     s.posters.motion.reduced = Platform.reduced_motion() != 0
     runner.set_idle_wait_ms(12)
     defer runner.close()
@@ -239,6 +241,11 @@ fn run_desktop(move s: State) -> u8
         let reduced = Platform.reduced_motion() != 0
         let preference_changed = reduced != s.posters.motion.reduced
         s.posters.motion.reduced = reduced
+        let radius = if reduced { 0.0 } else { tray_blur_radius(s.player) }
+        if radius > 0.0 || tray_blurred {
+            Player.tray_blur((tray_visible_width(s.player)*1000.0).to_u64(), (radius*1000.0).to_u64())
+            tray_blurred = radius > 0.0
+        }
         let focused = if runner.window(ui.app.MAIN) is .Some(info) {
             poster_viewport(mut s.posters, info.w, info.h, clock_ms)
             if s.detail is .Some(_) || (unrestricted && s.page == .Live) {
@@ -301,6 +308,7 @@ fn run_desktop(move s: State) -> u8
             }
             changed = sync_posters(mut s.posters, mut window, paths)
             if sync_icons(mut s.posters.icons, s.prefs.layout.classic_home && s.prefs.layout.light_mode, mut window) { changed = true }
+            if s.prefs.classic_controls && sync_player_accent(mut s.posters.player_accent, s.prefs.accent_rgb, mut window) { changed = true }
             let label = current_heading(s)
             if sync_heading(mut s.posters.heading, mut window, label, s.prefs.accent_rgb) { changed = true }
             if sync_preview(mut s.previews, mut s.posters.previews, s.generation, s.playing != "", mut window) { changed = true }

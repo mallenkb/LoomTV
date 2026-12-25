@@ -64,7 +64,7 @@ static void until(BOOL (^done)(void), const char *step) {
     while (!done() && NSProcessInfo.processInfo.systemUptime<deadline) pump();
     require(done(),step);
 }
-static uint64_t readFrame(LMView *view, uint8_t *copy) {
+static uint64_t drawFrame(LMView *view, const uint8_t *fixture, uint8_t *copy) {
     __block uint64_t checksum=0;
     dispatch_sync(view->renderQueue,^{
         NSOpenGLContext *context=view.renderContext;
@@ -76,13 +76,15 @@ static uint64_t readFrame(LMView *view, uint8_t *copy) {
         glBindFramebuffer(GL_FRAMEBUFFER,fb);
         glGenTextures(1,&texture);
         glBindTexture(GL_TEXTURE_2D,texture);
-        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,320,180,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,320,180,0,GL_RGBA,GL_UNSIGNED_BYTE,fixture);
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
         require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"offscreen target");
-        mpv_opengl_fbo fbo={(int)fb,320,180,GL_RGBA8};
-        int block=0, flip=1;
-        mpv_render_param params[]={{LM_GL_FBO,&fbo},{LM_FLIP_Y,&flip},{LM_BLOCK_FOR_TARGET_TIME,&block},{0,NULL}};
-        require(view->api.mpv_render_context_render(view->renderer,params)>=0,"render");
+        if (!fixture) {
+            mpv_opengl_fbo fbo={(int)fb,320,180,GL_RGBA8};
+            int block=0, flip=1;
+            mpv_render_param params[]={{LM_GL_FBO,&fbo},{LM_FLIP_Y,&flip},{LM_BLOCK_FOR_TARGET_TIME,&block},{0,NULL}};
+            require(view->api.mpv_render_context_render(view->renderer,params)>=0,"render");
+        }
         glBindFramebuffer(GL_FRAMEBUFFER,fb);
         sampleTarget = fb;
         [view.subtitleBlur renderWidth:320 height:180];
@@ -101,7 +103,57 @@ static uint64_t readFrame(LMView *view, uint8_t *copy) {
     require(checksum>0,"nonblack decoded frame");
     return checksum;
 }
+static uint64_t readFrame(LMView *view, uint8_t *copy) { return drawFrame(view, NULL, copy); }
 static uint64_t sampleFrame(LMView *view) { return readFrame(view, NULL); }
+
+// The Gaussian integral predicts the response to a step at any distance.
+// Red and green measure each axis. The blue strip measures frame-edge samples.
+static double gaussianStep(double distance, double sigma) {
+    return 0.5 * (1 + erf(distance / (sigma * sqrt(2.0))));
+}
+
+// Account for the two reflected transitions nearest the viewport. At 2x
+// the 24-point kernel reaches past the edge of this small framebuffer.
+static double reflectedStep(double x, double midpoint, double sigma) {
+    return gaussianStep(x-midpoint, sigma) + gaussianStep(-x-midpoint, sigma)
+        - gaussianStep(x-3*midpoint, sigma);
+}
+
+static void backdropProfile(LMView *view) {
+    static uint8_t input[320*180*4], output[320*180*4];
+    for (int y=0; y<180; y++) for (int x=0; x<320; x++) {
+        int i = (320*y+x)*4;
+        input[i] = x >= 160 ? 255 : 0;
+        input[i+1] = y >= 90 ? 255 : 0;
+        input[i+2] = x < 8 ? 255 : 0;
+        input[i+3] = 255;
+    }
+    LoomBackdrops *blur = (LoomBackdrops *)view.subtitleBlur;
+    for (int scale=1; scale<=2; scale++) for (int css=12; css<=24; css+=12) {
+        NSArray *shapes = @[@[@0,@0,@(320/scale),@(180/scale),@0,@(css),@1]];
+        dispatch_sync(view->renderQueue, ^{
+            blur.pointWidth = 320.0/scale;
+            [blur setBackdrops:shapes];
+        });
+        drawFrame(view, input, output);
+        int error[3] = {0};
+        double sigma = css*scale, saturation = css == 24 ? 1.3 : 1.0;
+        for (int y=0; y<180; ++y) for (int x=0; x<320; ++x) {
+            double c[] = {reflectedStep(x+0.5, 160, sigma), reflectedStep(y+0.5, 90, sigma),
+                gaussianStep(8-x-0.5, sigma) - gaussianStep(-8-x-0.5, sigma)};
+            double luma = 0.213*c[0] + 0.715*c[1] + 0.072*c[2];
+            for (int k=0; k<3; k++) {
+                double value = luma + saturation*(c[k]-luma);
+                int expected = lround(255 * fmin(1, fmax(0, value)));
+                int delta = abs(expected - output[4*(320*y+x)+k]);
+                error[k] = MAX(error[k], delta);
+            }
+        }
+        printf("Backdrop %dpx at %dx: max RGB error %d/%d/%d\n",css,scale,error[0],error[1],error[2]);
+        // Allow interpolation and 8-bit rounding between the three reductions.
+        for (int k=0; k<3; k++) require(error[k] <= 9, "backdrop Gaussian width, saturation and edge reflection");
+    }
+}
 
 static void controlBackdrops(LMEngine *core) {
     LMView *view = core->view;
@@ -135,6 +187,18 @@ static void controlBackdrops(LMEngine *core) {
         }
     }
     require(top > 1000 && bottom > 1000, "both control blur kernels affect the video");
+    // At a fractional left edge the first covered pixel has its center
+    // outside the shape, but a quarter of its area is inside the blur.
+    require(sendPlayer(@[@"loom-backdrops", @[@[@24.75,@16,@272,@60,@20,@24,@1]]]), "fractional control edge");
+    readFrame(view, half);
+    unsigned changed = 0;
+    for (int y=37; y<55; y++) for (int c=0; c<3; c++) {
+        int i = ((179-y)*320+24)*4+c;
+        require(abs(4*half[i] - full[i] - 3*raw[i]) <= 5, "fractional edge coverage");
+        if (abs(half[i] - raw[i]) > 2) ++changed;
+    }
+    require(changed > 0, "partial edge includes video blur");
+    backdropProfile(view);
     require(sendPlayer(@[@"loom-backdrops", @[]]), "remove control blur");
     require(sampleFrame(view) == before && paused && !surface.window, "unblurred frame restored");
     puts("GPU control blur, rounded clipping, opacity and removal passed on a paused 3.375s frame.");
@@ -246,9 +310,12 @@ static void streamFixture(const char *library, const char *url, const char *ca, 
     puts("Played multiple HTTPS HLS segments over loopback with TLS verification.");
 }
 
+#include "player-tray.h"
+
 int main(int argc,char **argv) {
     @autoreleasepool {
         alarm(35);
+        checkTrayBlur();
         require(argc==6,"library, playlist, fixture CAs and detected offset");
         [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyProhibited];
         LMEngine *core = openEngine(argv[1]);

@@ -2,12 +2,17 @@ namespace loom
 
 // Switch geometry and timing are shared by the playback and analysis panels.
 fn preference_switch(s: State, mut v: ui.View<Msg>, key: str, name: str, active: bool, move msg: Msg) {
-    let phase = v.spring("switch-$key", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-    let color = ui.Color.from_rgb(0x212123, 1.0).mix_srgb(accent(s), phase)
+    // SettingsSwitch uses a 150 ms color transition and a 200 ms thumb.
+    let goal: f32 = if active { 1.0 } else { 0.0 }
+    let slide = ui.motion.Spring { duration: 0.20, bounce: 0.0 }
+    let color_fade = ui.motion.Spring { duration: 0.15, bounce: 0.0 }
+    let phase = v.spring("switch-$key", goal, ui.motion.Token { enter: slide, exit: slide })
+    let tint = v.spring("switch-tint-$key", goal, ui.motion.Token { enter: color_fade, exit: color_fade })
+    let color = ui.Color.from_rgb(0x202022, 1.0).mix_srgb(accent(s), tint)
     let bar = control_style(mut v, key, ui.Style {
         bg: .Some(color), hover_bg: .Some(color.mix_srgb(ink(), 0.12)), radius: 12.0
     })
-    let dot = v.style(ui.Style { bg: .Some(ink()), radius: 8.0, shadow_alpha: 0.18, shadow_blur: 2.0, shadow_dy: 1.0 })
+    let dot = v.style(ui.Style { bg: .Some(ink()), radius: 8.0, shadow_alpha: 0.05, shadow_blur: 2.0, shadow_dy: 1.0 })
     v.row(key, ui.Box { w: .Fixed(44.0), h: .Fixed(24.0), align: .Center, style: bar }) { mut v =>
         v.spacer("offset", .Fixed(4.0 + 20.0 * phase), .Fixed(1.0))
         v.rect("dot", ui.Box { style: dot, w: .Fixed(16.0), h: .Fixed(16.0) })

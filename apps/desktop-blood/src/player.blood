@@ -7,6 +7,7 @@ pub extern service Player {
     fn read(mut frame: [u8]) -> i64 = "loom_player_read"
     fn intervals(back: u64, forward: u64, rewind: u64) = "loom_player_intervals"
     fn publish(paused: u64, pos: u64, duration: u64, percent: u64) = "loom_player_publish"
+    fn tray_blur(width_milli: u64, radius_milli: u64) = "loom_player_tray_blur"
     fn nearby_click() -> u64 = "loom_player_nearby_click"
     fn fullscreen() -> u64 = "loom_player_fullscreen"
     fn viewer_input() -> u64 = "loom_player_viewer_input"

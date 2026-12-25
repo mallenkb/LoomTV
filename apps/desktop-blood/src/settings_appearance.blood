@@ -95,7 +95,7 @@ fn control_sample_state(s: State, width: f32) -> State {
     }
     State {
         prefs: move prefs, player: move player, items: [], results: [],
-        settings: SettingsView { sample_width: width }, posters: Posters { icons: s.posters.icons.clone() }
+        settings: SettingsView { sample_width: width }, posters: Posters { icons: s.posters.icons.clone(), player_accent: s.posters.player_accent }
     }
 }
 
@@ -119,6 +119,7 @@ priv fn preview_controls(s: State, mut v: ui.View<Msg>) {
                 v.image("art", ui.Size { w, h: w / aspect }, image)
             }
         }
+        player_control_gradients(sample, mut v)
         v.col("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
             transport_strip(sample, mut v)
         }

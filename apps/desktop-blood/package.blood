@@ -24,7 +24,7 @@ Package {
             c_sources: ["native/platform.m", "native/server.m", "native/player.m", "native/metadata.m", "native/settings.m", "native/media.m", "native/detection.m", "native/worker.m", "native/vault.m"]
             include_dirs: ["native/mpv-headers"]
             c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "UniformTypeIdentifiers", "CoreServices", "CoreMedia", "AVFoundation", "OpenGL", "Quartz", "MediaPlayer", "IOKit", "LocalAuthentication"]
+            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "CoreImage", "UniformTypeIdentifiers", "CoreServices", "CoreMedia", "AVFoundation", "OpenGL", "Quartz", "MediaPlayer", "IOKit", "LocalAuthentication"]
         }
     } }
 }

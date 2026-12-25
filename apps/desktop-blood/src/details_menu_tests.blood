@@ -143,3 +143,39 @@ test "the minimum desktop width keeps Update Metadata in the overflow menu" {
     draw(s, mut normal)
     assert normal.decl.find(update) is .Some(_) && normal.decl.find(more) is .Some(_)
 }
+
+test "Artwork menu fades on the scene clock and the collapsing toolbar keeps its anchor" {
+    let s = detail_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    let overlay = ui.key("loom").child("stage").child("artwork")
+    let toolbar = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("toolbar")
+    motion_frame(mut scene, mut s, mut host, 1000)
+    ui.dispatch_with(mut scene, mut s, .HeroMore, draw, artwork_test_on)
+    motion_frame(mut scene, mut s, mut host, 1100)
+    assert presented_alpha(scene, overlay) == 0.0
+    motion_frame(mut scene, mut s, mut host, 1130)
+    assert presented_alpha(scene, overlay) > 0.0 && presented_alpha(scene, overlay) < 1.0
+    motion_frame(mut scene, mut s, mut host, 1600)
+    assert presented_alpha(scene, overlay) == 1.0
+    assert scene.eph.focus == artwork_choice(0)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, artwork_test_on)
+    motion_frame(mut scene, mut s, mut host, 1700)
+    assert scene.eph.focus == artwork_trigger()
+    assert !s.hero_more
+    assert scene.wants_frame()
+    motion_frame(mut scene, mut s, mut host, 2200)
+    assert scene.slab.shown.find(artwork_choice(0)) is .None
+    let .Some(before) = scene.rect_of(artwork_trigger()) else { assert false; return }
+    s.detail_scrolled = true
+    scene.invalidate()
+    motion_frame(mut scene, mut s, mut host, 2300)
+    motion_frame(mut scene, mut s, mut host, 2360)
+    let .Some(button) = scene.rect_of(toolbar.child("metadata")) else { assert false; return }
+    assert button.w > 40.0 && button.w < 164.0
+    motion_frame(mut scene, mut s, mut host, 3000)
+    let .Some(after) = scene.rect_of(artwork_trigger()) else { assert false; return }
+    assert before.x == after.x && before.y == after.y
+    let .Some(end) = scene.rect_of(toolbar.child("metadata")) else { assert false; return }
+    assert end.w == 40.0
+}

@@ -275,6 +275,8 @@ void loom_player_publish(uint64_t paused, uint64_t position, uint64_t duration, 
 }
 
 // External mpv owns its own input. Blood actions reset the counter directly.
+// The external player has no composited controls layer.
+void loom_player_tray_blur(uint64_t width, uint64_t radius) { (void)width; (void)radius; }
 uint64_t loom_player_viewer_input(void) { return 0; }
 
 uint64_t loom_player_idle_ms(uint64_t hold) {

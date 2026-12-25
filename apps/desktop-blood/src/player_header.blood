@@ -14,9 +14,10 @@ fn player_header_height(s: State) -> f32 {
 }
 
 fn player_header_button(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
-    control_style(mut v, key, ui.Style {
-        radius: 20.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)),
-        hover_bg: .Some(ui.Color.from_rgb(0, 0.65)), pressed_bg: .Some(ui.Color.from_rgb(0, 0.80))
+    let phase = player_hover(mut v, key, 0.20)
+    v.style(ui.Style {
+        radius: 20.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50 + 0.15 * phase)),
+        pressed_bg: .Some(ui.Color.from_rgb(0, 0.65))
     })
 }
 

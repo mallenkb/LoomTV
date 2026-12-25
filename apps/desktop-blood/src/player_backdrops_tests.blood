@@ -1,0 +1,57 @@
+namespace loom
+
+test "Classic player blurs only the selected panel toggle at its actual control bounds" {
+    let s = addon_fixture()
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\episode.mkv" } else { "/fixture/episode.mkv" }
+    s.items.push(describe_video(path, "Sample.S01E01.mkv", ""))
+    s.playing = path.clone()
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 1800
+    s.prefs.classic_controls = true
+    s.player.visuals.bar = 0.5
+    let bar = ui.key("movie").child("chrome").child("controls").child("transport")
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    for section in 0u64..11u64 {
+        s.player.section = section
+        s.prefs.layout.classic_home = section % 2 == 0
+        if section == 9 {
+            s.page = .Live
+            s.playing = "stream"
+            s.playing_title = "City"
+            s.player.duration = 0
+            s.hub.channels.push(HubEntry { name: "City" })
+        }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let shapes = std.json.decode<Vec<Vec<f64>>>(player_backdrops(s, scene))?
+        let count: u64 = 0
+        for shape in shapes {
+            if shape[5] != 12.0 { continue }
+            count += 1
+            let id = match section {
+                2 => bar.child("options").child("Subtitles")
+                8 => bar.child("Episode list")
+                9 => bar.child("Channel list")
+                10 => bar.child("Guide")
+                _ => bar.child("options").child("Playback settings")
+            }
+            let .Some(rect) = scene.rect_of(id) else { assert false; return }
+            assert shape[0] == rect.x.to_f64() && shape[1] == rect.y.to_f64()
+            assert shape[2] == rect.w.to_f64() && shape[3] == rect.h.to_f64()
+            assert shape[4] == (if s.prefs.layout.classic_home { 12.0 } else { 22.0 })
+            assert shape[6] == 0.5
+        }
+        assert count == (if section == PLAYER_BAR { 0u64 } else { 1u64 })
+    }
+    // Live content has no subtitle toggle, even if a stale section arrives.
+    s.player.section = 2
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    for shape in std.json.decode<Vec<Vec<f64>>>(player_backdrops(s, scene))? {
+        assert shape[5] == 24.0
+    }
+}

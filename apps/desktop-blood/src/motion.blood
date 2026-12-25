@@ -129,11 +129,17 @@ fn advance_motion(mut motion: LibraryMotion, key: str, generation: u64, now: u64
     moving || motion.outgoing != ""
 }
 
+// The desktop category selection has mass 0.7, stiffness 520 and damping 42.
+// Convert physical parameters to Blood's period and overdamped bounce using
+// omega = sqrt(k / m) and zeta = c / (2 * sqrt(k * m)).
+const CATEGORY_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.23052988, bounce: -0.09148648 }
+
 // Move only the selection capsule. Labels and hit targets remain stationary
 // and keep their own keyboard identities while the active category changes.
 fn selection_capsule(mut v: ui.View<Msg>, tag: str, radius: f32) {
+    let spring = if tag == "library-category" { CATEGORY_SPRING } else { ui.motion.SETTLE.enter }
     let active = v.style(ui.Style {
-        radius, bg: .Some(ink()), transition: .Curve(ui.motion.SETTLE.enter)
+        radius, bg: .Some(ink()), transition: .Curve(spring)
     })
     v.rect("selection", ui.Box { w: .Fill, h: .Fill, style: active })
     v.shared(tag)

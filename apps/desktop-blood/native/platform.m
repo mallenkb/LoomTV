@@ -164,7 +164,7 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         NSColor *accent = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
                                               green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
         NSFont *font = [NSFont systemFontOfSize:120 weight:NSFontWeightRegular];
-        NSMutableDictionary *style = [@{NSFontAttributeName:font, NSKernAttributeName:@(-5.4),
+        NSMutableDictionary *style = [@{NSFontAttributeName:font, NSKernAttributeName:@(-5.05),
                                        NSForegroundColorAttributeName:accent} mutableCopy];
         NSSize size = [text sizeWithAttributes:style];
         size_t width = (size_t)ceil(size.width) + 32;
@@ -183,12 +183,12 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
                                         options:NSStringDrawingUsesDeviceMetrics attributes:style];
         CGFloat baseline = size.height - font.ascender;
         CGFloat y = MAX((144 - size.height) / 2 - 14, 3 - NSMinY(ink) - baseline);
-        NSPoint origin = NSMakePoint(MAX(2, 2 - NSMinX(ink)), y + 2);
+        NSPoint origin = NSMakePoint(MAX(2, 2 - NSMinX(ink)), y + 2.5);
         // Two offset shadows and the dark blue stroke sit behind the fill.
         NSShadow *shadow = [NSShadow new];
         shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.42];
         shadow.shadowOffset = NSMakeSize(0, -8);
-        shadow.shadowBlurRadius = 3;
+        shadow.shadowBlurRadius = 2;
         style[NSShadowAttributeName] = shadow;
         style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.6];
         style[NSStrokeWidthAttributeName] = @3.33;

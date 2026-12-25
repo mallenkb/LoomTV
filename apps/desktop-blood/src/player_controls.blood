@@ -1,19 +1,43 @@
 namespace loom
 
-// Blood paints overlay subtrees into its transparent Metal layer above the
-// hosted mpv surface. Keep these control heights in sync with the inset fallback.
-fn player_bar_style(mut v: ui.View<Msg>, embedded: bool, top: bool, classic: bool, opacity: f32) -> ui.StyleId {
-    let dark = ui.Color.from_rgb(0, if classic && !top { 0.95 } else { 0.55 })
-    let clear = ui.Color.from_rgb(0, 0.0)
-    if !embedded { return v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }
-    v.style(ui.Style {
-        overlay: true, blocks_input: false, opacity,
-        gradient: .Some(ui.Gradient { from: if top { dark } else { clear }, to: if top { clear } else { dark }, vertical: true })
-    })
+// Blood's gradients have two stops. Join two runs at the CSS middle
+// stop rather than interpolating straight from transparent to black.
+priv fn player_gradient(mut v: ui.View<Msg>, key: str, height: f32, start: f32, end: f32) {
+    let style = v.style(ui.Style { gradient: .Some(ui.Gradient {
+        from: ui.Color.from_rgb(0, start), to: ui.Color.from_rgb(0, end), vertical: true
+    }) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(height), style })
+}
+
+fn player_control_gradients(s: State, mut v: ui.View<Msg>) {
+    let sample = s.settings.sample_width > 0.0
+    let layer = v.style(ui.Style { overlay: !sample, blocks_input: false })
+    let top = s.player.visuals.top
+    let bar = s.player.visuals.bar
+    v.col("control-fades", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.decorative()
+        if !sample && !s.prefs.classic_controls {
+            let cap = player_header_height(s) - 110.0
+            if cap > 0.0 { player_gradient(mut v, "cap", cap, 0.55 * top, 0.55 * top) }
+            player_gradient(mut v, "top", 55.0, 0.55 * top, 0.20 * top)
+            player_gradient(mut v, "top-edge", 55.0, 0.20 * top, 0.0)
+        }
+        v.space()
+        let half = player_transport_height(s) * 0.5
+        let middle = if s.prefs.classic_controls { 0.55 * bar } else { 0.20 * bar }
+        let bottom = if s.prefs.classic_controls { 0.95 * bar } else { 0.55 * bar }
+        player_gradient(mut v, "bottom-edge", half, 0.0, middle)
+        player_gradient(mut v, "bottom", half, middle, bottom)
+    }
+}
+
+fn player_bar_style(s: State, mut v: ui.View<Msg>, opacity: f32) -> ui.StyleId {
+    if !s.player.embedded { return v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }
+    v.style(ui.Style { opacity })
 }
 
 fn player_pill(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { radius: 20.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
+    v.style(ui.Style { radius: 20.0, clip_children: true, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
 }
 
 fn player_transport_height(s: State) -> f32 {
@@ -30,24 +54,33 @@ fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32
     let wide = icon == "list-ordered" && (if sample { s.settings.sample_width } else { v.width() }) > 900.0
     let side: f32 = if !classic { 40.0 } else if play { 56.0 } else { 44.0 }
     let w = if wide { 106.0 } else { side }
-    let radius: f32 = if !classic || play { side * 0.5 } else { 8.0 }
-    let hover = if classic { white_overlay(0.10) } else { ui.Color.from_rgb(0, if group { 0.25 } else { 0.65 }) }
+    let radius: f32 = if group && !classic { 0.0 } else if !classic || play || !s.prefs.layout.classic_home { side * 0.5 } else { 12.0 }
+    // Play and the grouped controls already sit on a 50% black pill.
+    // Another 30% over play yields the same 65% tint as standalone buttons.
+    let selected = classic && active
+    let hover = if selected { ui.Color.from_rgb(0, 0.55) } else if classic { white_overlay(0.10) }
+        else { ui.Color.from_rgb(0, if group { 0.25 } else if play { 0.30 } else { 0.65 }) }
     let base = if classic || group || play { ui.Color.clear() } else { ui.Color.from_rgb(0, 0.50) }
-    let style = control_style(mut v, key, ui.Style {
-        radius, clip_children: true, frost: if classic || group || play { 0.0 } else { 1.0 },
-        bg: .Some(if active { hover } else { base }), hover_bg: .Some(hover)
+    let hot = active || v.hover_within(v.scope_id().child(key))
+    let amount = player_transition(mut v, "hover-$key", if hot { 1.0 } else { 0.0 }, 0.15, false)
+    let style = v.style(ui.Style {
+        radius, clip_children: true, frost: if selected || (!classic && !group && !play) { 1.0 } else { 0.0 },
+        bg: .Some(base.mix_srgb(hover, amount)), pressed_bg: .Some(hover),
+        border_w: if selected { 1.0 } else { 0.0 }, border: .Some(white_overlay(0.20 * amount)),
+        shadow_alpha: if selected { 0.10 } else { 0.0 }, shadow_dy: 10.0, shadow_blur: 15.0
     })
     let symbol = if icon == "play" && !classic { "play-outline" }
         else if icon == "pause" && classic { "pause-fill" } else { icon }
     let glyph_size = if classic && play { 32.0 } else { size }
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(side), style }) { mut v =>
-        let hot = v.hover_within(v.scope_id())
-        let fg = v.style(ui.Style { opacity: if play || hot || active { 1.0 } else { 0.85 } })
+        let fg = v.style(ui.Style { opacity: if play { 1.0 } else { 0.85 + 0.15 * amount } })
         let shift: f32 = if !classic && icon == "play" { 2.0 } else { 0.0 }
         v.row("icon", ui.Box { style: fg, align: .Center, justify: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: shift } }) { mut v =>
-            glyph(s, mut v, "glyph", symbol, glyph_size)
+            if classic && play && amount > 0.0 {
+                player_accent_glyph(s, mut v, symbol, glyph_size, amount)
+            } else { glyph(s, mut v, "glyph", symbol, glyph_size) }
             if wide {
-                let text = type_style(mut v, 14.0, ink(), false)
+                let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(ink()) })
                 v.text("name", if label == "Channel list" { "Channels" } else { "Episodes" }, text)
             }
         }
@@ -110,7 +143,7 @@ fn nearby_episode(s: State, index: u64, forward: bool) -> Option<u64> {
 }
 
 fn player_header(s: State, mut v: ui.View<Msg>) {
-    let bg = player_bar_style(mut v, s.player.embedded, true, s.prefs.classic_controls, s.player.visuals.top)
+    let bg = player_bar_style(s, mut v, s.player.visuals.top)
     let height = player_header_height(s)
     let edge = ui.Insets { top: player_header_top(s), left: 24.0, right: 24.0 }
     v.stack("player-header", ui.Box { h: .Fixed(height), style: bg, pad: edge }) { mut v =>
@@ -165,10 +198,10 @@ fn player_time_display(s: State, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { font, color: .Some(ink()), text_align: .Some(.Center) })
     let soft = v.style(ui.Style { font, color: .Some(white_overlay(0.60)), text_align: .Some(.Center) })
     let slash = v.style(ui.Style { font, color: .Some(white_overlay(0.45)) })
-    let frame = control_style(mut v, "time", ui.Style {
-        radius: if classic { 4.0 } else { 20.0 }, frost: if classic { 0.0 } else { 1.0 },
-        bg: .Some(if classic { ui.Color.clear() } else { ui.Color.from_rgb(0, 0.50) }),
-        hover_bg: .Some(if classic { white_overlay(0.1) } else { ui.Color.from_rgb(0, 0.65) })
+    let hover = player_hover(mut v, "time", 0.15)
+    let base = if classic { white_overlay(0.10 * hover) } else { ui.Color.from_rgb(0, 0.50 + 0.15 * hover) }
+    let frame = v.style(ui.Style {
+        radius: if classic { 4.0 } else { 20.0 }, frost: if classic { 0.0 } else { 1.0 }, bg: .Some(base)
     })
     // Tabular clock widths keep adjacent controls still when digits change.
     let left = player_clock_width(now, size)
@@ -227,8 +260,8 @@ fn player_volume_controls(s: State, mut v: ui.View<Msg>) {
         let scope = v.scope_id()
         let hover = !s.player.controls_hidden && (v.hover_within(scope) || dragging(s.player, true) || s.player.scrub.focus == .Some(true))
         let goal: f32 = if hover { 1.0 } else { 0.0 }
-        let phase = if classic { 1.0 } else { volume_transition(mut v, "volume-open", goal, 0.18) }
-        let alpha = if classic { 1.0 } else { volume_transition(mut v, "volume-alpha", goal, 0.12) }
+        let phase = if classic { 1.0 } else { player_transition(mut v, "volume-open", goal, 0.18, true) }
+        let alpha = if classic { 1.0 } else { player_transition(mut v, "volume-alpha", goal, 0.12, true) }
         if s.prefs.volume == 0 {
             player_button(s, mut v, "Raise volume", "volume-x", 20.0, false, volume_change(5))
         } else {
@@ -266,8 +299,8 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
             player_button(s, mut v, "Last watched channel", "history", 20.0, false, .MediaOp(.Channel(i)))
         }
         transport_divider(s, mut v)
-        player_button(s, mut v, "Channel list", "list-ordered", 20.0, false, .Transport(.Section(9)))
-        player_button(s, mut v, "Guide", "layout-grid", 20.0, false, .Transport(.Section(10)))
+        player_button(s, mut v, "Channel list", "list-ordered", 20.0, s.player.section == 9, .Transport(.Section(9)))
+        player_button(s, mut v, "Guide", "layout-grid", 20.0, s.player.section == 10, .Transport(.Section(10)))
     } else if s.settings.sample_width > 0.0 || playing_series(s) {
         if s.settings.sample_width > 0.0 {
             player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, .SeekTo(0))
@@ -280,7 +313,7 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
             player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, move next)
         }
         transport_divider(s, mut v)
-        player_button(s, mut v, "Episode list", "list-ordered", 20.0, false, .Transport(.Section(8)))
+        player_button(s, mut v, "Episode list", "list-ordered", 20.0, s.player.section == 8, .Transport(.Section(8)))
     } else { transport_divider(s, mut v) }
 }
 
@@ -308,11 +341,10 @@ fn playing_series(s: State) -> bool {
 }
 
 fn player_tray(s: State, mut v: ui.View<Msg>) {
-    let motion = s.player.visuals
-    let phase: f32 = if !motion.ready || s.posters.motion.reduced { 1.0 } else if !motion.expanded { 0.0 } else { motion.tray }
-    let offset = 28.0 * (1.0 - phase)
-    let panel = v.style(ui.Style { opacity: phase, bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), shadow_alpha: 0.25, shadow_dy: 25.0, shadow_blur: 50.0 })
-    v.col("panel", ui.Box { w: .Fixed(360.0 - offset), h: .Fill, style: panel }) { mut v =>
+    let phase: f32 = if s.posters.motion.reduced { 1.0 } else { tray_progress(s.player) }
+    let width = if s.posters.motion.reduced { 360.0 } else { tray_visible_width(s.player) }
+    let panel = v.style(ui.Style { opacity: phase, shadow_alpha: 0.25, shadow_dy: 25.0, shadow_blur: 50.0 })
+    v.col("panel", ui.Box { w: .Fixed(width), h: .Fill, style: panel }) { mut v =>
         if s.player.section > PLAYER_BAR { player_navigation(s, mut v) }
         else { player_settings(s, mut v) }
     }
@@ -324,7 +356,7 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
     let expanded = section != PLAYER_BAR
     let live = live_playback(s)
     let paused = s.player.paused
-    let fill = player_bar_style(mut v, s.player.embedded, false, s.prefs.classic_controls, s.player.visuals.bar)
+    let fill = player_bar_style(s, mut v, s.player.visuals.bar)
     let classic = s.prefs.classic_controls
     let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
     let side: f32 = if classic { 24.0 } else { 12.0 }
@@ -353,10 +385,59 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
                     player_button(s, mut v, "Subtitles", "subtitles", 20.0, section == 2,
                         .Transport(.Section(if section == 2 { PLAYER_BAR } else { 2 })))
                 }
-                player_button(s, mut v, "Playback settings", "sliders-horizontal", 20.0, expanded && section != 2,
+                player_button(s, mut v, "Playback settings", "sliders-horizontal", 20.0, section < PLAYER_BAR && section != 2,
                     .Transport(.Section(if expanded && section != 2 { PLAYER_BAR } else { 0 })))
                 player_button(s, mut v, if s.player.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, if s.player.fullscreen { "minimize" } else { "maximize" }, 20.0, false, .Fullscreen)
             }
         }
+    }
+}
+
+
+// The classic Play and Pause buttons alone change from white to the profile
+// accent. Keep their original antialiased masks and replace just these textures.
+@derive(Copy)
+struct PlayerAccent {
+    rgb: u32 = 0
+    play: ui.ImageId = ui.ImageId.none()
+    pause: ui.ImageId = ui.ImageId.none()
+}
+
+fn player_accent_pixels(name: str, rgb: u32, mut pixels: [u8]) -> bool {
+    if !glyph_pixels(glyph_mask(glyph_index(name)), false, mut pixels) { return false }
+    let bytes = ui.rgb_bytes(rgb)
+    for i in 0..2304 {
+        pixels[i*4] = bytes[0]
+        pixels[i*4+1] = bytes[1]
+        pixels[i*4+2] = bytes[2]
+    }
+    true
+}
+
+fn sync_player_accent(mut cache: PlayerAccent, rgb: u32, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    if cache.rgb == rgb && !cache.play.is_none() && !cache.pause.is_none() { return false }
+    if !cache.play.is_none() { window.release_image(cache.play) }
+    if !cache.pause.is_none() { window.release_image(cache.pause) }
+    cache = PlayerAccent { rgb }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        if player_accent_pixels("play", rgb, mut pixels) { cache.play = window.upload_image(pixels, 48, 48) }
+        if player_accent_pixels("pause-fill", rgb, mut pixels) { cache.pause = window.upload_image(pixels, 48, 48) }
+    }
+    true
+}
+
+priv fn player_accent_glyph(s: State, mut v: ui.View<Msg>, symbol: str, size: f32, amount: f32) {
+    let cache = s.posters.player_accent
+    let tinted = if symbol == "play" { cache.play } else { cache.pause }
+    if cache.rgb != s.prefs.accent_rgb || tinted.is_none() {
+        glyph(s, mut v, "glyph", symbol, size)
+        return
+    }
+    let bounds = ui.Size { w: size, h: size }
+    v.stack("glyph", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        if amount < 1.0 { glyph(s, mut v, "white", symbol, size) }
+        let style = v.style(ui.Style { opacity: amount })
+        v.image_styled("accent", bounds, tinted, style)
     }
 }

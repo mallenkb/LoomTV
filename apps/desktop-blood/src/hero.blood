@@ -165,7 +165,8 @@ priv fn hero_synopsis(mut v: ui.View<Msg>, summary: str, width: f32, size: f32) 
     let line = size * 1.45
     let text = summary.trim()
     let split = hero_break(mut v, text, width, font)
-    v.col("summary", ui.Box { w: .Fixed(width), h: .Fixed(line*2.0) }) { mut v =>
+    // Start the glyphs halfway into the pixel without changing line breaks.
+    v.col("summary", ui.Box { w: .Fixed(width + 0.5), h: .Fixed(line*2.0), pad: ui.Insets { left: 0.5 } }) { mut v =>
         if split == 0 { hero_line(mut v, "run", text, font, width, line*2.0, 1.0) }
         else {
             hero_line(mut v, "first", text[..split], font, width, line, 0.0)
@@ -176,14 +177,14 @@ priv fn hero_synopsis(mut v: ui.View<Msg>, summary: str, width: f32, size: f32) 
 
 priv fn hero_metadata(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     let size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 23.2)
-    let font = ui.Font.sized(size, ui.FACE_SEMIBOLD)
+    let font = ui.Font.sized(size + 0.0625, ui.FACE_SEMIBOLD)
     let genres = hero_label(s, i)
     let genre_width = std.num.min<f32>(v.measure_text(genres, font) + 0.5, v.width() * 0.45)
     let mark = v.style(ui.Style {
         radius: 16.0, border_w: 1.0, border: .Some(white_overlay(0.78)),
         bg: .Some(ui.Color.from_rgb(0, 0.48))
     })
-    v.row("metadata", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.5 } }) { mut v =>
+    v.row("metadata", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.col("provider", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: mark, align: .Center, justify: .Center }) { mut v =>
             glyph(s, mut v, "type", if s.items[i].kind == "Series" { "tv" } else { "clapperboard" }, 16.0)
         }
@@ -466,7 +467,7 @@ priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
                     v.image("logo", ui.Size { w: 280.0, h: 90.0 }, logo)
                     v.describe(0u8, display_title(s, i))
                 } else {
-                    v.row("heading", ui.Box {}) { mut v =>
+                    v.row("heading", ui.Box { pad: ui.Insets { left: 0.5 } }) { mut v =>
                         v.text_box("title", display_title(s, i), .Fill, .Hug, heading)
                     }
                 }

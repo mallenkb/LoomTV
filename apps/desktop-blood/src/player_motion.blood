@@ -47,6 +47,20 @@ pub struct PlayerMotion {
     pause_alpha: f32 = 0.0
 }
 
+// All three properties in player-side-panel-in share the same CSS curve.
+// Switching tabs leaves the open tray in place.
+fn tray_progress(p: PlayerState) -> f32 {
+    if !p.visuals.ready || p.section == PLAYER_BAR || !p.embedded { return 1.0 }
+    if p.visuals.expanded { p.visuals.tray } else { 0.0 }
+}
+
+fn tray_visible_width(p: PlayerState) -> f32 { 360.0 - 28.0 * (1.0 - tray_progress(p)) }
+
+fn tray_blur_radius(p: PlayerState) -> f32 {
+    if p.controls_hidden || !p.running { return 0.0 }
+    8.0 * (1.0 - tray_progress(p))
+}
+
 fn feedback_visible(f: PlayerFeedback) -> bool { f.seconds != 0 || f.volume is .Some(_) }
 
 fn advance_player_motion(mut s: State, now: u64) -> bool {
@@ -117,10 +131,10 @@ fn advance_player_motion(mut s: State, now: u64) -> bool {
     true
 }
 
-// Keep volume geometry and alpha on separate clocks. A critically damped
+// Blood exposes springs in the view and snaps them for reduced motion. A critically damped
 // spring has response 1-(1+t)*exp(-t), so recover the elapsed fraction and
-// sample the CSS ease-out instead of using the spring as a visual curve.
-fn volume_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32) -> f32 {
+// sample the specified CSS easing instead of using the spring as a visual curve.
+fn player_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32, ease_out: bool) -> f32 {
     let spring = ui.motion.Spring { duration: seconds, bounce: 0.0 }
     let level = ui.clamp01(v.spring(name, goal, ui.motion.Token { enter: spring, exit: spring }))
     if level == 0.0 || level == 1.0 { return level }
@@ -132,8 +146,14 @@ fn volume_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32) ->
         let x = 6.2831855 * t
         if 1.0 - (1.0+x)*std.f32.exp(-x) < progress { a = t } else { b = t }
     }
-    let phase = player_ease_out((a + b)*0.5)
+    let time = (a + b)*0.5
+    let phase = if ease_out { player_ease_out(time) } else { player_fade(time) }
     if goal > 0.0 { phase } else { 1.0 - phase }
+}
+
+fn player_hover(mut v: ui.View<Msg>, key: str, seconds: f32) -> f32 {
+    let hot = v.hover_within(v.scope_id().child(key))
+    player_transition(mut v, "hover-$key", if hot { 1.0 } else { 0.0 }, seconds, false)
 }
 
 fn player_motion_running(p: PlayerState) -> bool {
