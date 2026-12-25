@@ -3,6 +3,11 @@ namespace loom
 struct Coverage {
     running: bool = false
     pending: bool = false
+    paused: bool = false
+    maintenance: str = ""
+    review_path: str = ""
+    cache_entries: u64 = 0
+    cache_bytes: u64 = 0
     completed: u64 = 0
     total: u64 = 0
     notice: str = ""
@@ -17,7 +22,10 @@ struct Coverage {
 }
 
 @derive(std.Json)
-struct CoverageResult { found: u64, cached: bool }
+struct CoverageResult { found: u64, cached: bool, entries: u64 = 0, bytes: u64 = 0, removed: u64 = 0, ranges: Vec<DetectedRange> = [] }
+
+@derive(std.Json)
+struct CoverageMaintenance { operation: str, profile: str, cache: str, paths: Vec<str> = [], imdb: str = "", season: u64 = 0 }
 
 // Called before merging connected Electron records. Only files returned by
 // the scan of this profile's local folders can enter the analysis queue.
@@ -49,6 +57,8 @@ fn coverage_stop(mut s: State) needs { WorkerHost } {
     if s.coverage.running { s.coverage.notice = "Analysis stopped." }
     s.coverage.queue.clear()
     s.coverage.busy = false
+    s.coverage.paused = false
+    s.coverage.maintenance = ""
     s.coverage.running = false
     s.coverage.pending = false
 }
@@ -58,15 +68,18 @@ fn coverage_request(s: State, i: u64) -> Option<DetectionRequest> {
     let path = s.items[i].path
     let root = coverage_root(s, path)
     if root == "" { return .None }
+    let mode = skip_season_mode(s, i)
+    if mode == "chapter-only" { return .None }
     let unknown: u64 = 86401
     let opening = marker_range(s.markers, path, "intro", unknown).0
-    let peer = if opening == unknown && analyze_intro(s, i) { detection_peer(s, i, root) } else { "" }
+    let peer = if mode == "full" && opening == unknown && analyze_intro(s, i) { detection_peer(s, i, root) } else { "" }
     let intro = peer != ""
-    let recap = analyze_kind(s, "recap") && (intro || (opening >= 10 && opening <= 180)) &&
+    let recap = mode == "full" && analyze_kind(s, "recap") && (intro || (opening >= 10 && opening <= 180)) &&
         marker_range(s.markers, path, "recap", unknown).0 == unknown
-    let credits = analyze_kind(s, "credits") && marker_range(s.markers, path, "credits", unknown).0 == unknown
-    if !(intro || recap || credits) { return .None }
-    .Some(DetectionRequest { path: path.clone(), root, peer, duration: 0, intro, recap, credits,
+    let credits = mode == "full" && analyze_kind(s, "credits") && marker_range(s.markers, path, "credits", unknown).0 == unknown
+    let skipdb = skipdb_lookup(s, i, false)
+    if !(intro || recap || credits || skipdb.enabled) { return .None }
+    .Some(DetectionRequest { path: path.clone(), root, peer, skipdb, duration: 0, intro, recap, credits,
         opening: if opening == unknown { 0 } else { opening }, profile: s.prefs.profile.clone(),
         automatic: s.coverage.automatic, limits: s.prefs.skipping.limits.clone(), movie: s.items[i].kind == "Movie" })
 }
@@ -77,6 +90,15 @@ fn coverage_allowed(s: State, automatic: bool) -> bool {
 }
 
 fn coverage_scan(mut s: State, automatic: bool) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    coverage_scan_scope(mut s, automatic, "", 0)
+}
+
+fn coverage_season(s: State, i: u64, id: str, season: u64) -> bool {
+    id == "" || (s.items[i].kind == "Series" && episode_number(s.items[i].episode) / 1000 == season &&
+        skip_id_matches(s, i, id))
+}
+
+fn coverage_scan_scope(mut s: State, automatic: bool, id: str, season: u64) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
     if s.coverage.running { return }
     s.coverage.pending = false
     if !coverage_allowed(s, automatic) {
@@ -87,7 +109,9 @@ fn coverage_scan(mut s: State, automatic: bool) needs { WorkerHost, std.sys.Fs, 
     let sources = std.mem.replace(mut s.coverage.sources, Map.new<str, bool>())
     s.coverage = Coverage { automatic, sources, generation: s.profile_generation }
     for i in 0..s.items.len() {
-        if analyze_episode(s, i) && coverage_root(s, s.items[i].path) != "" { s.coverage.queue.push(i) }
+        if analyze_episode(s, i) && coverage_root(s, s.items[i].path) != "" && coverage_season(s, i, id, season) {
+            s.coverage.queue.push(i)
+        }
     }
     s.coverage.total = s.coverage.queue.len()
     if s.coverage.total == 0 {
@@ -97,6 +121,58 @@ fn coverage_scan(mut s: State, automatic: bool) needs { WorkerHost, std.sys.Fs, 
     s.coverage.running = true
     s.coverage.notice = "Analyzing local videos…"
     let _ = coverage_poll(mut s)
+}
+
+fn review_candidates(mut s: State) needs { WorkerHost, std.sys.Env } {
+    if s.coverage.running || s.scan.active || !coverage_allowed(s, false) { return }
+    let .Some(i) = find_item(s, s.settings.skip.path) else { return }
+    let .Some(request) = coverage_request(s, i) else {
+        s.settings.skip.notice = "No matching sections to review."
+        return
+    }
+    request.review = true
+    request.cache = coverage_cache()
+    if request.cache == "" || WorkerHost.start(SLOT_COVERAGE, "coverage", std.json.encode(request)) != 1i32 {
+        s.settings.skip.notice = "Could not load detected markers."
+        return
+    }
+    s.coverage.maintenance = "review"
+    s.coverage.review_path = s.settings.skip.path.clone()
+    s.coverage.generation = s.profile_generation
+    s.coverage.automatic = false
+    s.coverage.running = true
+    s.coverage.busy = true
+}
+
+fn coverage_maintenance(mut s: State, operation: str) needs { WorkerHost, std.sys.Env } {
+    if s.coverage.running || s.scan.active || !coverage_allowed(s, false) { return }
+    let request = CoverageMaintenance { operation: operation.clone(), profile: s.prefs.profile.clone(), cache: coverage_cache() }
+    if operation == "erase-season" {
+        let .Some(i) = find_item(s, s.settings.skip.path) else { return }
+        if s.items[i].kind != "Series" || coverage_root(s, s.settings.skip.path) == "" { return }
+        let key = title_key(s.items[i])
+        request.season = episode_number(s.items[i].episode) / 1000
+        if title_for_item(s, i) is .Some(t) { request.imdb = s.titles.titles[t].imdb.clone() }
+        for n in 0..s.items.len() {
+            if coverage_season(s, n, key, request.season) && coverage_root(s, s.items[n].path) != "" {
+                request.paths.push(s.items[n].path.clone())
+            }
+        }
+    }
+    if operation == "cleanup" {
+        for item in s.items {
+            if coverage_root(s, item.path) != "" { request.paths.push(item.path.clone()) }
+        }
+    }
+    if request.cache == "" || WorkerHost.start(SLOT_COVERAGE, "coverage", std.json.encode(request)) != 1i32 {
+        s.coverage.notice = "Could not start cache maintenance."
+        return
+    }
+    s.coverage.maintenance = operation.clone()
+    s.coverage.generation = s.profile_generation
+    s.coverage.automatic = false
+    s.coverage.running = true
+    s.coverage.busy = true
 }
 
 fn coverage_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
@@ -110,6 +186,31 @@ fn coverage_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.E
         let reply = worker_poll(SLOT_COVERAGE)
         if reply is .Running { return false }
         s.coverage.busy = false
+        if s.coverage.maintenance != "" {
+            let operation = s.coverage.maintenance.clone()
+            s.coverage.maintenance = ""
+            s.coverage.running = false
+            s.coverage.notice = "Could not check the analysis cache."
+            if reply is .Done(text) {
+                let result = try { std.json.decode<CoverageResult>(text)? } catch { _ => return true }
+                if operation == "review" {
+                    s.coverage.notice = ""
+                    if s.settings.skip.path != s.coverage.review_path { return true }
+                    s.settings.skip.candidates.clear()
+                    for r in result.ranges {
+                        s.settings.skip.candidates.push(r.clone())
+                    }
+                    if s.settings.skip.candidates.len() == 0 { s.settings.skip.notice = "No detected markers yet. Scan the library to look for markers." }
+                    return true
+                }
+                s.coverage.cache_entries = result.entries
+                s.coverage.cache_bytes = result.bytes
+                s.coverage.notice = if operation == "stats" { "" } else { "Removed ${result.removed} cached results." }
+                if operation == "erase-season" { s.settings.skip.notice = s.coverage.notice.clone() }
+                if operation == "rebuild" { coverage_scan(mut s, false) }
+            }
+            return true
+        }
         s.coverage.completed += 1
         if reply is .Done(text) {
             let result = try { std.json.decode<CoverageResult>(text)? } catch { _ => {
@@ -119,6 +220,11 @@ fn coverage_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.E
             if result.cached { s.coverage.reused += 1 }
             if result.found > 0 { s.coverage.found += 1 }
         } else { s.coverage.failed += 1 }
+    }
+    if s.coverage.paused && s.coverage.completed < s.coverage.total {
+        if s.coverage.notice == "Analysis paused." { return false }
+        s.coverage.notice = "Analysis paused."
+        return true
     }
     // One process and one file at a time. Pause between files during playback.
     if s.coverage.completed < s.coverage.total && s.playing != "" {
@@ -140,6 +246,7 @@ fn coverage_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.E
         return true
     }
     s.coverage.running = false
+    s.coverage.paused = false
     s.coverage.queue.clear()
     let c = s.coverage
     let notice = "Checked ${c.completed} videos. Found skip suggestions in ${c.found}."

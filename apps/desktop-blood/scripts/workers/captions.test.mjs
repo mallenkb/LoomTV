@@ -113,3 +113,68 @@ test('the packaged captions entry point performs only the requested search', () 
   assert.equal(result.files[0].path, '');
   assert.equal(result.downloaded, undefined);
 });
+
+test('auto-sync extracts the chosen embedded stream and applies only a consistent dialogue offset', () => {
+  const ffmpeg = process.env.FFMPEG_PATH || (process.platform === 'darwin'
+    ? join(import.meta.dirname, '../../out/LoomTV Blood.app/Contents/Resources/ffmpeg/mac/ffmpeg') : 'ffmpeg');
+  const video = join(root, 'episode.mkv');
+  const reference = join(root, 'dialogue.srt');
+  const signs = join(root, 'signs.srt');
+  const pad = n => String(n).padStart(2, '0');
+  const timestamp = ms => '00:' + pad(Math.floor(ms / 60_000)) + ':' + pad(Math.floor(ms / 1000) % 60)
+    + ',' + String(ms % 1000).padStart(3, '0');
+  const line = i => 'Número ' + i + ' de la colección.';
+  function subtitles(start, text = line, count = 10) {
+    return Array.from({ length: count }, (_, i) => [
+      i + 1, timestamp(start(i)) + ' --> ' + timestamp(start(i) + 1000), text(i), '',
+    ].join('\n')).join('\n');
+  }
+  const time = i => 14_000 + i * 10_000;
+  writeFileSync(reference, subtitles(time));
+  writeFileSync(signs, subtitles(time, () => 'Opening credits'));
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=16x16:r=1:d=110',
+    '-i', signs, '-i', reference, '-map', '0:v', '-map', '1:s', '-map', '2:s',
+    '-c:v', 'mpeg4', '-c:s', 'srt', video], { windowsHide: true, timeout: 15_000 });
+  const source = join(root, 'external.srt');
+  function align(content, index = 1, vtt = false) {
+    const path = vtt ? join(root, 'external.vtt') : source;
+    writeFileSync(path, vtt ? 'WEBVTT\n\n' + content.replace(/,(\d{3})/g, '.$1') : content);
+    const input = JSON.stringify({ operation: 'align', video, source: path, reference: index });
+    return JSON.parse(execFileSync(process.execPath, [worker], {
+      env: { ...process.env, FFMPEG_PATH: ffmpeg }, input, windowsHide: true, timeout: 15_000,
+    }));
+  }
+  const noMatch = { matched: false, ms: 0 };
+  const clean = subtitles(i => time(i) - 1234, i => '<i>' + line(i).toUpperCase() + '</i>');
+  assert.deepEqual(align(clean), { matched: true, ms: 1230 });
+  assert.deepEqual(align(clean, 0), noMatch);
+  assert.deepEqual(align(subtitles(i => time(i) + 750), 1, true), { matched: true, ms: -750 });
+  assert.deepEqual(align(subtitles(time)), { matched: true, ms: 0 });
+  assert.deepEqual(align(subtitles(i => time(i) - 10_000)), { matched: true, ms: 10_000 });
+  assert.deepEqual(align(subtitles(i => time(i) + 10_010)), noMatch);
+  assert.deepEqual(align(subtitles(i => time(i) - (i < 2 ? 2500 : 1000))), { matched: true, ms: 1000 });
+  assert.deepEqual(align(subtitles(i => time(i) - (i < 3 ? 2500 : 1000))), noMatch);
+  assert.deepEqual(align(subtitles(time, line, 7)), noMatch);
+  assert.deepEqual(align(subtitles(time, i => line(i < 3 ? 0 : i))), noMatch);
+});
+
+test('alignment rejects URLs, relative paths, symlinked tracks and invalid stream numbers', () => {
+  const video = join(root, 'placeholder.mkv');
+  const source = join(root, 'placeholder.srt');
+  writeFileSync(video, 'test');
+  writeFileSync(source, 'test');
+  const invalid = [{ video: 'https://example.invalid/movie' }, { source: 'captions.srt' }, { reference: -1 },
+    { source: 'https://example.invalid/movie.srt' }, { reference: '0:s:1' }, { source: video }];
+  if (process.platform !== 'win32') {
+    const link = join(root, 'linked.srt');
+    symlinkSync(source, link);
+    invalid.push({ source: link });
+  }
+  for (const patch of invalid) {
+    const input = JSON.stringify({ operation: 'align', video, source, reference: 0, ...patch });
+    const result = spawnSync(process.execPath, [worker], { input, windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, '');
+  }
+});

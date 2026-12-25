@@ -1,0 +1,288 @@
+namespace loom
+
+const SAMPLE_DURATION: u64 = 1470
+
+// The sample has no media session, history or persistent preferences.
+struct ControlSample {
+    volume: u64 = 75
+    paused: bool = false
+    muted: bool = false
+    remaining: bool = false
+    position: u64 = 603
+    scrub: Scrub = Scrub {}
+}
+
+enum SampleAction { Pause, Mute, Time, Skip(bool), Position(u64), Range(RangeAction), Ignore }
+
+// Rank once when the tab opens, avoiding a library scan on each drag.
+fn preview_item(s: State) -> Option<u64> {
+    if s.locked || s.prefs.child { return .None }
+    let rank: u64 = 6
+    let best: Option<u64> = .None
+    for i in 0..s.items.len() {
+        let path = backdrop_path(s, i)
+        if path == "" { continue }
+        let score: u64 = if is_anime(s, i) { 0 } else if s.items[i].kind == "Series" { 1 } else { 2 }
+        if s.items[i].backdrop == "" && path == cover_path(s, i) { score += 3 }
+        if score < rank { rank = score; best = .Some(i) }
+        if rank == 0 { break }
+    }
+    best
+}
+
+fn preview_backdrop_key(s: State) -> str {
+    if s.locked || s.prefs.child { return "" }
+    let target = if s.settings.sample_item is .Some(i) && i < s.items.len() { s.settings.sample_item }
+        else { preview_item(s) }
+    let .Some(i) = target else { return "" }
+    let path = backdrop_path(s, i)
+    if path == "" { "" } else { "hero|$path" }
+}
+
+// Route the shared transport through an allowlist. Panel and fullscreen
+// buttons have no effect here, as in the desktop's PlayerControlPreview.
+fn control_message(sample: bool, move message: Msg) -> Msg {
+    if !sample { return move message }
+    let action: SampleAction = match move message {
+        .Pause => .Pause
+        .Mute => .Mute
+        .Seek(forward) => .Skip(forward)
+        .SeekTo(value) => .Position(value)
+        .Transport(.TimeDisplay) => .Time
+        .Transport(.Scrub(edit)) => .Range(move edit)
+        _ => .Ignore
+    }
+    .Settings(.Sample(move action))
+}
+
+fn edit_control_sample(mut sample: ControlSample, move action: SampleAction) {
+    match move action {
+        .Pause => sample.paused = !sample.paused
+        .Mute => sample.muted = !sample.muted
+        .Time => sample.remaining = !sample.remaining
+        .Position(value) => sample.position = std.num.min<u64>(value, SAMPLE_DURATION)
+        .Skip(forward) => sample.position = scrub_step(sample.position, SAMPLE_DURATION, 10, forward)
+        .Range(.Focus(volume, on)) => {
+            if on { sample.scrub.focus = .Some(volume) }
+            else if sample.scrub.focus == .Some(volume) { sample.scrub.focus = .None }
+        }
+        .Range(.Edit(edit)) => {
+            let focus = sample.scrub.focus
+            sample.scrub = edit
+            sample.scrub.focus = focus
+            if edit.kind is .End {
+                if edit.volume {
+                    sample.volume = std.num.min<u64>(edit.value, 100)
+                    sample.muted = false
+                } else { sample.position = std.num.min<u64>(edit.value, SAMPLE_DURATION) }
+            }
+        }
+        .Ignore => {}
+    }
+}
+
+fn control_sample_state(s: State, width: f32) -> State {
+    let sample = s.settings.sample
+    let prefs = initial_preferences(0)
+    prefs.classic_controls = s.prefs.classic_controls
+    prefs.accent_rgb = s.prefs.accent_rgb
+    prefs.volume = sample.volume
+    prefs.skip_forward_seconds = 10
+    let player = PlayerState {
+        running: false, loaded: true, embedded: true, paused: sample.paused, muted: sample.muted,
+        remaining_time: sample.remaining, seconds: sample.position, duration: SAMPLE_DURATION,
+        error: "", scrub: sample.scrub
+    }
+    State {
+        prefs: move prefs, player: move player, items: [], results: [],
+        settings: SettingsView { sample_width: width }, posters: Posters { icons: s.posters.icons.clone() }
+    }
+}
+
+priv fn preview_controls(s: State, mut v: ui.View<Msg>) {
+    let width = v.width() - sidebar_width(mut v) - frame_inset(mut v) * 2.0 - 32.0
+    if width <= 0.0 { return }
+    let key = preview_backdrop_key(s)
+    let image = poster_id(s.posters, key)
+    let sample = control_sample_state(s, width)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)), clip_children: true, radius: 12.0 })
+    v.stack("sample", ui.Box { style, w: .Fill, h: .Fixed(320.0) }) { mut v =>
+        if !image.is_none() {
+            // The cached hero image has a taller crop than this player.
+            // Fill the sample with a centered crop and keep its proportions.
+            let aspect: f32 = 1200.0 / 684.0
+            for entry in s.posters.entries {
+                if entry.path == key && entry.aspect > 0 { aspect = entry.aspect.to_f32() / 1000.0; break }
+            }
+            let w = std.num.max<f32>(width, 320.0 * aspect)
+            v.row("backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.image("art", ui.Size { w, h: w / aspect }, image)
+            }
+        }
+        v.col("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            transport_strip(sample, mut v)
+        }
+    }
+    v.describe(0u8, if s.prefs.classic_controls { "Classic episode controls preview" } else { "Pill episode controls preview" })
+}
+
+priv fn accent_choice(s: State, mut v: ui.View<Msg>, name: str, rgb: u32) {
+    let selected = rgb == s.prefs.accent_rgb
+    let color = ui.Color.from_rgb(rgb, 1.0)
+    let base = ui.Color.from_rgb(0x0b0b0b, 1.0)
+    let style = control_style(mut v, name, ui.Style {
+        radius: 18.0, border_w: 1.0, border: .Some(if selected { color } else { white_overlay(0.05) }),
+        bg: .Some(if selected { base.mix_srgb(color, 0.12) } else { base }), hover_bg: .Some(white_overlay(0.10))
+    })
+    let dot = v.style(ui.Style { bg: .Some(color), radius: 8.0 })
+    let label = type_style(mut v, 14.0, if selected { ink() } else { muted() }, false)
+    v.row(name, ui.Box { style, w: .Hug, h: .Fixed(36.0), gap: 8.0, pad: ui.Insets.xy(13.0, 0.0), align: .Center }) { mut v =>
+        v.row("sample", ui.Box { style: dot, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+            if selected { v.text("check", "✓", type_style(mut v, 10.0, accent_label(rgb), true)) }
+        }
+        v.text("name", name, label)
+    }
+    v.on_click(.Settings(.Accent(rgb)))
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, name)
+}
+
+priv fn style_picker(mut v: ui.View<Msg>, key: str, left: str, right: str, second: bool, disabled: bool,
+    choose: |bool| -> SettingsAction) {
+    let style = v.style(ui.Style {
+        radius: 18.0, border_w: 1.0, border: .Some(white_overlay(0.05)), opacity: if disabled { 0.5 } else { 1.0 },
+        bg: .Some(ui.Color.from_rgb(0x0b0b0b, 1.0))
+    })
+    v.row(key, ui.Box { style, w: .Hug, h: .Fixed(36.0), pad: ui.Insets.all(3.0) }) { mut v =>
+        for side in [false, true] {
+            let selected = side == second
+            let text = if side { right } else { left }
+            let label = type_style(mut v, 14.0, if selected { black() } else { muted() }, false)
+            let option = control_style(mut v, text, ui.Style { radius: 15.0, hover_bg: .Some(white_overlay(0.08)) })
+            v.stack(text, ui.Box { style: option, h: .Fixed(30.0), w: .Hug }) { mut v =>
+                if selected { selection_capsule(mut v, "appearance-$key", 15.0) }
+                v.row("cell", ui.Box { h: .Fill, w: .Hug, pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
+                    v.text("label", text, label)
+                }
+            }
+            if !disabled {
+                v.on_click(.Settings(choose(side)))
+                v.on_key(.Left, ui.Mods {}, .Settings(choose(false)))
+                v.on_key(.Right, ui.Mods {}, .Settings(choose(true)))
+            }
+            v.describe(if selected { ui.SELECTED } else { 0u8 }, text)
+        }
+    }
+}
+
+priv fn cast_example(s: State, mut v: ui.View<Msg>) {
+    let compact = s.prefs.layout.compact_cast
+    let bg = v.style(ui.Style { bg: .Some(white_overlay(0.10)), radius: 12.0 })
+    let avatar = v.style(ui.Style { bg: .Some(white_overlay(0.12)), radius: 16.0 })
+    let name = type_style(mut v, 12.0, ink(), true)
+    let role = type_style(mut v, 10.0, muted(), false)
+    v.col("sample", ui.Box { style: bg, w: .Fixed(280.0), pad: ui.Insets.all(10.0), gap: 10.0 }) { mut v =>
+        v.row("character", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if compact {
+                v.row("portrait", ui.Box { style: avatar, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                    v.text("initials", "MA", role)
+                }
+            }
+            v.col("labels", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("name", "Mikasa Ackerman", name)
+                v.text("role", "Character", role)
+                if compact { v.text("voice", "(Yui Ishikawa)", role) }
+            }
+            if compact { glyph(s, mut v, "actor", "user-round", 16.0) }
+        }
+        if !compact {
+            settings_line(mut v, "line")
+            v.row("actor", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                glyph(s, mut v, "portrait", "user-round", 16.0)
+                v.col("labels", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("name", "Yui Ishikawa", name)
+                    v.text("role", "Voice actor", role)
+                }
+            }
+        }
+    }
+}
+
+fn settings_appearance(s: State, mut v: ui.View<Msg>) {
+    let card = settings_card(mut v, 0.0)
+    let label = type_style(mut v, 14.0, ink(), false)
+    let note = type_style(mut v, 12.0, muted(), false)
+    let stack = ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 14.0) }
+    let classic = s.prefs.layout.classic_home
+    v.col("theme", ui.Box {}) { mut v =>
+        playback_group(mut v, "THEME")
+        v.col("body", ui.Box { style: card }) { mut v =>
+            v.row("mode", playback_row()) { mut v =>
+                playback_caption(mut v, "Appearance", if classic { "Dark or light surfaces across the app." } else { "The Modern Home layout is always dark." })
+                style_picker(mut v, "appearance", "Dark", "Light", classic && s.prefs.layout.light_mode, !classic, |light| .LightMode(light))
+            }
+            settings_line(mut v, "accent-line")
+            v.col("accent", stack) { mut v =>
+                v.col("labels", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("title", "Accent color", label)
+                    v.text("hint", "Used for buttons, progress, and selection.", note)
+                }
+                v.row("swatches", ui.Box { gap: 8.0 }) { mut v =>
+                    accent_choice(s, mut v, "Sunbeam", 0xfc9c03)
+                    accent_choice(s, mut v, "Ember", 0xe20c17)
+                    accent_choice(s, mut v, "Cobalt", 0x0367fc)
+                    accent_choice(s, mut v, "Tide", 0x05d3eb)
+                    accent_choice(s, mut v, "Aurora", 0x9449fc)
+                }
+            }
+            settings_line(mut v, "loader-line")
+            loader_options(s, mut v)
+        }
+    }
+    v.col("controls", ui.Box {}) { mut v =>
+        playback_group(mut v, "PLAYER")
+        v.col("body", ui.Box { style: card }) { mut v =>
+            v.row("style", playback_row()) { mut v =>
+                playback_caption(mut v, "Player control style", "Pill uses frosted rounded backgrounds, a full-width timeline, and volume that expands on hover.")
+                style_picker(mut v, "player", "Pill", "Classic", s.prefs.classic_controls, false, |side| .ControlStyle(side))
+            }
+            settings_line(mut v, "preview-line")
+            v.col("preview", stack) { mut v =>
+                v.text_box("title", "Preview", .Fill, .Fixed(20.0), label)
+                preview_controls(s, mut v)
+            }
+        }
+    }
+    v.col("hero", ui.Box {}) { mut v =>
+        playback_group(mut v, "HOME")
+        v.col("body", ui.Box { style: card }) { mut v =>
+            v.row("layout", playback_row()) { mut v =>
+                playback_caption(mut v, "Home layout", "Modern has a full-bleed hero. Classic is a denser grid.")
+                style_picker(mut v, "home", "Modern", "Classic", classic, false, |side| .HomeStyle(side))
+            }
+            if !classic {
+                settings_line(mut v, "last-line")
+                v.row("last", playback_row()) { mut v =>
+                    let name = "Show the last watched title at the top"
+                    playback_caption(mut v, name, "Replaces the featured title in the hero.")
+                    preference_switch(s, mut v, "toggle", name, !s.prefs.featured_mode, .Settings(.FeaturedMode))
+                }
+            }
+            settings_line(mut v, "rating-line")
+            v.row("ratings", playback_row()) { mut v =>
+                playback_caption(mut v, "Show ratings", "Provider logos and scores on posters and detail pages.")
+                preference_switch(s, mut v, "toggle", "Show ratings", s.prefs.layout.show_ratings, .Settings(.ShowRatings))
+            }
+        }
+    }
+    v.col("anime", ui.Box {}) { mut v =>
+        playback_group(mut v, "ANIME")
+        v.row("cast", ui.Box { style: card, align: .Center, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            v.col("description", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.text("title", "Cast card style", label)
+                v.text("hint", "How character and voice actor credits appear.", note)
+                cast_example(s, mut v)
+            }
+            style_picker(mut v, "cast-layout", "Standard", "Compact", s.prefs.layout.compact_cast, false, |side| .CastStyle(side))
+        }
+    }
+}

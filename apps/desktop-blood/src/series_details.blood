@@ -267,7 +267,7 @@ priv fn series_episode(s: State, j: u64, panel: SeriesPanel, mut v: ui.View<Msg>
                     v.row("body", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         let summary = if ep.summary == "" { "No episode description available." } else { ep.summary.clone() }
                         v.text_box("summary", summary, .Fill, .Fixed(36.0), note)
-                        if ep.rating > 0 { v.text("rating", "★ ${rating_text(ep.rating)}", badge) }
+                        if s.prefs.layout.show_ratings && ep.rating > 0 { v.text("rating", "★ ${rating_text(ep.rating)}", badge) }
                     }
                 }
             }

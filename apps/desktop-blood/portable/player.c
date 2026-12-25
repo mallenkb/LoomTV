@@ -119,7 +119,7 @@ static uint64_t spawn_player(uint64_t network) {
     if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                     allow, sizeof allow, NULL, NULL)) goto done;
     wchar_t args[512] = L"mpv.exe --no-config --no-terminal --no-input-terminal --idle=once "
-        L"--input-ipc-client=fd://0 --no-ytdl --no-load-scripts --stop-screensaver=yes "
+        L"--input-ipc-client=fd://0 --no-ytdl --no-load-scripts --stop-screensaver=yes --sub-auto=no "
         L"--force-media-title=LoomTV --title=LoomTV";
     if (network) wcscat(args, L" --no-access-references --no-autoload-files --tls-verify=yes --no-load-unsafe-playlists");
     PROCESS_INFORMATION process = {0};
@@ -169,7 +169,7 @@ static uint64_t spawn_player(uint64_t network) {
     channel = pair[0];
     char *args[] = {
         "mpv", "--no-config", "--no-terminal", "--no-input-terminal", "--idle=once",
-        "--input-ipc-client=fd://0", "--no-ytdl", "--no-load-scripts", "--stop-screensaver=yes",
+        "--input-ipc-client=fd://0", "--no-ytdl", "--no-load-scripts", "--stop-screensaver=yes", "--sub-auto=no",
         "--force-media-title=LoomTV", "--title=LoomTV",
         network ? "--no-access-references" : NULL, "--no-autoload-files", "--tls-verify=yes",
         "--no-load-unsafe-playlists", NULL

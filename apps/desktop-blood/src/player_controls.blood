@@ -26,7 +26,8 @@ fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32
     let play = icon == "play" || icon == "pause"
     let key = if sound { "sound" } else if play { "toggle" } else { label }
     let group = sound || icon == "subtitles" || icon == "sliders-horizontal" || icon == "maximize" || icon == "minimize"
-    let wide = icon == "list-ordered" && v.width() > 900.0
+    let sample = s.settings.sample_width > 0.0
+    let wide = icon == "list-ordered" && (if sample { s.settings.sample_width } else { v.width() }) > 900.0
     let side: f32 = if !classic { 40.0 } else if play { 56.0 } else { 44.0 }
     let w = if wide { 106.0 } else { side }
     let radius: f32 = if !classic || play { side * 0.5 } else { 8.0 }
@@ -52,12 +53,12 @@ fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32
         }
         // Render only the icon. Keep the accessible name on the hit target.
         let target = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), pressed_bg: .Some(white_overlay(0.10)) })
-        v.button_box("target", "", .Fill, .Fill, target, move msg)
+        v.button_box("target", "", .Fill, .Fill, target, control_message(sample, move msg))
         v.describe(if active { ui.SELECTED } else { 0u8 }, label)
         if sound {
             v.on_input(|move ev| {
-                if ev.kind is .Focus { return .Send(.Transport(.Scrub(.Focus(true, true)))) }
-                if ev.kind is .Blur { return .Send(.Transport(.Scrub(.Focus(true, false)))) }
+                if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, true))))) }
+                if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, false))))) }
                 .Pass
             })
         }
@@ -172,7 +173,7 @@ fn player_time_display(s: State, mut v: ui.View<Msg>) {
         v.text("divider", "/", slash)
         if classic { v.text("duration", total, soft) } else { v.text_box("duration", total, .Fixed(right), .Fixed(18.0), soft) }
     }
-    v.on_click(.Transport(.TimeDisplay))
+    v.on_click(control_message(s.settings.sample_width > 0.0, .Transport(.TimeDisplay)))
     v.describe(0u8, if s.player.remaining_time { "Show elapsed time" } else { "Show remaining time" })
 }
 
@@ -196,7 +197,7 @@ fn player_timeline(s: State, mut v: ui.View<Msg>) {
         }
         v.text_box("now", label, .Fill, .Fixed(24.0), text)
     } else if s.player.duration > 0 {
-        let width = v.width()
+        let width = if s.settings.sample_width > 0.0 { s.settings.sample_width } else { v.width() }
         if s.prefs.classic_controls {
             v.row("timeline", ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
                 player_time_display(s, mut v)
@@ -256,8 +257,11 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
         transport_divider(s, mut v)
         player_button(s, mut v, "Channel list", "list-ordered", 20.0, false, .Transport(.Section(9)))
         player_button(s, mut v, "Guide", "layout-grid", 20.0, false, .Transport(.Section(10)))
-    } else if playing_series(s) {
-        if find_item(s, s.playing) is .Some(i) {
+    } else if s.settings.sample_width > 0.0 || playing_series(s) {
+        if s.settings.sample_width > 0.0 {
+            player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, .SeekTo(0))
+            player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, .SeekTo(0))
+        } else if find_item(s, s.playing) is .Some(i) {
             // Both arrows stay in place at either end of the series.
             let previous: Msg = if nearby_episode(s, i, false) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }
             let next: Msg = if nearby_episode(s, i, true) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }

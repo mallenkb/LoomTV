@@ -5,14 +5,18 @@
 static void require(BOOL ok, const char *step) {
     if (!ok) { fprintf(stderr, "Failed: %s\n", step); exit(1); }
 }
-static BOOL sendPlayer(NSArray *command) {
-    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:@{@"command":command} options:0 error:NULL] mutableCopy];
+static BOOL requestPlayer(NSArray *command, NSInteger request) {
+    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:@{@"command":command, @"request_id":@(request)} options:0 error:NULL] mutableCopy];
     [line appendBytes:"\n" length:1];
     return loom_player_write(line.bytes,line.length) == 1;
 }
+static BOOL sendPlayer(NSArray *command) {
+    return requestPlayer(command, 0);
+}
 static double position;
 static BOOL loaded, paused, ended, rejected;
-static NSInteger tracks;
+static NSInteger tracks, secondary, reply;
+static BOOL accepted;
 static void pump(void) {
     @autoreleasepool {
         uint8_t bytes[65536];
@@ -23,12 +27,17 @@ static void pump(void) {
             NSDictionary *msg=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:count] options:0 error:NULL];
             if ([msg[@"event"] isEqual:@"file-loaded"]) loaded=YES;
             if ([msg[@"event"] isEqual:@"end-file"] && [msg[@"reason"] isEqual:@"error"]) rejected=YES;
+            if ([msg[@"request_id"] integerValue]>=2) {
+                reply=[msg[@"request_id"] integerValue];
+                accepted=[msg[@"error"] isEqual:@"success"];
+            }
             id value=msg[@"data"];
             if (!value || value==NSNull.null) continue;
             if ([msg[@"name"] isEqual:@"time-pos"]) position=[value doubleValue];
             if ([msg[@"name"] isEqual:@"pause"]) paused=[value boolValue];
             if ([msg[@"name"] isEqual:@"eof-reached"]) ended=[value boolValue];
             if ([msg[@"name"] isEqual:@"track-list"]) tracks=[value count];
+            if ([msg[@"name"] isEqual:@"secondary-sid"]) secondary=[value integerValue];
         }
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     }
@@ -102,6 +111,37 @@ static void closeEngine(void) {
     tracks = 0;
 }
 
+static void captionAppearance(LMEngine *core) {
+    uint64_t before=sampleFrame(core->view);
+    NSArray *settings = @[
+        @[@"sub-font-size", @48], @[@"sub-bold", @"yes"], @[@"sub-border-style", @"background-box"],
+        @[@"sub-shadow-offset", @6], @[@"sub-color", @"#ffffff00"], @[@"sub-border-color", @"#ff000000"],
+        @[@"sub-back-color", @"#b3000000"], @[@"sub-border-size", @0], @[@"sub-pos", @82]
+    ];
+    for (NSArray *pair in settings) {
+        require(sendPlayer(@[@"set_property", pair[0], pair[1]]), [pair[0] UTF8String]);
+    }
+    until(^BOOL{ return [property(core,"sub-font-size") intValue]==48 &&
+        [property(core,"sub-pos") intValue]==82 &&
+        [property(core,"sub-border-style") isEqual:@"background-box"] &&
+        sampleFrame(core->view)!=before; }, "subtitle appearance changes the paused frame");
+    require(sendPlayer(@[@"observe_property",@9,@"secondary-sid"]), "observe secondary selection");
+    require(sendPlayer(@[@"sub-add",@"second.srt",@"auto"]), "add a second subtitle file");
+    until(^BOOL{ return tracks>=5; }, "second file attached");
+    require(sendPlayer(@[@"set_property",@"secondary-sid",@2]), "choose second subtitle");
+    until(^BOOL{ return secondary==2 && [property(core,"sub-text") isEqual:@"Second"] &&
+        [property(core,"secondary-sub-text") isEqual:@"Alternate"]; }, "simultaneous primary and secondary cues");
+    NSArray *list = property(core,"track-list");
+    for (NSDictionary *track in list) {
+        if (![track[@"type"] isEqual:@"sub"]) continue;
+        require([track[@"external"] boolValue] && [track[@"external-filename"] length]>0, "external track path");
+        require([track[@"main-selection"] integerValue]==[track[@"id"] integerValue]-1, "primary vs secondary selection");
+    }
+    require(sendPlayer(@[@"set_property",@"secondary-sid",@"no"]), "turn off second subtitle");
+    until(^BOOL{ return !secondary && [property(core,"sub-text") isEqual:@"Second"]; }, "primary cue preserved");
+    puts("Rendered caption appearance changes and two simultaneous subtitle tracks.");
+}
+
 static void pictureAndSound(LMEngine *core) {
     require(sendPlayer(@[@"set_property", @"video-aspect-override", @"4:3"]), "change aspect ratio");
     require(fabs([property(core, "video-aspect-override") doubleValue] - 4.0/3) < .01, "aspect ratio applied");
@@ -147,11 +187,12 @@ static void streamFixture(const char *library, const char *url, const char *ca, 
 int main(int argc,char **argv) {
     @autoreleasepool {
         alarm(35);
-        require(argc==5,"library, playlist and fixture CAs");
+        require(argc==6,"library, playlist, fixture CAs and detected offset");
         [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyProhibited];
         LMEngine *core = openEngine(argv[1]);
         require(sendPlayer(@[@"loadfile",@"sample.mkv"]), "loadfile");
         until(^BOOL{return loaded && tracks>=3 && position>.35;},"video playback and audio tracks");
+        require(tracks==3, "local sidecar discovery is off until an adult opts in");
         uint64_t first=sampleFrame(core->view);
         require(sendPlayer(@[@"set_property",@"pause",@YES]), "pause");
         until(^BOOL{return paused;},"paused event");
@@ -163,11 +204,15 @@ int main(int argc,char **argv) {
         require(sendPlayer(@[@"set_property",@"audio-delay",@0.05]),"audio sync");
         require(sendPlayer(@[@"set_property",@"volume",@42]),"volume");
         require(sendPlayer(@[@"cycle",@"mute"]),"mute");
-        require(sendPlayer(@[@"sub-add",@"sample.srt",@"select"]),"subtitle");
-        until(^BOOL{return tracks>=4;},"subtitle attached");
+        require(requestPlayer(@[@"sub-add",@"missing.srt",@"select"],2), "queue missing subtitle");
+        until(^BOOL{return reply==2;}, "subtitle error response");
+        require(!accepted && !ended, "missing subtitle rejected without stopping playback");
+        require(requestPlayer(@[@"sub-add",@"sample.srt",@"select"],3),"subtitle");
+        until(^BOOL{return tracks>=4 && reply==3 && accepted;},"subtitle attached and acknowledged");
         puts("Changed audio track, sync, volume and mute. Loaded subtitle.");
         // Both seek targets straddle a cue change within one 250 ms step.
         until(^BOOL{return [property(core,"sub-text") isEqual:@"Second"];},"cue after seek");
+        captionAppearance(core);
         require(sendPlayer(@[@"set_property",@"sub-delay",@0.25]),"delay captions");
         until(^BOOL{return [property(core,"sub-text") isEqual:@"First"];},"delayed cue");
         require(sendPlayer(@[@"set_property",@"speed",@1.5]),"change speed with captions");
@@ -191,6 +236,26 @@ int main(int argc,char **argv) {
         until(^BOOL{return ended && position>8.5;},"end of file");
         puts("Frame forward, frame back, playback speed, resume and end of file passed.");
         closeEngine();
+        core = openEngine(argv[1]);
+        require(sendPlayer(@[@"set_property",@"options/sub-auto",@"exact"]), "enable adult sidecar discovery");
+        require(sendPlayer(@[@"loadfile",@"sample.mkv"]), "reload video with matching captions");
+        until(^BOOL{return loaded && tracks==4 && position>.35;}, "only exact local subtitle discovered");
+        closeEngine();
+        puts("Verified isolated playback without sidecars and adult playback with an exact match.");
+        core = openEngine(argv[1]);
+        require(sendPlayer(@[@"loadfile",@"align.mkv"]), "open alignment fixture");
+        until(^BOOL{return loaded && tracks==2;}, "reference track loaded");
+        require(sendPlayer(@[@"set_property",@"sid",@1]), "select embedded reference");
+        require(sendPlayer(@[@"set_property",@"pause",@YES]), "pause for alignment");
+        require(sendPlayer(@[@"seek",@3.5,@"absolute+exact"]), "seek to reference");
+        until(^BOOL{return paused && [property(core,"sub-text") isEqual:@"Example dialogue number 1"];}, "embedded reference cue");
+        require(requestPlayer(@[@"sub-add",@"early.srt",@"select"],4), "select mistimed external captions");
+        until(^BOOL{return reply==4 && accepted && [property(core,"sid") integerValue]==2 &&
+            ![property(core,"sub-text") length];}, "external cue ends early");
+        require(sendPlayer(@[@"set_property",@"sub-delay",@(atoi(argv[5])/1000.0)]), "apply computed alignment");
+        until(^BOOL{return [property(core,"sub-text") isEqual:@"Example dialogue number 1"];}, "aligned external cue");
+        closeEngine();
+        puts("Computed a 1.25 second offset with the packaged worker and verified the aligned cue in libmpv.");
         require(!isHTTPSPlaylist(@"https://127.0.0.1/clip.ts?name=x.m3u8") &&
                 !isHTTPSPlaylist(@"http://127.0.0.1/clip.m3u8") &&
                 isHTTPSPlaylist(@"https://127.0.0.1/clip.M3U8?test=1"), "HLS opt-in scope");

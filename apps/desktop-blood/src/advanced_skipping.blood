@@ -6,11 +6,19 @@ namespace loom
 pub struct SkipOptions {
     limits: SkipLimits = SkipLimits {},
     exclusions: Vec<str> = [],
+    season_modes: Vec<SkipSeasonMode> = [],
+    rejected: Vec<SkipRange> = [],
+    excluded_series: Vec<str> = [],
+    excluded_movies: Vec<str> = [],
+    excluded_seasons: Vec<str> = [],
     analyze_specials: bool = false,
     suppress_first_intro: bool = false,
+    skipdb: bool = false,
     intro: bool = true,
     recap: bool = true,
+    outro: bool = true,
     credits: bool = true,
+    preview: bool = true,
     prompt_intro: bool = true,
     prompt_recap: bool = true,
     prompt_credits: bool = true,
@@ -18,12 +26,15 @@ pub struct SkipOptions {
     prompt_preview: bool = true,
 }
 
-enum SkipSetting { Specials, FirstIntro, Intro, Recap, Credits, PromptIntro, PromptRecap, PromptCredits, PromptOutro, PromptPreview }
+enum SkipSetting { Specials, FirstIntro, SkipDB, Intro, Recap, Outro, Credits, Preview, PromptIntro, PromptRecap, PromptCredits, PromptOutro, PromptPreview }
 
 fn toggle_skipping(mut options: SkipOptions, move choice: SkipSetting) {
     match move choice {
         .Specials => options.analyze_specials = !options.analyze_specials
         .FirstIntro => options.suppress_first_intro = !options.suppress_first_intro
+        .SkipDB => options.skipdb = !options.skipdb
+        .Outro => options.outro = !options.outro
+        .Preview => options.preview = !options.preview
         .Intro => options.intro = !options.intro
         .Recap => options.recap = !options.recap
         .Credits => options.credits = !options.credits
@@ -41,7 +52,8 @@ fn analyze_kind(s: State, kind: str) -> bool {
         "intro" => options.intro
         "recap" => options.recap
         "credits" => options.credits
-        "outro" | "preview" => true
+        "outro" => options.outro
+        "preview" => options.preview
         _ => false
     }
 }
@@ -61,7 +73,7 @@ fn skip_prompt(s: State, kind: str) -> bool {
 fn analyze_episode(s: State, i: u64) -> bool {
     if i >= s.items.len() || s.locked || s.prefs.child { return false }
     let item = s.items[i]
-    if skip_path_excluded(s.prefs.skipping, item.path) { return false }
+    if skip_path_excluded(s.prefs.skipping, item.path) || skip_id_excluded(s, i) { return false }
     if item.kind != "Series" || item.episode == "" || s.prefs.skipping.analyze_specials { return true }
     episode_number(item.episode) >= 1000
 }
@@ -75,7 +87,6 @@ fn analyze_intro(s: State, i: u64) -> bool {
 fn analyze_current(s: State, kind: str) -> bool {
     if !analyze_kind(s, kind) || s.locked || s.prefs.child { return false }
     if skip_path_excluded(s.prefs.skipping, s.playing) { return false }
-    if s.prefs.skipping.analyze_specials && (kind != "intro" || !s.prefs.skipping.suppress_first_intro) { return true }
     if find_item(s, s.playing) is .Some(i) {
         return if kind == "intro" { analyze_intro(s, i) } else { analyze_episode(s, i) }
     }
@@ -104,8 +115,10 @@ priv fn skip_category(s: State, mut v: ui.View<Msg>, label: str, key: str, move 
         v.text("detect", "Detect", soft)
         preference_switch(s, mut v, "analyze", "Detect $key", analyze_kind(s, key), .Settings(.Skipping(move detection)))
         v.spacer("gap", .Fixed(12.0), .Fixed(1.0))
-        v.text("prompt", "Show skip button", soft)
-        preference_switch(s, mut v, "offer", "Show skip button for $key", skip_prompt(s, key), .Settings(.Skipping(move prompt)))
+        v.text("prompt", "Show a skip button", soft)
+        if analyze_kind(s, key) {
+            preference_switch(s, mut v, "offer", "Show skip button for $key", skip_prompt(s, key), .Settings(.Skipping(move prompt)))
+        } else { v.text_box("off", "Off", .Fixed(40.0), .Fixed(20.0), soft) }
     }
     skip_limits(s, mut v, key)
 }
@@ -118,20 +131,36 @@ fn advanced_skipping(s: State, mut v: ui.View<Msg>) {
     let header = v.style(ui.Style { hover_bg: .Some(white_overlay(0.05)), radius: 12.0 })
     v.col("advanced-skipping", ui.Box { style: card }) { mut v =>
         v.row("header", ui.Box { style: header, gap: 12.0, h: .Fixed(71.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            playback_caption(mut v, "Advanced skipping", "Section types, length limits, exclusions and manual markers.")
+            playback_caption(mut v, "Advanced skipping", "Section types, length limits, exclusions, maintenance, and manual markers.")
             glyph(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
         }
         v.on_click(.Settings(.Expand(SKIPPING_GROUP)))
         v.describe(0u8, if expanded { "Collapse advanced skipping" } else { "Expand advanced skipping" })
         if expanded {
             skip_rule(s, mut v, "Analyze Season 0 specials", "", options.analyze_specials, .Specials)
-            skip_rule(s, mut v, "Skip intro detection on first episodes", "A season’s first episode often has a unique opening.", options.suppress_first_intro, .FirstIntro)
-            skip_category(s, mut v, "Intro", "intro", .Intro, .PromptIntro)
-            skip_category(s, mut v, "Recap", "recap", .Recap, .PromptRecap)
-            skip_category(s, mut v, "Credits", "credits", .Credits, .PromptCredits)
-            skip_rule(s, mut v, "Show Skip Outro", "", options.prompt_outro, .PromptOutro)
-            skip_rule(s, mut v, "Show Skip Preview", "", options.prompt_preview, .PromptPreview)
-            skip_exclusions(s, mut v)
+            skip_rule(s, mut v, "Skip intro detection on first episodes", "A season's first episode often has a unique opening.", options.suppress_first_intro, .FirstIntro)
+            skip_rule(s, mut v, "Use SkipDB", "Experimental. Uses community markers when local analysis finds none.", options.skipdb, .SkipDB)
+            let panel = s.settings.skip
+            skip_disclosure(s, mut v, "sections", "Section types", "Which sections to detect, when to show a skip button, and their length limits.", panel.sections)
+            if panel.sections {
+                skip_group(mut v, "opening", "INTRO AND RECAP")
+                skip_category(s, mut v, "Intro", "intro", .Intro, .PromptIntro)
+                skip_category(s, mut v, "Recap", "recap", .Recap, .PromptRecap)
+                skip_group(mut v, "ending", "OUTRO, CREDITS, AND PREVIEW")
+                skip_category(s, mut v, "Outro", "outro", .Outro, .PromptOutro)
+                skip_category(s, mut v, "Credits", "credits", .Credits, .PromptCredits)
+                skip_category(s, mut v, "Preview", "preview", .Preview, .PromptPreview)
+            }
+            skip_disclosure(s, mut v, "exclusions", "Exclusions", "Series, movies, seasons, and folders that are never analyzed.", panel.exclusions)
+            if panel.exclusions {
+                skip_id_controls(s, mut v)
+                v.col("path-settings", ui.Box {}) { mut v => skip_exclusions(s, mut v) }
+            }
+            let c = s.coverage
+            skip_disclosure(s, mut v, "maintenance", "Maintenance", "${c.cache_entries} cached results · ${c.cache_bytes} bytes · ${c.completed}/${c.total} jobs complete", panel.maintenance)
+            if panel.maintenance { skip_maintenance_controls(s, mut v) }
+            skip_disclosure(s, mut v, "manual", "Manual markers", "Set intro and outro times yourself for a title.", panel.manual)
+            if panel.manual { skip_manual_controls(s, mut v) }
         }
     }
 }

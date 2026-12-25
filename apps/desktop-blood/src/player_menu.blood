@@ -65,23 +65,7 @@ fn player_menu_header(s: State, mut v: ui.View<Msg>) {
 
 fn player_subtitle_options(s: State, mut v: ui.View<Msg>) {
     player_track_choices(s, s.player.subtitles, true, mut v)
-    if !s.prefs.child && !s.locked {
-        v.row("local", ui.Box { gap: 8.0 }) { mut v =>
-            tray_action(mut v, "add", "Add subtitle file", .AddSubtitle)
-            if can_find_captions(s) { tray_action(mut v, "find", "Find local files", .Captions(.Find)) }
-        }
-    }
-    player_delay(s, mut v, true)
-    let scale = s.player.sub_scale
-    v.col("size", ui.Box { gap: 8.0 }) { mut v =>
-        tray_heading(mut v, "Subtitle size")
-        v.row("buttons", ui.Box { gap: 4.0 }) { mut v =>
-            tray_action(mut v, "smaller", "A−", .Transport(.CaptionSize(scale - 10)))
-            tray_action(mut v, "reset", "${scale}%", .Transport(.CaptionSize(100)))
-            v.describe(0u8, "Reset subtitle size")
-            tray_action(mut v, "larger", "A+", .Transport(.CaptionSize(scale + 10)))
-        }
-    }
+    secondary_caption_choices(s, mut v)
 }
 
 fn player_chapter_list(s: State, mut v: ui.View<Msg>) {

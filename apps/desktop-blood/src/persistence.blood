@@ -46,6 +46,7 @@ pub struct LocalProfile {
     title_sounds: Vec<TitleSound> = [],
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
+    subtitle_style: SubtitleStyle = SubtitleStyle {},
     audio_preference: Option<PlaybackPreference> = .None,
     subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
@@ -102,6 +103,7 @@ pub struct Preferences {
     title_sounds: Vec<TitleSound> = [],
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
+    subtitle_style: SubtitleStyle = SubtitleStyle {},
     audio_preference: Option<PlaybackPreference> = .None,
     subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
@@ -164,6 +166,7 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
             if !valid_sync_interval(other.sync_hours) { other.sync_hours = 0 }
         }
         if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
+        if !valid_subtitle_style(p.subtitle_style) { p.subtitle_style = SubtitleStyle {} }
         move p
     } catch { _ => initial_preferences(0) }
 }
@@ -320,6 +323,7 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         dialogue_emphasis: p.dialogue_emphasis, normalize_volume: p.normalize_volume,
         playback_speed: p.playback_speed,
         subtitle_scale: p.subtitle_scale,
+        subtitle_style: p.subtitle_style,
         accent_rgb: p.accent_rgb,
         layout: std.mem.replace(mut p.layout, move next.layout),
     }
@@ -347,7 +351,9 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     p.normalize_volume = next.normalize_volume
     p.playback_speed = next.playback_speed
     p.subtitle_scale = next.subtitle_scale
+    p.subtitle_style = next.subtitle_style
     if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
+    if !valid_subtitle_style(p.subtitle_style) { p.subtitle_style = SubtitleStyle {} }
     p.accent_rgb = next.accent_rgb
     p.others.push(move previous)
 }
@@ -479,7 +485,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         for other in mut p.others { migrate_layout(mut other.layout) }
         if !valid_live_sources(p.live_sources) || !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
         if !valid_title_sounds(p.title_sounds) { return .None }
-        if p.display_awake_minutes > 480 || !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
+        if p.display_awake_minutes > 480 || !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_subtitle_style(p.subtitle_style) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
         if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
         for path in p.bookmarks { if !local_path(path) { return .None } }
         if p.version != 1 || !valid_accent(p.accent_rgb) || !valid_profile(p.profile, p.roots, p.lists, p.favorites, p.history,
@@ -491,7 +497,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
             if !other.child { adult_present = true }
             if !valid_live_sources(other.live_sources) || !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
             if !valid_title_sounds(other.title_sounds) { return .None }
-            if other.display_awake_minutes > 480 || !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
+            if other.display_awake_minutes > 480 || !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_subtitle_style(other.subtitle_style) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
             if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
             for path in other.bookmarks { if !local_path(path) { return .None } }
             if !valid_accent(other.accent_rgb) || names.contains(other.profile) { return .None }

@@ -4,6 +4,7 @@ struct SettingHit {
     tab: u64
     title: str
     path: str = ""
+    score: u64 = 0
 }
 
 fn settings_search_open(s: State) -> bool {
@@ -33,7 +34,7 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("Not added yet", "libraries/health-heading", "missing episodes"),
             ("Shows in more than one folder", "libraries/health-heading", "split series"),
             ("No subtitles", "libraries/health-heading", "missing captions"),
-            ("Left out of renaming", "libraries/health-heading", "skipped files"),
+            ("Left out of renaming", "libraries/health-heading", "ignored files"),
             ("Quick sync", "sync/heading", "refresh files"),
             ("Full scan", "sync/heading", "rescan"),
             ("Automatic sync", "sync/sync/automatic", "schedule quick interval hours"),
@@ -51,19 +52,23 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("Detect intros and outros", "skipping/body/detect", "skip credits recap"),
             ("Library coverage", "skipping/body/coverage", "scan now analysis"),
             ("Scan new media automatically", "skipping/body/automatic", "analysis episodes"),
-            ("Advanced skipping", "advanced-skipping/header", "manual markers"),
             ("Analyze Season 0 specials", "advanced-skipping/Analyze Season 0 specials", "episodes detection"),
-            ("Skip intro detection on first episodes", "advanced-skipping/Skip intro detection on first episodes", "season"),
+            ("Use SkipDB", "advanced-skipping/Use SkipDB", "community intro markers skipdb experimental provider"),
+            ("Section types", "advanced-skipping/sections", "intro recap outro credits preview min max seconds detect length limits buttons prompt"),
+            ("Maintenance", "advanced-skipping/maintenance", "rebuild markers cache fingerprints pause cancel season scan"),
+            ("Manual markers", "advanced-skipping/manual", "timestamps set intro outro times"),
             ("Intro", "advanced-skipping/intro", "detect length limits buttons"),
             ("Recap", "advanced-skipping/recap", "detect length limits buttons"),
             ("Credits", "advanced-skipping/credits", "detect length limits buttons"),
-            ("Show Skip Outro", "advanced-skipping/Show Skip Outro", "prompt"),
-            ("Show Skip Preview", "advanced-skipping/Show Skip Preview", "prompt"),
+            ("Outro", "advanced-skipping/outro", "detect length limits buttons prompt"),
+            ("Preview", "advanced-skipping/preview", "detect length limits buttons prompt"),
             ("Exclusions", "advanced-skipping/exclusions", "skip analysis paths folders files"),
             ("Volume", "playback/volume", "audio sound"),
             ("Resume from saved positions", "playback/resume", "continue progress"),
             ("Play the next episode automatically", "playback/autoplay", "autoplay"),
             ("Playback speed", "playback/speed", "rate"),
+            ("Subtitle size", "playback/subtitles", "scale captions"),
+            ("Save playback history", "playback/history", "clear recent files"),
             ("Audio language", "playback/audio-default", "track default"),
             ("Subtitle language", "playback/caption-default", "captions default")
         ]
@@ -76,37 +81,82 @@ priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
             ("OMDb API Key", "keys/omdb", "ratings"),
             ("Edit metadata and locks", "metadata", "cinemeta tvmaze artwork match")
         ]
+        3 => [("Installed add-ons", "manifest", "stremio addon plugin catalog install manifest")],
         4 => [("Live TV sources", "live-sources/heading", "m3u playlist xmltv guide add source")],
-        7 => [("Player controls", "controls", "pill classic style"),
-              ("Accent color", "theme", "color theme"),
-              ("Home banner", "hero", "featured continue watching")],
+        5 => [("This profile", "profiles/current", "rename current switch new add everyone"),
+              ("Profile PIN", "profiles/guard", "lock password code guardian child")],
+        6 => [("Local network sharing", "server/this-mac", "lan share network server connect devices")],
+        7 => [("Appearance", "theme/body/mode", "theme dark light mode"),
+              ("Accent color", "theme/body/accent", "theme palette color sunbeam ember cobalt tide aurora"),
+              ("Loading animation", "theme/body/loader", "loader spinner"),
+              ("Player control style", "controls/body/style", "pill classic preview"),
+              ("Home layout", "hero/body/layout", "home modern classic layout hero"),
+              ("Show the last watched title at the top", "hero/body/last", "home banner featured continue watching"),
+              ("Show ratings", "hero/body/ratings", "badges imdb scores posters"),
+              ("Cast card style", "anime/cast", "anime character voice actor compact standard")],
         8 => [("Check for updates", "updates", "version")]
         _ => []
     }
 }
 
+priv fn setting_words(text: str) -> Vec<str> {
+    let plain = ""
+    for c in search_fold(text).chars() {
+        std.text.push_scalar(mut plain, if c > 127 || std.text.is_ascii_alnum(c.to_u8()) { c } else { 32 })
+    }
+    std.text.split_whitespace(plain)
+}
+
+priv fn setting_prefix(words: Vec<str>, prefix: str) -> bool {
+    for word in words { if word.starts_with(prefix) { return true } }
+    false
+}
+
+// Match complete word prefixes. Preserve the page and row order for ties.
 fn settings_hits(s: State) -> Vec<SettingHit> {
     let hits = Vec.new<SettingHit>()
     if s.locked || s.prefs.child { return move hits }
-    let words = std.text.split_whitespace(search_fold(s.settings.query))
+    let words = setting_words(s.settings.query)
+    if words.len() == 0 && s.settings.query.trim() != "" { return move hits }
     for tab in 0..9 {
-        let before = hits.len()
-        if words.len() > 0 {
-            for (name, path, extra) in setting_rows(tab) {
-                if std.os.target() != .MacOs && (name == "Fit window to video" || name == "Keep display awake") { continue }
-                if !s.prefs.detect_skips && (path.starts_with("advanced-skipping/") ||
-                    path == "skipping/body/coverage" || path == "skipping/body/automatic") { continue }
-                let fields = std.text.lower("$name $extra")
-                let ok = true
-                for word in words { if !fields.contains(word) { ok = false; break } }
-                if ok { hits.push(SettingHit { tab, title: name.clone(), path: path.clone() }) }
+        let title = settings_title(tab, false)
+        if words.len() == 0 { hits.push(SettingHit { tab, title }); continue }
+        for (name, path, extra) in setting_rows(tab) {
+            if std.os.target() != .MacOs && (name == "Fit window to video" || name == "Keep display awake") { continue }
+            if !s.prefs.detect_skips && (path.starts_with("advanced-skipping/") ||
+                path == "skipping/body/coverage" || path == "skipping/body/automatic") { continue }
+            if s.prefs.layout.classic_home && path == "hero/body/last" { continue }
+            let names = setting_words(name)
+            let fields = setting_words("$extra $title")
+            let score: u64 = 0
+            let ok = true
+            for word in words {
+                if setting_prefix(names, word) { score += 1 }
+                else if !setting_prefix(fields, word) { ok = false; break }
             }
-        }
-        if before == hits.len() && (words.len() == 0 || settings_matches(tab, s.settings.query)) {
-            hits.push(SettingHit { tab, title: settings_title(tab, false) })
+            if !ok { continue }
+            let pos: u64 = 0
+            while pos < hits.len() && hits[pos].score >= score { pos += 1 }
+            if pos >= 12 { continue }
+            hits.insert(pos, SettingHit { tab, title: name.clone(), path: path.clone(), score }) ?? ()
+            if hits.len() > 12 { hits.truncate(12) }
         }
     }
-    move hits
+    if hits.len() == 0 {
+        for tab in 0..9 {
+            if settings_matches(tab, s.settings.query) { hits.push(SettingHit { tab, title: settings_title(tab, false) }) }
+        }
+    }
+    if words.len() == 0 { return move hits }
+    // A page appears once, where its first ranked match occurred.
+    let grouped = Vec.new<SettingHit>()
+    let pages = Vec.new<u64>()
+    for hit in hits {
+        if pages.contains(hit.tab) { continue }
+        pages.push(hit.tab)
+        for row in hits { if row.tab == hit.tab { grouped.push(row.clone()) } }
+    }
+    move grouped
 }
 
 fn pick_setting(s: State, index: u64) -> Msg {
@@ -117,6 +167,8 @@ fn select_settings_tab(mut s: State, tab: u64) needs { SettingsHost } {
     if s.prefs.child || s.locked || tab >= 9 { return }
     s.settings.key_notice = ""
     if tab == 2 { refresh_keys(mut s.settings) }
+    if tab == 7 { s.settings.sample_item = preview_item(s) }
+    else { s.settings.sample = ControlSample {}; s.settings.sample_item = .None }
     s.settings.tab = tab
     reveal_setting(mut s.settings, tab)
     s.settings.searching = false
@@ -138,7 +190,10 @@ fn open_setting_hit(mut s: State, hit: SettingHit) {
             _ => UNMATCHED
         }
     }
-    if hit.path.starts_with("advanced-skipping/") { s.settings.query = "advanced skipping" }
+    if hit.path.starts_with("advanced-skipping/") {
+        open_skip_hit(mut s.settings.skip, hit.path)
+        s.settings.query = "advanced skipping"
+    }
     if hit.path.starts_with("skipping/") || hit.path.starts_with("playback/") ||
         hit.path == "sync/heading" || hit.path == "sync/sync/metadata" {
         s.settings.query = ""
@@ -175,7 +230,7 @@ priv fn settings_palette_item(s: State, mut v: ui.View<Msg>, item: SettingHit, p
     let text = type_style(mut v, 13.0, ink(), false)
     let bold = type_style(mut v, 13.0, ink(), true)
     let soft = type_style(mut v, 13.0, muted(), false)
-    let icons = ["library", "play", "key-round", "puzzle", "radio", "users", "wifi", "palette", "info"]
+    let icons = ["library", "play-outline", "key-round", "puzzle", "radio", "users", "wifi", "palette", "info"]
     v.row_ix(pos, ui.Box { style: row, h: .Fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         if active { glyph(s, mut v, "icon", icons[item.tab], 16.0) }
         else { settings_icon(s, mut v, "icon", icons[item.tab], 16.0) }
@@ -188,16 +243,23 @@ priv fn settings_palette_item(s: State, mut v: ui.View<Msg>, item: SettingHit, p
                     settings_icon(s, mut v, "breadcrumb", "chevron-right", 12.0)
                 }
             }
-            let prefix: u64 = 0
-            if searching {
-                let lower = std.text.lower(item.title)
-                for word in std.text.split_whitespace(search_fold(s.settings.query)) {
-                    if lower.starts_with(word) { prefix = word.len(); break }
-                }
-            }
             v.row("label", ui.Box { w: .Fill, align: .Center, h: .Fixed(18.0) }) { mut v =>
-                if prefix > 0 { v.text("match", item.title[..prefix], bold) }
-                if prefix < item.title.len() { v.text_box("title", item.title[prefix..], .Fill, .Fixed(18.0), text) }
+                let from: u64 = 0
+                if searching {
+                    let words = setting_words(s.settings.query)
+                    let lower = std.text.lower(item.title)
+                    for at in 0..lower.len() {
+                        if at != 0 && lower.byte(at-1) != ' ' { continue }
+                        for word in words {
+                            if !lower[at..].starts_with(word) { continue }
+                            if at > from { v.text("prefix-$at", item.title[from..at], text) }
+                            from = at + word.len()
+                            v.text("match-$at", item.title[at..from], bold)
+                            break
+                        }
+                    }
+                }
+                if from < item.title.len() { v.text_box("title", item.title[from..], .Fill, .Fixed(18.0), text) }
             }
         }
         if active { settings_icon(s, mut v, "open", "corner-down-left", 14.0) }

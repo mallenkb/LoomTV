@@ -7,7 +7,7 @@ pub extern service DetectionHost {
 }
 
 @derive(std.Json)
-struct DetectedRange { kind: str, begin: u64, until: u64 }
+struct DetectedRange { kind: str, begin: u64, until: u64, source: str = "" }
 
 @derive(std.Json)
 struct DetectionResult { ranges: Vec<DetectedRange> }
@@ -17,6 +17,7 @@ struct DetectionRequest {
     path: str, peer: str, duration: u64, intro: bool, recap: bool, credits: bool, opening: u64
     cache: str = "", root: str = "", profile: str = "", automatic: bool = false
     limits: SkipLimits = SkipLimits {}, movie: bool = false
+    skipdb: SkipDBLookup = SkipDBLookup {}, review: bool = false
 }
 
 // Playback suggestions may come from the local coverage cache. Only explicit
@@ -37,7 +38,7 @@ priv fn chapter_kind(title: str) -> str {
         "recap" | "previously" | "previously on" | "summary" | "last episode" => "recap",
         "credits" | "end credits" | "production credits" | "closing credits" => "credits",
         "outro" | "ending" | "ending theme" | "closing theme" | "ed" => "outro",
-        "preview" | "next episode preview" | "next time" | "on the next episode" => "preview",
+        "preview" | "pv" | "sneak peek" | "coming up" | "next episode" | "next episode preview" | "next time" | "on the next episode" => "preview",
         _ => "",
     }
 }
@@ -71,7 +72,7 @@ priv fn playing_limit(s: State, kind: str) -> SkipLength {
 }
 
 priv fn eligible_chapter(s: State, kind: str, now: u64) -> (u64, u64) {
-    if s.player.chapter_titles.len() == 0 { return (s.player.duration, 0u64) }
+    if s.player.chapter_titles.len() == 0 || playing_skip_mode(s) == "providers-only" { return (s.player.duration, 0u64) }
     chapter_with_limits(s.player, kind, now, playing_limit(s, kind))
 }
 
@@ -79,8 +80,12 @@ priv fn suggestion(s: State, kind: str, now: u64) -> (u64, u64) {
     if !s.detection.enabled || s.locked || s.prefs.child || !analyze_kind(s, kind) { return (s.player.duration, 0u64) }
     let chapter = eligible_chapter(s, kind, now)
     if chapter.1 > 0 && analyze_current(s, kind) { return chapter }
-    if s.detection.generation == s.generation {
+    let mode = playing_skip_mode(s)
+    if s.detection.generation == s.generation && mode != "chapter-only" {
         for r in s.detection.suggestions {
+            if mode == "providers-only" && r.source != "skipdb" { continue }
+            if rejected_range(s.prefs.skipping, s.playing, r) { continue }
+            if r.source == "skipdb" && !s.prefs.skipping.skipdb { continue }
             if r.kind == kind && r.until > now && r.begin < r.until && r.until <= s.player.duration && analyze_current(s, kind) {
                 let length = playing_limit(s, kind)
                 if r.until - r.begin >= length.minimum && r.until - r.begin <= length.maximum {
@@ -121,18 +126,23 @@ priv fn begin_detection(mut s: State) needs { DetectionHost, std.sys.Env } {
     s.detection.started = true
     let duration = s.player.duration
     if duration < 300 || duration > 86400 { return }
+    let mode = playing_skip_mode(s)
+    if mode == "chapter-only" { return }
     let opening = known_range(s, "intro").0
     let root = coverage_root(s, s.playing)
-    let peer = if opening == duration && find_item(s, s.playing) is .Some(i) {
+    let peer = if mode == "full" && opening == duration && find_item(s, s.playing) is .Some(i) {
         detection_peer(s, i, root)
     } else { "" }
     let intro = peer != ""
-    let recap = analyze_current(s, "recap") && (intro || (opening >= 10 && opening <= 180)) && known_range(s, "recap").0 == duration
-    let credits = analyze_current(s, "credits") && known_range(s, "credits").0 == duration
-    if !intro && !recap && !credits { return }
+    let recap = mode == "full" && analyze_current(s, "recap") && (intro || (opening >= 10 && opening <= 180)) && known_range(s, "recap").0 == duration
+    let credits = mode == "full" && analyze_current(s, "credits") && known_range(s, "credits").0 == duration
+    let skipdb = if root != "" && find_item(s, s.playing) is .Some(i) {
+        skipdb_lookup(s, i, true)
+    } else { SkipDBLookup {} }
+    if !intro && !recap && !credits && !skipdb.enabled { return }
     let cache = if root == "" { "" } else { coverage_cache() }
     let request = DetectionRequest { path: s.playing.clone(), peer: move peer, duration, intro, recap, credits, opening,
-        cache, root, profile: s.prefs.profile.clone(), limits: s.prefs.skipping.limits.clone(), movie: playing_movie(s) }
+        cache, root, skipdb, profile: s.prefs.profile.clone(), limits: s.prefs.skipping.limits.clone(), movie: playing_movie(s) }
     s.detection.running = DetectionHost.start(std.json.encode(request)) == 1i32
     s.detection.failed = !s.detection.running
 }

@@ -1,0 +1,133 @@
+namespace loom
+
+// Keep the profile's playback scale separate. The size buttons change the
+// base font size, and a reset leaves both scale and session timing intact.
+const SUB_OUTLINE: u64 = 0
+const SUB_SOFT: u64 = 1
+const SUB_SOLID: u64 = 2
+
+@derive(std.Json, Copy, Eq)
+pub struct SubtitleStyle {
+    preset: u64 = SUB_OUTLINE
+    size: u64 = 32
+    position: u64 = 96
+    text_rgb: u32 = 0xffffff
+    box_rgb: u32 = 0
+    opacity: u64 = 70
+    border_width: u64 = 3
+}
+
+@derive(Copy)
+enum SubtitleEdit {
+    Preset(u64), Size(u64), Position(u64), Opacity(u64)
+    Color(bool, u32), Picker(u64), More, Reset, Secondary(u64)
+    Preview(SubtitleStyle), CancelDrag
+}
+
+fn valid_subtitle_style(style: SubtitleStyle) -> bool {
+    style.preset <= SUB_SOLID && style.size >= 24 && style.size <= 96 &&
+        style.position <= 100 && style.border_width <= 10 &&
+        style.text_rgb <= 0xffffff && style.box_rgb <= 0xffffff &&
+        style.opacity >= 30 && style.opacity <= 70
+}
+
+fn edited_subtitle_style(current: SubtitleStyle, edit: SubtitleEdit) -> SubtitleStyle {
+    let next = current
+    match edit {
+        .Preview(style) => if valid_subtitle_style(style) { next = style }
+        .Reset => return SubtitleStyle { preset: SUB_SOFT }
+        .Preset(id) => return if id <= SUB_SOLID {
+            SubtitleStyle { preset: id, position: current.position, size: current.size,
+                border_width: if id == SUB_OUTLINE { 6 } else { 3 } }
+        } else { current }
+        .Size(size) => if size == 24 || size == 32 || size == 40 || size == 48 { next.size = size }
+        .Position(position) => if position >= 60 && position <= 100 { next.position = position }
+        .Opacity(opacity) => if current.preset == SUB_SOFT && opacity % 5 == 0 { next.opacity = opacity }
+        .Color(boxed, rgb) => {
+            if !boxed { next.text_rgb = rgb }
+            else if current.preset != SUB_OUTLINE { next.box_rgb = rgb }
+        }
+        _ => {}
+    }
+    if valid_subtitle_style(next) { next } else { current }
+}
+
+fn subtitle_opacity(style: SubtitleStyle) -> u64 {
+    if style.preset == SUB_OUTLINE { 0 } else if style.preset == SUB_SOLID { 100 } else { style.opacity }
+}
+
+// mpv places alpha before RGB. Converting the bounded channels here keeps
+// arbitrary strings out of commands sent over the player connection.
+fn subtitle_color(rgb: u32, opacity: u64) -> str {
+    let digits = "0123456789abcdef"
+    let value = (opacity * 255 + 50) / 100 * 16777216 + rgb.to_u64()
+    let color = "#"
+    let factor = 268435456u64
+    for _ in 0..8 {
+        let digit = (value / factor) % 16
+        color.push(digits[digit..digit + 1])
+        factor = factor / 16
+    }
+    move color
+}
+
+fn subtitle_style_command(style: SubtitleStyle) -> str {
+    if !valid_subtitle_style(style) { return "" }
+    let boxed = style.preset != SUB_OUTLINE
+    let bold = if boxed { "yes" } else { "no" }
+    let border = if boxed { "background-box" } else { "outline-and-shadow" }
+    let offset = if boxed { 6u64 } else { 0u64 }
+    let width = if boxed { 0u64 } else { style.border_width }
+    let text = subtitle_color(style.text_rgb, 100)
+    let background = subtitle_color(style.box_rgb, subtitle_opacity(style))
+    let frame = "{\"command\":[\"set_property\",\"sub-font-size\",${style.size}]}\n"
+    frame.push("{\"command\":[\"set_property\",\"sub-bold\",\"$bold\"]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-border-style\",\"$border\"]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-shadow-offset\",$offset]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-color\",\"$text\"]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-border-color\",\"#ff000000\"]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-back-color\",\"$background\"]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-border-size\",$width]}\n")
+    frame.push("{\"command\":[\"set_property\",\"sub-pos\",${style.position}]}\n")
+    move frame
+}
+
+fn apply_subtitle_style(mut p: PlayerState, style: SubtitleStyle) -> bool needs { Player } {
+    let frame = subtitle_style_command(style)
+    if frame == "" || !p.running || Player.write(frame) != 1 { return false }
+    p.subtitle_style = style
+    true
+}
+
+fn change_subtitle_style(mut s: State, edit: SubtitleEdit) needs { Player, std.sys.Fs, std.sys.Env } {
+    if !s.player.running || s.locked || s.player.section != 2 { return }
+    match edit {
+        .Secondary(id) => {
+            let frame = secondary_track_command(s.player, id, s.prefs.child)
+            if frame == "" || Player.write(frame) != 1 { s.status = "Could not switch the secondary subtitle." }
+            return
+        }
+        .More => {
+            s.player.subtitle_options = !s.player.subtitle_options
+            s.player.subtitle_edit = 0
+            return
+        }
+        .Picker(id) => {
+            if id > 2 || !s.player.subtitle_options || (id == 2 && s.player.subtitle_style.preset == SUB_OUTLINE) { return }
+            let open = id == s.player.subtitle_edit || id + NATIVE_PICKER == s.player.subtitle_edit
+            s.player.subtitle_edit = if open || id == 0 { 0 } else { id + NATIVE_PICKER }
+            return
+        }
+        .Preset(_) | .Reset => s.player.subtitle_edit = 0
+        _ => {}
+    }
+    let next = if edit is .CancelDrag { s.prefs.subtitle_style } else { edited_subtitle_style(s.player.subtitle_style, edit) }
+    if next != s.player.subtitle_style && !apply_subtitle_style(mut s.player, next) {
+        s.status = "Could not change subtitle appearance."
+        return
+    }
+    if !s.prefs.child && !(edit is .Preview(_)) && s.prefs.subtitle_style != next {
+        s.prefs.subtitle_style = next
+        persist(mut s)
+    }
+}

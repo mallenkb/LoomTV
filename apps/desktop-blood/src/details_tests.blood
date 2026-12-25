@@ -371,3 +371,29 @@ test "episode thumbnails deduplicate work and use a provider still first" {
     s.prefs.child = true
     assert frame_path(s, path) == ""
 }
+
+test "Anime cast layouts retain both local portraits and the voice credit" {
+    let s = detail_fixture()
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture\\" } else { "/fixture/" }
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[0]), kind: "Series", title: "Sample", anime: true,
+        cast: [Person { name: "Character", actor: "Performer", image: "${root}hero.jpg", actor_image: "${root}voice.jpg" }]
+    })
+    index_titles(mut s.titles)
+    let paths = Vec.new<str>()
+    visible_cast_posters(s, mut paths)
+    assert paths == ["cast|${root}hero.jpg", "cast|${root}voice.jpg"]
+    for compact in [true, false] {
+        s.prefs.layout.compact_cast = compact
+        let v = ui.View.new<Msg>(512, 920.0, 640.0)
+        details_panel(s, mut v)
+        let card = ui.key("cinemeta-details").child("people").index(0).index(0)
+        assert v.decl.find(card.child("credit").child("character")) is .Some(_)
+        if compact {
+            assert v.decl.find(card.child("credit").child("labels").child("actor")) is .Some(_)
+            assert v.decl.find(card.child("performer")) is .None
+        } else {
+            assert v.decl.find(card.child("performer").child("voice")) is .Some(_)
+        }
+    }
+}

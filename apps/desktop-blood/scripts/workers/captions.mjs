@@ -67,7 +67,9 @@ function discover(video) {
 
 try {
   const request = JSON.parse(readFileSync(0, 'utf8'));
-  const result = request.operation ? await requestOnlineSubtitles(request) : discover(request.video);
+  const result = request.operation === 'align'
+    ? await (await import('./captions-alignment.mjs')).alignCaptions(request)
+    : request.operation ? await requestOnlineSubtitles(request) : discover(request.video);
   process.stdout.write(JSON.stringify(result));
 } catch {
   process.exitCode = 1;

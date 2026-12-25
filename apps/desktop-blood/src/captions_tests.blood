@@ -116,3 +116,51 @@ test "opening Open Subtitles does not search and typing there does not trigger p
     scene.input_with(mut s, .Key { key: .Enter }, player_controls, subtitle_probe)
     assert s.status == "search" && !s.captions.running
 }
+
+test "sub-add identifies each subtitle request and safely quotes online labels" {
+    let file = if std.path.host_flavor() is .Windows { "C:\\fixture\\sample.srt" } else { "/fixture/sample.srt" }
+    assert subtitle_add_command(file, "", 1) == ""
+    assert subtitle_add_command("https://example.invalid/movie.vtt", "", 2) == ""
+    let local = subtitle_add_command(file, "", 2)
+    assert local.contains(r#""sub-add","#) && local.contains(r#""select"],"request_id":2"#)
+    let named = subtitle_add_command(file, "French · \"Release\"\n", 3)
+    assert named.contains(r#""select","French · \"Release\"\n"],"request_id":3"#)
+}
+
+test "online results stay open until mpv confirms a load and survive a failed release" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.loaded = true
+    s.player.section = 2
+    s.player.caption_request = 3
+    s.captions = Captions { loading: true, online: true, open: true, generation: s.generation }
+    s.captions.matches.files.push(CaptionFile { path: "", label: "Sample" })
+    assert !caption_load_poll(mut s)
+    mpv_event(mut s.player, r#"{"request_id":2,"error":"success"}"#)
+    assert !caption_load_poll(mut s) && s.captions.loading
+    mpv_event(mut s.player, r#"{"request_id":3,"error":"failed"}"#)
+    assert caption_load_poll(mut s)
+    assert s.player.running && s.player.error == ""
+    assert s.captions.open && !s.captions.loading && s.captions.notice.contains("another release")
+    assert s.captions.matches.files.len() == 1
+    s.player.caption_request = 4
+    s.captions.loading = true
+    mpv_event(mut s.player, r#"{"request_id":4,"error":"success"}"#)
+    assert caption_load_poll(mut s) && !s.captions.open && s.player.running
+    assert s.player.caption_result is .None
+}
+
+test "subtitle rejection never ends playback or marks a later session successful" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.caption_request = 2
+    s.captions = Captions { loading: true, open: true, generation: s.generation }
+    mpv_event(mut s.player, r#"{"request_id":2,"error":"error running command"}"#)
+    assert caption_load_poll(mut s) && s.player.running
+    assert s.captions.notice.contains("another file")
+    s.captions.loading = true
+    s.generation += 1
+    assert caption_load_poll(mut s) && !s.captions.open
+    mpv_event(mut s.player, r#"{"request_id":1,"error":"error running command"}"#)
+    assert !s.player.running && s.player.error != ""
+}

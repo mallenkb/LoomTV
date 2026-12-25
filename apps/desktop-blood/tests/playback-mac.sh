@@ -23,6 +23,7 @@ Second
 00:00:05,100 --> 00:00:07,900
 Third
 SUBTITLES
+sed s/Second/Alternate/ "$tmp/sample.srt" >"$tmp/second.srt"
 "$app/Resources/ffmpeg/mac/ffmpeg" -nostdin -loglevel error \
   -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 \
   -map 0:v -map 1:a -map 1:a -c:v mpeg4 -g 12 -c:a aac -ac 2 -t 9 -threads 2 "$tmp/sample.mkv"
@@ -54,13 +55,37 @@ xcrun clang -std=c17 -fobjc-arc -Wno-deprecated-declarations -I native/mpv-heade
 cd "$tmp"
 # Use the kernel's ephemeral port allocation. The handler can serve only the
 # fixture assets, never directory listings, test binaries or private keys.
-python3 -I - "$app/Resources/mpv/lib/libmpv.dylib" <<'PYTHON'
+python3 -I - "$app/Resources/mpv/lib/libmpv.dylib" "$app" <<'PYTHON'
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import json
 import ssl
 import subprocess
 import sys
 import threading
+
+# Exercise the packaged subtitle extractor and matcher before sending its
+# result to the same bridge that drives native playback below.
+app = Path(sys.argv[2])
+def stamp(ms):
+    return f'00:{ms // 60000:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}'
+
+for filename, shift in [('embedded.srt', 0), ('early.srt', -1250)]:
+    with open(filename, 'w', encoding='utf-8') as track:
+        for n in range(10):
+            start = 3000 + n * 8000 + shift
+            print(n + 1, f'{stamp(start)} --> {stamp(start + 1000)}',
+                  f'Example dialogue number {n + 1}', '', file=track, sep='\n')
+subprocess.run([app / 'Resources/ffmpeg/mac/ffmpeg', '-nostdin', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'color=s=320x180:r=12:d=80', '-i', 'embedded.srt',
+                '-c:v', 'mpeg4', '-threads', '2', '-c:s', 'srt', 'align.mkv'], check=True, timeout=20)
+job = dict(operation='align', video=str(Path('align.mkv').resolve()),
+           source=str(Path('early.srt').resolve()), reference=0)
+answer = json.loads(subprocess.check_output(
+    [app / 'Helpers/loom-node', app / 'Resources/Server/workers/captions.mjs'],
+    input=json.dumps(job).encode(), timeout=20))
+if answer != {'matched': True, 'ms': 1250}:
+    raise SystemExit('Packaged subtitle worker did not detect the synthetic offset')
 
 files = {'/index.m3u8': (Path('index.m3u8').read_bytes(), 'application/vnd.apple.mpegurl')}
 for clip in Path('.').glob('clip-*.ts'):
@@ -120,7 +145,7 @@ with loopback() as server, loopback() as trap, loopback() as other:
     try:
         url = f'https://127.0.0.1:{server.server_port}/index.m3u8'
         result = subprocess.run(['./probe', sys.argv[1], url, str(Path('fixture.pem').resolve()),
-                                 str(Path('other.pem').resolve())], timeout=45)
+                                 str(Path('other.pem').resolve()), str(answer['ms'])], timeout=45)
         if result.returncode:
             raise SystemExit(1)
         if untrusted:

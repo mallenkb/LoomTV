@@ -5,6 +5,10 @@ struct ElectronSettings {
     audio_preference: Option<PlaybackPreference> = .None
     subtitle_preference: Option<PlaybackPreference> = .None
     color: str = ""
+    light_mode: Option<bool> = .None
+    classic_home: Option<bool> = .None
+    show_ratings: Option<bool> = .None
+    loader: Option<u64> = .None
     classic_controls: Option<bool> = .None
     featured: Option<bool> = .None
     autoplay: Option<bool> = .None
@@ -74,6 +78,10 @@ fn electron_appearance(settings: ElectronSettings) -> str {
     if settings.featured is .Some(enabled) {
         fields.push(if enabled { "Featured on Home" } else { "Continue Watching on Home" })
     }
+    if settings.light_mode is .Some(light) { fields.push(if light { "Light theme" } else { "Dark theme" }) }
+    if settings.classic_home is .Some(classic) { fields.push(if classic { "Classic Home" } else { "Modern Home" }) }
+    if settings.show_ratings is .Some(show) { fields.push(if show { "Rating badges on" } else { "Rating badges off" }) }
+    if settings.loader is .Some(loader) && loader <= 2 { fields.push("Loading animation") }
     if settings.classic_controls is .Some(classic) { fields.push(if classic { "Classic controls" } else { "Pill controls" }) }
     std.text.join(fields, " · ")
 }
@@ -96,6 +104,10 @@ fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appea
         if accent != 0 { p.accent_rgb = accent }
         if settings.featured is .Some(enabled) { p.featured_mode = enabled }
         if settings.classic_controls is .Some(classic) { p.classic_controls = classic }
+        if settings.light_mode is .Some(light) { p.layout.light_mode = light }
+        if settings.classic_home is .Some(classic) { p.layout.classic_home = classic }
+        if settings.show_ratings is .Some(show) { p.layout.show_ratings = show }
+        if settings.loader is .Some(loader) && loader <= 2 { p.layout.loader = loader }
     }
     if playback {
         if settings.audio_preference is .Some(track) { p.audio_preference = .Some(track.clone()) }

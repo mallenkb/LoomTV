@@ -9,6 +9,10 @@ pub extern service SettingsHost {
 }
 
 struct SettingsView {
+    skip: SkipPanel = SkipPanel {}
+    sample: ControlSample = ControlSample {}
+    sample_item: Option<u64> = .None
+    sample_width: f32 = 0.0
     ready_providers: Vec<str> = []
     file_providers: Vec<str> = []
     key_notice: str = ""
@@ -32,6 +36,7 @@ struct SettingsView {
 }
 
 enum SettingsAction {
+    Sample(SampleAction), Loader(u64), LightMode(bool), HomeStyle(bool), ShowRatings, CastStyle(bool)
     ProviderKey(str, bool)
     Skipping(SkipSetting), SkipEdit(SkipEdit)
     Exclusion(ExclusionAction)
@@ -79,7 +84,7 @@ fn profile_permits(s: State, msg: Msg) -> bool {
         }
         .Favorite(i) | .Bookmark(i) => child_item(s, i)
         .Watched(i) => child_item(s, i)
-        .Transport(op) => op is .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Nudge(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
+        .Transport(op) => op is .Appearance(_) | .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Nudge(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
         .Query(_) | .Clear | .Next | .Previous | .Back | .Sort | .Filter | .Dismiss => true
         .Prompt(_, _) | .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
         _ => false
@@ -184,6 +189,7 @@ fn settings_action(mut s: State, move choice: SettingsAction)
     if !(choice is .Layout(_)) { s.settings.binding = 0 }
     if !(choice is .Language(_)) { s.settings.language_edit = 0; s.settings.language_input = "" }
     match move choice {
+        .Sample(action) => { edit_control_sample(mut s.settings.sample, move action); return }
         .Exclusion(action) => {
             if change_exclusion(mut s, move action) { persist(mut s) }
             return
@@ -366,7 +372,7 @@ fn settings_action(mut s: State, move choice: SettingsAction)
             let _ = s.prefs.others.try_remove(i)
         }
         .Interval(n) => {
-            if n <= 4 { s.settings.interval = n }
+            if n <= 7 { s.settings.interval = n }
             return
         }
         .FitVideo => s.prefs.fit_video = !s.prefs.fit_video
@@ -376,6 +382,11 @@ fn settings_action(mut s: State, move choice: SettingsAction)
         .ResumeRewind(seconds) => if seconds <= 30 { s.prefs.rewind_seconds = seconds }
         .ToggleResume => s.prefs.resume = !s.prefs.resume
         .ToggleAutoplay => s.prefs.autoplay = !s.prefs.autoplay
+        .Loader(index) => if index <= 2 { s.prefs.layout.loader = index }
+        .LightMode(light) => if s.prefs.layout.classic_home { s.prefs.layout.light_mode = light }
+        .HomeStyle(classic) => { s.prefs.layout.classic_home = classic; select_heroes(mut s) }
+        .ShowRatings => s.prefs.layout.show_ratings = !s.prefs.layout.show_ratings
+        .CastStyle(compact) => s.prefs.layout.compact_cast = compact
         .ControlStyle(classic) => s.prefs.classic_controls = classic
         .FeaturedMode => s.prefs.featured_mode = !s.prefs.featured_mode
         .Accent(rgb) => if valid_accent(rgb) { s.prefs.accent_rgb = rgb }
@@ -435,18 +446,6 @@ fn settings_action(mut s: State, move choice: SettingsAction)
     }
     filter_items(mut s)
     persist(mut s)
-}
-
-fn accent_choice(mut v: ui.View<Msg>, name: str, rgb: u32, selected: u32) {
-    let color = ui.Color.from_rgb(rgb, 1.0)
-    let style = v.style(ui.Style {
-        pad: ui.Insets.xy(12.0, 8.0), radius: 9.0
-        bg: .Some(if rgb == selected { color } else { ui.Color.from_rgb(0x26262b, 1.0) })
-        color: .Some(if rgb == selected { accent_label(rgb) } else { ink() })
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
-    })
-    let text = if rgb == selected { "✓ $name" } else { name.clone() }
-    v.button_styled(name, text, style, .Settings(.Accent(rgb)))
 }
 
 fn profile_choices(s: State, mut v: ui.View<Msg>) {
@@ -527,28 +526,6 @@ fn settings_profiles(s: State, mut v: ui.View<Msg>) {
                 action(s, mut v, "remove", "Remove", false, .Settings(.RemoveProfile(i)))
             }
         }
-    }
-}
-
-fn settings_appearance(s: State, mut v: ui.View<Msg>) {
-    let label = type_style(mut v, 14.0, ink(), true)
-    let card = settings_card(mut v, 16.0)
-    v.row("theme", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("label", "Accent color", .Fill, .Fixed(24.0), label)
-        accent_choice(mut v, "Sunbeam", 0xfc9c03, s.prefs.accent_rgb)
-        accent_choice(mut v, "Ember", 0xe20c17, s.prefs.accent_rgb)
-        accent_choice(mut v, "Cobalt", 0x0367fc, s.prefs.accent_rgb)
-        accent_choice(mut v, "Tide", 0x05d3eb, s.prefs.accent_rgb)
-        accent_choice(mut v, "Aurora", 0x9449fc, s.prefs.accent_rgb)
-    }
-    v.row("controls", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("label", "Player controls", .Fill, .Fixed(24.0), label)
-        action(s, mut v, "pill", "Pill", !s.prefs.classic_controls, .Settings(.ControlStyle(false)))
-        action(s, mut v, "classic", "Classic", s.prefs.classic_controls, .Settings(.ControlStyle(true)))
-    }
-    v.row("hero", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("label", "Home banner", .Fill, .Fixed(24.0), label)
-        action(s, mut v, "mode", if s.prefs.featured_mode { "Featured" } else { "Continue Watching" }, false, .Settings(.FeaturedMode))
     }
 }
 

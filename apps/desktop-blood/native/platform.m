@@ -180,12 +180,12 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
                                         options:NSStringDrawingUsesDeviceMetrics attributes:style];
         CGFloat baseline = size.height - font.ascender;
         CGFloat y = MAX((144 - size.height) / 2 - 14, 3 - NSMinY(ink) - baseline);
-        NSPoint origin = NSMakePoint(MAX(4, 2 - NSMinX(ink)), y);
+        NSPoint origin = NSMakePoint(MAX(2, 2 - NSMinX(ink)), y + 2);
         // Two offset shadows and the dark blue stroke sit behind the fill.
         NSShadow *shadow = [NSShadow new];
         shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.42];
         shadow.shadowOffset = NSMakeSize(0, -8);
-        shadow.shadowBlurRadius = 1;
+        shadow.shadowBlurRadius = 3;
         style[NSShadowAttributeName] = shadow;
         style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.6];
         style[NSStrokeWidthAttributeName] = @3.33;
@@ -224,5 +224,81 @@ uint64_t loom_hero_time(void) {
         if (NSPointInRect(p, view.bounds) && p.x >= 80 && y < hero) return 0;
         if (NSApp.currentEvent.type == NSEventTypeKeyDown) return 0;
         return loom_monotonic_ms();
+    }
+}
+
+// AppKit owns a single nonmodal color panel. Only claim it in response to
+// a swatch click in this app. Keep the movie and Blood's event loop running.
+@interface LoomSubtitleColor : NSObject
+@property(nonatomic) uint64_t field;
+@property(nonatomic) uint64_t pending;
+@property(nonatomic) BOOL previousAlpha;
+@property(nonatomic) BOOL previousContinuous;
+@property(nonatomic, strong) NSColorPanel *panel;
+@end
+
+@implementation LoomSubtitleColor
+- (void)changed:(NSColorPanel *)sender {
+    NSColor *c = [sender.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!c) return;
+    uint64_t red = lround(fmax(0, fmin(1, c.redComponent)) * 255);
+    uint64_t green = lround(fmax(0, fmin(1, c.greenComponent)) * 255);
+    uint64_t blue = lround(fmax(0, fmin(1, c.blueComponent)) * 255);
+    self.pending = 2 + ((red << 16) | (green << 8) | blue);
+}
+@end
+
+static LoomSubtitleColor *subtitleColor;
+
+void loom_player_subtitle_picker_close(void) {
+    if (!subtitleColor || !NSThread.isMainThread) return;
+    NSColorPanel *panel = subtitleColor.panel;
+    [panel setTarget:nil];
+    [panel setAction:NULL];
+    panel.showsAlpha = subtitleColor.previousAlpha;
+    panel.continuous = subtitleColor.previousContinuous;
+    [panel orderOut:nil];
+    subtitleColor = nil;
+}
+
+// Zero requests the inline fallback. One dismisses the active swatch.
+// A committed sRGB sample uses an offset of two so black is unambiguous.
+uint64_t loom_player_subtitle_picker(uint64_t field, uint64_t rgb) {
+    if (!NSThread.isMainThread || field > 2 || rgb > 0xffffff) return 0;
+    if (!field) { loom_player_subtitle_picker_close(); return 1; }
+    @autoreleasepool {
+        if (!subtitleColor || subtitleColor.field != field) {
+            if (!LoomCanPresentForm()) { loom_player_subtitle_picker_close(); return 0; }
+            NSColorPanel *panel = NSColorPanel.sharedColorPanel;
+            if (!subtitleColor) {
+                if (panel.isVisible) return 0;
+                subtitleColor = [LoomSubtitleColor new];
+                subtitleColor.panel = panel;
+                subtitleColor.previousAlpha = panel.showsAlpha;
+                subtitleColor.previousContinuous = panel.continuous;
+            }
+            [panel setTarget:nil];
+            [panel setAction:NULL];
+            panel.showsAlpha = NO;
+            panel.continuous = NO;
+            panel.color = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
+                                              green:((rgb >> 8) & 255) / 255.0
+                                               blue:(rgb & 255) / 255.0 alpha:1.0];
+            subtitleColor.field = field;
+            subtitleColor.pending = 0;
+            [panel setTarget:subtitleColor];
+            [panel setAction:@selector(changed:)];
+            [panel orderFront:nil];
+        }
+        if (subtitleColor.pending) {
+            uint64_t color = subtitleColor.pending;
+            subtitleColor.pending = 0;
+            return color;
+        }
+        if (!subtitleColor.panel.isVisible) {
+            loom_player_subtitle_picker_close();
+            return 1;
+        }
+        return UINT64_MAX;
     }
 }

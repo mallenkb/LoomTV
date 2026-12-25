@@ -292,14 +292,6 @@ export async function fetchSkipDBSegments(input: {
       // of alignment, so it never upgrades confidence below.
     }
 
-    const adjusted = body.adjusted;
-    const offsetMs = numberOrUndefined(body.offset_ms ?? body.offsetMs) ?? 0;
-    // A nonzero offset with adjusted=false blocks close-runtime trust: the
-    // reported intervals belong to a shifted release. Never add offset_ms to
-    // timestamps; preserve the provider's original millisecond intervals and
-    // let duration compatibility decide emptiness.
-    const hasUnappliedOffset = adjusted === false && offsetMs !== 0;
-
     const sourceDurationMs = numberOrUndefined(body.duration_ms ?? body.durationMs ?? body.runtime_ms)
       ?? (() => {
         const durationSeconds = numberOrUndefined(body.duration ?? body.runtime);
@@ -307,17 +299,27 @@ export async function fetchSkipDBSegments(input: {
         return durationSeconds > 10000 ? durationSeconds : durationSeconds * 1000;
       })();
     if (!durationIsCompatible(sourceDurationMs, input.durationMs)) return { kind: 'empty', segments: [] };
-    void hasUnappliedOffset;
+    // Newer responses have a separate match claim for each segment. Do not
+    // apply offset_ms to the timestamps returned with adjust=none.
+    const intervals = body.segments === undefined ? body : asRecord(body.segments);
+    if (body.imdb_id != null && body.imdb_id !== input.ids.imdbId) return { kind: 'error' };
+    if (body.season != null && input.season != null && Number(body.season) !== input.season) return { kind: 'error' };
+    if (body.episode != null && input.episode != null && Number(body.episode) !== input.episode) return { kind: 'error' };
 
     // The provider's 0.9 confidence baseline is optimistic. Store it as a
     // providerScore only (ignored for ranking) and normalize with a fixed
     // 0.90 confidence so SkipDB never outranks locally verified markers.
     const segments: NormalizedSegmentInput[] = [];
     for (const type of ['intro', 'recap', 'outro', 'preview'] as const) {
-      const raw = (body as Record<string, unknown>)[type];
+      const raw = intervals[type];
       // Null per-type means unknown, never confirmed absent: skip the type and
       // let the fallback chain query the next provider for missing types.
       if (raw === null || raw === undefined) continue;
+      const claim = asRecord(raw).match;
+      if (claim != null) {
+        const match = String(claim).toLowerCase();
+        if (match === 'none' || !SKIPDB_ALLOWED_MATCHES.has(match)) continue;
+      }
       const { startMs, endMs } = skipDbIntervalMs(raw);
       if (startMs === undefined || endMs === undefined) continue;
       if (endMs === null && (type === 'intro' || type === 'recap')) continue;

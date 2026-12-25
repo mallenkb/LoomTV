@@ -1,0 +1,74 @@
+namespace loom
+
+// The desktop keeps its dark navigation rail, player, art overlays and dialogs.
+// Re-intern each changed style for its node, since other subtrees can share
+// exactly the same white text slot as a heading on the light surface.
+priv fn neutral_tone(c: ui.Color) -> bool {
+    let high = std.num.max<f32>(c.r, std.num.max<f32>(c.g, c.b))
+    let low = std.num.min<f32>(c.r, std.num.min<f32>(c.g, c.b))
+    high - low <= 0.015
+}
+
+priv fn classic_ink(color: Option<ui.Color>) -> Option<ui.Color> {
+    let .Some(c) = color else { return .None }
+    if !neutral_tone(c) || c.a == 0.0 { return color }
+    if c.a < 0.8 || (c.g > 0.12 && c.g < 0.75) { return .Some(ui.Color.from_rgb(0x505660, 1.0)) }
+    .Some(ui.Color.from_rgb(0x191b20, 1.0))
+}
+
+priv fn classic_fill(color: Option<ui.Color>, edge: bool) -> Option<ui.Color> {
+    let .Some(c) = color else { return .None }
+    if !neutral_tone(c) || c.a == 0.0 { return color }
+    if edge { return .Some(ui.Color.from_rgb(0xd5d8de, 1.0)) }
+    if c.a < 0.75 { return .Some(ui.Color.from_rgb(0x182030, 0.10)) }
+    if c.g > 0.75 { return .Some(ui.Color.from_rgb(0xcbd2dd, 1.0)) }
+    if c.g < 0.004 { return .Some(ui.Color.from_rgb(0xe9ecf1, 1.0)) }
+    .Some(ui.Color.from_rgb(0xffffff, 1.0))
+}
+
+priv fn classic_keep(d: ui.engine.Decl, i: u64, style: ui.Style) -> bool {
+    if style.overlay || style.gradient is .Some(_) { return true }
+    // Poster frames, Continue Watching art, and the settings player sample.
+    if d.kind[i] is .Stack && d.h[i] is .Fixed(h) && h > 64.0 { return true }
+    if d.w[i] is .Fixed(w) && w == 44.0 && d.h[i] is .Fixed(h) && h == 24.0 { return true }
+    if style.bg is .Some(color) && color.a > 0.0 && !neutral_tone(color) { return true }
+    false
+}
+
+fn apply_classic_theme(s: State, mut v: ui.View<Msg>) {
+    if !s.prefs.layout.classic_home || !s.prefs.layout.light_mode || s.playing != "" { return }
+    let body = ui.key("loom").child("stage").child("desktop").child("body")
+    let .Some(node) = v.decl.find(body) else { return }
+    let start = node.to_u64()
+    let end = v.decl.end[start].to_u64()
+    let next = start
+    let image: u64 = 0
+    for i in start..end {
+        if i < next { continue }
+        let original = v.decl.style_of(i)
+        if classic_keep(v.decl, i, original) { next = v.decl.end[i].to_u64(); continue }
+        while image < v.decl.images.len() && v.decl.images[image].node.to_u64() < i { image += 1 }
+        if image < v.decl.images.len() && v.decl.images[image].node.to_u64() == i && s.posters.icons.len() == ICON_COUNT * 2 {
+            let original_id = v.decl.images[image].image
+            for k in 0..ICON_COUNT {
+                if original_id.raw == s.posters.icons[k].raw && !original_id.is_none() {
+                    v.decl.images[image].image = s.posters.icons[k + ICON_COUNT]
+                    break
+                }
+            }
+        }
+        if i != start && v.decl.style[i] == 0 { continue }
+        let style = ui.Style {
+            bg: if i == start { .Some(ui.Color.from_rgb(0xf4f5f7, 1.0)) }
+                else { classic_fill(original.bg, false) },
+            hover_bg: classic_fill(original.hover_bg, false), pressed_bg: classic_fill(original.pressed_bg, false),
+            border: classic_fill(original.border, true), hover_border: classic_fill(original.hover_border, true),
+            pressed_border: classic_fill(original.pressed_border, true),
+            color: classic_ink(original.color), hover_color: classic_ink(original.hover_color),
+            pressed_color: classic_ink(original.pressed_color), caret_ink: classic_ink(original.caret_ink),
+            ..original
+        }
+        let slot = v.decl.intern_style(ui.engine.NO_SLOT, style)
+        v.decl.style[i] = slot
+    }
+}

@@ -39,9 +39,9 @@ fn settings_matches(tab: u64, query: str) -> bool {
         7 => "home banner featured continue watching player controls pill classic"
         _ => ""
     }
-    let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
-    for word in std.text.split_whitespace(search_fold(query)) {
-        if !fields.contains(word) { return false }
+    let fields = setting_words("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
+    for word in setting_words(query) {
+        if !setting_prefix(fields, word) { return false }
     }
     true
 }
@@ -505,7 +505,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             else {
                 let missing = rows[0].missing + rows[1].missing + rows[2].missing
                 let issues = missing + s.health.groups + s.health.episodes + s.health.silent.len() + s.organize.skipped.len()
-                health_section(s, mut v, UNMATCHED, "Not matched", "Open a title and use Fix Match to identify it.", missing)
+                health_section(s, mut v, UNMATCHED, "Not matched", "Loom couldn't match these titles. Open one and use Fix Match.", missing)
                 health_section(s, mut v, HEALTH_MISSING, "Not added yet", "Episodes that have aired in seasons you have.", s.health.episodes)
                 health_section(s, mut v, HEALTH_SPLIT, "Shows in more than one folder", "Open the files to compare their locations.", s.health.groups)
                 health_section(s, mut v, HEALTH_NO_CAPTIONS, "No subtitles", "Files without a subtitle track or a separate subtitle file.", s.health.silent.len())
@@ -535,7 +535,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 v.text("scanning", "Scanning library folders", note)
             }
         }
-        v.col("sync", ui.Box { style: card }) { mut v =>
+        v.col("sync", ui.Box { style: card, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
             v.row("automatic", ui.Box { h: .Fixed(70.0), pad: ui.Insets.xy(17.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
                 v.col("sync", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     v.text("heading", "Automatic sync", label)
@@ -543,7 +543,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 }
                 settings_selector(s, mut v, "interval", "Automatic quick sync interval", sync_interval_label(s.prefs.sync_hours), 176.0,
                     s.settings.expanded == SYNC_OPTIONS, .Expand(SYNC_OPTIONS), s.prefs.sync_hours,
-                    [0, 6, 12, 24, 72, 168], |n| .SyncInterval(n))
+                    [0, 6, 12, 24, 72, 168], |n| .Settings(.SyncInterval(n)))
             }
             if s.settings.expanded == SYNC_OPTIONS {
                 v.key(.Escape, ui.Mods {}, .Settings(.Expand(SYNC_OPTIONS)))
@@ -649,7 +649,7 @@ priv fn health_section(s: State, mut v: ui.View<Msg>, kind: u64, name: str, hint
     let label = type_style(mut v, 14.0, ink(), true)
     let note = type_style(mut v, 13.0, muted(), false)
     let style = settings_disclosure(mut v, "issue$kind")
-    v.row("issue$kind", ui.Box { style, h: .Fixed(42.0), align: .Center, gap: 12.0 }) { mut v =>
+    v.row("issue$kind", ui.Box { style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
         v.col("details", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
             v.text("title", name, label)
             v.text_box("hint", hint, .Fill, .Fixed(17.0), note)

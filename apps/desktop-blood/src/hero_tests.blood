@@ -186,3 +186,26 @@ test "hero artwork follows centered Home and detail aspect after a resize settle
     poster_viewport(mut posters, 0.0, 0.0, 330)
     assert cover_aspect(posters.viewport, home) == 1382
 }
+
+test "Classic Home keeps search and shelf controls while suppressing featured artwork" {
+    let s = hero_fixture()
+    s.items[1].backdrop = "/fixture/home.jpg"
+    s.prefs.layout.classic_home = true
+    filter_items(mut s)
+    assert s.browse.featured is .None && s.browse.heroes.len() == 0
+    assert hero_key(s) == "" && current_heading(s) == ""
+    assert !advance_hero(mut s, 1000)
+    let v = ui.View.new<Msg>(4096, 920.0, 640.0)
+    draw(s, mut v)
+    assert v.decl.find(search_trigger(true)) is .Some(_)
+    let root = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child(page_scroll_key(s))
+    assert v.decl.find(root.child("hero")) is .None
+    assert v.decl.find(root.child("rails").child("Movies").child("head").child("all")) is .Some(_)
+    check_layout(s, 920.0, 640.0)
+    s.detail = .Some(1)
+    assert hero_key(s) == "info|/fixture/home.jpg"
+    s.detail = .None
+    s.prefs.layout.classic_home = false
+    select_heroes(mut s)
+    assert hero_key(s) == "hero|/fixture/home.jpg"
+}

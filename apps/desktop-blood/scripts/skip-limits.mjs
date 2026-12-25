@@ -1,5 +1,5 @@
 // Mirror settings.ts normalization. These filter suggestions, never manual ranges.
-const defaults = { intro: 180, recap: 120, credits: 300, movie_credits: 900 };
+const defaults = { intro: 180, recap: 120, outro: 300, preview: 120, credits: 300, movie_credits: 900 };
 
 export function durationLimit(request, kind) {
   const key = kind === 'credits' && request.movie ? 'movie_credits' : kind;

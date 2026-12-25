@@ -438,11 +438,15 @@ priv fn detail_list(values: Vec<str>) -> str {
     move line
 }
 
-priv fn portrait_key(person: Person) -> str {
-    let path = if person.image != "" { person.image.clone() } else { person.actor_image.clone() }
-    if person.name == "" || !is_local_media_path(path) || path.contains("\0") ||
+priv fn cast_image_key(path: str) -> str {
+    if !is_local_media_path(path) || path.contains("\0") ||
        path.starts_with("//") || path.starts_with("\\\\") { return "" }
-    "cast|${path}"
+    "cast|$path"
+}
+
+priv fn portrait_key(person: Person) -> str {
+    if person.name == "" { return "" }
+    cast_image_key(if person.image != "" { person.image } else { person.actor_image })
 }
 
 fn visible_cast_posters(s: State, mut paths: Vec<str>) {
@@ -450,8 +454,17 @@ fn visible_cast_posters(s: State, mut paths: Vec<str>) {
     let .Some(t) = title_for_item(s, i) else { return }
     let people = s.titles.titles[t].cast
     for n in 0..std.num.min<u64>(12, people.len()) {
-        let path = portrait_key(people[n])
-        if path != "" { paths.push(move path) }
+        let person = people[n]
+        if person.name == "" { continue }
+        if is_anime(s, i) {
+            let character = cast_image_key(person.image)
+            let voice = cast_image_key(person.actor_image)
+            if character != "" { paths.push(move character) }
+            if voice != "" { paths.push(move voice) }
+        } else {
+            let path = portrait_key(person)
+            if path != "" { paths.push(move path) }
+        }
     }
 }
 
@@ -486,6 +499,68 @@ priv fn movie_tab(mut v: ui.View<Msg>) {
         v.row("divider", ui.Box { h: .Fixed(2.0), align: .End }) { mut v =>
             v.rect("active", ui.Box { w: .Fixed(73.0), h: .Fixed(2.0), style: active })
             v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+        }
+    }
+}
+
+priv fn credit_avatar(s: State, person: Person, actor: bool, mut v: ui.View<Msg>) {
+    let key = if actor { "voice" } else { "character" }
+    let path = cast_image_key(if actor { person.actor_image } else { person.image })
+    let photo = poster_id(s.posters, path)
+    let style = v.style(ui.Style { radius: 28.0, clip_children: true, bg: .Some(white_overlay(0.10)) })
+    v.row(key, ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), style, align: .Center, justify: .Center }) { mut v =>
+        if !photo.is_none() { v.image("photo", ui.Size { w: 56.0, h: 56.0 }, photo) }
+        else if actor { glyph(s, mut v, "actor", "user-round", 24.0) }
+        else if person.name != "" {
+            let end: u64 = 1
+            while end < person.name.len() && person.name.byte(end) >= 128 && person.name.byte(end) < 192 { end += 1 }
+            let label = type_style(mut v, 14.0, ink(), false)
+            v.text("initial", person.name[..end], label)
+        }
+    }
+}
+
+priv fn anime_credits(s: State, people: Vec<Person>, mut v: ui.View<Msg>) {
+    let columns: u64 = if v.width() >= 1280.0 { 3 } else { 2 }
+    let width = (catalog_width(mut v) - (columns-1).to_f32()*12.0) / columns.to_f32()
+    let compact = s.prefs.layout.compact_cast
+    let card = v.style(ui.Style { radius: 12.0, clip_children: true, bg: .Some(white_overlay(0.075)), border_w: 1.0, border: .Some(white_overlay(0.05)) })
+    let voice = v.style(ui.Style { bg: .Some(white_overlay(0.05)) })
+    let label = type_style(mut v, 16.0, ink(), true)
+    let actor = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(ink()), clip_children: true })
+    let secondary = type_style(mut v, 12.0, muted(), false)
+    let limit = std.num.min<u64>(people.len(), 12)
+    detail_heading("cast", "Cast", mut v)
+    v.spacer("cast-gap", .Fill, .Fixed(12.0))
+    for row in 0..((limit + columns-1)/columns) {
+        v.row_ix(row, ui.Box { gap: 12.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            for col in 0..columns {
+                let index = row*columns + col
+                if index >= limit { break }
+                let credit = people[index]
+                if credit.name == "" { continue }
+                let role = if credit.role == "" { "Character" } else { credit.role.clone() }
+                v.col_ix(index, ui.Box { w: .Fixed(width), style: card }) { mut v =>
+                    v.row("credit", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, if compact { 16.0 } else { 12.0 }) }) { mut v =>
+                        credit_avatar(s, credit, false, mut v)
+                        v.col("labels", ui.Box { w: .Fill }) { mut v =>
+                            v.text_box("name", credit.name, .Fill, .Hug, label)
+                            v.text_box("role", role, .Fill, .Hug, secondary)
+                            if compact && credit.actor != "" { v.text_box("actor", "(${credit.actor})", .Fill, .Hug, secondary) }
+                        }
+                        if compact { credit_avatar(s, credit, true, mut v) }
+                    }
+                    if !compact {
+                        v.row("performer", ui.Box { style: voice, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                            credit_avatar(s, credit, true, mut v)
+                            v.col("labels", ui.Box { w: .Fill }) { mut v =>
+                                v.text_box("name", if credit.actor == "" { "Voice actor not listed" } else { credit.actor }, .Fill, .Hug, actor)
+                                v.text("role", "Voice actor", secondary)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -546,7 +621,10 @@ priv fn describe_match(s: State, i: u64, info: TitleInfo, mut v: ui.View<Msg>) {
         }
     }
     if item.kind == "Series" && info.cast.len() > 0 {
-        v.col("people", ui.Box {}) { mut v => cast_rail(s, info.cast, mut v) }
+        v.col("people", ui.Box {}) { mut v =>
+            if is_anime(s, i) { anime_credits(s, info.cast, mut v) }
+            else { cast_rail(s, info.cast, mut v) }
+        }
     }
     if info.crew.len() > 0 { v.text("crew", "Crew    ${detail_names(info.crew)}", soft) }
     if info.studios.len() > 0 { v.text("studios", "Studios    ${detail_list(info.studios)}", soft) }

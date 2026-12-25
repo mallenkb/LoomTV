@@ -57,7 +57,7 @@ fn interval_action(kind: PlaybackInterval, n: u64) -> SettingsAction {
 // A focused selector accepts the same keys as the desktop select element.
 // Imported preferences can fall between the menu choices.
 fn settings_selector(s: State, mut v: ui.View<Msg>, key: str, name: str, value: str, width: f32,
-    expanded: bool, move toggle: SettingsAction, current: u64, choices: Vec<u64>, choose: |u64| -> SettingsAction) {
+    expanded: bool, move toggle: SettingsAction, current: u64, choices: Vec<u64>, choose: |u64| -> Msg) {
     let normal = type_style(mut v, 14.0, ink(), false)
     let style = control_style(mut v, key, ui.Style {
         radius: 10.0, bg: .Some(ui.Color.from_rgb(0x0b0b0b, 1.0)), hover_bg: .Some(white_overlay(0.09)),
@@ -74,10 +74,10 @@ fn settings_selector(s: State, mut v: ui.View<Msg>, key: str, name: str, value: 
         if n < current { previous = n }
         if n > current { next = n; break }
     }
-    v.on_key(.Up, ui.Mods {}, .Settings(choose(previous)))
-    v.on_key(.Down, ui.Mods {}, .Settings(choose(next)))
-    v.on_key(.Home, ui.Mods {}, .Settings(choose(choices[0])))
-    v.on_key(.End, ui.Mods {}, .Settings(choose(choices[choices.len()-1])))
+    v.on_key(.Up, ui.Mods {}, choose(previous))
+    v.on_key(.Down, ui.Mods {}, choose(next))
+    v.on_key(.Home, ui.Mods {}, choose(choices[0]))
+    v.on_key(.End, ui.Mods {}, choose(choices[choices.len()-1]))
     v.describe(if expanded { ui.SELECTED } else { 0u8 }, "$name $value")
 }
 
@@ -98,7 +98,7 @@ priv fn interval_row(s: State, mut v: ui.View<Msg>, kind: PlaybackInterval) {
         v.row("value", playback_row()) { mut v =>
             playback_caption(mut v, name, hint)
             settings_selector(s, mut v, "select-$code", name, interval_value(kind, current), 128.0,
-                expanded, .Interval(if expanded { 0 } else { code }), current, choices, |n| interval_action(kind, n))
+                expanded, .Interval(if expanded { 0 } else { code }), current, choices, |n| .Settings(interval_action(kind, n)))
         }
         if expanded {
             let panel = v.style(ui.Style { fade_enter: true, enter_dy: -4.0 })
@@ -121,7 +121,7 @@ fn playback_options(s: State, mut v: ui.View<Msg>) {
     let card = settings_card(mut v, 0.0)
     v.col("controls", ui.Box {}) { mut v =>
         playback_group(mut v, "CONTROLS")
-        v.col("body", ui.Box { style: card }) { mut v =>
+        v.col("body", ui.Box { style: card, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
             if std.os.target() is .MacOs {
                 v.row("fit", playback_row()) { mut v =>
                     let name = "Fit window to video"
@@ -143,7 +143,7 @@ fn playback_options(s: State, mut v: ui.View<Msg>) {
     }
     v.col("skipping", ui.Box {}) { mut v =>
         playback_group(mut v, "INTRO AND OUTRO SKIPPING")
-        v.col("body", ui.Box { style: card }) { mut v =>
+        v.col("body", ui.Box { style: card, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
             v.row("detect", playback_row()) { mut v =>
                 let name = "Detect intros and outros"
                 playback_caption(mut v, name, "Find them automatically and show a skip button during playback.")
@@ -151,13 +151,7 @@ fn playback_options(s: State, mut v: ui.View<Msg>) {
             }
             if s.prefs.detect_skips {
                 settings_line(mut v, "detect-line")
-                v.row("coverage", playback_row()) { mut v =>
-                    let hint = if s.coverage.running { "Analyzing videos   ${s.coverage.completed} of ${s.coverage.total}" }
-                        else if s.coverage.notice != "" { s.coverage.notice.clone() }
-                        else { "Check videos in folders added to Blood for intros and outros." }
-                    playback_caption(mut v, "Library coverage", hint)
-                    settings_button(s, mut v, "scan", if s.coverage.running { "Stop" } else { "Scan now" }, "", false, .CoverageScan)
-                }
+                coverage_progress(s, mut v)
                 settings_line(mut v, "scan-line")
                 v.row("automatic", playback_row()) { mut v =>
                     let name = "Scan new media automatically"
@@ -168,4 +162,38 @@ fn playback_options(s: State, mut v: ui.View<Msg>) {
         }
     }
     if s.prefs.detect_skips { advanced_skipping(s, mut v) }
+}
+
+priv fn coverage_progress(s: State, mut v: ui.View<Msg>) {
+    let scan = s.coverage
+    if !scan.running || scan.maintenance != "" || scan.total == 0 {
+        v.row("coverage", playback_row()) { mut v =>
+            let hint = if scan.maintenance != "" { "Checking the analysis cache…" }
+                else if scan.notice != "" { scan.notice.clone() }
+                else if s.scan.active { "Checking library folders…" }
+                else { "Scan local videos for intros and outros." }
+            playback_caption(mut v, "Library coverage", hint)
+            if !scan.running { settings_button(s, mut v, "scan", "Scan now", "", false, .CoverageScan) }
+        }
+        return
+    }
+    let done = std.num.min<u64>(scan.completed, scan.total)
+    let ratio = done.to_f32() / scan.total.to_f32()
+    let percent = std.f32.round(ratio * 100.0).to_u64()
+    let width = std.num.max<f32>(0.0, v.width() - sidebar_width(mut v) - 2.0 * frame_inset(mut v) - 32.0)
+    let rail = v.style(ui.Style { bg: .Some(white_overlay(0.12)), radius: 3.0 })
+    let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 3.0 })
+    let heading = if scan.paused { "Paused" } else if scan.automatic { "Automatic analysis running…" } else { "Analyzing library…" }
+    v.col("coverage", ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+        v.row("row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("title", heading, .Fill, .Fixed(20.0), type_style(mut v, 14.0, ink(), false))
+            v.text("count", "${percent}% · ${scan.total - done} left", type_style(mut v, 12.0, muted(), false))
+            if scan.paused { settings_button(s, mut v, "resume", "Resume", "", false, .SkipControl(.Pause)) }
+            if !scan.automatic { settings_button(s, mut v, "stop", "Stop", "", false, .SkipControl(.Stop)) }
+        }
+        v.row("bar", ui.Box { style: rail, h: .Fixed(6.0) }) { mut v =>
+            v.rect("done", ui.Box { style: fill, w: .Fixed(width * ratio), h: .Fill })
+        }
+        v.describe_u64(0u8, percent)
+    }
 }

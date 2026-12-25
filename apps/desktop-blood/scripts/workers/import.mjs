@@ -30,6 +30,11 @@ function profileSettings(result, value) {
   if (['yellow', 'red', 'blue', 'orange', 'twitch'].includes(value.appThemeColor)) {
     settings.color = value.appThemeColor;
   }
+  if (['dark', 'light'].includes(value.appThemeMode)) settings.light_mode = value.appThemeMode === 'light';
+  if (['default', 'modern'].includes(value.appHomeStyle)) settings.classic_home = value.appHomeStyle === 'default';
+  if (typeof value.showProviderRatingBadges === 'boolean') settings.show_ratings = value.showProviderRatingBadges;
+  const loader = ['play-mark', 'logo-mark', 'horizontal-logo'].indexOf(value.appLoaderStyle);
+  if (loader >= 0) settings.loader = loader;
   if (['continue-watching', 'featured'].includes(value.appModernHeroMode)) {
     settings.featured = value.appModernHeroMode === 'featured';
   }

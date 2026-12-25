@@ -17,7 +17,7 @@ enum Msg {
     Tick(u64), Pause, Seek(bool), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
     Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
     Transport(TransportAction), MediaOp(MediaOp), Dismiss
-    Import(ImportAction), Details(DetailsAction), Organize(OrganizeAction), Captions(CaptionAction), Previews(PreviewAction)
+    Import(ImportAction), Details(DetailsAction), Organize(OrganizeAction), Captions(CaptionAction), Previews(PreviewAction), SkipControl(SkipControl)
 }
 
 const PAGE_SIZE: u64 = 24
@@ -130,6 +130,7 @@ fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn save_progress(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if marker_preview(s) { return }
     let position = player_position(s.player)
     if !is_local_media_path(s.playing) || position == 0 { return }
     record_watch(mut s.prefs, s.playing, position, player_duration(s.player))
@@ -185,14 +186,15 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
 // Only natural completion starts automatic playback. The next episode
 // button is also available when automatic playback is turned off.
 fn next_episode(s: State) -> Option<u64> {
-    if !s.prefs.autoplay || !s.player.eof || s.player.error != "" { return .None }
+    if marker_preview(s) || !s.prefs.autoplay || !s.player.eof || s.player.error != "" { return .None }
     upcoming_episode(s)
 }
 
 fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
-    needs { std.sys.Fs, std.sys.Env, Player, Platform } {
+    needs { std.sys.Fs, std.sys.Env, Player, Platform, WorkerHost } {
     if generation != s.generation || s.playing == "" || s.player.asking { return }
     if !player_active(mut s.player) {
+        cancel_caption_alignment(mut s.player)
         s.status = player_error(s.player)
         save_progress(mut s)
         player_stop(mut s.player)
@@ -206,6 +208,7 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
         }
         return
     }
+    if marker_preview(s) && s.player.seconds >= s.settings.skip.preview_end { finish(mut s); return }
     check_sleep_timer(mut s.player, s.prefs.display_awake_minutes, Platform.monotonic_ms())
     apply_track_defaults(mut s)
     let pos = player_position(s.player)
@@ -357,6 +360,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Organize(a) => organize_action(mut s, move a)
         .Captions(a) => captions_action(mut s, move a)
+        .SkipControl(a) => skip_control(mut s, move a, mut cmds)
         .Previews(a) => previews_action(mut s, move a)
         .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
@@ -468,12 +472,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let path = choose_subtitle()
             if path != "" {
                 if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
-                s.captions = Captions {}
-                s.player.captions_applied = true
-                player_add_subtitle(path)
+                s.captions = Captions { open: can_find_captions(s), generation: s.generation }
+                submit_caption(mut s, path, "")
             }
         }
-        .Stop => finish(mut s)
+        .Stop => { cancel_caption_alignment(mut s.player); finish(mut s) }
         .Volume(level) => {
             s.prefs.volume = level
             show_volume(mut s.player, level)
@@ -485,7 +488,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             player_mute()
         }
         .Audio => cycle_preferred_track(mut s, false)
-        .Subtitles => cycle_preferred_track(mut s, true)
+        .Subtitles => { cancel_caption_alignment(mut s.player); cycle_preferred_track(mut s, true) }
         .Fullscreen => player_fullscreen()
         .Dismiss => s.status = ""
     }
@@ -506,7 +509,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
     if s.prefs.version == 0 {
         s.status = "Could not read preferences. Changes will only last until LoomTV closes."
     }
-    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
+    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost, SubtitlePicker } {
         if !s.locked && !s.prefs.child { load_hub(mut s) }
         desktop_request(mut s)
         run_desktop(move s)

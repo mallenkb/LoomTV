@@ -1,0 +1,288 @@
+namespace loom
+
+struct SkipPanel {
+    sections: bool = false
+    exclusions: bool = false
+    maintenance: bool = false
+    manual: bool = false
+    media_id: str = ""
+    season: str = "1"
+    series: Option<str> = .None
+    movies: Option<str> = .None
+    seasons: Option<str> = .None
+    query: str = ""
+    path: str = ""
+    kind: str = "intro"
+    start: str = "0"
+    end: str = "90"
+    notice: str = ""
+    preview_generation: u64 = 0
+    preview_end: u64 = 0
+    filter: str = ""
+    candidates: Vec<DetectedRange> = []
+}
+
+enum SkipControl {
+    Open(str), Input(str, str), SaveIDs,
+    Mode(str), ScanSelected, EraseSeason, Review, ApproveAll, Use(u64), Reject(u64), Preview, Pause, Stop, Scan, ScanSeason, Cleanup, Rebuild, Select(str), Type(str), Save, Delete
+}
+
+fn open_skip_hit(mut panel: SkipPanel, path: str) {
+    match path {
+        "advanced-skipping/sections" | "advanced-skipping/intro" | "advanced-skipping/recap" |
+        "advanced-skipping/outro" | "advanced-skipping/credits" | "advanced-skipping/preview" => panel.sections = true
+        "advanced-skipping/maintenance" => panel.maintenance = true
+        "advanced-skipping/manual" => panel.manual = true
+        "advanced-skipping/exclusions" => panel.exclusions = true
+        _ => {}
+    }
+}
+
+fn skip_ids(text: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for part in text.replace("\n", ",").split(",") {
+        let id = part.trim()
+        if id != "" && !ids.contains(id) { ids.push(id.clone()) }
+    }
+    move ids
+}
+
+fn skip_marker_select(mut s: State, path: str, kind: str) {
+    if coverage_root(s, path) == "" { return }
+    let .Some(i) = find_item(s, path) else { return }
+    if !(kind == "intro" || kind == "recap" || kind == "outro" || kind == "credits" || kind == "preview") { return }
+    if s.settings.skip.path != path { s.settings.skip.candidates.clear() }
+    s.settings.skip.path = path.clone()
+    s.settings.skip.kind = kind.clone()
+    let (begin, until) = marker_range(s.markers, path, kind, 86401)
+    s.settings.skip.start = if begin < 86401 { "$begin" } else { "0" }
+    s.settings.skip.end = if begin < 86401 { "$until" } else { "90" }
+    s.settings.skip.media_id = title_key(s.items[i])
+    s.settings.skip.season = "${episode_number(s.items[i].episode) / 1000}"
+}
+
+fn skip_marker_change(mut s: State, remove: bool) -> bool {
+    let p = s.settings.skip
+    if s.markers.version != 1 || coverage_root(s, p.path) == "" || find_item(s, p.path) is .None { return false }
+    let begin = std.num.parse_u64(p.start.trim()) ?? 86401
+    let until = std.num.parse_u64(p.end.trim()) ?? 0
+    if !remove && (until <= begin || until > 86400 || (s.playing == p.path && s.player.duration > 0 && until > s.player.duration)) {
+        s.settings.skip.notice = "Enter whole seconds. The end must come after the start and fit within the video."
+        return false
+    }
+    s.markers.ranges.retain(|r: SkipRange| -> bool { r.path != p.path || r.kind != p.kind })
+    if !remove { s.markers.ranges.push(SkipRange { path: p.path.clone(), kind: p.kind.clone(), begin, until }) }
+    true
+}
+
+fn rejected_range(options: SkipOptions, path: str, r: DetectedRange) -> bool {
+    for dismissed in options.rejected {
+        if dismissed.path == path && dismissed.kind == r.kind && dismissed.begin == r.begin && dismissed.until == r.until { return true }
+    }
+    false
+}
+
+fn review_visible(s: State, r: DetectedRange) -> bool {
+    if r.source == "skipdb" && !s.prefs.skipping.skipdb { return false }
+    if r.until <= r.begin || r.until > 86400 || !analyze_kind(s, r.kind) { return false }
+    let .Some(i) = find_item(s, s.settings.skip.path) else { return false }
+    if coverage_root(s, s.settings.skip.path) == "" || !analyze_episode(s, i) { return false }
+    if r.kind == "intro" && !analyze_intro(s, i) { return false }
+    let mode = skip_season_mode(s, i)
+    if mode == "chapter-only" || (mode == "providers-only" && r.source != "skipdb") { return false }
+    let key = if r.kind == "credits" && s.items[i].kind == "Movie" { "movieCredits" } else { r.kind.clone() }
+    let limits = skip_length(s.prefs.skipping.limits, key)
+    r.until - r.begin >= limits.minimum && r.until - r.begin <= limits.maximum
+}
+
+fn candidate_status(s: State, r: DetectedRange) -> str {
+    if rejected_range(s.prefs.skipping, s.settings.skip.path, r) { return "rejected" }
+    if marker_range(s.markers, s.settings.skip.path, r.kind, 86401).0 < 86401 { return "saved" }
+    "review"
+}
+
+fn review_allowed(s: State, r: DetectedRange) -> bool {
+    review_visible(s, r) && candidate_status(s, r) == "review"
+}
+
+fn candidate_matches(r: DetectedRange, status: str, filter: str) -> bool {
+    let source = if r.source == "skipdb" { "skipdb" } else { "local" }
+    let words = "${r.kind} $source $status"
+    for term in std.text.split_whitespace(std.text.lower(filter)) {
+        if !words.contains(term) { return false }
+    }
+    true
+}
+
+fn approve_markers(mut s: State) -> u64 {
+    if s.markers.version != 1 { return 0 }
+    let before = s.markers.ranges.len()
+    for r in s.settings.skip.candidates {
+        if !review_allowed(s, r) || !candidate_matches(r, "review", s.settings.skip.filter) { continue }
+        s.markers.ranges.push(SkipRange { path: s.settings.skip.path.clone(), kind: r.kind.clone(),
+            begin: r.begin, until: r.until })
+    }
+    s.markers.ranges.len() - before
+}
+
+fn marker_preview(s: State) -> bool {
+    s.settings.skip.preview_end != 0 && s.settings.skip.preview_generation == s.generation && s.playing != ""
+}
+
+fn skip_control(mut s: State, move action: SkipControl, mut cmds: ui.Cmds<Msg>) needs { WorkerHost, std.sys.Fs, std.sys.Env, DetectionHost, Player, SettingsHost } {
+    if s.locked || s.prefs.child || !s.prefs.detect_skips { return }
+    s.settings.skip.notice = ""
+    let reject = action is .Reject(_)
+    let remove = action is .Delete
+    match move action {
+        .Open(key) => match key {
+            "sections" => s.settings.skip.sections = !s.settings.skip.sections
+            "exclusions" => s.settings.skip.exclusions = !s.settings.skip.exclusions
+            "maintenance" => {
+                s.settings.skip.maintenance = !s.settings.skip.maintenance
+                if s.settings.skip.maintenance { coverage_maintenance(mut s, "stats") }
+            }
+            "manual" => s.settings.skip.manual = !s.settings.skip.manual
+            _ => {}
+        }
+        .Input(key, value) => match key {
+            "filter" => s.settings.skip.filter = move value
+            "media-id" => s.settings.skip.media_id = move value
+            "season" => s.settings.skip.season = move value
+            "series" => s.settings.skip.series = .Some(move value)
+            "movies" => s.settings.skip.movies = .Some(move value)
+            "seasons" => s.settings.skip.seasons = .Some(move value)
+            "query" => { s.settings.skip.query = move value; s.settings.skip.path = "" }
+            "start" => s.settings.skip.start = move value
+            "end" => s.settings.skip.end = move value
+            _ => {}
+        }
+        .SaveIDs => {
+            if s.settings.skip.series is .Some(text) { s.prefs.skipping.excluded_series = skip_ids(text) }
+            if s.settings.skip.movies is .Some(text) { s.prefs.skipping.excluded_movies = skip_ids(text) }
+            if s.settings.skip.seasons is .Some(text) { s.prefs.skipping.excluded_seasons = skip_ids(text) }
+            s.settings.skip.series = .None
+            s.settings.skip.movies = .None
+            s.settings.skip.seasons = .None
+            coverage_stop(mut s)
+            if s.detection.running { DetectionHost.cancel() }
+            s.detection = Detection { enabled: s.detection.enabled, generation: s.generation }
+            persist(mut s)
+        }
+        .Mode(mode) => {
+            let .Some(i) = find_item(s, s.settings.skip.path) else { return }
+            if !set_season_mode(mut s, i, mode) { return }
+            coverage_stop(mut s)
+            if s.detection.running { DetectionHost.cancel() }
+            s.detection = Detection { enabled: s.detection.enabled, generation: s.generation }
+            persist(mut s)
+        }
+        .ScanSelected => {
+            let .Some(i) = find_item(s, s.settings.skip.path) else { return }
+            let id = title_key(s.items[i])
+            let season = episode_number(s.items[i].episode) / 1000
+            coverage_scan_scope(mut s, false, id, season)
+        }
+        .EraseSeason => {
+            if s.coverage.running || s.scan.active || !coverage_allowed(s, false) { return }
+            let .Some(i) = find_item(s, s.settings.skip.path) else { return }
+            let item = s.items[i]
+            if item.kind != "Series" || coverage_root(s, item.path) == "" { return }
+            let season = episode_number(item.episode) / 1000
+            if SettingsHost.confirm("Erase automatic markers for ${item.title}, season $season?", "This removes detected markers for this season. Manual markers stay.") == 0 { return }
+            s.settings.skip.candidates.clear()
+            coverage_maintenance(mut s, "erase-season")
+        }
+        .Review => review_candidates(mut s)
+        .ApproveAll => {
+            let before = s.markers.clone()
+            let added = approve_markers(mut s)
+            if added == 0 { return }
+            if save_markers(s.markers) {
+                s.settings.skip.notice = "Saved $added markers."
+            } else {
+                s.markers = move before
+                s.settings.skip.notice = "Could not save the markers."
+            }
+        }
+        .Use(i) | .Reject(i) => {
+            if i >= s.settings.skip.candidates.len() || coverage_root(s, s.settings.skip.path) == "" { return }
+            let r = s.settings.skip.candidates[i].clone()
+            if reject && review_visible(s, r) && candidate_status(s, r) == "rejected" {
+                let path = s.settings.skip.path.clone()
+                s.prefs.skipping.rejected.retain(|other: SkipRange| -> bool {
+                    other.path != path || other.kind != r.kind || other.begin != r.begin || other.until != r.until
+                })
+                persist(mut s)
+                return
+            }
+            if !review_allowed(s, r) { return }
+            if reject {
+                let path = s.settings.skip.path.clone()
+                s.prefs.skipping.rejected.push(SkipRange { path, kind: r.kind.clone(), begin: r.begin, until: r.until })
+                persist(mut s)
+            } else {
+                s.settings.skip.kind = r.kind.clone()
+                s.settings.skip.start = "${r.begin}"
+                s.settings.skip.end = "${r.until}"
+                s.settings.skip.notice = "Preview the times or choose Save marker to keep them."
+            }
+        }
+        .Preview => {
+            let p = s.settings.skip
+            if s.playing != "" || coverage_root(s, p.path) == "" { return }
+            let .Some(i) = find_item(s, p.path) else { return }
+            let begin = std.num.parse_u64(p.start.trim()) ?? 86401
+            let until = std.num.parse_u64(p.end.trim()) ?? 0
+            if until <= begin || until > 86400 {
+                s.settings.skip.notice = "Enter a start and end time in whole seconds."
+                return
+            }
+            let path = p.path.clone()
+            let error = player_play(mut s.player, path, begin, s.prefs)
+            if error != "" { s.settings.skip.notice = error; return }
+            s.playing = path
+            s.playing_title = s.items[i].title.clone()
+            s.generation += 1
+            s.settings.skip.preview_generation = s.generation
+            s.settings.skip.preview_end = until
+            s.last_saved = begin
+            player_volume(s.prefs.volume)
+            apply_playback_defaults(mut s)
+            s.detection.enabled = false
+            cmds.after(tick_delay(s.player), .Tick(s.generation))
+        }
+        .Stop => coverage_stop(mut s)
+        .Scan => coverage_scan(mut s, false)
+        .ScanSeason => {
+            let id = s.settings.skip.media_id.trim().clone()
+            let season = std.num.parse_u64(s.settings.skip.season.trim()) ?? 100
+            if id == "" || season > 99 { s.coverage.notice = "Enter a media ID and a season number between 0 and 99."; return }
+            coverage_scan_scope(mut s, false, id, season)
+        }
+        .Pause => if s.coverage.running && s.coverage.maintenance == "" {
+            s.coverage.paused = !s.coverage.paused
+        }
+        .Cleanup => coverage_maintenance(mut s, "cleanup")
+        .Rebuild => {
+            s.settings.skip.candidates.clear()
+            coverage_maintenance(mut s, "rebuild")
+        }
+        .Select(path) => {
+            let kind = s.settings.skip.kind.clone()
+            skip_marker_select(mut s, path, kind)
+        }
+        .Type(kind) => {
+            let path = s.settings.skip.path.clone()
+            skip_marker_select(mut s, path, kind)
+        }
+        .Save | .Delete => {
+            let previous = s.markers.clone()
+            if !skip_marker_change(mut s, remove) { return }
+            if !save_markers(s.markers) {
+                s.markers = move previous
+                s.settings.skip.notice = "Could not save the marker."
+            } else { s.settings.skip.notice = if remove { "Marker deleted." } else { "Marker saved." } }
+        }
+    }
+}

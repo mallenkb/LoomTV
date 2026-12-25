@@ -9,7 +9,7 @@ import threading
 from urllib.parse import urlsplit
 
 _CONTENTS = Path(sys.executable).parent / 'Contents'
-_SLOTS = 18
+_SLOTS = 19
 _jobs = {}
 
 

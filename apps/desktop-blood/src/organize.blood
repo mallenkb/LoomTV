@@ -298,6 +298,7 @@ fn organize_action(mut s: State, move msg: OrganizeAction)
         .CleanupPick(i) => { if i < s.organize.clutter_picked.len() { s.organize.clutter_picked[i] = !s.organize.clutter_picked[i] }; return }
         .Record(id) => { s.organize.record = id.clone(); s.organize.error = ""; return }
         .Mode(mode) => {
+            s.settings.interval = 0
             if mode > ORGANIZE_OFF || mode == s.prefs.organize_mode { return }
             s.prefs.organize_mode = mode
             persist(mut s)
@@ -306,6 +307,7 @@ fn organize_action(mut s: State, move msg: OrganizeAction)
             return
         }
         .CleanupMode(mode) => {
+            s.settings.interval = 0
             if mode > CLEANUP_OFF || mode == s.prefs.cleanup_mode { return }
             s.prefs.cleanup_mode = mode
             persist(mut s)
@@ -714,29 +716,43 @@ fn organize_panel(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn organize_settings(s: State, mut v: ui.View<Msg>) {
-    if s.prefs.child || s.locked { return }
-    let label = type_style(mut v, 14.0, ink(), false)
-    let note = type_style(mut v, 13.0, muted(), false)
-    v.col("rename", ui.Box { gap: 11.0, pad: ui.Insets.all(17.0) }) { mut v =>
-        v.row("mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            v.text_box("heading", "Rename files after sync", .Fill, .Fixed(20.0), label)
-            let names: [str; 3] = ["Ask me", "Automatically", "Off"]
-            for i in 0u64..3u64 {
-                settings_button(s, mut v, "mode$i", names[i], "", i == s.prefs.organize_mode, .Organize(.Mode(i)))
+priv fn organize_selector(s: State, mut v: ui.View<Msg>, cleanup: bool) {
+    let code: u64 = if cleanup { 7 } else { 6 }
+    let expanded = s.settings.interval == code
+    let names: Vec<str> = if cleanup { ["Automatically", "Off"] } else { ["Ask me", "Automatically", "Off"] }
+    let choices: Vec<u64> = if cleanup { [0, 1] } else { [0, 1, 2] }
+    let current = if cleanup { s.prefs.cleanup_mode } else { s.prefs.organize_mode }
+    let name = if cleanup { "Clean up library folders" } else { "Rename files after sync" }
+    let hint = if cleanup { "Automatic cleanup only archives old Thumbs.db and desktop.ini files." } else { organize_summary(s) }
+    v.row("mode", ui.Box { h: .Fixed(70.0), align: .Center, gap: 12.0 }) { mut v =>
+        playback_caption(mut v, name, hint)
+        settings_selector(s, mut v, "select", name, names[current], 144.0, expanded,
+            .Interval(if expanded { 0 } else { code }), current, choices,
+            |n| if cleanup { .Organize(.CleanupMode(n)) } else { .Organize(.Mode(n)) })
+    }
+    if expanded {
+        v.row("choices", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Settings(.Interval(0)))
+            for i in choices {
+                let action: Msg = if cleanup { .Organize(.CleanupMode(i)) } else { .Organize(.Mode(i)) }
+                settings_button(s, mut v, "mode$i", names[i], "", i == current, move action)
             }
         }
-        v.text("status", organize_summary(s), note)
-        organizer_controls(s, mut v)
+    }
+}
+
+fn organize_settings(s: State, mut v: ui.View<Msg>) {
+    if s.prefs.child || s.locked { return }
+    let inset = ui.Insets.xy(17.0, 0.0)
+    v.col("rename", ui.Box { pad: inset }) { mut v =>
+        organize_selector(s, mut v, false)
+        v.col("details", ui.Box { gap: 11.0 }) { mut v =>
+            organizer_controls(s, mut v)
+        }
     }
     settings_line(mut v, "cleanup-line")
-    v.col("cleanup", ui.Box { gap: 11.0, pad: ui.Insets.all(17.0) }) { mut v =>
-        v.row("mode", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            v.text_box("heading", "Clean up library folders", .Fill, .Fixed(20.0), label)
-            settings_button(s, mut v, "auto", "Automatically", "", s.prefs.cleanup_mode == CLEANUP_AUTO, .Organize(.CleanupMode(CLEANUP_AUTO)))
-            settings_button(s, mut v, "off", "Off", "", s.prefs.cleanup_mode == CLEANUP_OFF, .Organize(.CleanupMode(CLEANUP_OFF)))
-        }
-        v.text("hint", "Automatic cleanup only archives old Thumbs.db and desktop.ini files.", note)
+    v.col("cleanup", ui.Box { pad: inset, gap: 11.0 }) { mut v =>
+        organize_selector(s, mut v, true)
         if s.organize.clutter_review { cleanup_preview(s, mut v) }
         else if !s.organize.review && s.organize.record == "" && !s.organize.applying {
             v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>

@@ -5,7 +5,7 @@ const PLAYER_BAR: u64 = 7
 
 enum TransportAction {
     VideoTrack(u64), EndMarker(u64)
-    Sound(SoundOption)
+    Sound(SoundOption), Appearance(SubtitleEdit)
     Tracks(u64), SelectTrack(bool, u64), ToggleCaptions, AudioOff, Picture(PictureChoice)
     NavPage(u64), TimeDisplay, Surface, Nudge(i64), Scrub(RangeAction)
     Marker(MarkerAction), Detection, Frame(bool), Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
@@ -49,6 +49,9 @@ fn apply_playback_defaults(mut s: State) needs { Player } {
     if speed != 100 && !apply_speed(mut s.player, speed) {
         s.status = "Could not apply the saved playback speed."
     }
+    if !apply_subtitle_style(mut s.player, s.prefs.subtitle_style) {
+        s.status = "Could not apply the saved subtitle style."
+    }
     if s.prefs.subtitle_scale != 100 && !apply_subtitle_scale(mut s.player, s.prefs.subtitle_scale) {
         s.status = "Could not apply the saved subtitle size."
     }
@@ -59,6 +62,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
     if !s.player.running && !(action is .Detection | .Speed(_) | .CaptionSize(_)) { return }
     if !(action is .Surface) { s.player.last_surface_click = 0 }
     match move action {
+        .Appearance(edit) => change_subtitle_style(mut s, edit)
         .Sound(option) => if s.player.section == 1 { change_sound(mut s, option) }
         .Scrub(edit) => scrub_player(mut s, edit)
         .Surface => if s.player.embedded && s.player.loaded && !s.player.eof {
@@ -92,6 +96,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
         }
         .Tracks(page) => open_tracks(mut s.player, page)
         .SelectTrack(subtitle, id) => if s.player.section == (if subtitle { 2 } else { 1 }) {
+            if subtitle { cancel_caption_alignment(mut s.player) }
             choose_player_track(mut s, subtitle, id)
         }
         .Picture(choice) => if !s.prefs.child && s.player.section == 0 { change_picture(mut s, choice) }
@@ -100,7 +105,10 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             else { s.status = "Could not turn off audio." }
         }
         .ToggleCaptions => {
-            if s.player.subtitles.len() == 0 { s.player.captions_applied = true; player_subtitles() }
+            cancel_caption_alignment(mut s.player)
+            if s.player.subtitles.len() == 0 {
+                if !s.prefs.child { s.player.captions_applied = true; player_subtitles() }
+            }
             else {
                 let next = caption_toggle(s.player)
                 choose_player_track(mut s, true, next)
@@ -121,6 +129,8 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             }
             s.player.controls_hidden = false
             s.player.track_picker = false
+            s.player.subtitle_options = false
+            s.player.subtitle_edit = 0
             s.player.nav_page = 0
             s.player.end_marker = 0
             s.player.section = page
@@ -158,13 +168,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
                 persist(mut s)
             }
         }
-        .CaptionDelay(ms) => {
-            if ms < -sync_limit(true) || ms > sync_limit(true) { return }
-            let value = ms.to_f64() / 1000.0
-            if Player.write("{\"command\":[\"set_property\",\"sub-delay\",${value}]}\n") == 1 {
-                s.player.sub_delay = ms
-            }
-        }
+        .CaptionDelay(ms) => manual_sub_delay(mut s.player, ms)
         .AudioDelay(ms) => {
             if ms < -sync_limit(false) || ms > sync_limit(false) { return }
             let value = ms.to_f64() / 1000.0
@@ -179,8 +183,11 @@ fn transport_options(s: State, mut v: ui.View<Msg>) {
     match s.player.section {
         0 => player_video_options(s, mut v)
         1 => player_audio_options(s, mut v)
-        2 => if caption_browser_open(s) { captions_panel(s, mut v) }
-            else { player_subtitle_options(s, mut v) }
+        2 => {
+            let browsing = caption_browser_open(s)
+            if browsing { captions_panel(s, mut v) } else { player_subtitle_options(s, mut v) }
+            if !browsing || s.captions.online { player_subtitle_appearance(s, mut v) }
+        }
         3 => player_chapter_list(s, mut v)
         _ => marker_editor(s, mut v)
     }

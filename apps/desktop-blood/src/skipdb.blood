@@ -1,0 +1,40 @@
+namespace loom
+
+// Title IDs come from matched local media. Do not guess an ID from a filename
+// or ask a provider to search for the title.
+@derive(std.Json)
+struct SkipDBLookup {
+    enabled: bool = false
+    imdb: str = ""
+    season: u64 = 0
+    episode: u64 = 0
+    intro: bool = false
+    recap: bool = false
+    outro: bool = false
+    preview: bool = false
+}
+
+priv fn missing_marker(s: State, i: u64, kind: str, playback: bool) -> bool {
+    if !analyze_kind(s, kind) || (kind == "intro" && !analyze_intro(s, i)) { return false }
+    if playback { return known_range(s, kind).0 == s.player.duration }
+    marker_range(s.markers, s.items[i].path, kind, 86401).0 == 86401
+}
+
+fn skipdb_lookup(s: State, i: u64, playback: bool) -> SkipDBLookup {
+    if !s.prefs.skipping.skipdb || !analyze_episode(s, i) || skip_season_mode(s, i) == "chapter-only" || coverage_root(s, s.items[i].path) == "" {
+        return SkipDBLookup {}
+    }
+    let .Some(t) = title_for_item(s, i) else { return SkipDBLookup {} }
+    let id = s.titles.titles[t].imdb
+    if !valid_subtitle_target(id) || id.contains(":") { return SkipDBLookup {} }
+    let item = s.items[i]
+    let code = episode_number(item.episode)
+    if item.kind != "Movie" && (item.kind != "Series" || code % 1000 == 0) { return SkipDBLookup {} }
+    let intro = missing_marker(s, i, "intro", playback)
+    let recap = missing_marker(s, i, "recap", playback)
+    let outro = missing_marker(s, i, "outro", playback)
+    let preview = missing_marker(s, i, "preview", playback)
+    if !intro && !recap && !outro && !preview { return SkipDBLookup {} }
+    SkipDBLookup { enabled: true, imdb: id.clone(), season: code / 1000, episode: code % 1000,
+        intro, recap, outro, preview }
+}

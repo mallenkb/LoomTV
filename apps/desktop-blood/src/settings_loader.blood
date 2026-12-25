@@ -1,0 +1,66 @@
+namespace loom
+
+priv fn loader_name(index: u64) -> str {
+    match index { 1 => "Logo Only", 2 => "Horizontal Logo", _ => "Play Mark" }
+}
+
+// LoomPlayMark's two strokes in its 24-point viewBox. Both small loader
+// choices use this mark. The horizontal version also includes the wordmark.
+priv fn loader_mark(mut v: ui.View<Msg>, size: f32) {
+    v.canvas("mark", ui.Size { w: size, h: size }) { mut ctx, _time =>
+        let scale = size / 24.0
+        let a = ui.canvas.Pt.new(4.0 * scale, 4.43 * scale)
+        let b = ui.canvas.Pt.new(7.82 * scale, 2.43 * scale)
+        let c = ui.canvas.Pt.new(7.82 * scale, 15.37 * scale)
+        let d = ui.canvas.Pt.new(13.91 * scale, 15.37 * scale)
+        let e = ui.canvas.Pt.new(15.94 * scale, 16.5 * scale)
+        let f = ui.canvas.Pt.new(7.74 * scale, 21.62 * scale)
+        let g = ui.canvas.Pt.new(4.0 * scale, 19.57 * scale)
+        ctx.tri_solid(a, b, c, ink(), 0)
+        ctx.tri_solid(a, c, g, ink(), 0)
+        ctx.tri_solid(c, d, e, ink(), 0)
+        ctx.tri_solid(c, e, f, ink(), 0)
+        ctx.tri_solid(c, f, g, ink(), 0)
+        let tip = ui.canvas.Pt.new(21.0 * scale, 12.0 * scale)
+        let top = ui.canvas.Pt.new(10.38 * scale, 4.02 * scale)
+        let base = ui.canvas.Pt.new(10.38 * scale, 12.87 * scale)
+        let edge = ui.canvas.Pt.new(14.58 * scale, 12.87 * scale)
+        ctx.tri_solid(top, tip, edge, ink(), 0)
+        ctx.tri_solid(top, edge, base, ink(), 0)
+        ctx.tri_solid(edge, tip, ui.canvas.Pt.new(18.38 * scale, 14.98 * scale), ink(), 0)
+    }
+}
+
+fn settings_loader(s: State, mut v: ui.View<Msg>) {
+    let reduced = s.posters.motion.reduced
+    let cycle = (v.now_ns % 1250000000).to_f32() / 625000000.0
+    let t = if cycle > 1.0 { 2.0 - cycle } else { cycle }
+    let pulse = if reduced { 1.0 } else { t * t * (3.0 - 2.0 * t) }
+    let scale = if reduced { 1.0 } else { 0.92 + 0.16 * pulse }
+    let style = v.style(ui.Style { opacity: 0.65 + 0.35 * pulse })
+    let horizontal = s.prefs.layout.loader == 2
+    let width: f32 = if horizontal { 100.0 } else { 40.0 }
+    v.row("loader", ui.Box { style, w: .Fixed(width), h: .Fixed(40.0), justify: .Center, align: .Center, pad: ui.Insets { left: 4.0 * pulse } }) { mut v =>
+        loader_mark(mut v, (if horizontal { 26.0 } else { 32.0 }) * scale)
+        if horizontal { v.text("brand", "Loom", type_style(mut v, 20.0 * scale, ink(), true)) }
+    }
+}
+
+fn loader_options(s: State, mut v: ui.View<Msg>) {
+    let index = s.prefs.layout.loader
+    let expanded = s.settings.interval == 5
+    v.row("loader", playback_row()) { mut v =>
+        playback_caption(mut v, "Loading animation", "Shown while pages load.")
+        settings_selector(s, mut v, "style", "Loading animation", loader_name(index), 162.0,
+            expanded, .Interval(if expanded { 0 } else { 5 }), index, [0, 1, 2], |n| .Settings(.Loader(n)))
+    }
+    if expanded {
+        v.row("styles", ui.Box { pad: ui.Insets.xy(16.0, 10.0), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Settings(.Interval(0)))
+            settings_loader(s, mut v)
+            for i in 0..3 {
+                action(s, mut v, "style-$i", loader_name(i), index == i, .Settings(.Loader(i)))
+            }
+        }
+    }
+}

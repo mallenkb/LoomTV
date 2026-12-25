@@ -13,6 +13,11 @@ struct DesktopLayout {
     poster_scale: u64 = 100
     grid_spacing: u64 = 100
     keys: str = "kjlfr,."
+    loader: u64 = 0
+    classic_home: bool = false
+    light_mode: bool = false
+    show_ratings: bool = true
+    compact_cast: bool = false
 }
 
 priv fn valid_home_order(order: Vec<u64>) -> bool {
@@ -90,7 +95,7 @@ fn valid_desktop_layout(layout: DesktopLayout) -> bool {
     }
     valid_home_order(layout.home_order) && layout.hidden_rows < (1u64 << HOME_ROWS) &&
         valid_poster_scale(layout.poster_scale) && valid_grid_spacing(layout.grid_spacing) &&
-        valid_player_keys(layout.keys)
+        valid_player_keys(layout.keys) && layout.loader <= 2
 }
 
 enum LayoutAction {

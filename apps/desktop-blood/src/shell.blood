@@ -85,7 +85,7 @@ fn progress_bar(s: State, path: str, width: f32, mut v: ui.View<Msg>) {
         if watch.path != path { continue }
         if watch.duration_seconds == 0 || watch.position_seconds >= watch.duration_seconds { break }
         let w = width * watch.position_seconds.to_f32() / watch.duration_seconds.to_f32()
-        v.row("progress", ui.Box { w: .Fixed(width), h: .Fixed(3.0), style: track }) { mut v =>
+        v.row("progress", ui.Box { w: .Fixed(width), h: .Fixed(4.0), style: track }) { mut v =>
             v.rect("played", ui.Box { w: .Fixed(w), h: .Fill, style: fill })
         }
         return
@@ -98,12 +98,14 @@ fn onboarding(s: State, mut v: ui.View<Msg>) {
     let tile = v.style(ui.Style {
         bg: .Some(panel()), radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.1))
     })
-    v.col("welcome", ui.Box { h: .Fixed(448.0), align: .Center, justify: .Center, pad: ui.Insets { top: 96.0 }, gap: 24.0 }) { mut v =>
+    v.col("welcome", ui.Box { h: .Fixed(448.0), align: .Center, justify: .Center, pad: ui.Insets { top: 96.0, right: sidebar_width(mut v) }, gap: 24.0 }) { mut v =>
         v.col("icon", ui.Box { w: .Fixed(80.0), h: .Fixed(80.0), style: tile, align: .Center, justify: .Center }) { mut v =>
             glyph(s, mut v, "add", "folder-plus", 36.0)
         }
-        v.text("heading", if s.scan.active { "Scanning your library" } else { "Build your cinematic library" }, title)
-        v.text("hint", if s.scan.active { "Looking for titles…" } else { "Add anime, TV shows, or movies to your library." }, text)
+        v.col("copy", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+            v.text_box("heading", if s.scan.active { "Scanning your library" } else { "Build your cinematic library" }, .Hug, .Fixed(36.0), title)
+            v.text_box("hint", if s.scan.active { "Looking for titles…" } else { "Add anime, TV shows, or movies to your library." }, .Hug, .Fixed(24.0), text)
+        }
         if !s.scan.active {
             let button = v.style(ui.Style { bg: .Some(accent(s)), hover_bg: .Some(accent(s).mix_srgb(ink(), 0.12)), radius: 20.0 })
             let label = type_style(mut v, 14.0, accent_label(s.prefs.accent_rgb), true)
@@ -187,14 +189,14 @@ fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
     })
 }
 
-// Blood's frosted glass adds a bright rim of its own. Limit the extra
-// scattering on dark library pages while keeping the backdrop legible.
+// Frost adds a bright rim on Metal. A solid canvas needs only the panel
+// tint and hairline, while artwork underneath the header needs the blur.
 priv fn category_surface(s: State) -> ui.Style {
     let art = !hero_image(s).is_none()
     ui.Style {
-        overlay: true, blocks_input: false, frost: if art { 0.67 } else { 0.04 },
+        overlay: true, blocks_input: false, frost: if art { 0.48 } else { 0.0 },
         bg: .Some(ui.Color.from_rgb(0x08080a, if art { 0.61 } else { 0.76 })),
-        radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.075))
+        radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.10))
     }
 }
 
@@ -232,13 +234,16 @@ fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
 fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: Msg) {
     let filter = icon == "funnel"
     let surface = if filter {
-        ui.Style { frost: 0.04, bg: .Some(ui.Color.from_rgb(0, 0.76)), border: .Some(white_overlay(0.12)), ..category_surface(s) }
+        ui.Style { frost: 0.0, bg: .Some(ui.Color.from_rgb(0, 0.80)), border: .Some(white_overlay(0.12)), ..category_surface(s) }
     } else { category_surface(s) }
-    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(ui.Color.from_rgb(0x2b2b2e, 0.84)), ..surface })
+    let style = control_style(mut v, key, ui.Style {
+        hover_bg: .Some(ui.Color.from_rgb(0x2b2b2e, 0.84)),
+        shadow_blur: 36.0, shadow_dy: 16.0, shadow_alpha: 0.50, ..surface
+    })
     let hot = v.hover_within(v.scope_id().child(key))
     let amount = v.spring("label-$key", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
     let tint = v.style(ui.Style { opacity: 0.36 + 0.64*amount })
-    let size: f32 = if filter { 14.0 } else { 16.0 }
+    let size: f32 = 16.0
     v.col(key, ui.Box { style, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
         v.row("symbol", ui.Box { w: .Fixed(size), h: .Fixed(size), style: tint }) { mut v =>
             glyph(s, mut v, "icon", icon, size)
@@ -251,25 +256,45 @@ fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: M
 fn library_header(s: State, mut v: ui.View<Msg>) {
     let inset = frame_inset(mut v)
     let style = v.style(category_surface(s))
-    let filtering = has_catalog(s.page) && s.detail is .None
-    v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
-        v.space()
-        // Frost and its cast shadow need separate layers on the Metal renderer.
-        let cast = v.style(ui.Style { radius: 24.0, shadow_blur: 20.0, shadow_dy: 16.0, shadow_alpha: 0.50 })
-        v.row("nav-shadow", ui.Box { style: cast, w: .Hug, h: .Fixed(48.0) }) { mut v =>
-            v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
-                category_link(s, mut v, .Home)
-                if visible_category(s, .Anime) { category_link(s, mut v, .Anime) }
-                if visible_category(s, .Series) { category_link(s, mut v, .Series) }
-                if visible_category(s, .Movies) { category_link(s, mut v, .Movies) }
-                category_link(s, mut v, .Favorites)
+    let filtering = has_catalog(s.page) && s.detail is .None && !s.searching
+    let classic = s.prefs.layout.classic_home && s.page == .Home && s.detail is .None
+    if classic {
+        let width = std.num.min<f32>(768.0, v.width() - 224.0)
+        let label = type_style(mut v, 14.0, muted(), false)
+        let field = control_style(mut v, "Search library", ui.Style { hover_bg: .Some(white_overlay(0.10)), ..category_surface(s) })
+        // Keep the same trigger ID as Modern so Escape can restore focus.
+        let right = (v.width() - 192.0 - width) / 2.0
+        v.row("header", ui.Box { pad: ui.Insets { top: 16.0, left: right + 112.0, right }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("Search library", ui.Box { style: field, w: .Fill, h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                glyph(s, mut v, "search", "search", 16.0)
+                v.text_box("placeholder", if s.query == "" { "Search all libraries" } else { s.query }, .Fill, .Hug, label)
             }
-        }
-        v.rect("spacing", ui.Box { w: .Fixed(12.0) })
-        header_button(s, mut v, "Search library", "search", .Commands(.FindHeader))
-        v.row("right", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            v.on_click(.Commands(.FindHeader))
+            v.on_input(|move _| .Pass)
             if filtering && s.query != "" { header_button(s, mut v, "Clear search", "x", .Clear) }
             if filtering { header_button(s, mut v, "Filter library", "funnel", .ToggleFilters) }
+        }
+    } else {
+        v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
+            v.space()
+            // Frost and its cast shadow need separate layers on the Metal renderer.
+            let cast = v.style(ui.Style { radius: 24.0, shadow_blur: 36.0, shadow_dy: 16.0, shadow_alpha: 0.50 })
+            v.row("nav-shadow", ui.Box { style: cast, w: .Hug, h: .Fixed(48.0) }) { mut v =>
+                v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
+                    category_link(s, mut v, .Home)
+                    if visible_category(s, .Anime) { category_link(s, mut v, .Anime) }
+                    if visible_category(s, .Series) { category_link(s, mut v, .Series) }
+                    if visible_category(s, .Movies) { category_link(s, mut v, .Movies) }
+                    category_link(s, mut v, .Favorites)
+                }
+            }
+            v.rect("spacing", ui.Box { w: .Fixed(12.0) })
+            // Keep this button at the header scope for keyboard focus restoration.
+            header_button(s, mut v, "Search library", "search", .Commands(.FindHeader))
+            v.row("right", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                if filtering && s.query != "" { header_button(s, mut v, "Clear search", "x", .Clear) }
+                if filtering { header_button(s, mut v, "Filter library", "funnel", .ToggleFilters) }
+            }
         }
     }
     let progress = v.spring("filter-open", if filtering && s.filters { 1.0 } else { 0.0 }, ui.motion.SWIFT)
@@ -277,7 +302,8 @@ fn library_header(s: State, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .ToggleFilters)
         let surface = v.lookup_style(bar_surface(mut v, 18.0))
         let card = v.style(ui.Style { opacity: progress, ..surface })
-        v.row("menu-position", ui.Box { pad: ui.Insets { top: 74.0 + progress*6.0, right: inset }, justify: .End }) { mut v =>
+        let right = if classic { std.num.max<f32>(16.0, (v.width()-960.0)/2.0) } else { inset }
+        v.row("menu-position", ui.Box { pad: ui.Insets { top: 74.0 + progress*6.0, right }, justify: .End }) { mut v =>
             v.col("menu", ui.Box { w: .Fixed(210.0), gap: 4.0, style: card, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
                 let soft = type_style(mut v, 12.0, muted(), true)
                 v.text("filter", "Filter library", soft)
@@ -396,4 +422,5 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.playing != "" && !details_modal_open(s) { player_controls(s, mut v) }
     }
+    apply_classic_theme(s, mut v)
 }

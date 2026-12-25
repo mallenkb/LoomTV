@@ -58,7 +58,9 @@ fn online_subtitle_panel(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 12.0, white_overlay(0.72), false)
     v.col("online", ui.Box { gap: 10.0 }) { mut v =>
         tray_heading(mut v, "OpenSubtitles v3")
-        if c.running {
+        if c.loading {
+            v.text("loading", "Loading subtitles…", note)
+        } else if c.running {
             v.text("busy", if c.downloading { "Downloading subtitles…" } else { "Searching for subtitles…" }, note)
             tray_action(mut v, "cancel", "Cancel", .Captions(.Cancel))
         } else {

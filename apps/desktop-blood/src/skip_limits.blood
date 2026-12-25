@@ -7,6 +7,8 @@ pub struct SkipLength { minimum: u64 = 15, maximum: u64 = 180 }
 pub struct SkipLimits {
     intro: SkipLength = SkipLength {}
     recap: SkipLength = SkipLength { maximum: 120 }
+    outro: SkipLength = SkipLength { maximum: 300 }
+    preview: SkipLength = SkipLength { maximum: 120 }
     credits: SkipLength = SkipLength { maximum: 300 }
     movie_credits: SkipLength = SkipLength { maximum: 900 }
 }
@@ -15,6 +17,8 @@ fn skip_length(limits: SkipLimits, kind: str) -> SkipLength {
     let current = match kind {
         "intro" => limits.intro
         "recap" => limits.recap
+        "outro" => limits.outro
+        "preview" => limits.preview
         "movieCredits" => limits.movie_credits
         _ => limits.credits
     }
@@ -32,6 +36,8 @@ fn set_skip_limit(mut limits: SkipLimits, kind: str, upper: bool, seconds: u64) 
     match kind {
         "intro" => limits.intro = move length
         "recap" => limits.recap = move length
+        "outro" => limits.outro = move length
+        "preview" => limits.preview = move length
         "credits" => limits.credits = move length
         "movieCredits" => limits.movie_credits = move length
         _ => {}
@@ -82,6 +88,8 @@ priv fn limit_fields(s: State, mut v: ui.View<Msg>, kind: str, length: SkipLengt
         "movieCredits" => "Movie credits"
         "credits" => "Episode credits"
         "intro" => "Intro length"
+        "outro" => "Outro length"
+        "preview" => "Preview length"
         _ => "Recap length"
     }
     v.row("limits-$kind", ui.Box { pad: ui.Insets.xy(16.0, 8.0), align: .Center, gap: 12.0 }) { mut v =>

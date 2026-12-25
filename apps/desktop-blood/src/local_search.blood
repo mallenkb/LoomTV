@@ -241,7 +241,7 @@ priv fn search_filter(s: State, mut v: ui.View<Msg>, title: str, kind: u64) {
         radius: 16.0, hover_bg: .Some(white_overlay(0.12))
     })
     let weight = v.spring("selected-$title", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-    let color = ui.Color.from_rgb(0xb7b7b9, 1.0).mix_srgb(black(), weight)
+    let color = muted().mix_srgb(black(), weight)
     let text = type_style(mut v, 12.0, color, true)
     v.stack(title, ui.Box { w: .Hug, h: .Fixed(32.0), style: capsule }) { mut v =>
         if active { selection_capsule(mut v, "search-type", 16.0) }
@@ -361,11 +361,11 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
     // during its parent's entrance, even on the first transparent frame.
     let overlay = v.style(ui.Style {
         overlay: true, blocks_input: true, fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter)
-        bg: .Some(ui.Color.from_rgb(0, 0.967))
+        bg: .Some(ui.Color.from_rgb(0, 0.960))
     })
     let surface = v.style(ui.Style {
         overlay: true, blocks_input: true, frost: 1.0, radius: 16.0, clip_children: true,
-        border_w: 1.0, border: .Some(white_overlay(0.09)), bg: .Some(ui.Color.from_rgb(0x272727, 0.50)),
+        border_w: 1.0, border: .Some(white_overlay(0.09)), bg: .Some(ui.Color.from_rgb(0x2a2a2a, 0.45)),
     })
     let soft = type_style(mut v, 14.0, muted(), false)
     let note = type_style(mut v, 12.0, muted(), false)

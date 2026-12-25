@@ -56,16 +56,21 @@ fn language_code(value: str) -> str {
 // Prefer full captions over forced-only dialogue, as the Electron client does.
 // Never use a saved index to select an unrelated track in another file.
 fn preferred_track(tracks: Vec<PlaybackTrack>, subtitle: bool, preference: Option<PlaybackPreference>) -> Option<u64> {
+    profile_track(tracks, subtitle, preference, false)
+}
+
+fn profile_track(tracks: Vec<PlaybackTrack>, subtitle: bool, preference: Option<PlaybackPreference>, child: bool) -> Option<u64> {
     let .Some(pref) = preference else { return .None }
     if !pref.enabled { return if subtitle { .Some(0) } else { .None } }
     let lang = language_code(pref.language)
     let title = std.text.lower(pref.title.trim())
     let codec = std.text.lower(pref.codec.trim())
     let regular = false
-    if subtitle { for track in tracks { if !track.forced { regular = true; break } } }
+    if subtitle { for track in tracks { if !track.forced && (!child || !track.external) { regular = true; break } } }
     let best: Option<u64> = .None
     let score: u64 = 0
     for track in tracks {
+        if subtitle && child && track.external { continue }
         if regular && track.forced { continue }
         let same_title = title != "" && title == std.text.lower(track.title.trim())
         let same_language = lang != "" && lang == language_code(track.language)
@@ -108,9 +113,14 @@ fn remember_track(mut p: Preferences, tracks: Vec<PlaybackTrack>, subtitle: bool
 }
 
 fn default_track_command(p: PlayerState, prefs: Preferences, subtitle: bool) -> str {
-    let selected = if subtitle { preferred_track(p.subtitles, true, prefs.subtitle_preference) }
+    let selected = if subtitle { profile_track(p.subtitles, true, prefs.subtitle_preference, prefs.child) }
         else { preferred_track(p.audio, false, prefs.audio_preference) }
-    let .Some(id) = selected else { return "" }
+    let .Some(id) = selected else {
+        if subtitle && prefs.child {
+            for t in p.subtitles { if t.external && t.selected { return track_command(p, true, 0) } }
+        }
+        return ""
+    }
     if subtitle {
         for track in p.subtitles { if track.selected && track.id == id { return "" } }
     } else {
@@ -148,10 +158,18 @@ fn cycle_choice(tracks: Vec<PlaybackTrack>, subtitle: bool) -> u64 {
 
 fn cycle_preferred_track(mut s: State, subtitle: bool) needs { Player, std.sys.Env, std.sys.Fs } {
     if !s.player.running || s.locked { return }
-    if subtitle && s.player.subtitles.len() == 0 { s.player.captions_applied = true; player_subtitles(); return }
+    if subtitle && s.player.subtitles.len() == 0 {
+        if !s.prefs.child { s.player.captions_applied = true; player_subtitles() }
+        return
+    }
     if !subtitle && s.player.audio.len() == 0 { s.player.audio_applied = true; player_audio(); return }
     let id = if subtitle { cycle_choice(s.player.subtitles, true) } else { cycle_choice(s.player.audio, false) }
     choose_player_track(mut s, subtitle, id)
+}
+
+fn subtitle_discovery_command(child: bool, network: u64) -> str {
+    if child || network != 0 { return "" }
+    "{\"command\":[\"set_property\",\"options/sub-auto\",\"exact\"]}\n"
 }
 
 // Send only language codes to mpv, never untrusted title or codec strings.

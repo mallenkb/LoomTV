@@ -84,16 +84,19 @@ test('profile JSON keeps local history, skips remote entries, and refuses unsupp
 test('profile preview retains explicit off and zero values and omits unsupported state', () => {
   const path = join(dir, 'settings.json');
   const bundle = { format: 'loomtv.profile.v1', profile: { type: 'owner' }, progress: {}, preferences: {
+    appThemeMode: 'light', appHomeStyle: 'default', showProviderRatingBadges: false, appLoaderStyle: 'horizontal-logo',
     appThemeColor: 'twitch', appModernHeroMode: 'continue-watching', autoplayNextEnabled: false,
     playbackSkipBackSeconds: 8, playbackSkipForwardSeconds: 17, playbackRewindOnResumeSeconds: 0,
     hiddenSidebarItems: ['movies'], layout: { pins: ['unsupported'] },
   } };
   writeFileSync(path, JSON.stringify(bundle));
   assert.deepEqual(preview(path).settings, {
+    light_mode: true, classic_home: true, show_ratings: false, loader: 2,
     color: 'twitch', featured: false, autoplay: false,
     skip_back_seconds: 8, skip_forward_seconds: 17, rewind_seconds: 0,
   });
-  bundle.preferences = { appThemeColor: 'invalid', appModernHeroMode: 1, autoplayNextEnabled: 'false',
+  bundle.preferences = { appThemeMode: 'unknown', appHomeStyle: 0, showProviderRatingBadges: 'no', appLoaderStyle: 'unknown',
+    appThemeColor: 'invalid', appModernHeroMode: 1, autoplayNextEnabled: 'false',
     playbackSkipBackSeconds: 0, playbackSkipForwardSeconds: 3601, playbackRewindOnResumeSeconds: 31 };
   writeFileSync(path, JSON.stringify(bundle));
   assert.deepEqual(preview(path).settings, {});

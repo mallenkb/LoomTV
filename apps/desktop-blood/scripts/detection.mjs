@@ -116,11 +116,14 @@ export async function analyze(request) {
 }
 
 if (import.meta.main) {
-  process.once('SIGTERM', () => abort.abort());
+  // The shared provider owns its timeout. Closing the worker also closes any
+  // pending provider connection immediately when the user disables detection.
+  process.once('SIGTERM', () => { cancelDetection(); process.exit(1); });
   try {
     const request = JSON.parse(readFileSync(0, 'utf8'));
-    const saved = request.cache ? (await import('./workers/coverage.mjs')).playbackCoverage(request) : null;
-    const ranges = saved ?? await analyze(request);
+    const ranges = request.cache
+      ? await (await import('./workers/coverage.mjs')).playbackRanges(request, analyze, abort.signal)
+      : await analyze(request);
     if (!abort.signal.aborted) process.stdout.write(JSON.stringify({ ranges }));
   } catch { process.exitCode = 1; }
 }

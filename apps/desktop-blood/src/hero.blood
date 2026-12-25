@@ -11,7 +11,7 @@ fn hero_height(mut v: ui.View<Msg>) -> f32 { hero_frame_height(v.height(), false
 // Continue watching takes priority. Otherwise Modern Home chooses up to six
 // titles from the first populated category in anime, series, movie order.
 priv fn hero_items(s: State) -> Vec<u64> {
-    if s.locked { return [] }
+    if s.locked || s.prefs.layout.classic_home { return [] }
     let home = s.browse
     if !s.prefs.featured_mode && home.continuing.len() > 0 { return [home.continuing[0]] }
     let candidates = if home.anime.len() > 0 { home.anime }
@@ -32,7 +32,7 @@ fn select_heroes(mut s: State) {
 }
 
 fn hero_select(mut s: State, i: u64) {
-    if s.locked || !is_shelf_view(s) || s.detail is .Some(_) || i >= s.items.len() { return }
+    if s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) || i >= s.items.len() { return }
     if s.prefs.child && !child_item(s, i) { return }
     for index in s.browse.heroes {
         if index == i { s.browse.featured = .Some(i); return }
@@ -61,7 +61,7 @@ fn hero_engaged(s: State, scene: ui.Scene<Msg>) -> bool {
 
 // A zero clock represents a pause. Returning from a pause starts a full interval.
 fn advance_hero(mut s: State, now: u64) -> bool {
-    if now == 0 || s.locked || !is_shelf_view(s) || s.detail is .Some(_) ||
+    if now == 0 || s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) ||
         s.searching || s.filters || s.profile_menu || s.commands.active || s.playing != "" ||
         s.scan.active || s.browse.heroes.len() < 2 {
         s.hero_started_ms = 0
@@ -176,7 +176,7 @@ priv fn hero_metadata(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
         radius: 16.0, border_w: 1.0, border: .Some(white_overlay(0.78)),
         bg: .Some(ui.Color.from_rgb(0, 0.48))
     })
-    v.row("metadata", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+    v.row("metadata", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.5 } }) { mut v =>
         v.col("provider", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: mark, align: .Center, justify: .Center }) { mut v =>
             glyph(s, mut v, "type", if s.items[i].kind == "Series" { "tv" } else { "clapperboard" }, 16.0)
         }
@@ -206,7 +206,7 @@ priv fn hero_stats(s: State, i: u64, mut v: ui.View<Msg>) {
     if title_for_item(s, i) is .Some(t) {
         let info = s.titles.titles[t]
         if year == "" { year = info.year.clone() }
-        score = info.rating
+        if s.prefs.layout.show_ratings { score = info.rating }
         if s.detail is .Some(_) {
             duration = info.runtime.clone()
             if duration == "" && item.kind == "Movie" { duration = hero_runtime(info.media.duration / 60) }
@@ -330,7 +330,7 @@ priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
 }
 
 fn current_heading(s: State) -> str {
-    if s.locked || !is_shelf_view(s) || s.detail is .Some(_) { return "" }
+    if s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) { return "" }
     let .Some(i) = s.browse.featured else { return "" }
     if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
     let title = display_title(s, i)
@@ -386,7 +386,8 @@ priv fn home_copy(s: State, i: u64, inset: f32, reveal: f32, mut v: ui.View<Msg>
 }
 
 priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
-    let heading = hero_text(mut v, 36.0, ui.FACE_BOLD, ink())
+    // Match the desktop title's 36px face with negative tracking.
+    let heading = hero_text(mut v, 34.75, ui.FACE_BOLD, ink())
     let note = hero_text(mut v, 14.0, ui.FACE_SEMIBOLD, ink())
     let button = v.style(ui.Style {
         overlay: true, blocks_input: false, frost: 1.0,
@@ -433,12 +434,16 @@ priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
         }
         v.row("identity", ui.Box { gap: 24.0, align: .End }) { mut v =>
             artwork(s, i, 112.0, mut v)
-            v.col("title-copy", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.col("title-copy", ui.Box { w: .Fill, gap: 13.0 }) { mut v =>
                 let logo = poster_id(s.posters, logo_key(s, i))
                 if !logo.is_none() && v.width() >= 1100.0 {
                     v.image("logo", ui.Size { w: 280.0, h: 90.0 }, logo)
                     v.describe(0u8, display_title(s, i))
-                } else { v.text_box("title", display_title(s, i), .Fill, .Hug, heading) }
+                } else {
+                    v.row("heading", ui.Box { pad: ui.Insets { left: 1.0 } }) { mut v =>
+                        v.text_box("title", display_title(s, i), .Fill, .Hug, heading)
+                    }
+                }
                 hero_metadata(s, i, true, mut v)
                 hero_stats(s, i, mut v)
             }

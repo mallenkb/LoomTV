@@ -55,6 +55,8 @@ pub struct PlayerState {
     subtitles: Vec<PlaybackTrack> = [],
     audio_applied: bool = false,
     captions_applied: bool = false,
+    caption_request: u64 = 1,
+    caption_result: Option<bool> = .None,
     track_picker: bool = false,
     track_page: u64 = 0,
     last_caption: u64 = 0,
@@ -65,6 +67,11 @@ pub struct PlayerState {
     subtitle_video: str = "",
     speed: u64 = 100,
     picture: PlayerPicture = PlayerPicture {},
+    alignment: CaptionAlignment = CaptionAlignment {},
+    subtitle_style: SubtitleStyle = SubtitleStyle {},
+    subtitle_options: bool = false,
+    subtitle_edit: u64 = 0,
+    secondary_caption: u64 = 0,
     sub_scale: u64 = 100,
     sub_delay: i64 = 0,
     audio_delay: i64 = 0,
@@ -128,6 +135,11 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
         let _ = Player.write("{\"command\":[\"loom-fit-video\"]}\n")
     }
 
+    // All hosts start with sidecar discovery off. Only adult profiles
+    // opening local media may ask mpv to read neighboring subtitle files.
+    let discovery = subtitle_discovery_command(prefs.child, network)
+    if discovery != "" { let _ = Player.write(discovery) }
+
     // Optional engine preferences cannot prevent loading an otherwise playable file.
     let audio = startup_language_command(prefs.audio_preference, false)
     let sub = startup_language_command(prefs.subtitle_preference, true)
@@ -142,11 +154,12 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
     let tracks = "{\"command\":[\"observe_property\",4,\"track-list\"]}\n{\"command\":[\"observe_property\",5,\"mute\"]}\n"
     let chapters = "{\"command\":[\"observe_property\",6,\"chapter-list\"]}\n{\"command\":[\"observe_property\",7,\"chapter\"]}\n"
     let speed = "{\"command\":[\"observe_property\",8,\"speed\"]}\n"
+    let secondary = "{\"command\":[\"observe_property\",9,\"secondary-sid\"]}\n"
     let start = if resume_seconds > 0 {
         "{\"command\":[\"set_property\",\"options/start\",\"${resume_seconds}\"]}\n"
     } else { "" }
     let load = "{\"command\":[\"loadfile\",${file}],\"request_id\":1}\n"
-    if Player.write("${watch_time}${watch_duration}${watch_pause}${tracks}${chapters}${speed}${start}${load}") != 1 {
+    if Player.write("${watch_time}${watch_duration}${watch_pause}${tracks}${chapters}${speed}${secondary}${start}${load}") != 1 {
         Player.close()
         return "Could not open the video in mpv."
     }
@@ -185,10 +198,11 @@ pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {
     }
 }
 
-pub fn player_add_subtitle(path: str) needs { Player } {
-    if !is_local_media_path(path) { return }
+fn subtitle_add_command(path: str, label: str, id: u64) -> str {
+    if !is_local_media_path(path) || path.contains("\0") || id < 2 { return "" }
     let file = std.json.encode(path)
-    let _ = Player.write("{\"command\":[\"sub-add\",${file},\"select\"]}\n")
+    let name = if label == "" { "" } else { ",${std.json.encode(label)}" }
+    "{\"command\":[\"sub-add\",${file},\"select\"${name}],\"request_id\":${id}}\n"
 }
 
 pub fn player_volume(volume: u64) needs { Player } {
@@ -238,10 +252,19 @@ priv fn selected_tracks(mut p: PlayerState, tracks: std.json.Value) {
         let lang = mpv_text(track, "lang")
         let name = if title != "" { title.clone() } else if lang != "" { lang.clone() } else { "Track ${i + 1}" }
         if selected && kind == "audio" { p.audio_track = name.clone() }
+        if selected && kind == "sub" {
+            // mpv flags both visible tracks as selected. Only the primary owns sid.
+            if track.get_view("main-selection") is .Some(slot) {
+                if slot.as_u64() is .Some(1) { selected = false; p.secondary_caption = id }
+            } else if id == p.secondary_caption { selected = false }
+        }
         if selected && kind == "sub" { p.sub_track = name.clone(); p.last_caption = id }
         if id == 0 { continue }
         let forced = if track.get_view("forced") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let is_default = if track.get_view("default") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let external = if track.get_view("external") is .Some(flag) { flag.as_bool() ?? false } else { false }
         let choice = PlaybackTrack {
+            external, is_default, file: mpv_text(track, "external-filename"),
             id, name: move name, selected, forced, language: move lang,
             title: move title, codec: mpv_text(track, "codec")
         }
@@ -276,13 +299,17 @@ fn mpv_event(mut p: PlayerState, frame: [u8]) {
         if why == "eof" { p.eof = true; if p.duration > 0 { p.seconds = p.duration } }
         p.running = false
     }
-    if event == "" && msg.get_view("request_id") is .Some(_) && mpv_text(msg, "error") != "success" {
-        p.error = "mpv could not open this file."
-        p.running = false
+    if event == "" && msg.get_view("request_id") is .Some(request) {
+        let id = request.as_u64() ?? 0
+        let ok = mpv_text(msg, "error") == "success"
+        if id >= 2 && id == p.caption_request { p.caption_result = .Some(ok) }
+        if id == 1 && !ok { p.error = "mpv could not open this file."; p.running = false }
+        return
     }
     if event != "property-change" { return }
     let name = mpv_text(msg, "name")
     let .Some(value) = msg.get_view("data") else { return }
+    if name == "secondary-sid" { p.secondary_caption = value.as_u64() ?? 0; return }
     if name == "track-list" { selected_tracks(mut p, value); return }
     if name == "chapter-list" { chapter_names(mut p, value); return }
     if name == "chapter" { p.chapter = value.as_u64() ?? 0; return }

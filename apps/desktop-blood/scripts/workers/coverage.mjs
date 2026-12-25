@@ -1,9 +1,10 @@
 // Local files only. The queue supplies paths from the completed folder scan,
 // never a URL, playlist or a path supplied by a connected catalog.
+import { withSkipDB } from './skip-providers.mjs';
 import { acceptsRange, durationLimit } from '../skip-limits.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 
@@ -27,19 +28,57 @@ function media(root, file) {
   return [file, fileInfo.size, fileInfo.mtimeMs, fileInfo.ino];
 }
 
-function identity(request, create = false) {
-  const { path, root, peer, cache, profile } = request;
-  if (!local(root) || root === parse(root).root || !lstatSync(root).isDirectory() ||
-      !local(cache) || basename(cache) !== 'coverage' || basename(dirname(cache)) !== 'loomtv-blood' ||
-      typeof profile !== 'string' || !profile || !kinds.some(kind => request[kind] === true)) {
-    throw new Error('Invalid analysis request');
+function validateCache(cache, create) {
+  if (!local(cache) || basename(cache) !== 'coverage' || basename(dirname(cache)) !== 'loomtv-blood') {
+    throw new Error('Invalid cache path');
   }
-  const file = media(root, path);
-  const other = request.intro && peer ? media(root, peer) : null;
   for (const dir of [dirname(cache), cache]) {
     if (create && !lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o700 });
     if (!lstatSync(dir).isDirectory()) throw new Error('Invalid cache directory');
   }
+}
+
+export function maintainCoverage({ cache, operation, profile, paths, imdb, season }) {
+  if (!['stats', 'cleanup', 'rebuild', 'erase-season'].includes(operation) || typeof profile !== 'string' || !profile ||
+      !Array.isArray(paths) || !paths.every(local)) throw new Error('Invalid maintenance request');
+  validateCache(cache, true);
+  const owner = digest(profile);
+  const scope = /^tt\d{5,12}$/.test(imdb) && Number.isSafeInteger(season) && season >= 0 && season <= 99
+    ? digest([imdb, season]) : null;
+  const present = new Set(paths.map(path => digest([profile, path]) + '.json'));
+  let entries = 0, bytes = 0, removed = 0;
+  for (const name of readdirSync(cache)) {
+    if (!/^(skipdb-)?[a-f0-9]{64}\.json$/.test(name)) continue;
+    const file = join(cache, name);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > 4096) continue;
+    let entry;
+    try { entry = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (entry?.owner !== owner) continue;
+    const stale = name.startsWith('skipdb-')
+      ? entry.expiresAt <= Date.now() && !entry.segments?.some(segment => segment.staleUntil > Date.now())
+      : !present.has(name);
+    const selected = present.has(name) || (scope && entry.scope === scope && name.startsWith('skipdb-'));
+    if (operation === 'rebuild' || (operation === 'cleanup' && stale) || (operation === 'erase-season' && selected)) {
+      rmSync(file, { force: true });
+      removed++;
+    } else {
+      entries++;
+      bytes += stat.size;
+    }
+  }
+  return { found: 0, cached: false, entries, bytes, removed };
+}
+
+function identity(request, create = false) {
+  const { path, root, peer, cache, profile } = request;
+  if (!local(root) || root === parse(root).root || !lstatSync(root).isDirectory() ||
+      typeof profile !== 'string' || !profile || (request.skipdb?.enabled !== true && !kinds.some(kind => request[kind] === true))) {
+    throw new Error('Invalid analysis request');
+  }
+  const file = media(root, path);
+  const other = request.intro && peer ? media(root, peer) : null;
+  validateCache(cache, create);
   const opening = request.opening === request.duration ? 0 : request.opening;
   const signature = digest([2, file, other, opening, ...kinds.map(kind => request[kind] && durationLimit(request, kind))]);
   return { file: join(cache, digest([profile, path]) + '.json'), signature };
@@ -47,7 +86,7 @@ function identity(request, create = false) {
 
 function valid(ranges, duration, request) {
   return Array.isArray(ranges) && ranges.length <= 8 && ranges.every(r =>
-    kinds.includes(r?.kind) && request[r.kind] === true && Number.isInteger(r.begin) && Number.isInteger(r.until)
+    kinds.includes(r?.kind) && !r.source && request[r.kind] === true && Number.isInteger(r.begin) && Number.isInteger(r.until)
     && r.begin >= 0 && r.until > r.begin && r.until <= duration);
 }
 
@@ -59,14 +98,33 @@ function cached(request, key) {
     if (data.signature !== key.signature || !Number.isInteger(data.duration) ||
         (request.duration && Math.abs(request.duration - data.duration) > 2) ||
         !valid(data.ranges, data.duration, request) || !data.ranges.every(range => acceptsRange(request, range))) return null;
-    return data.ranges;
+    return data;
   } catch { return null; }
 }
 
 // Playback reads existing suggestions only. A changed file, peer, setting or
 // manual intro boundary falls back to the usual playback detector.
 export function playbackCoverage(request) {
-  try { return cached(request, identity(request)); } catch { return null; }
+  try { return cached(request, identity(request))?.ranges ?? null; } catch { return null; }
+}
+
+export async function playbackRanges(request, analyze, signal, deps) {
+  const local = playbackCoverage(request) ?? await analyze(request);
+  signal?.throwIfAborted();
+  if (request.skipdb?.enabled !== true) return local;
+  let key;
+  try { key = identity(request, true); } catch { return local; }
+  const ranges = await withSkipDB(request, local, signal, deps);
+  return identity(request).signature === key.signature ? ranges : [];
+}
+
+// The marker editor can inspect completed work without probing, decoding,
+// requesting new provider data or overwriting the analysis cache.
+export async function reviewCoverage(request, signal) {
+  const saved = cached(request, identity(request, true));
+  const ranges = saved ? await withSkipDB({ ...request, duration: saved.duration }, saved.ranges, signal,
+    { cacheOnly: true }) : [];
+  return { found: ranges.length, cached: !!saved, ranges };
 }
 
 function durationOf(path, signal) {
@@ -82,11 +140,14 @@ function durationOf(path, signal) {
   });
 }
 
-export async function coverage(request, analyze, probe = durationOf, signal) {
+export async function coverage(request, analyze, probe = durationOf, signal, deps) {
   const key = identity(request, true);
   if (request.automatic) {
-    const ranges = cached(request, key);
-    if (ranges) return { found: ranges.length, cached: true };
+    const saved = cached(request, key);
+    if (saved) {
+      const ranges = await withSkipDB({ ...request, duration: saved.duration }, saved.ranges, signal, deps);
+      return { found: ranges.length, cached: true };
+    }
   }
   const duration = await probe(request.path, signal);
   if (!Number.isInteger(duration) || duration < 300 || duration > 86400) return { found: 0, cached: false };
@@ -97,18 +158,22 @@ export async function coverage(request, analyze, probe = durationOf, signal) {
   const ranges = detected.filter(range => acceptsRange(request, range));
   const temp = key.file + '.' + randomUUID();
   try {
-    writeFileSync(temp, JSON.stringify({ signature: key.signature, duration, ranges }), { flag: 'wx', mode: 0o600 });
+    writeFileSync(temp, JSON.stringify({ owner: digest(request.profile), signature: key.signature, duration, ranges }), { flag: 'wx', mode: 0o600 });
     renameSync(temp, key.file);
   } finally { rmSync(temp, { force: true }); }
-  return { found: ranges.length, cached: false };
+  const combined = await withSkipDB({ ...request, duration }, ranges, signal, deps);
+  return { found: combined.length, cached: false };
 }
 
 if (import.meta.main) {
   const { analyze, cancelDetection } = await import('../detection.mjs');
   const controller = new AbortController();
-  process.once('SIGTERM', () => { controller.abort(); cancelDetection(); });
+  process.once('SIGTERM', () => { controller.abort(); cancelDetection(); process.exit(1); });
   try {
-    const result = await coverage(JSON.parse(readFileSync(0, 'utf8')), analyze, durationOf, controller.signal);
+    const request = JSON.parse(readFileSync(0, 'utf8'));
+    const result = request.review === true ? await reviewCoverage(request, controller.signal)
+      : request.operation ? maintainCoverage(request)
+      : await coverage(request, analyze, durationOf, controller.signal);
     if (!controller.signal.aborted) process.stdout.write(JSON.stringify(result));
   } catch { process.exitCode = 1; }
 }

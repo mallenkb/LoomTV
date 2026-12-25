@@ -15,6 +15,9 @@ cpSync(join(import.meta.dirname, 'workers'), target, {
 // Entry points below apps/desktop/src. Everything they import comes along. Modules
 // that reach Electron or a native npm package fail the check below.
 export const shared = [
+  'components/VideoPlayer/subtitleCues.ts',
+  'components/VideoPlayer/syncOffset.ts',
+  'main/skipSegments/providers.ts',
   // Organize files: the planner, the recoverable moves and the cleanup rules.
   'main/animeSeasonMapping.ts',
   'main/fileClassification.ts',

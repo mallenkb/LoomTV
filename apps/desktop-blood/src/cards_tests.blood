@@ -83,3 +83,20 @@ test "Library grid honors per-profile sizing and hidden shelves release their te
     assert profile_permits(s, .ProfileMenu) && !profile_permits(s, .ManageProfiles)
     assert !profile_permits(s, .Settings(.QuickSync))
 }
+
+test "Hiding poster scores keeps age certifications and watched controls" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), results: [],
+        items: [describe_video("/fixture/coast.mkv", "Coast.2024.mkv", "")] }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Coast", kind: "Movie", rating: 83, content_rating: "PG" })
+    index_titles(mut s.titles)
+    for visible in [true, false] {
+        s.prefs.layout.show_ratings = visible
+        let v = ui.View.new<Msg>(256, 920.0, 640.0)
+        v.col("results", ui.Box {}) { mut v => tile(s, 0, 200.0, mut v) }
+        let card = ui.key("results").index(0)
+        let badges = card.child("frame").child("badges")
+        assert v.decl.find(badges.child("watched")) is .Some(_)
+        assert v.decl.find(card.child("caption").child("line").child("badge")) is .Some(_)
+        assert (v.decl.find(badges.child("rating")) is .Some(_)) == visible
+    }
+}

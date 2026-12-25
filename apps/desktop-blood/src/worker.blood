@@ -31,7 +31,8 @@ const SLOT_LOOKUP: u64 = 14
 const SLOT_FRAMES: u64 = 15
 const SLOT_LIVE: u64 = 16
 const SLOT_HEALTH: u64 = 17
-const SLOT_COUNT: u64 = 18
+const SLOT_ALIGNMENT: u64 = 18
+const SLOT_COUNT: u64 = 19
 
 enum WorkerResult { Running, Failed, Done(str) }
 

@@ -121,6 +121,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
     let limit = if volume { 100u64 } else { s.player.duration }
     if limit == 0 || width < 1.0 { return }
     let classic = s.prefs.classic_controls
+    let sample = s.settings.sample_width > 0.0
     let active = dragging(s.player, volume)
     let level = if s.player.muted { 0u64 } else { s.prefs.volume }
     let value = if active { s.player.scrub.value } else if volume { level } else { s.player.seconds }
@@ -139,33 +140,37 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
         })
         let next = scrub_step(value, limit, 5, true)
         let action: Msg = if volume { volume_change(next) } else { .Seek(true) }
-        v.button_box("action", label, .Fill, .Fill, target, move action)
+        v.button_box("action", label, .Fill, .Fill, target, control_message(sample, move action))
         v.describe_u64(0u8, std.f32.round(ratio * 100.0).to_u64())
         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
             let raw = ev.ratio_x() * limit.to_f32()
             let scaled = if volume { std.f32.round(raw / 5.0) * 5.0 } else { std.f32.round(raw) }
             let target = std.num.min<u64>(scaled.to_u64(), limit)
             if ev.kind is .Move && active && target == value { return .None }
-            .Some(.Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target }))))
+            .Some(control_message(sample, .Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target })))))
         })
         if volume {
             let prev = scrub_step(value, limit, 5, false)
-            v.on_key(.Left, ui.Mods {}, volume_change(prev))
-            v.on_key(.Down, ui.Mods {}, volume_change(prev))
-            v.on_key(.Right, ui.Mods {}, volume_change(next))
-            v.on_key(.Up, ui.Mods {}, volume_change(next))
-            v.on_key(.Home, ui.Mods {}, volume_change(0))
-            v.on_key(.End, ui.Mods {}, volume_change(100))
+            v.on_key(.Left, ui.Mods {}, control_message(sample, volume_change(prev)))
+            v.on_key(.Down, ui.Mods {}, control_message(sample, volume_change(prev)))
+            v.on_key(.Right, ui.Mods {}, control_message(sample, volume_change(next)))
+            v.on_key(.Up, ui.Mods {}, control_message(sample, volume_change(next)))
+            v.on_key(.Home, ui.Mods {}, control_message(sample, volume_change(0)))
+            v.on_key(.End, ui.Mods {}, control_message(sample, volume_change(100)))
         } else {
+            if sample {
+                v.on_key(.Left, ui.Mods {}, control_message(true, .Seek(false)))
+                v.on_key(.Right, ui.Mods {}, control_message(true, .Seek(true)))
+            }
             let page = std.num.max<u64>(1, limit / 10)
-            v.on_key(.PageDown, ui.Mods {}, .SeekTo(scrub_step(value, limit, page, false)))
-            v.on_key(.PageUp, ui.Mods {}, .SeekTo(scrub_step(value, limit, page, true)))
+            v.on_key(.PageDown, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, false))))
+            v.on_key(.PageUp, ui.Mods {}, control_message(sample, .SeekTo(scrub_step(value, limit, page, true))))
         }
 
         v.on_input(|move ev| {
-            if ev.kind is .Focus { return .Send(.Transport(.Scrub(.Focus(volume, true)))) }
-            if ev.kind is .Blur { return .Send(.Transport(.Scrub(.Focus(volume, false)))) }
-            if volume { return .Pass }
+            if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, true))))) }
+            if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(volume, false))))) }
+            if volume || sample { return .Pass }
             if ev.kind is .Leave { return .Send(.Previews(.Leave)) }
             if ev.kind is .Move && !active && ev.rect.w > 0.0 {
                 let ratio = ui.clamp01(ev.x / ev.rect.w)
@@ -191,7 +196,13 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
                         let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(color) })
                         v.rect("fill", ui.Box { h: .Fill, w: .Fixed(width * ratio), style: fill })
                     }
-                    if !volume { player_marker_bands(s, mut v, width, value) }
+                    if !volume && sample {
+                        let buffered = std.num.min<u64>(value + 140, limit)
+                        let band = v.style(ui.Style { bg: .Some(white_overlay(0.50)) })
+                        v.row("buffer", ui.Box { h: .Fill, pad: ui.Insets { left: width * ratio } }) { mut v =>
+                            v.rect("extent", ui.Box { style: band, h: .Fill, w: .Fixed(width * (buffered - value).to_f32() / limit.to_f32()) })
+                        }
+                    } else if !volume { player_marker_bands(s, mut v, width, value) }
                 }
             }
             v.row("grip", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>

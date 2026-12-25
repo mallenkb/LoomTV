@@ -6,7 +6,7 @@
 // Background jobs run a bundled Node script. The request goes in on stdin and one
 // JSON document comes back on stdout, so paths and keys never reach a command line.
 // Every entry point is called from the UI thread. Pipes drain on their own queue.
-enum { SLOTS = 18 };
+enum { SLOTS = 19 };
 @interface LoomJob : NSObject
 @property NSTask *task;
 @property (atomic) BOOL finished;

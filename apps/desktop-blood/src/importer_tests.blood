@@ -118,3 +118,15 @@ test "Live TV backup import is separate and never serializes addresses into pref
     assert !s.importer.sources_only && s.prefs.live_sources.len() == 0
     assert !std.json.encode(s.prefs).contains("sample.invalid")
 }
+
+test "desktop appearance imports respect the preview choice and retain missing fields" {
+    let p = initial_preferences(1)
+    let settings = ElectronSettings { light_mode: .Some(true), classic_home: .Some(true), show_ratings: .Some(false), loader: .Some(2) }
+    assert electron_appearance(settings).contains("Classic Home")
+    merge_electron_settings(mut p, settings, false, true)
+    assert !p.layout.classic_home && p.layout.show_ratings && p.layout.loader == 0
+    merge_electron_settings(mut p, settings, true, false)
+    assert p.layout.light_mode && p.layout.classic_home && !p.layout.show_ratings && p.layout.loader == 2
+    merge_electron_settings(mut p, ElectronSettings { loader: .Some(3) }, true, false)
+    assert p.layout.light_mode && p.layout.classic_home && !p.layout.show_ratings && p.layout.loader == 2
+}

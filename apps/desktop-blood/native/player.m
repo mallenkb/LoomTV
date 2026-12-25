@@ -414,8 +414,6 @@ static BOOL attachVideo(BOOL network) {
             loom_player_close();
             return NO;
         }
-    } else {
-        core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
     }
     LoomMovieSurface *video = [[LoomMovieSurface alloc] initWithFrame:root.bounds];
     video.openedAt = NSProcessInfo.processInfo.systemUptime;
@@ -480,7 +478,7 @@ uint64_t loom_player_open(uint64_t network) {
     child.standardInput = peer;
     child.standardOutput = child.standardError = NSFileHandle.fileHandleWithNullDevice;
     child.arguments = @[@"--no-config", @"--no-terminal", @"--no-input-terminal",
-                        @"--no-ytdl", @"--no-load-scripts", @"--idle=once",
+                        @"--no-ytdl", @"--no-load-scripts", @"--idle=once", @"--sub-auto=no",
                         @"--no-input-media-keys", @"--force-media-title=LoomTV", @"--stop-screensaver=no",
                         @"--input-ipc-client=fd://0", @"--title=LoomTV"];
     if (network) {
@@ -612,6 +610,15 @@ int64_t loom_player_read(uint8_t *out, size_t capacity) {
                 if (event->event_id == MPV_EVENT_QUEUE_OVERFLOW) return -2;
                 if (event->event_id == MPV_EVENT_COMMAND_REPLY) {
                     if (event->reply_userdata == 1 && event->error < 0) return -2;
+                    // Subtitle requests use IDs above the loadfile request. An
+                    // accepted sub-add can still fail while opening the file.
+                    if (event->reply_userdata >= 2) {
+                        int len = snprintf((char *)out, capacity,
+                            "{\"request_id\":%llu,\"error\":\"%s\"}",
+                            (unsigned long long)event->reply_userdata, event->error < 0 ? "failed" : "success");
+                        if (len <= 0 || (size_t)len >= capacity) return -2;
+                        return len;
+                    }
                     continue;
                 }
                 if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {

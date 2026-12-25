@@ -1,0 +1,42 @@
+namespace loom
+
+pub extern service SubtitlePicker {
+    fn poll(field: u64, rgb: u64) -> u64 = "loom_player_subtitle_picker"
+    fn close() = "loom_player_subtitle_picker_close"
+}
+
+// The inline picker uses fields 1 (text) and 2 (box). Requesting a native
+// panel uses the same field plus this offset until dismissed or unavailable.
+const NATIVE_PICKER: u64 = 2
+
+fn subtitle_picker_field(p: PlayerState) -> u64 {
+    if !p.running || p.section != 2 || !p.subtitle_options || p.subtitle_edit <= NATIVE_PICKER { return 0 }
+    let field = p.subtitle_edit - NATIVE_PICKER
+    if field == 1 || (field == 2 && p.subtitle_style.preset != SUB_OUTLINE) { field } else { 0 }
+}
+
+// Zero switches to the inline editor and one means the native panel closed.
+// RGB starts at two, which keeps pure black available as a valid choice.
+fn subtitle_picker_reply(mut p: PlayerState, field: u64, reply: u64) -> Option<SubtitleEdit> {
+    if field == 0 || field != subtitle_picker_field(p) { return .None }
+    if reply == 0 { p.subtitle_edit = field; return .None }
+    if reply == 1 { p.subtitle_edit = 0; return .None }
+    if reply > 0x1000001 { return .None }
+    .Some(.Color(field == 2, (reply - 2).to_u32()))
+}
+
+fn subtitle_picker_poll(mut s: State) -> bool needs { SubtitlePicker, Player, std.sys.Fs, std.sys.Env } {
+    let field = if s.locked || (caption_browser_open(s) && !s.captions.online) { 0u64 } else { subtitle_picker_field(s.player) }
+    if field == 0 {
+        SubtitlePicker.close()
+        if s.player.subtitle_edit <= NATIVE_PICKER { return false }
+        s.player.subtitle_edit = 0
+        return true
+    }
+    let current = if field == 1 { s.player.subtitle_style.text_rgb } else { s.player.subtitle_style.box_rgb }
+    let reply = SubtitlePicker.poll(field, current.to_u64())
+    let .Some(edit) = subtitle_picker_reply(mut s.player, field, reply) else { return reply <= 1 }
+    if reply - 2 == current.to_u64() { return false }
+    change_subtitle_style(mut s, edit)
+    true
+}

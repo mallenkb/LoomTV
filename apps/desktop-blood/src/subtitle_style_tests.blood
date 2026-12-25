@@ -1,0 +1,172 @@
+namespace loom
+
+test "subtitle presets preserve the base size and position while reset restores the soft box" {
+    let saved = SubtitleStyle { size: 40, position: 92, text_rgb: 0x44ff33, box_rgb: 0x152132 }
+    let plain = edited_subtitle_style(saved, .Preset(SUB_OUTLINE))
+    assert plain.size == 40 && plain.position == 92 && plain.text_rgb == 0xffffff && plain.box_rgb == 0
+    assert plain.border_width == 6 && subtitle_opacity(plain) == 0
+    let soft = edited_subtitle_style(plain, .Preset(SUB_SOFT))
+    let tinted = edited_subtitle_style(edited_subtitle_style(soft, .Color(true, 0x123456)), .Opacity(45))
+    assert tinted.box_rgb == 0x123456 && subtitle_opacity(tinted) == 45
+    assert edited_subtitle_style(tinted, .Reset) == SubtitleStyle { preset: SUB_SOFT }
+    assert edited_subtitle_style(tinted, .Opacity(71)) == tinted && edited_subtitle_style(tinted, .Opacity(25)) == tinted
+    assert edited_subtitle_style(tinted, .Position(59)) == tinted && edited_subtitle_style(tinted, .Size(13)) == tinted
+    assert edited_subtitle_style(tinted, .Color(false, 0x1000000)) == tinted
+    let solid = edited_subtitle_style(tinted, .Preset(SUB_SOLID))
+    assert solid.position == 92 && solid.size == 40 && subtitle_opacity(solid) == 100
+    assert edited_subtitle_style(solid, .Opacity(50)) == solid
+}
+
+test "mpv subtitle properties use alpha first, transparent outline and no border behind boxes" {
+    let outline = subtitle_style_command(SubtitleStyle {})
+    assert outline.contains("\"sub-border-style\",\"outline-and-shadow\"") && outline.contains("\"sub-border-size\",3")
+    assert outline.contains("\"sub-back-color\",\"#00000000\"") && outline.contains("\"sub-bold\",\"no\"")
+    let style = SubtitleStyle { preset: SUB_SOFT, position: 86, size: 48, text_rgb: 0x123456, box_rgb: 0xabcdef }
+    let box = subtitle_style_command(style)
+    assert box.contains("\"sub-pos\",86") && box.contains("\"sub-font-size\",48") && box.contains("\"sub-border-size\",0")
+    assert box.contains("\"sub-bold\",\"yes\"") && box.contains("\"sub-shadow-offset\",6")
+    assert box.contains("\"sub-color\",\"#ff123456\"") && box.contains("\"sub-back-color\",\"#b3abcdef\"")
+    assert subtitle_style_command(SubtitleStyle { position: 101 }) == ""
+    assert subtitle_style_command(SubtitleStyle { preset: 3 }) == ""
+    let decoded = try { std.json.decode<SubtitleStyle>(std.json.encode(style))? } catch { _ => { assert false; return } }
+    assert decoded == style
+}
+
+test "subtitle fine control marks choose the closest step and edit individual color channels" {
+    assert subtitle_step(94, false) == 96 && subtitle_step(89, false) == 92 && subtitle_step(88, false) == 86
+    assert subtitle_step(28, true) == 24 && subtitle_step(29, true) == 32 && subtitle_step(46, true) == 48
+    assert subtitle_range_target(0.514, 80) == 41 && subtitle_range_target(-0.1, 40) == 0
+    assert subtitle_range_target(2.0, 255) == 255 && subtitle_range_target(0.5, 8) == 4
+    assert subtitle_channel(0x123456, 256, 255) == 0x12ff56
+    assert subtitle_channel(0x123456, 65536, 0) == 0x003456
+    assert subtitle_channel(0x123456, 1, 0) == 0x123400
+}
+
+test "secondary captions accept track ids, reject stale choices and keep external files private" {
+    let p = new_player()
+    p.subtitles.push(PlaybackTrack { id: 11, selected: true, name: "A" })
+    p.subtitles.push(PlaybackTrack { id: 29, selected: false, name: "B", external: true })
+    assert secondary_track_command(p, 29, false).contains("\"secondary-sid\",29")
+    assert secondary_track_command(p, 0, false).contains("\"secondary-sid\",\"no\"")
+    assert secondary_track_command(p, 1, false) == "" && secondary_track_command(p, 29, true) == ""
+    assert secondary_track_command(p, 11, true) != ""
+}
+
+priv fn appearance_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Transport(.Appearance(.More)) => s.player.subtitle_options = !s.player.subtitle_options
+        .Transport(.Appearance(.Picker(id))) => s.player.subtitle_edit = id
+        .Transport(.Appearance(.Secondary(id))) => s.player.secondary_caption = id
+        .Transport(.CaptionDelay(ms)) => s.player.sub_delay = ms
+        .Transport(.Appearance(edit)) => s.player.subtitle_style = edited_subtitle_style(s.player.subtitle_style, edit)
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "subtitle tray controls dispatch edits with keyboard and pointer input" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.section = 2
+    let host = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 319.0, 1200.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    let appearance = ui.key("appearance")
+    let card = appearance.child("card")
+    let more = card.child("more")
+    let controls = more.child("controls")
+    let .Some(preview) = scene.rect_of(card.child("preview")) else { assert false; return }
+    assert preview.w == 295.0 && preview.h == 112.0
+    scene.input_with(mut s, .Activate { id: card.child("presets").child("preset-1") }, player_subtitle_appearance, appearance_probe)
+    scene.input_with(mut s, .Activate { id: card.child("Size").child("steps").child("XL") }, player_subtitle_appearance, appearance_probe)
+    scene.input_with(mut s, .Activate { id: more.child("toggle") }, player_subtitle_appearance, appearance_probe)
+    assert s.player.subtitle_style.preset == SUB_SOFT && s.player.subtitle_style.size == 48 && s.player.subtitle_options
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    let slider = controls.child("Height").child("slider").child("action")
+    let .Some(rail) = scene.rect_of(slider) else { assert false; return }
+    let x = rail.x + rail.w * 0.5
+    let y = rail.y + rail.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, player_subtitle_appearance, appearance_probe)
+    scene.input_with(mut s, .Up { x, y }, player_subtitle_appearance, appearance_probe)
+    assert s.player.subtitle_style.position == 80
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    scene.input_with(mut s, .Key { key: .Right }, player_subtitle_appearance, appearance_probe)
+    assert s.player.subtitle_style.position == 79
+    scene.input_with(mut s, .Activate { id: controls.child("colors").child("Box") }, player_subtitle_appearance, appearance_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    assert scene.rect_of(controls.child("Red").child("slider")) is .Some(_)
+    scene.input_with(mut s, .Activate { id: appearance.child("heading").child("reset") }, player_subtitle_appearance, appearance_probe)
+    assert s.player.subtitle_style == SubtitleStyle { preset: SUB_SOFT }
+}
+
+test "subtitle track numbers survive language grouping and secondary selection" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.section = 2
+    s.player.subtitles.push(PlaybackTrack { id: 11, selected: false, name: "FR", language: "fr", external: true, title: "/fixture/french.srt" })
+    s.player.subtitles.push(PlaybackTrack { id: 36, selected: true, name: "EN", language: "eng", codec: "srt", forced: true, is_default: true })
+    assert subtitle_track_label(s.player.subtitles[1], 1) == "#2 English [eng] srt, default, forced"
+    assert !subtitle_track_label(s.player.subtitles[0], 0).contains("/")
+    let host = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 360.0, 1200.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_settings)
+    let body = ui.key("settings").child("tray").child("body-2-false")
+    let tracks = body.child("tracks").child("list")
+    let .Some(english) = scene.rect_of(tracks.child("track-36")) else { assert false; return }
+    let .Some(french) = scene.rect_of(tracks.child("track-11")) else { assert false; return }
+    assert english.y < french.y
+    let secondary = body.child("secondary").child("list").child("track-11")
+    scene.input_with(mut s, .Activate { id: secondary }, player_settings, appearance_probe)
+    assert s.player.secondary_caption == 11 && s.player.subtitles[1].selected
+    let .Some(extra) = scene.rect_of(body.child("local")) else { assert false; return }
+    let .Some(panel) = scene.rect_of(body.child("appearance")) else { assert false; return }
+    assert extra.y >= panel.y + panel.h
+    s.prefs.child = true
+    let restricted = ui.Scene.open<Msg>(4096, 360.0, 1200.0)
+    let _ = restricted.step_with(s, mut host, ui.OutlineText {}, player_settings)
+    assert restricted.rect_of(tracks.child("track-36")) is .Some(_)
+    assert restricted.rect_of(secondary) is .None
+    assert restricted.rect_of(tracks.child("track-11")) is .None
+    assert restricted.rect_of(body.child("local")) is .None
+}
+
+test "the timing reset remains available between quarter second marks" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.section = 2
+    s.player.subtitle_options = true
+    s.player.sub_delay = 50
+    s.player.subtitles.push(PlaybackTrack { id: 3, selected: true, name: "Caption", external: true })
+    let scene = ui.Scene.open<Msg>(2048, 319.0, 1000.0)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    let fields = ui.key("appearance").child("card").child("more").child("controls")
+    assert scene.rect_of(fields.child("colors").child("Box")) is .None && scene.rect_of(fields.child("Box opacity")) is .None
+    let reset = fields.child("Timing").child("header").child("reset")
+    scene.input_with(mut s, .Activate { id: reset }, player_subtitle_appearance, appearance_probe)
+    assert s.player.sub_delay == 0
+}
+
+test "native subtitle picker dispatches black and white and ignores stale color changes" {
+    let p = new_player()
+    p.running = true
+    p.section = 2
+    p.subtitle_options = true
+    p.subtitle_edit = 1 + NATIVE_PICKER
+    assert subtitle_picker_field(p) == 1
+    assert subtitle_picker_reply(mut p, 1, 2) is .Some(.Color(false, 0))
+    assert subtitle_picker_reply(mut p, 1, 0x1000002) is .None
+    assert subtitle_picker_reply(mut p, 1, 1) is .None && p.subtitle_edit == 0
+    p.subtitle_edit = 2 + NATIVE_PICKER
+    assert subtitle_picker_field(p) == 0
+    p.subtitle_style.preset = SUB_SOFT
+    assert subtitle_picker_reply(mut p, 1, 25) is .None
+    assert subtitle_picker_reply(mut p, 2, 0x1000001) is .Some(.Color(true, 0xffffff))
+    assert subtitle_picker_reply(mut p, 2, 0) is .None && p.subtitle_edit == 2
+    assert subtitle_picker_field(p) == 0
+    p.subtitle_edit = 1 + NATIVE_PICKER
+    p.section = PLAYER_BAR
+    assert subtitle_picker_field(p) == 0 && subtitle_picker_reply(mut p, 1, 15) is .None
+}

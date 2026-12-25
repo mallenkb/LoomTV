@@ -1,0 +1,155 @@
+namespace loom
+
+@derive(std.Json)
+struct AlignmentRequest {
+    operation: str = "align"
+    video: str
+    source: str
+    reference: u64
+}
+
+@derive(std.Json)
+struct AlignmentReply { matched: bool, ms: i64 }
+
+struct CaptionAlignment {
+    running: bool = false
+    message: str = ""
+    generation: u64 = 0
+    track: u64 = 0
+    request: Option<AlignmentRequest> = .None
+    // mpv has one global delay. Remember the last adjustment for the
+    // external track that owns it when toggling subtitles off and back on.
+    saved_track: u64 = 0
+    saved_ms: i64 = 0
+}
+
+priv fn selected_external_id(p: PlayerState) -> u64 {
+    for t in p.subtitles { if t.selected && t.external { return t.id } }
+    0
+}
+
+fn external_caption_selected(s: State) -> bool { selected_external_id(s.player) != 0 }
+
+priv fn bitmap_subtitle(name: str) -> bool {
+    let codec = std.text.ascii_lower_str(name)
+    codec.contains("pgs") || codec.contains("dvd_subtitle") || codec.contains("dvdsub") ||
+        codec.contains("dvb_subtitle") || codec.contains("dvbsub") || codec.contains("xsub")
+}
+
+// FFmpeg maps 0:s:N by subtitle ordinal, including skipped embedded tracks.
+// External tracks and mpv's non-contiguous track IDs do not affect N.
+fn caption_reference(p: PlayerState) -> Option<u64> {
+    let ordinal: u64 = 0
+    for track in p.subtitles {
+        if track.external { continue }
+        let title = std.text.ascii_lower_str(track.title)
+        if !track.forced && !bitmap_subtitle(track.codec) && !title.contains("signs") &&
+            !title.contains("forced") && !title.contains("commentary") { return .Some(ordinal) }
+        ordinal += 1
+    }
+    .None
+}
+
+fn alignment_request(s: State) -> Option<AlignmentRequest> {
+    if !can_find_captions(s) { return .None }
+    for t in s.player.subtitles {
+        if !t.selected || !t.external { continue }
+        if bitmap_subtitle(t.codec) || !is_local_media_path(t.file) || !caption_extension(t.file) { return .None }
+        let ext = std.text.ascii_lower_str(std.path.extension(t.file) ?? "")
+        if ext == "idx" || ext == "sup" { return .None }
+        let .Some(reference) = caption_reference(s.player) else { return .None }
+        return .Some(AlignmentRequest { video: s.playing.clone(), source: t.file.clone(), reference })
+    }
+    .None
+}
+
+fn current_alignment(s: State) -> bool {
+    let a = s.player.alignment
+    if a.generation != s.generation || a.track != selected_external_id(s.player) { return false }
+    let .Some(job) = a.request else { return false }
+    let .Some(now) = alignment_request(s) else { return false }
+    job.video == now.video && job.source == now.source && job.reference == now.reference
+}
+
+fn cancel_caption_alignment(mut p: PlayerState) needs { WorkerHost } {
+    if p.alignment.running { WorkerHost.cancel(SLOT_ALIGNMENT) }
+    p.alignment.running = false
+    p.alignment.request = .None
+    p.alignment.message = ""
+}
+
+const ALIGNMENT_ERROR: str = "Could not read the reference track. Adjust timing manually."
+
+fn start_caption_alignment(mut s: State) needs { WorkerHost } {
+    if s.player.section != 2 { return }
+    let .Some(job) = alignment_request(s) else { return }
+    cancel_caption_alignment(mut s.player)
+    let running = WorkerHost.start(SLOT_ALIGNMENT, "captions", std.json.encode(job)) == 1i32
+    s.player.alignment.generation = s.generation
+    s.player.alignment.track = selected_external_id(s.player)
+    s.player.alignment.request = .Some(move job)
+    s.player.alignment.running = running
+    s.player.alignment.message = if running { "Comparing dialogue…" } else { ALIGNMENT_ERROR }
+}
+
+priv fn write_sub_delay(mut p: PlayerState, ms: i64) -> bool needs { Player } {
+    let value = ms.to_f64() / 1000.0
+    if Player.write("{\"command\":[\"set_property\",\"sub-delay\",${value}]}\n") != 1 { return false }
+    p.sub_delay = ms
+    true
+}
+
+priv fn save_sub_delay(mut p: PlayerState, ms: i64) -> bool needs { Player } {
+    if !write_sub_delay(mut p, ms) { return false }
+    p.alignment.saved_track = selected_external_id(p)
+    p.alignment.saved_ms = ms
+    true
+}
+
+fn manual_sub_delay(mut p: PlayerState, ms: i64) needs { WorkerHost, Player } {
+    if ms < -sync_limit(true) || ms > sync_limit(true) { return }
+    cancel_caption_alignment(mut p)
+    let _ = save_sub_delay(mut p, ms)
+}
+
+fn track_sub_delay(p: PlayerState) -> i64 {
+    if selected_external_id(p) == p.alignment.saved_track { p.alignment.saved_ms } else { 0 }
+}
+
+fn alignment_result(text: str) -> Option<AlignmentReply> {
+    let result = try { std.json.decode<AlignmentReply>(text)? } catch { _ => return .None }
+    if result.ms < -sync_limit(true) || result.ms > sync_limit(true) || result.ms % 10 != 0 { return .None }
+    .Some(result)
+}
+
+fn alignment_poll(mut s: State) -> bool needs { WorkerHost, Player } {
+    let changed = false
+    if s.player.running && s.player.alignment.saved_track != 0 {
+        let wanted = track_sub_delay(s.player)
+        if wanted != s.player.sub_delay { changed = write_sub_delay(mut s.player, wanted) }
+    }
+    if s.player.alignment.request is .None { return changed }
+    if !current_alignment(s) { cancel_caption_alignment(mut s.player); return true }
+    if !s.player.alignment.running { return changed }
+    let reply: Option<AlignmentReply> = match worker_poll(SLOT_ALIGNMENT) {
+        .Running => return changed
+        .Failed => .None
+        .Done(text) => alignment_result(text)
+    }
+    s.player.alignment.running = false
+    let .Some(result) = reply else { s.player.alignment.message = ALIGNMENT_ERROR; return true }
+    if !result.matched { s.player.alignment.message = "No consistent match. Timing stayed unchanged." }
+    else if save_sub_delay(mut s.player, result.ms) {
+        s.player.alignment.message = "Aligned · ${sync_offset_text(result.ms)}"
+    } else { s.player.alignment.message = "Could not apply the timing. Adjust it manually." }
+    true
+}
+
+fn caption_alignment_controls(s: State, mut v: ui.View<Msg>) {
+    if alignment_request(s) is .None { return }
+    tray_action(mut v, "align", "Auto-sync to embedded subtitles", .Captions(.Align))
+    if s.player.alignment.message != "" && current_alignment(s) {
+        let note = type_style(mut v, 12.0, white_overlay(0.72), false)
+        v.text_box("alignment", s.player.alignment.message, .Fill, .Hug, note)
+    }
+}

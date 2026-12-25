@@ -208,3 +208,187 @@ test "settings results reveal the relevant library and playback controls" {
     reveal_setting(mut view, 0)
     assert view.expanded == SKIPPING_GROUP
 }
+
+test "settings palette ranks title prefixes ahead of related controls" {
+    let s = sample_state()
+    s.prefs.detect_skips = true
+    s.settings = SettingsView { searching: true, query: "skip" }
+    let hits = settings_hits(s)
+    assert hits.len() == 5
+    assert hits[0].title == "Skip back" && hits[1].title == "Skip forward"
+    assert hits[2].title == "Use SkipDB" && hits[2].path == "advanced-skipping/Use SkipDB"
+    assert hits[3].title == "Detect intros and outros" && hits[4].title == "Exclusions"
+    open_setting_hit(mut s, hits[2])
+    reveal_setting(mut s.settings, 1)
+    assert s.settings.expanded == SKIPPING_GROUP
+    s.settings.query = "playback"
+    assert settings_hits(s).len() == 12
+    s.settings.query = "appearance Cobalt"
+    let colors = settings_hits(s)
+    assert colors.len() == 1 && colors[0].path == "theme/body/accent"
+    s.settings.query = "cast-card"
+    let cast = settings_hits(s)
+    assert cast.len() == 1 && cast[0].path == "anime/cast"
+}
+
+test "Appearance shares player controls without opening a player or changing saved playback" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.prefs.volume = 43
+    s.items[0].backdrop = "movie.jpg"
+    s.items[1].kind = "Series"
+    s.items[1].backdrop = "series.jpg"
+    assert preview_backdrop_key(s) == "hero|series.jpg"
+    assert control_message(false, .Fullscreen) is .Fullscreen
+    assert control_message(true, .Fullscreen) is .Settings(.Sample(.Ignore))
+    assert control_message(true, .Transport(.Section(0))) is .Settings(.Sample(.Ignore))
+    assert control_message(true, .Pause) is .Settings(.Sample(.Pause))
+    edit_control_sample(mut s.settings.sample, .Skip(true))
+    edit_control_sample(mut s.settings.sample, .Pause)
+    edit_control_sample(mut s.settings.sample, .Time)
+    edit_control_sample(mut s.settings.sample, .Range(.Edit(Scrub { volume: true, value: 90 })))
+    let preview = control_sample_state(s, 900.0)
+    assert preview.player.seconds == 613 && preview.player.paused && preview.player.remaining_time
+    assert preview.prefs.volume == 90 && preview.player.duration == 1470
+    assert s.prefs.volume == 43 && !s.player.paused && !s.player.running
+    edit_control_sample(mut s.settings.sample, .Position(1500))
+    assert s.settings.sample.position == SAMPLE_DURATION
+    check_layout(s, 1280.0, 900.0)
+    s.prefs.layout.classic_home = true
+    s.prefs.layout.compact_cast = true
+    s.prefs.classic_controls = true
+    check_layout(s, 920.0, 640.0)
+    s.prefs.child = true
+    assert preview_backdrop_key(s) == ""
+}
+
+priv fn settings_preview_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Settings(.Sample(action)) => edit_control_sample(mut s.settings.sample, move action)
+        _ => s.status = "unexpected action"
+    }
+    cmds
+}
+
+test "a click on the shared play button stays in Appearance for either control style" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    let root = settings_root_id().child("section-7-false").child("controls").child("body").child("preview").child("sample")
+    let toggle = root.child("bar").child("controls").child("transport").child("play").child("toggle").child("target")
+    for classic in [false, true] {
+        s.prefs.classic_controls = classic
+        s.settings.sample = ControlSample {}
+        let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+        scene.prefer(.Instant)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        let .Some(frame) = scene.rect_of(root) else { assert false; return }
+        let .Some(button) = scene.rect_of(toggle) else { assert false; return }
+        assert frame.h == 320.0 && button.y > frame.y && button.y + button.h <= frame.y + frame.h
+        let x = button.x + button.w * 0.5
+        let y = button.y + button.h * 0.5
+        scene.input_with(mut s, .Down { x, y }, draw, settings_preview_probe)
+        scene.input_with(mut s, .Up { x, y }, draw, settings_preview_probe)
+        assert s.settings.sample.paused && s.status == "" && !s.player.running
+    }
+}
+
+test "Appearance loader choices are valid layout preferences and respect reduced motion" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.settings.interval = 5
+    s.posters.motion.reduced = true
+    for index in 0..3 {
+        s.prefs.layout.loader = index
+        assert valid_desktop_layout(s.prefs.layout)
+        check_layout(s, 920.0, 640.0)
+    }
+    s.prefs.layout.loader = 3
+    assert !valid_desktop_layout(s.prefs.layout)
+}
+
+priv fn settings_selector_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.status = match msg {
+        .Organize(.Mode(mode)) => "rename $mode"
+        .Organize(.CleanupMode(mode)) => "cleanup $mode"
+        .Settings(.Loader(index)) => "loading $index"
+        _ => ""
+    }
+    cmds
+}
+
+test "file and loader selectors route keyboard choices to the right preference" {
+    let s = sample_state()
+    s.page = .Settings
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let sync = settings_root_id().child("section-0-false").child("sync").child("sync")
+    for key in ["rename", "cleanup", "loader"] {
+        if key == "loader" { s.settings.tab = 7 }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        let id = if key == "loader" {
+            settings_root_id().child("section-7-false").child("theme").child("body").child("loader").child("style")
+        } else { sync.child(key).child("mode").child("select") }
+        scene.input_with(mut s, .Focus { id }, draw, settings_selector_probe)
+        scene.input_with(mut s, .Key { key: .End }, draw, settings_selector_probe)
+        assert s.status == (if key == "rename" { "rename 2" } else if key == "cleanup" { "cleanup 1" } else { "loading 2" })
+    }
+}
+
+test "coverage shows real progress and hides stop during cache maintenance" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.prefs.detect_skips = true
+    s.coverage = Coverage { running: true, completed: 2, total: 5 }
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let row = settings_root_id().child("section-1-false").child("skipping").child("body").child("coverage")
+    let bar = row.child("bar")
+    let .Some(track) = scene.rect_of(bar) else { assert false; return }
+    let .Some(fill) = scene.rect_of(bar.child("done")) else { assert false; return }
+    assert fill.w > track.w * 0.39 && fill.w < track.w * 0.41
+    assert scene.rect_of(row.child("row").child("stop")) is .Some(_)
+    s.coverage.maintenance = "stats"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert scene.rect_of(bar) is .None && scene.rect_of(row.child("row").child("stop")) is .None
+}
+
+test "Classic light theme preserves the sample player, swatches and Modern dark mode" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.prefs.layout.light_mode = true
+    let layout = std.json.decode<DesktopLayout>(std.json.encode(s.prefs.layout))?
+    assert layout.light_mode
+    let body = ui.key("loom").child("stage").child("desktop").child("body")
+    let section = settings_root_id().child("section-7-false")
+    let theme = section.child("theme").child("body")
+    let sample = section.child("controls").child("body").child("preview").child("sample")
+    for classic in [false, true] {
+        s.prefs.layout.classic_home = classic
+        let v = ui.View.new<Msg>(4096, 1280.0, 1120.0)
+        draw(s, mut v)
+        let .Some(root) = v.decl.find(body) else { assert false; return }
+        let .Some(card) = v.decl.find(theme) else { assert false; return }
+        let .Some(label) = v.decl.find(theme.child("mode").child("labels").child("title")) else { assert false; return }
+        let .Some(dot) = v.decl.find(theme.child("accent").child("swatches").child("Cobalt").child("sample")) else { assert false; return }
+        let .Some(player) = v.decl.find(sample) else { assert false; return }
+        let .Some(surface) = v.decl.style_of(card.to_u64()).bg else { assert false; return }
+        let .Some(text) = v.decl.style_of(label.to_u64()).color else { assert false; return }
+        assert v.decl.style_of(dot.to_u64()).bg == .Some(ui.Color.from_rgb(0x0367fc, 1.0))
+        assert v.decl.style_of(player.to_u64()).bg == .Some(ui.Color.from_rgb(0, 1.0))
+        if classic {
+            assert v.decl.style_of(root.to_u64()).bg == .Some(ui.Color.from_rgb(0xf4f5f7, 1.0))
+            assert surface.g > 0.8 && text.g < 0.05
+        } else { assert surface.g < 0.05 && text.g > 0.8 }
+    }
+}

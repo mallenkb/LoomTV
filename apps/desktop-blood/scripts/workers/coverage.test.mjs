@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { coverage, playbackCoverage } from './coverage.mjs';
+import { coverage, maintainCoverage, playbackCoverage, playbackRanges, reviewCoverage } from './coverage.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-coverage-'));
@@ -87,4 +87,181 @@ test('custom lengths invalidate cached suggestions and keep movie credits indepe
   assert.equal(playbackCoverage(req), null);
   assert.deepEqual(await coverage(req, detect, probe), { found: 1, cached: false });
   assert.deepEqual(playbackCoverage(req), [{ kind: 'credits', begin: 1000, until: 1500 }]);
+});
+
+function community(t) {
+  const req = fixture(t);
+  req.movie = false;
+  req.skipdb = { enabled: true, imdb: 'tt1234567', season: 1, episode: 2,
+    intro: true, recap: true, outro: true, preview: true };
+  const calls = [];
+  const deps = {
+    now: Date.now(),
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async (url, init, address, limit) => {
+      calls.push({ url: url.href, headers: Object.fromEntries(new Headers(init.headers)), address, limit });
+      return new Response(JSON.stringify(deps.payload), { status: deps.status ?? 200, headers: deps.headers });
+    },
+    payload: { match: 'exact', duration_ms: 1500000, adjusted: false, offset_ms: 500,
+      intro: [11000, 91000], recap: { start_ms: 0, end_ms: 24000 },
+      outro: { startMs: 1300100, endMs: 1450999 }, preview: [1460000, null] },
+  };
+  const play = (local = []) => playbackRanges({ ...req, duration: 1500 }, async () => local, undefined, deps);
+  return { req, calls, deps, play };
+}
+
+test('SkipDB fills gaps only and shares its bounded cache between coverage and playback', async t => {
+  const { req, calls, deps, play } = community(t);
+  assert.deepEqual(await coverage(req, async () => ranges, probe, undefined, deps), { found: 4, cached: false });
+  assert.deepEqual(playbackCoverage(req), ranges);
+  assert.deepEqual(await play(), [...ranges,
+    { kind: 'recap', begin: 0, until: 24, source: 'skipdb' },
+    { kind: 'outro', begin: 1301, until: 1450, source: 'skipdb' },
+    { kind: 'preview', begin: 1460, until: 1500, source: 'skipdb' },
+  ]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.skipdb.tv/api/segments?imdb_id=tt1234567&season=1&episode=2&duration=1500&adjust=none');
+  assert.equal(calls[0].address, '93.184.216.34');
+  assert.equal(calls[0].limit, 65536);
+  assert.deepEqual(calls[0].headers, { accept: 'application/json', 'user-agent': 'LoomTV/skip-markers' });
+  for (const file of readdirSync(req.cache)) {
+    const text = readFileSync(join(req.cache, file), 'utf8');
+    for (const privateValue of [req.root, req.profile, req.skipdb.imdb]) assert.ok(!text.includes(privateValue));
+  }
+  req.skipdb.enabled = false;
+  assert.deepEqual(await play(), ranges);
+  assert.equal(calls.length, 1);
+});
+
+test('SkipDB opt-out, malformed identifiers, disabled sections and untrusted paths cannot query', async t => {
+  const { req, calls, play } = community(t);
+  const original = req.skipdb;
+  for (const patch of [{ enabled: false }, { enabled: 1 }, { imdb: 'tt1234567?path' }, { imdb: 'tt1234567:1:2' },
+    { imdb: req.path }, { episode: 0 }, { season: -1 }, { intro: false, recap: false, preview: false, outro: false }]) {
+    req.skipdb = { ...original, ...patch };
+    assert.deepEqual(await play(), []);
+  }
+  req.skipdb = { ...original, recap: false, preview: false, outro: false };
+  assert.deepEqual(await play(ranges), ranges);
+  req.path = join(req.root, '..', 'outside.mkv');
+  assert.deepEqual(await play(), []);
+  assert.equal(calls.length, 0);
+});
+
+test('SkipDB movie lookups omit episode fields and enforce current length settings', async t => {
+  const { req, calls, play } = community(t);
+  req.movie = true;
+  req.intro = req.recap = req.credits = false;
+  req.skipdb.recap = false;
+  req.limits = { preview: { minimum: 15, maximum: 30 }, outro: { minimum: 150, maximum: 300 } };
+  assert.deepEqual(await play(), [{ kind: 'intro', begin: 11, until: 91, source: 'skipdb' }]);
+  assert.equal(calls[0].url, 'https://api.skipdb.tv/api/segments?imdb_id=tt1234567&duration=1500&adjust=none');
+  req.limits = {};
+  assert.equal((await play()).length, 3);
+  assert.equal(calls.length, 1);
+  req.profile = 'Another';
+  await play();
+  assert.equal(calls.length, 2);
+});
+
+test('SkipDB rejects incompatible runtimes and unknown match values, and expires negative results', async t => {
+  const { calls, deps, play } = community(t);
+  deps.payload.duration_ms = 1700000;
+  assert.deepEqual(await play(), []);
+  assert.deepEqual(await play(), []);
+  assert.equal(calls.length, 1);
+  deps.now += 12 * 3600000;
+  deps.payload.duration_ms = 1500000;
+  deps.payload.match = 'future-value';
+  assert.deepEqual(await play(), []);
+  deps.payload.match = 'partial';
+  assert.equal((await play()).length, 4);
+  assert.equal(calls.length, 3);
+});
+
+test('SkipDB retains usable markers across partial and empty refreshes, then expires stale entries', async t => {
+  const { calls, deps, play } = community(t);
+  const day = 24 * 3600000;
+  assert.equal((await play()).length, 4);
+  deps.now += 14 * day;
+  deps.payload = { recap: null, intro: [0, 87000] };
+  const partial = await play();
+  assert.equal(partial.length, 4);
+  assert.equal(partial.find(r => r.kind === 'intro').begin, 0);
+  deps.now += 14 * day;
+  deps.payload = null;
+  assert.equal((await play()).length, 4);
+  deps.now += 90 * day;
+  assert.deepEqual(await play(), []);
+  assert.equal(calls.length, 4);
+});
+
+test('SkipDB honors Retry-After across episodes without dropping local suggestions', async t => {
+  const { req, calls, deps, play } = community(t);
+  deps.status = 429;
+  deps.headers = { 'retry-after': '42' };
+  assert.deepEqual(await play(ranges), ranges);
+  const count = calls.length;
+  assert.ok(count > 0);
+  req.skipdb.episode++;
+  deps.status = 200;
+  assert.deepEqual(await play(ranges), ranges);
+  assert.equal(calls.length, count);
+  deps.now += 42000;
+  assert.equal((await play(ranges)).length, 4);
+});
+
+test('SkipDB cancellation discards an in-flight result without writing it to either cache', async t => {
+  const { req, deps } = community(t);
+  const controller = new AbortController();
+  const request = deps.requestImpl;
+  deps.requestImpl = async (...args) => {
+    controller.abort();
+    return request(...args);
+  };
+  await assert.rejects(playbackRanges({ ...req, duration: 1500 }, async () => [], controller.signal, deps),
+    { name: 'AbortError' });
+  assert.deepEqual(readdirSync(req.cache), []);
+});
+
+test('maintenance removes stale profile results, keeps current and unrelated entries and rebuilds on demand', async t => {
+  const { req, deps } = community(t);
+  await coverage(req, async () => ranges, probe, undefined, deps);
+  await coverage({ ...req, profile: 'Other' }, async () => ranges, probe, undefined, deps);
+  const maintain = (operation, paths = []) => maintainCoverage({ ...req, operation, paths });
+  const stats = maintain('stats');
+  assert.ok(stats.bytes > 0 && stats.entries === 2);
+  assert.equal(maintain('cleanup', [req.path]).removed, 0);
+  assert.equal(maintain('cleanup').removed, 1);
+  assert.equal(maintain('rebuild').removed, 1);
+  assert.equal(maintain('stats').entries, 0);
+  assert.equal(readdirSync(req.cache).length, 2);
+  assert.throws(() => maintain('other'));
+  assert.throws(() => maintain('cleanup', ['../bad']));
+});
+
+test('candidate review is cache-only, respects opt-out and ignores replaced files', async t => {
+  const { req, calls, deps } = community(t);
+  assert.deepEqual((await reviewCoverage(req)).ranges, []);
+  await coverage(req, async () => ranges, probe, undefined, deps);
+  assert.equal((await reviewCoverage(req)).ranges.length, 4);
+  req.skipdb.enabled = false;
+  assert.deepEqual((await reviewCoverage(req)).ranges, ranges);
+  writeFileSync(req.path, 'replacement');
+  assert.equal((await reviewCoverage(req)).cached, false);
+  assert.equal(calls.length, 1);
+});
+
+test('erasing a season targets only the matching profile, local files and provider season', async t => {
+  const { req, deps } = community(t);
+  await coverage(req, async () => ranges, probe, undefined, deps);
+  const other = { ...req, path: req.peer, peer: req.path, skipdb: { ...req.skipdb, season: 2 } };
+  await coverage(other, async () => ranges, probe, undefined, deps);
+  await coverage({ ...req, profile: 'Other' }, async () => ranges, probe, undefined, deps);
+  const result = maintainCoverage({ ...req, operation: 'erase-season', paths: [req.path], imdb: req.skipdb.imdb, season: 1 });
+  assert.equal(result.removed, 2);
+  assert.equal(result.entries, 2);
+  assert.equal(playbackCoverage(req), null);
+  assert.deepEqual(playbackCoverage(other), ranges);
+  assert.deepEqual(playbackCoverage({ ...req, profile: 'Other' }), ranges);
 });

@@ -66,7 +66,7 @@ fn change_exclusion(mut s: State, move action: ExclusionAction) -> bool {
 fn skip_exclusions(s: State, mut v: ui.View<Msg>) {
     settings_line(mut v, "line-exclusions")
     v.col("exclusions", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
-        playback_caption(mut v, "Exclusions", "Skip analysis for these folders and files. Saved markers still work.")
+        playback_caption(mut v, "Excluded local paths", "Skip analysis for these folders and files. Saved markers still work.")
         v.row("entry", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             text_input(mut v, "path", "Full path to a local folder or file", s.settings.exclusion_input, .Fill, 36.0, .Form,
                 |move text| .Settings(.Exclusion(.Edit(move text))))
@@ -83,4 +83,28 @@ fn skip_exclusions(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+fn skip_id_matches(s: State, i: u64, id: str) -> bool {
+    if id == "" || i >= s.items.len() { return false }
+    if id == title_key(s.items[i]) { return true }
+    let .Some(t) = title_for_item(s, i) else { return false }
+    let info = s.titles.titles[t]
+    id == info.imdb || (info.tmdb != "" && id == "tmdb:${info.tmdb}") ||
+        (info.tvdb != "" && id == "tvdb:${info.tvdb}") || (info.mal != "" && id == "mal:${info.mal}")
+}
+
+fn skip_id_excluded(s: State, i: u64) -> bool {
+    let options = s.prefs.skipping
+    if s.items[i].kind == "Movie" {
+        for id in options.excluded_movies { if skip_id_matches(s, i, id) { return true } }
+        return false
+    }
+    for id in options.excluded_series { if skip_id_matches(s, i, id) { return true } }
+    if options.excluded_seasons.len() == 0 { return false }
+    let suffix = ":${episode_number(s.items[i].episode) / 1000}"
+    for id in options.excluded_seasons {
+        if id.ends_with(suffix) && skip_id_matches(s, i, id[..id.len() - suffix.len()]) { return true }
+    }
+    false
 }

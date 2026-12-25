@@ -369,3 +369,10 @@ uint64_t loom_settings_reduced_motion(void) {
 #endif
 }
 uint64_t loom_hero_time(void) { return loom_monotonic_ms(); }
+
+// Portable builds use the RGB controls in the Blood subtitle tray.
+uint64_t loom_player_subtitle_picker(uint64_t field, uint64_t rgb) {
+    (void)field; (void)rgb;
+    return 0;
+}
+void loom_player_subtitle_picker_close(void) {}

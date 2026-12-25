@@ -11,6 +11,7 @@ struct CaptionMatches { files: Vec<CaptionFile> = [], truncated: bool = false, d
 
 struct Captions {
     running: bool = false
+    loading: bool = false
     open: bool = false
     online: bool = false
     downloading: bool = false
@@ -22,7 +23,7 @@ struct Captions {
     notice: str = ""
 }
 
-enum CaptionAction { Find, Cancel, Previous, Next, Load(u64, u64), Online, Target(str), Search, Filter(str), Page(u64) }
+enum CaptionAction { Align, Find, Cancel, Previous, Next, Load(u64, u64), Online, Target(str), Search, Filter(str), Page(u64) }
 
 fn can_find_captions(s: State) -> bool {
     !s.locked && !s.prefs.child && s.player.running && is_local_media_path(s.playing)
@@ -49,7 +50,44 @@ priv fn caption_readable(path: str) -> bool needs { std.sys.Fs } {
     } catch { _ => false }
 }
 
+// sub-add is asynchronous in both mpv hosts. Keep the current results
+// available for retry until the decoder confirms the selected file.
+fn submit_caption(mut s: State, path: str, label: str) needs { Player, WorkerHost } {
+    if s.locked || s.prefs.child || !s.player.running { return }
+    let id = s.player.caption_request + 1
+    let frame = subtitle_add_command(path, label, id)
+    if frame == "" || Player.write(frame) != 1 {
+        if s.captions.open { s.captions.notice = "Could not load these subtitles." }
+        else { s.status = "Could not load these subtitles." }
+        return
+    }
+    cancel_caption_alignment(mut s.player)
+    s.player.captions_applied = true
+    s.player.caption_request = id
+    s.player.caption_result = .None
+    s.captions.loading = true
+    s.captions.notice = ""
+}
+
+fn caption_load_poll(mut s: State) -> bool {
+    if !s.captions.loading { return false }
+    if !s.player.running || s.captions.generation != s.generation || s.locked || s.prefs.child {
+        s.captions = Captions {}
+        return true
+    }
+    let .Some(loaded) = s.player.caption_result else { return false }
+    s.player.caption_result = .None
+    s.captions.loading = false
+    if loaded { s.captions = Captions {} }
+    else if s.captions.open {
+        s.captions.notice = if s.captions.online { "Could not load these subtitles. Try another release." }
+            else { "Could not load these subtitles. Choose another file." }
+    } else { s.status = "Could not load these subtitles." }
+    true
+}
+
 fn captions_action(mut s: State, move msg: CaptionAction) needs { WorkerHost, Player, std.sys.Fs } {
+    if msg is .Align { start_caption_alignment(mut s); return }
     if msg is .Online {
         if !can_search_subtitles(s) || (caption_browser_open(s) && s.captions.online) { return }
         if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
@@ -64,10 +102,10 @@ fn captions_action(mut s: State, move msg: CaptionAction) needs { WorkerHost, Pl
         if !s.captions.running { s.captions.notice = "Could not start the subtitle search." }
         return
     }
-    if !caption_browser_open(s) { return }
+    if !caption_browser_open(s) || (s.captions.loading && !(msg is .Cancel)) { return }
     let count = s.captions.matches.files.len()
     match move msg {
-        .Find | .Online => {}
+        .Align | .Find | .Online => {}
         .Target(input) => if s.captions.online && !s.captions.running {
             s.captions.target = move input
             s.captions.matches = CaptionMatches {}
@@ -103,20 +141,19 @@ fn captions_action(mut s: State, move msg: CaptionAction) needs { WorkerHost, Pl
                 }
                 return
             }
-            let path = s.captions.matches.files[index].path
+            let path = s.captions.matches.files[index].path.clone()
             if !caption_readable(path) {
                 s.captions.notice = "This file changed or is unavailable. Search again."
                 s.captions.matches = CaptionMatches {}
                 return
             }
-            s.player.captions_applied = true
-            player_add_subtitle(path)
-            s.captions = Captions {}
+            submit_caption(mut s, path, "")
         }
     }
 }
 
 fn captions_poll(mut s: State) -> bool needs { WorkerHost, Player, std.sys.Fs } {
+    if s.captions.loading { return caption_load_poll(mut s) }
     if !s.captions.open { return false }
     if !caption_browser_open(s) || (s.captions.online && s.player.section != 2) {
         if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
@@ -137,12 +174,8 @@ fn captions_poll(mut s: State) -> bool needs { WorkerHost, Player, std.sys.Fs } 
                     let i = s.captions.index
                     if i < s.captions.matches.files.len() && caption_readable(matches.downloaded) {
                         let file = s.captions.matches.files[i]
-                        let path = std.json.encode(matches.downloaded)
-                        let label = std.json.encode("${file.language} · ${file.label}")
-                        if Player.write("{\"command\":[\"sub-add\",$path,\"select\",$label]}\n") == 1 {
-                            s.player.captions_applied = true
-                            s.captions = Captions {}
-                        } else { s.captions.notice = "Could not load these subtitles." }
+                        let label = "${file.language} · ${file.label}"
+                        submit_caption(mut s, matches.downloaded, label)
                     } else { s.captions.notice = "The downloaded subtitle file is unavailable." }
                     s.captions.running = false
                     return true
@@ -169,11 +202,14 @@ fn captions_panel(s: State, mut v: ui.View<Msg>) {
     let text = type_style(mut v, 12.0, white_overlay(0.72), false)
     v.col("files", ui.Box { gap: 8.0 }) { mut v =>
         tray_heading(mut v, "Local subtitle files")
-        if c.running {
+        if c.loading {
+            v.text("loading", "Loading subtitles…", text)
+        } else if c.running {
             v.text("finding", "Looking for local subtitles…", text)
             tray_action(mut v, "cancel", "Cancel", .Captions(.Cancel))
         } else {
             if count > 0 {
+                if c.notice != "" { v.text_box("notice", c.notice, .Fill, .Hug, text) }
                 let card = tray_card(mut v)
                 v.col("matches", ui.Box { style: card }) { mut v =>
                     for i in 0..count {
