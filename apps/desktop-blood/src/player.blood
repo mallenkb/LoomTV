@@ -9,11 +9,15 @@ pub extern service Player {
     fn publish(paused: u64, pos: u64, duration: u64, percent: u64) = "loom_player_publish"
     fn nearby_click() -> u64 = "loom_player_nearby_click"
     fn fullscreen() -> u64 = "loom_player_fullscreen"
+    fn viewer_input() -> u64 = "loom_player_viewer_input"
     fn idle_ms(hold: u64) -> u64 = "loom_player_idle_ms"
     fn close() = "loom_player_close"
 }
 
 pub struct PlayerState {
+    unattended: u64 = 0,
+    asking: bool = false,
+    end_marker: u64 = 0,
     scrub: Scrub = Scrub {},
     embedded: bool = false,
     controls_hidden: bool = false,
@@ -53,6 +57,7 @@ pub struct PlayerState {
     sub_delay: i64 = 0,
     audio_delay: i64 = 0,
     sound_error: str = "",
+    sound: TitleSound = TitleSound {},
     running: bool,
     loaded: bool,
     paused: bool,
@@ -104,6 +109,9 @@ priv fn launch_player(mut p: PlayerState, path: str, resume_seconds: u64, networ
     if status == 1 { return "Install mpv to play local videos." }
     if status != 0 && !p.embedded { return "Could not start mpv." }
 
+    if p.embedded && prefs.classic_controls {
+        let _ = Player.write("{\"command\":[\"loom-classic-controls\"]}\n")
+    }
     if p.embedded && prefs.fit_video {
         let _ = Player.write("{\"command\":[\"loom-fit-video\"]}\n")
     }

@@ -46,11 +46,11 @@ fn change_picture(mut s: State, choice: PictureChoice) needs { Player } {
 
 priv fn video_segment(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let style = control_style(mut v, key, ui.Style {
-        radius: 6.0, bg: .Some(white_overlay(if active { 0.2 } else { 0.0 })),
-        hover_bg: .Some(white_overlay(if active { 0.24 } else { 0.1 }))
+        radius: 6.0, bg: .Some(if active { ui.Color.from_rgb(0x616161, 1.0) } else { ui.Color.clear() }),
+        hover_bg: .Some(ui.Color.from_rgb(if active { 0x696969 } else { 0x4e4e4e }, 1.0))
     })
     // Avoid the button's horizontal padding in six-column groups.
-    let text = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    let text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR),
         color: .Some(white_overlay(if active { 1.0 } else { 0.76 })), text_align: .Some(.Center) })
     v.row(key, ui.Box { style, w: .Fill, h: .Fixed(30.4), align: .Center }) { mut v =>
         v.text_box("label", label, .Fill, .Fixed(18.0), text)
@@ -60,7 +60,7 @@ priv fn video_segment(mut v: ui.View<Msg>, key: str, label: str, active: bool, m
 }
 
 priv fn video_group(mut v: ui.View<Msg>) -> ui.Box {
-    let style = v.style(ui.Style { bg: .Some(white_overlay(0.08)), radius: 8.0 })
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3a3a3a, 1.0)), radius: 8.0 })
     ui.Box { style, gap: 2.0, pad: ui.Insets.all(2.0) }
 }
 
@@ -130,7 +130,7 @@ priv fn display_sleep(s: State, mut v: ui.View<Msg>) {
             }
             let hint = if minutes == 0 { "The display stays awake while a video plays." }
                 else { "Playback pauses when the timer ends. Pausing resets the countdown." }
-            v.text_box("hint", hint, .Fill, .Hug, note)
+            v.text_box("hint", hint, .Fill, if minutes == 0 { .Fixed(18.0) } else { .Hug }, note)
         }
     }
 }
@@ -214,7 +214,16 @@ fn player_video_options(s: State, mut v: ui.View<Msg>) {
         v.col("controls", ui.Box { gap: 12.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
             let local = adult && !live_playback(s) && is_local_media_path(s.playing) && p.duration > 0
             if local {
-                tray_action(mut v, "markers", "Correct automatic skip timing", .Transport(.Section(4)))
+                let marker = control_style(mut v, "markers", ui.Style {
+                    radius: 8.0, bg: .Some(ui.Color.from_rgb(0x3a3a3a, 1.0)),
+                    hover_bg: .Some(ui.Color.from_rgb(0x505050, 1.0))
+                })
+                let label = type_style(mut v, 12.0, ink(), false)
+                v.row("markers", ui.Box { h: .Fixed(32.0), align: .Center, style: marker, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.text_box("label", "Correct automatic skip timing", .Fill, .Fixed(16.0), label)
+                }
+                v.on_click(.Transport(.Section(4)))
+                v.describe(0u8, "Correct automatic skip timing")
                 let line = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
                 v.rect("divider", ui.Box { h: .Fixed(1.0), w: .Fill, style: line })
             }

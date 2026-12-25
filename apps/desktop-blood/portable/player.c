@@ -274,6 +274,9 @@ void loom_player_publish(uint64_t paused, uint64_t position, uint64_t duration, 
     (void)paused; (void)position; (void)duration; (void)percent;
 }
 
+// External mpv owns its own input. Blood actions reset the counter directly.
+uint64_t loom_player_viewer_input(void) { return 0; }
+
 uint64_t loom_player_idle_ms(uint64_t hold) {
     // The external mpv window manages its own control visibility.
     (void)hold;

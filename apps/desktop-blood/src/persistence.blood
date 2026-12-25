@@ -40,11 +40,13 @@ pub struct LocalProfile {
     analyze_new_media: bool = false,
     dialogue_emphasis: bool = false,
     normalize_volume: bool = false,
+    title_sounds: Vec<TitleSound> = [],
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
     audio_preference: Option<PlaybackPreference> = .None,
     subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
+    classic_controls: bool = false,
     featured_mode: bool = false,
     bookmarks: Vec<str> = [],
     layout: DesktopLayout = DesktopLayout {},
@@ -90,11 +92,13 @@ pub struct Preferences {
     analyze_new_media: bool = false,
     dialogue_emphasis: bool = false,
     normalize_volume: bool = false,
+    title_sounds: Vec<TitleSound> = [],
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
     audio_preference: Option<PlaybackPreference> = .None,
     subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
+    classic_controls: bool = false,
     featured_mode: bool = false,
     bookmarks: Vec<str> = [],
     layout: DesktopLayout = DesktopLayout {},
@@ -132,12 +136,14 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
         if p.version != 1 { return initial_preferences(0) }
+        if !valid_title_sounds(p.title_sounds) { p.title_sounds.clear() }
         if !valid_folder_kinds(p.roots, p.folder_kinds) { p.folder_kinds.clear() }
         if !valid_desktop_layout(p.layout) { p.layout = DesktopLayout {} }
         if p.volume > 100 { p.volume = 100 }
         if p.display_awake_minutes > 480 { p.display_awake_minutes = 0 }
         if !valid_sync_interval(p.sync_hours) { p.sync_hours = 0 }
         for other in mut p.others {
+            if !valid_title_sounds(other.title_sounds) { other.title_sounds.clear() }
             if !valid_folder_kinds(other.roots, other.folder_kinds) { other.folder_kinds.clear() }
             if !valid_desktop_layout(other.layout) { other.layout = DesktopLayout {} }
             if other.display_awake_minutes > 480 { other.display_awake_minutes = 0 }
@@ -259,8 +265,10 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         folder_kinds: std.mem.replace(mut p.folder_kinds, move next.folder_kinds),
         favorites: std.mem.replace(mut p.favorites, move next.favorites),
         bookmarks: std.mem.replace(mut p.bookmarks, move next.bookmarks),
+        classic_controls: std.mem.replace(mut p.classic_controls, next.classic_controls),
         featured_mode: std.mem.replace(mut p.featured_mode, next.featured_mode),
         history: std.mem.replace(mut p.history, move next.history),
+        title_sounds: std.mem.replace(mut p.title_sounds, move next.title_sounds),
         lists: std.mem.replace(mut p.lists, move next.lists),
         photo_root: std.mem.replace(mut p.photo_root, move next.photo_root),
         downloads: std.mem.replace(mut p.downloads, move next.downloads),
@@ -362,6 +370,7 @@ priv fn move_pin(mut layout: DesktopLayout, before: str, after: str) {
 }
 
 fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
+    move_title_sound(mut p.title_sounds, old_path, new_path)
     move_pin(mut p.layout, old_path, new_path)
     replace_path(mut p.allowed_paths, old_path, new_path)
     replace_path(mut p.downloads, old_path, new_path)
@@ -369,6 +378,7 @@ fn move_preference_paths(mut p: Preferences, old_path: str, new_path: str) {
     replace_path(mut p.bookmarks, old_path, new_path)
     update_profile_paths(mut p.favorites, mut p.lists, mut p.history, old_path, new_path)
     for i in 0..p.others.len() {
+        move_title_sound(mut p.others[i].title_sounds, old_path, new_path)
         move_pin(mut p.others[i].layout, old_path, new_path)
         replace_path(mut p.others[i].allowed_paths, old_path, new_path)
         replace_path(mut p.others[i].downloads, old_path, new_path)
@@ -394,6 +404,7 @@ fn remember_open(mut p: Preferences, path: str) {
 }
 
 fn forget_file(mut p: Preferences, path: str) {
+    p.title_sounds.retain(|sound: TitleSound| -> bool { sound.key != path })
     p.history.retain(|watch: Watch| -> bool { watch.path != path })
     p.recent_files.retain(|entry: str| -> bool { entry != path })
 }
@@ -486,6 +497,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
         if !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
+        if !valid_title_sounds(p.title_sounds) { return .None }
         if p.display_awake_minutes > 480 || !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
         if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
         for path in p.bookmarks { if !local_path(path) { return .None } }
@@ -497,6 +509,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         for other in p.others {
             if !other.child { adult_present = true }
             if !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
+            if !valid_title_sounds(other.title_sounds) { return .None }
             if other.display_awake_minutes > 480 || !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
             if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
             for path in other.bookmarks { if !local_path(path) { return .None } }

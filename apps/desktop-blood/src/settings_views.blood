@@ -36,7 +36,7 @@ fn settings_matches(tab: u64, query: str) -> bool {
         1 => "fit resize window video keep display awake timeout sleep timer analysis skipping detect intros outros recap credits advanced season specials first episodes show skip button library coverage scan new media automatically language tracks defaults exclusions paths length limits"
         2 => "api tmdb omdb tvdb thetvdb fanart.tv mdblist ratings read token key credential provider"
         5 => "adult child lock unlock approvals rename remove"
-        7 => "home banner featured continue watching"
+        7 => "home banner featured continue watching player controls pill classic"
         _ => ""
     }
     let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
@@ -82,7 +82,7 @@ fn settings_card(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
     })
 }
 
-priv fn settings_indexed(mut v: ui.View<Msg>, i: u64, base: ui.Color, hover: ui.Color, radius: f32) -> ui.StyleId {
+fn settings_indexed(mut v: ui.View<Msg>, i: u64, base: ui.Color, hover: ui.Color, radius: f32) -> ui.StyleId {
     let hot = v.hover_within(v.scope_id().index(i))
     let weight = v.spring("hover-$i", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
     v.style(control_motion(ui.Style {
@@ -92,12 +92,6 @@ priv fn settings_indexed(mut v: ui.View<Msg>, i: u64, base: ui.Color, hover: ui.
 
 priv fn settings_disclosure(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
     control_style(mut v, key, ui.Style { radius: 8.0, hover_bg: .Some(white_overlay(0.07)) })
-}
-
-fn matching_settings(query: str) -> Vec<u64> {
-    let results = Vec.new<u64>()
-    for i in 0..9 { if settings_matches(i, query) { results.push(i) } }
-    move results
 }
 
 priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
@@ -112,66 +106,36 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
     }
     let bar = v.style(glass)
     v.row("tabs", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
-        if s.settings.searching {
-            glyph(s, mut v, "find", "search", 16.0)
-            text_input(mut v, "query", "Search settings", s.settings.query, .Fill, 46.0, .Search,
-                |move q| .Settings(.Search(move q)))
-            v.on_key(.Escape, ui.Mods {}, .Settings(.CloseSearch))
-            v.on_key(.Enter, ui.Mods {}, .Input(.Setting))
-            v.on_key(.Down, ui.Mods {}, .Input(.Down))
-            v.on_key(.Up, ui.Mods {}, .Input(.Up))
-            if s.settings.query != "" { action(s, mut v, "clear", "Clear", false, .Settings(.Search(""))) }
-            action(s, mut v, "close", "Cancel", false, .Settings(.CloseSearch))
-        } else {
-            v.row("sections", ui.Box { w: .Hug, h: .Fixed(46.0), style: bar, align: .Center }) { mut v =>
-                for i in 0..9 {
-                    let selected = s.settings.tab == i
-                    let label = settings_title(i, compact)
-                    let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-                    let text = type_style(mut v, font, muted().mix_srgb(black(), weight), false)
-                    let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
-                    v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
-                        if selected { selection_capsule(mut v, "settings-tab", 18.0) }
-                        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(pad, 0.0), align: .Center }) { mut v =>
-                            v.text("label", label, text)
-                        }
+        v.row("sections", ui.Box { w: .Hug, h: .Fixed(46.0), style: bar, align: .Center }) { mut v =>
+            for i in 0..9 {
+                let selected = s.settings.tab == i
+                let label = settings_title(i, compact)
+                let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+                let text = type_style(mut v, font, muted().mix_srgb(black(), weight), false)
+                let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
+                v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
+                    if selected { selection_capsule(mut v, "settings-tab", 18.0) }
+                    v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(pad, 0.0), align: .Center }) { mut v =>
+                        v.text("label", label, text)
                     }
-                    v.on_click(.Settings(.Tab(i)))
-                    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
                 }
+                v.on_click(.Settings(.Tab(i)))
+                v.on_key(.Left, ui.Mods {}, .Settings(.Tab(if i == 0 { 8 } else { i - 1 })))
+                v.on_key(.Right, ui.Mods {}, .Settings(.Tab((i + 1) % 9)))
+                v.on_key(.Home, ui.Mods {}, .Settings(.Tab(0)))
+                v.on_key(.End, ui.Mods {}, .Settings(.Tab(8)))
+                v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
             }
-            let search = control_style(mut v, "search-settings", ui.Style {
-                hover_bg: .Some(ui.Color.from_rgb(0x242426, 0.94)), ..glass
-            })
-            v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: search }) { mut v =>
-                settings_icon(s, mut v, "search", "search", 16.0)
-            }
-            v.on_click(.Settings(.OpenSearch))
-            v.describe(0u8, "Search settings")
         }
-    }
-}
-
-priv fn settings_results(s: State, mut v: ui.View<Msg>) {
-    let label = type_style(mut v, 14.0, ink(), true)
-    let note = type_style(mut v, 13.0, muted(), false)
-    let panel_style = settings_card(mut v, 0.0)
-    v.col("matches", ui.Box { style: panel_style }) { mut v =>
-        let matches = matching_settings(s.settings.query)
-        for pos in 0..matches.len() {
-            let i = matches[pos]
-            let base = white_overlay(if pos == s.settings.highlighted { 0.10 } else { 0.0 })
-            let row = settings_indexed(mut v, i, base, white_overlay(0.14), 10.0)
-            v.row_ix(i, ui.Box { style: row, pad: ui.Insets.xy(16.0, 12.0), align: .Center }) { mut v =>
-                v.col("description", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    v.text("title", settings_title(i, false), label)
-                    v.text("help", settings_hint(i), note)
-                }
-                glyph(s, mut v, "open", "chevron-right", 16.0)
-            }
-            v.on_click(.Settings(.Tab(i)))
+        let search = control_style(mut v, "search-settings", ui.Style {
+            hover_bg: .Some(ui.Color.from_rgb(0x242426, 0.94)), ..glass
+        })
+        v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: search }) { mut v =>
+            settings_icon(s, mut v, "search", "search", 16.0)
         }
-        if matches.len() == 0 { v.text("none", "No matching settings.", note) }
+        v.on_click(.Settings(.OpenSearch))
+        v.on_input(|move event| .Pass)
+        v.describe(0u8, "Search settings")
     }
 }
 
@@ -255,7 +219,7 @@ fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, symbol: 
                 v.text("plus", "+", text)
             }
         }
-        else if symbol != "" { glyph(s, mut v, "icon", symbol, 14.0) }
+        else if symbol != "" { glyph(s, mut v, "icon", symbol, if symbol.starts_with("scan-search") { 16.0 } else { 14.0 }) }
         v.text("label", label, text)
     }
     v.on_click(move msg)
@@ -535,7 +499,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                     v.row("missing", ui.Box { style: missing_style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                             v.text("title", "Not matched", label)
-                            v.text("hint", "LoomTV could not identify these titles. Open one and choose Find cast and episode details.", note)
+                            v.text("hint", "LoomTV could not identify these titles. Open one and use Fix Match.", note)
                         }
                         v.row("count", ui.Box { style: badge, w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                             v.text("number", "$missing", yellow)
@@ -565,7 +529,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             if !s.scan.active && !s.desktop.running {
                 settings_button(s, mut v, "quick", "Quick sync", "refresh-cw", false, .Settings(.QuickSync))
                 v.spacer("gap", .Fixed(8.0), .Fill)
-                settings_button(s, mut v, "scan", "Full scan", "", true, .Refresh)
+                settings_button(s, mut v, "scan", "Full scan", if accent_label(s.prefs.accent_rgb) == ink() { "scan-search" } else { "scan-search-black" }, true, .Refresh)
             } else {
                 v.text("scanning", "Scanning library folders", note)
             }
@@ -576,11 +540,12 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                     v.text("heading", "Automatic sync", label)
                     v.text("hint", "Runs a quick sync on a schedule.", note)
                 }
-                settings_button(s, mut v, "interval", sync_interval_label(s.prefs.sync_hours),
-                    if s.settings.expanded == SYNC_OPTIONS { "chevron-down" } else { "chevron-right" },
-                    false, .Settings(.Expand(SYNC_OPTIONS)))
+                settings_selector(s, mut v, "interval", "Automatic quick sync interval", sync_interval_label(s.prefs.sync_hours), 176.0,
+                    s.settings.expanded == SYNC_OPTIONS, .Expand(SYNC_OPTIONS), s.prefs.sync_hours,
+                    [0, 6, 12, 24, 72, 168], |n| .SyncInterval(n))
             }
             if s.settings.expanded == SYNC_OPTIONS {
+                v.key(.Escape, ui.Mods {}, .Settings(.Expand(SYNC_OPTIONS)))
                 v.col("intervals", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
                     for row in [0u64, 1] {
                         v.row("options$row", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -657,9 +622,8 @@ fn settings_panel(s: State, mut v: ui.View<Msg>) {
             settings_tabs(s, mut v)
             v.spacer("after-tabs", .Fill, .Fixed(50.0))
         }
-        v.scroll("section-${s.settings.tab}-${s.settings.searching}", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
+        v.scroll("section-${s.settings.tab}-false", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
             if s.prefs.child { settings_profiles(s, mut v) }
-            else if s.settings.searching { settings_results(s, mut v) }
             else {
                 match s.settings.tab {
                     0 => settings_library(s, mut v)

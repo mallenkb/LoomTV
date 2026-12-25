@@ -10,6 +10,7 @@ pub extern service SettingsHost {
 
 struct SettingsView {
     ready_providers: Vec<str> = []
+    file_providers: Vec<str> = []
     key_notice: str = ""
     limit_edit: LimitDraft = LimitDraft {}
     interval: u64 = 0
@@ -26,6 +27,7 @@ struct SettingsView {
     advanced: bool = false
     searching: bool = false
     highlighted: u64 = 0
+    locate: str = ""
     query: str = ""
 }
 
@@ -36,12 +38,12 @@ enum SettingsAction {
     FitVideo, DisplayAwake(u64), Interval(u64)
     Language(LanguageAction)
     Layout(LayoutAction), TogglePin(u64)
-    Tab(u64), OpenSearch, CloseSearch, Search(str), Highlight(u64), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
+    Tab(u64), OpenSearch, CloseSearch, Search(str), Highlight(u64), ChooseSetting(u64), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
     EditFolder(str), LibraryKind(str, u64)
     QuickSync, SyncInterval(u64), CheckUpdates, SkipBack(u64), SkipForward(u64), ResumeRewind(u64)
     LockNow, Unlock, ToggleLock, ChangePin, RecoverPin, CreateChild, Approve(u64, u64), ClearApproved(u64)
     CreateProfile, RenameProfile, SwitchProfile(u64), RemoveProfile(u64)
-    FeaturedMode, ToggleResume, ToggleTracking, ToggleAutoplay, Accent(u32), ClearHistory, Forget(u64), ForgetRecent(u64)
+    ControlStyle(bool), FeaturedMode, ToggleResume, ToggleTracking, ToggleAutoplay, Accent(u32), ClearHistory, Forget(u64), ForgetRecent(u64)
     CreateList, CreateFor(u64), RenameList(u64), DeleteList(u64)
     SelectList(u64), ChangeList(u64, u64), Export, Import
 }
@@ -79,7 +81,7 @@ fn profile_permits(s: State, msg: Msg) -> bool {
         .Watched(i) => child_item(s, i)
         .Transport(op) => op is .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Minute(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
         .Query(_) | .Clear | .Next | .Previous | .Back | .Sort | .Filter | .Dismiss => true
-        .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
+        .Prompt(_, _) | .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
         _ => false
     }
 }
@@ -204,19 +206,19 @@ fn settings_action(mut s: State, move choice: SettingsAction)
             return
         }
         .ProviderKey(provider, remove) => { change_provider_key(mut s, provider, remove); return }
-        .Tab(i) => {
-            s.settings.key_notice = ""
-            if i == 2 && !s.locked && !s.prefs.child { refresh_keys(mut s.settings) }
-            if i < 9 { s.settings.tab = i }
-            reveal_setting(mut s.settings, i)
-            s.settings.searching = false
-            s.settings.query = ""
+        .Tab(i) => { s.settings.locate = ""; select_settings_tab(mut s, i); return }
+        .ChooseSetting(i) => {
+            if !settings_search_open(s) { return }
+            let items = settings_hits(s)
+            if i >= items.len() { return }
+            open_setting_hit(mut s, items[i])
+            select_settings_tab(mut s, items[i].tab)
             return
         }
-        .OpenSearch => { s.settings.searching = true; s.settings.highlighted = 0; return }
-        .CloseSearch => { s.settings.searching = false; s.settings.query = ""; return }
-        .Search(text) => { s.settings.query = move text; s.settings.highlighted = 0; return }
-        .Highlight(i) => { s.settings.highlighted = i; return }
+        .OpenSearch => { s.settings.searching = true; s.settings.highlighted = 0; s.settings.locate = ""; return }
+        .CloseSearch => { s.settings.searching = false; s.settings.query = ""; s.settings.locate = ""; return }
+        .Search(text) => { s.settings.query = move text; s.settings.highlighted = 0; s.settings.locate = ""; return }
+        .Highlight(i) => { s.settings.highlighted = i; s.settings.locate = "result"; return }
         .EditFolder(path) => {
             if !s.prefs.roots.contains(path) { return }
             s.settings.folder_edit = if s.settings.folder_edit == path { "" } else { move path }
@@ -372,6 +374,7 @@ fn settings_action(mut s: State, move choice: SettingsAction)
         .ResumeRewind(seconds) => if seconds <= 30 { s.prefs.rewind_seconds = seconds }
         .ToggleResume => s.prefs.resume = !s.prefs.resume
         .ToggleAutoplay => s.prefs.autoplay = !s.prefs.autoplay
+        .ControlStyle(classic) => s.prefs.classic_controls = classic
         .FeaturedMode => s.prefs.featured_mode = !s.prefs.featured_mode
         .Accent(rgb) => if valid_accent(rgb) { s.prefs.accent_rgb = rgb }
         .ToggleTracking => s.prefs.track_history = !s.prefs.track_history
@@ -535,6 +538,11 @@ fn settings_appearance(s: State, mut v: ui.View<Msg>) {
         accent_choice(mut v, "Cobalt", 0x0367fc, s.prefs.accent_rgb)
         accent_choice(mut v, "Tide", 0x05d3eb, s.prefs.accent_rgb)
         accent_choice(mut v, "Aurora", 0x9449fc, s.prefs.accent_rgb)
+    }
+    v.row("controls", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", "Player controls", .Fill, .Fixed(24.0), label)
+        action(s, mut v, "pill", "Pill", !s.prefs.classic_controls, .Settings(.ControlStyle(false)))
+        action(s, mut v, "classic", "Classic", s.prefs.classic_controls, .Settings(.ControlStyle(true)))
     }
     v.row("hero", ui.Box { style: card, gap: 8.0, align: .Center }) { mut v =>
         v.text_box("label", "Home banner", .Fill, .Fixed(24.0), label)

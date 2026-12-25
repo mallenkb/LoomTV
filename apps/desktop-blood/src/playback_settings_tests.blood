@@ -20,11 +20,13 @@ test "playback selectors describe their units and open within supported windows"
 
 test "window and analysis preferences remain local to an adult profile" {
     let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    s.prefs.classic_controls = true
     s.prefs.fit_video = true
     s.prefs.display_awake_minutes = 45
     s.prefs.analyze_new_media = true
     activate_profile(mut s.prefs, LocalProfile { profile: "Guest", child: true })
     let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert !saved.classic_controls && saved.others[0].classic_controls
     assert !saved.fit_video && saved.display_awake_minutes == 0 && !saved.analyze_new_media
     assert saved.others[0].fit_video && saved.others[0].display_awake_minutes == 45 && saved.others[0].analyze_new_media
     assert !profile_permits(s, .CoverageScan) && !profile_permits(s, .CoverageAuto)

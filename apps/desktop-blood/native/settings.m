@@ -210,6 +210,7 @@ uint64_t loom_settings_key(uint64_t mode, const uint8_t *bytes, size_t length) {
         NSString *provider = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
         NSDictionary *query = LoomKeyQuery(provider);
         if (!query || mode > 2) return 0;
+        if (LoomFileKey(provider)) return 4;
         if (mode == 0) return SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL) == errSecSuccess;
         if (!LoomCanPresentForm()) return 0;
         if (mode == 2) {

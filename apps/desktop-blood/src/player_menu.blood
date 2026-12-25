@@ -6,7 +6,7 @@ fn tray_heading(mut v: ui.View<Msg>, label: str) {
 }
 
 fn tray_card(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(white_overlay(0.10)), radius: 8.0, clip_children: true })
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x282828, 1.0)), radius: 12.0, clip_children: true })
 }
 
 fn tray_option(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
@@ -29,7 +29,8 @@ fn tray_action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
 }
 
 fn tray_segments(mut v: ui.View<Msg>) -> ui.Box {
-    ui.Box { style: tray_card(mut v), gap: 2.0, pad: ui.Insets.all(2.0), h: .Fixed(36.0) }
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x242424, 1.0)), radius: 8.0 })
+    ui.Box { style, gap: 2.0, pad: ui.Insets.all(2.0), h: .Fixed(36.0) }
 }
 
 fn player_menu_header(s: State, mut v: ui.View<Msg>) {
@@ -39,7 +40,7 @@ fn player_menu_header(s: State, mut v: ui.View<Msg>) {
     v.col("header", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
             v.text_box("title", title, .Fill, .Fixed(22.0), heading)
-            let close = control_style(mut v, "close", ui.Style { radius: 14.0, hover_bg: .Some(white_overlay(0.10)) })
+            let close = control_style(mut v, "close", ui.Style { radius: 14.0, opacity: 0.65, hover_opacity: .Some(1.0), hover_bg: .Some(white_overlay(0.10)) })
             v.row("close", ui.Box { style: close, w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                 glyph(s, mut v, "x", "x", 16.0)
             }

@@ -13,6 +13,7 @@ enum Msg {
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
     Favorite(u64), Bookmark(u64), Watched(u64), Play(u64), Restart(u64)
+    Prompt(u64, PlaybackPrompt)
     Tick(u64), Pause, Seek(bool), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
     Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
     Transport(TransportAction), MediaOp(MediaOp), Dismiss
@@ -130,6 +131,7 @@ fn save_progress(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn finish(mut s: State) needs { std.sys.Fs, std.sys.Env, Player } {
+    s.player.asking = false
     if s.playing != "" {
         let _ = player_active(mut s.player)
         save_progress(mut s)
@@ -172,36 +174,27 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
     cmds.after(std.time.seconds(1), .Tick(s.generation))
 }
 
-// Only the decoder's natural completion event can start another episode.
+// Only natural completion starts automatic playback. The next episode
+// button is also available when automatic playback is turned off.
 fn next_episode(s: State) -> Option<u64> {
-    if !s.prefs.autoplay || !s.player.eof || !is_local_media_path(s.playing) { return .None }
-    let .Some(i) = find_item(s, s.playing) else { return .None }
-    let item = s.items[i]
-    if item.episode == "" { return .None }
-    for n in i+1..s.items.len() {
-        let candidate = s.items[n]
-        if candidate.title != item.title { break }
-        if candidate.kind == "Series" && candidate.episode_order > item.episode_order &&
-            candidate.year == item.year { return .Some(n) }
-    }
-    .None
+    if !s.prefs.autoplay || !s.player.eof || s.player.error != "" { return .None }
+    upcoming_episode(s)
 }
 
 fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
     needs { std.sys.Fs, std.sys.Env, Player, Platform } {
-    if generation != s.generation || s.playing == "" { return }
+    if generation != s.generation || s.playing == "" || s.player.asking { return }
     if !player_active(mut s.player) {
-        let next = next_episode(s)
         s.status = player_error(s.player)
         save_progress(mut s)
         player_stop(mut s.player)
-        s.playing = ""
-        s.playing_title = ""
-        if next is .Some(i) {
-            let path = s.items[i].path.clone()
-            let title = s.items[i].title.clone()
-            s.detail = .Some(i)
-            start_video(mut s, path, title, true, mut cmds)
+        if next_episode(s) is .Some(i) {
+            if wait_for_viewer(mut s.player) { return }
+            let unattended = s.player.unattended
+            start_episode(mut s, i, unattended, mut cmds)
+        } else {
+            s.playing = ""
+            s.playing_title = ""
         }
         return
     }
@@ -215,6 +208,8 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
     if !profile_permits(s, msg) { return }
+    if s.player.asking && !(msg is .Prompt(_, .KeepWatching) | .Stop) { return }
+    if s.playing != "" && !(msg is .Tick(_)) { s.player.unattended = 0 }
     // Keep profile and path references stable until a confirmed file move finishes.
     if s.organize.applying && !(msg is .Tick(_)) { return }
     s.hero_started_ms = 0
@@ -261,7 +256,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let focus_language = a is .Language(.Edit(_))
             let editing_language = s.settings.language_edit != 0
             let focus_settings = a is .OpenSearch
-            let close_search = s.settings.searching && a is .CloseSearch | .Tab(_)
+            let close_search = s.settings.searching && a is .CloseSearch | .Tab(_) | .ChooseSetting(_)
+            let select_tab = a is .Tab(_)
             settings_action(mut s, move a)
             if focus_language && s.settings.language_edit != 0 {
                 let row = if s.settings.language_edit == 2 { "caption-default" } else { "audio-default" }
@@ -269,9 +265,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 cmds.focus(settings.child("section-1-false").child("playback").child(row).child("language"))
             } else if editing_language && s.settings.language_edit == 0 { cmds.focus(ui.Id.none()) }
             if focus_settings {
-                cmds.focus(ui.key("loom").child("stage").child("desktop").child("body").child("settings").child("tabs").child("query"))
+                cmds.focus(settings_input_id())
             }
-            if close_search { cmds.focus(ui.Id.none()) }
+            if close_search { cmds.focus(settings_root_id().child("tabs").child("search-settings")) }
+            else if select_tab { cmds.focus(settings_root_id().child("tabs").child("sections").index(s.settings.tab)) }
             if was_locked != s.locked || s.profile_generation != profile_generation {
                 s.series_panel = SeriesPanel {}
                 server_detach(mut s)
@@ -428,6 +425,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let title = s.items[i].title.clone()
             start_video(mut s, path, title, true, mut cmds)
         }
+        .Prompt(generation, action) => accept_playback_prompt(mut s, generation, move action, mut cmds)
         .Tick(generation) => poll_video(mut s, generation, mut cmds)
         .Pause => { player_pause(mut s.player, rewind_interval(s.prefs)); save_progress(mut s) }
         .Seek(forward) => player_seek(forward, skip_interval(s.prefs, forward))

@@ -33,6 +33,9 @@ function profileSettings(result, value) {
   if (['continue-watching', 'featured'].includes(value.appModernHeroMode)) {
     settings.featured = value.appModernHeroMode === 'featured';
   }
+  if (['pill', 'default'].includes(value.appPlayerControlStyle)) {
+    settings.classic_controls = value.appPlayerControlStyle === 'default';
+  }
   if (typeof value.autoplayNextEnabled === 'boolean') settings.autoplay = value.autoplayNextEnabled;
   for (const [source, target, min, max] of [
     ['playbackSkipBackSeconds', 'skip_back_seconds', 1, 3600],

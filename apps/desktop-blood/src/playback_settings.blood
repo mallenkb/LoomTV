@@ -54,6 +54,33 @@ fn interval_action(kind: PlaybackInterval, n: u64) -> SettingsAction {
     }
 }
 
+// A focused selector accepts the same keys as the desktop select element.
+// Imported preferences can fall between the menu choices.
+fn settings_selector(s: State, mut v: ui.View<Msg>, key: str, name: str, value: str, width: f32,
+    expanded: bool, move toggle: SettingsAction, current: u64, choices: Vec<u64>, choose: |u64| -> SettingsAction) {
+    let normal = type_style(mut v, 14.0, ink(), false)
+    let style = control_style(mut v, key, ui.Style {
+        radius: 10.0, bg: .Some(ui.Color.from_rgb(0x0b0b0b, 1.0)), hover_bg: .Some(white_overlay(0.09)),
+        border: .Some(white_overlay(0.04)), border_w: 1.0
+    })
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(13.0, 0.0), style }) { mut v =>
+        v.text_box("current", value, .Fill, .Fixed(20.0), normal)
+        settings_icon(s, mut v, "arrow", if expanded { "chevron-up" } else { "chevron-down" }, 16.0)
+    }
+    v.on_click(.Settings(move toggle))
+    let previous = choices[0]
+    let next = choices[choices.len()-1]
+    for n in choices {
+        if n < current { previous = n }
+        if n > current { next = n; break }
+    }
+    v.on_key(.Up, ui.Mods {}, .Settings(choose(previous)))
+    v.on_key(.Down, ui.Mods {}, .Settings(choose(next)))
+    v.on_key(.Home, ui.Mods {}, .Settings(choose(choices[0])))
+    v.on_key(.End, ui.Mods {}, .Settings(choose(choices[choices.len()-1])))
+    v.describe(if expanded { ui.SELECTED } else { 0u8 }, "$name $value")
+}
+
 priv fn interval_row(s: State, mut v: ui.View<Msg>, kind: PlaybackInterval) {
     let (name, hint, current, code) = match kind {
         .Back => ("Skip back", "How far the back button and left arrow jump.", skip_interval(s.prefs, false), 1u64)
@@ -62,28 +89,18 @@ priv fn interval_row(s: State, mut v: ui.View<Msg>, kind: PlaybackInterval) {
         .Display => ("Keep display awake", "While a video plays. Pausing lets the display sleep.", s.prefs.display_awake_minutes, 4u64)
     }
     let expanded = s.settings.interval == code
-    let normal = type_style(mut v, 14.0, ink(), false)
+    let choices: Vec<u64> = match kind {
+        .Display => [0, 15, 30, 45, 60, 90, 120]
+        .Rewind => [0, 1, 2, 3, 5, 10, 15, 20, 30]
+        _ => [5, 10, 15, 20, 30, 45, 60]
+    }
     v.col(name, ui.Box {}) { mut v =>
         v.row("value", playback_row()) { mut v =>
             playback_caption(mut v, name, hint)
-            let style = control_style(mut v, "select-$code", ui.Style {
-                radius: 10.0, bg: .Some(ui.Color.from_rgb(0x0b0b0b, 1.0)), hover_bg: .Some(white_overlay(0.09)),
-                border: .Some(white_overlay(0.04)), border_w: 1.0
-            })
-            let value = interval_value(kind, current)
-            v.row("select-$code", ui.Box { w: .Fixed(128.0), h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(13.0, 0.0), style }) { mut v =>
-                v.text_box("current", value, .Fill, .Fixed(20.0), normal)
-                settings_icon(s, mut v, "arrow", if expanded { "chevron-up" } else { "chevron-down" }, 14.0)
-            }
-            v.on_click(.Settings(.Interval(if expanded { 0 } else { code })))
-            v.describe(if expanded { ui.SELECTED } else { 0u8 }, "$name $value")
+            settings_selector(s, mut v, "select-$code", name, interval_value(kind, current), 128.0,
+                expanded, .Interval(if expanded { 0 } else { code }), current, choices, |n| interval_action(kind, n))
         }
         if expanded {
-            let choices: Vec<u64> = match kind {
-                .Display => [0, 15, 30, 45, 60, 90, 120]
-                .Rewind => [0, 1, 2, 3, 5, 10, 15, 20, 30]
-                _ => [5, 10, 15, 20, 30, 45, 60]
-            }
             let panel = v.style(ui.Style { fade_enter: true, enter_dy: -4.0 })
             v.col("choices", ui.Box { style: panel, pad: ui.Insets.xy(16.0, 8.0), gap: 6.0 }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .Settings(.Interval(0)))

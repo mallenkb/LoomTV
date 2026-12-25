@@ -16,11 +16,13 @@ fn player_skip_label(kind: str) -> str {
         "intro" => "Skip Intro"
         "recap" => "Skip Recap"
         "credits" => "Skip Credits"
+        "outro" => "Skip Outro"
+        "preview" => "Skip Preview"
         _ => "Skip"
     }
 }
 
-priv fn player_skip_prompt(mut v: ui.View<Msg>, offer: SkipOffer, bottom: f32) {
+priv fn player_skip_prompt(mut v: ui.View<Msg>, generation: u64, offer: SkipOffer, bottom: f32) {
     v.col("skip-position", ui.Box {
         h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom }
     }) { mut v =>
@@ -32,7 +34,7 @@ priv fn player_skip_prompt(mut v: ui.View<Msg>, offer: SkipOffer, bottom: f32) {
             bg: .Some(if active { ink() } else { ui.Color.from_rgb(0, 0.75) }),
             font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), fade_enter: true
         }))
-        v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .SeekTo(offer.until))
+        v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .Prompt(generation, .Skip(offer.kind.clone(), offer.until)))
     }
 }
 
@@ -72,20 +74,55 @@ priv fn player_preview_frame(s: State, mut v: ui.View<Msg>, bounds: ui.Rect, tar
     }
 }
 
+fn timeline_preview_bounds(width: f32, height: f32, seconds: u64, duration: u64, classic: bool) -> ui.Rect {
+    if !classic { return player_preview_bounds(width, height, seconds, duration) }
+    // Classic controls reserve space for the transport buttons on the left.
+    let bounds = player_preview_bounds(width - 155.0, height - 22.0, seconds, duration)
+    bounds.x += 143.0
+    bounds
+}
+
+priv fn next_episode_button(s: State, progress: f32, mut v: ui.View<Msg>) {
+    let bottom = if s.player.controls_hidden { 64.0f32 } else { player_transport_height(s) + 18.0 }
+    let button = v.style(ui.Style {
+        radius: 10.0, clip_children: true, bg: .Some(ink()), fade_enter: true, enter_dy: 6.0,
+        transition: .Curve(ui.motion.SWIFT.enter)
+    })
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.18)) })
+    let title = type_style(mut v, 16.0, black(), true)
+    let bar = v.style(ui.Style { bg: .Some(black()), radius: 1.0 })
+    v.col("next-position", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom } }) { mut v =>
+        v.stack("next", ui.Box { w: .Fixed(202.0), h: .Fixed(56.0), style: button }) { mut v =>
+            v.rect("progress", ui.Box { w: .Fixed(202.0 * progress), h: .Fill, style: shade })
+            v.row("caption", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("title", "Next Episode", title)
+                v.row("symbol", ui.Box { w: .Fixed(20.0), align: .Center }) { mut v =>
+                    glyph(s, mut v, "play", "play-black", 18.0)
+                    v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: bar })
+                }
+            }
+        }
+        v.on_click(.Prompt(s.generation, .NextEpisode))
+        v.describe(0u8, "Play next episode")
+    }
+}
+
 fn player_overlays(s: State, mut v: ui.View<Msg>) {
-    if s.locked || !s.player.running || !s.player.embedded || s.player.controls_hidden { return }
-    let preview = preview_open(s)
-    let skip = current_skip(s)
-    if !preview && skip is .None { return }
+    let next = next_prompt_progress(s)
+    let preview = !s.player.controls_hidden && preview_open(s)
+    let skip: Option<SkipOffer> = if next is .None && !s.player.controls_hidden { current_skip(s) } else { .None }
+    if !preview && skip is .None && next is .None { return }
     let target = if dragging(s.player, false) { preview_time(s.player.scrub.value, s.player.duration) } else { s.previews.selected }
-    let bounds = player_preview_bounds(v.width(), v.height(), target, s.player.duration)
+    let bounds = timeline_preview_bounds(v.width(), v.height(), target, s.player.duration, s.prefs.classic_controls)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("player-overlays", ui.Box { h: .Fill, style: layer }) { mut v =>
         if preview { player_preview_frame(s, mut v, bounds, target) }
-        if skip is .Some(offer) && s.player.section == PLAYER_BAR {
+        if next is .Some(progress) { next_episode_button(s, progress, mut v) }
+        else if skip is .Some(offer) && s.player.section == PLAYER_BAR {
             let overlap = preview && bounds.x + bounds.w > v.width() - 180.0
-            let bottom: f32 = if overlap { v.height() - bounds.y + (if explicit_preview(s) { 58.0 } else { 12.0 }) } else { 128.0 }
-            player_skip_prompt(mut v, offer, bottom)
+            let bottom: f32 = if overlap { v.height() - bounds.y + (if explicit_preview(s) { 58.0 } else { 12.0 }) }
+                else { player_transport_height(s) + 18.0 }
+            player_skip_prompt(mut v, s.generation, offer, bottom)
         }
     }
 }

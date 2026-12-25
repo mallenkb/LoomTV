@@ -1,5 +1,67 @@
 namespace loom
 
+// Only local paths and validated IMDb movie/episode IDs are persisted.
+// A direct stream, live channel or unidentified provider has no stored key.
+@derive(std.Json)
+struct TitleSound {
+    key: str = ""
+    dialogue: bool = false
+    normalize: bool = false
+    speed: u64 = 100
+}
+
+fn valid_title_sounds(items: Vec<TitleSound>) -> bool {
+    let seen = Map.new<str, bool>()
+    for item in items {
+        if item.speed < 25 || item.speed > 400 || seen.contains(item.key) { return false }
+        if !local_path(item.key) && !valid_subtitle_target(item.key) { return false }
+        seen.insert(item.key.clone(), true)
+    }
+    true
+}
+
+fn title_sound(prefs: Preferences, playing: str, video: str) -> TitleSound {
+    let key = if local_path(playing) { playing.clone() }
+        else if playing == "stream" && valid_subtitle_target(video) { video.clone() } else { "" }
+    if key != "" {
+        for item in prefs.title_sounds {
+            if item.key == key { return item.clone() }
+        }
+    }
+    TitleSound { key, dialogue: prefs.dialogue_emphasis, normalize: prefs.normalize_volume, speed: prefs.playback_speed }
+}
+
+fn move_title_sound(mut items: Vec<TitleSound>, before: str, after: str) {
+    if before == after { return }
+    for i in 0..items.len() {
+        if items[i].key != before { continue }
+        items.retain(|item: TitleSound| -> bool { item.key != after })
+        for item in mut items {
+            if item.key == before { item.key = after.clone(); break }
+        }
+        return
+    }
+}
+
+fn remember_title_sound(mut prefs: Preferences, sound: TitleSound) -> bool {
+    if sound.key == "" || sound.speed < 25 || sound.speed > 400 { return false }
+    if !local_path(sound.key) && !valid_subtitle_target(sound.key) { return false }
+    for i in 0..prefs.title_sounds.len() {
+        let saved = prefs.title_sounds[i]
+        if saved.key != sound.key { continue }
+        if saved.speed == sound.speed && saved.dialogue == sound.dialogue && saved.normalize == sound.normalize { return false }
+        prefs.title_sounds[i] = sound.clone()
+        return true
+    }
+    prefs.title_sounds.push(sound.clone())
+    true
+}
+
+fn save_title_sound(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !remember_title_sound(mut s.prefs, s.player.sound) { return }
+    if !save_preferences(s.prefs) { s.player.sound_error = "Could not save these settings for this title." }
+}
+
 @derive(Copy)
 enum SoundOption { Dialogue, Normalize }
 
@@ -22,12 +84,12 @@ fn apply_audio_filters(mut p: PlayerState, dialogue: bool, normalize: bool) -> b
 }
 
 fn change_sound(mut s: State, option: SoundOption) needs { Player, std.sys.Env, std.sys.Fs } {
-    let voice = if option is .Dialogue { !s.prefs.dialogue_emphasis } else { s.prefs.dialogue_emphasis }
-    let normalize = if option is .Normalize { !s.prefs.normalize_volume } else { s.prefs.normalize_volume }
+    let voice = if option is .Dialogue { !s.player.sound.dialogue } else { s.player.sound.dialogue }
+    let normalize = if option is .Normalize { !s.player.sound.normalize } else { s.player.sound.normalize }
     if !apply_audio_filters(mut s.player, voice, normalize) { return }
-    s.prefs.dialogue_emphasis = voice
-    s.prefs.normalize_volume = normalize
-    persist(mut s)
+    s.player.sound.dialogue = voice
+    s.player.sound.normalize = normalize
+    save_title_sound(mut s)
 }
 
 priv fn sound_toggle(s: State, mut v: ui.View<Msg>, key: str, label: str, checked: bool, option: SoundOption) {
@@ -50,9 +112,11 @@ fn player_audio_options(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 12.0, white_overlay(0.70), false)
     let card = tray_card(mut v)
     v.col("sound", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
-        sound_toggle(s, mut v, "dialogue", "Dialogue emphasis", s.prefs.dialogue_emphasis, .Dialogue)
-        sound_toggle(s, mut v, "normalize", "Normalize volume", s.prefs.normalize_volume, .Normalize)
-        v.text_box("note", "Saved with your profile’s playback settings.", .Fill, .Fixed(16.0), note)
+        sound_toggle(s, mut v, "dialogue", "Dialogue emphasis", s.player.sound.dialogue, .Dialogue)
+        sound_toggle(s, mut v, "normalize", "Normalize volume", s.player.sound.normalize, .Normalize)
+        let message = if s.player.sound.key == "" && !local_path(s.playing) { "Applies to this playback session." }
+            else { "Saved with your playback speed for this title." }
+        v.text_box("note", message, .Fill, .Fixed(16.0), note)
         if s.player.sound_error != "" { v.text_box("error", s.player.sound_error, .Fill, .Hug, note) }
     }
     player_track_choices(s, s.player.audio, false, mut v)
@@ -77,17 +141,25 @@ fn audio_sync_slider(s: State, mut v: ui.View<Msg>) {
     let fraction = (ms + 5000).to_f32() / 10000.0
     let card = tray_card(mut v)
     let label = type_style(mut v, 14.0, white_overlay(0.70), false)
-    let value = type_style(mut v, 14.0, ink(), false)
+    let value = type_style(mut v, 14.0, if ms == 0 { ink() } else { accent(s) }, false)
     v.col("delay", ui.Box { gap: 8.0 }) { mut v =>
         tray_heading(mut v, "Audio delay")
         v.col("sync", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
-            v.row("labels", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+            v.row("labels", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
                 v.text("caption", "Sync", label)
                 v.space()
-                let reset = sync_offset_text(ms)
-                v.text("value", reset, value)
-                v.on_click(.Transport(.AudioDelay(0)))
-                v.describe(0u8, "Reset audio delay")
+                v.text("value", sync_offset_text(ms), value)
+                if ms != 0 {
+                    let reset = control_style(mut v, "reset", ui.Style {
+                        radius: 6.0, bg: .Some(ui.Color.from_rgb(0x3e3e3e, 1.0)),
+                        hover_bg: .Some(ui.Color.from_rgb(0x4b4b4b, 1.0))
+                    })
+                    v.row("reset", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: reset }) { mut v =>
+                        glyph(s, mut v, "undo", "rotate-ccw", 14.0)
+                    }
+                    v.on_click(.Transport(.AudioDelay(0)))
+                    v.describe(0u8, "Reset audio delay")
+                }
             }
             v.stack("slider", ui.Box { w: .Fill, h: .Fixed(24.0) }) { mut v =>
                 let owner = v.scope_id().child("action")
@@ -110,12 +182,25 @@ fn audio_sync_slider(s: State, mut v: ui.View<Msg>) {
                 v.on_key(.End, ui.Mods {}, .Transport(.AudioDelay(5000)))
                 v.stack("visual", ui.Box.fill()) { mut v =>
                     v.decorative()
-                    let bar = v.style(ui.Style { bg: .Some(white_overlay(0.15)), corners: .Capsule })
+                    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x4b4b4b, 1.0)), corners: .Capsule })
                     v.row("track", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
                         v.rect("rail", ui.Box { h: .Fixed(10.0), w: .Fill, style: bar })
                     }
                     // 360pt tray, 1pt divider, 20pt margins and 12pt card padding.
-                    v.row("thumb", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: 285.0 * fraction } }) { mut v =>
+                    let center = std.num.clamp<f32>(295.0 * fraction, 5.0, 290.0)
+                    if ms != 0 {
+                        let left = std.num.min<f32>(147.5, center)
+                        let size = std.num.max<f32>(147.5, center) - left
+                        let fill = v.style(ui.Style { bg: .Some(accent(s)), corners: .Capsule })
+                        v.row("offset", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left } }) { mut v =>
+                            v.rect("fill", ui.Box { w: .Fixed(size), h: .Fixed(10.0), style: fill })
+                        }
+                        let notch = v.style(ui.Style { bg: .Some(ink().with_alpha(0.5)), radius: 1.0 })
+                        v.row("origin", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.rect("notch", ui.Box { w: .Fixed(2.0), h: .Fixed(6.0), style: notch })
+                        }
+                    }
+                    v.row("thumb", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: center - 5.0 } }) { mut v =>
                         let grip = v.style(ui.Style { bg: .Some(ink()), corners: .Capsule, focus_for: owner,
                             shadow_alpha: 0.40, shadow_blur: 3.0, shadow_dy: 1.0 })
                         v.rect("handle", ui.Box { h: .Fixed(16.0), w: .Fixed(10.0), style: grip })

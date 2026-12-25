@@ -226,3 +226,30 @@ test "search can find episode metadata without a matching episode file" {
     local_search_action(mut s, .Close, mut cmds)
     assert s.results.len() == 1 && s.results[0] == 1
 }
+
+test "search normalizes compatibility characters and composed scripts like desktop" {
+    assert search_fold("Ḳříž ﬃ ② Ⅳ") == "kriz ffi 2 iv"
+    assert search_fold("ビデオ") == search_fold("ビデオ")
+    assert search_fold("ｼﾘｰｽﾞ") == search_fold("シリーズ")
+    assert search_fold("서울") == search_fold("서울")
+    assert search_fold("Café 🎬 劇場") == "cafe 🎬 劇場"
+}
+
+test "search selection replacement and Return use the latest Unicode draft before redraw" {
+    let s = search_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let initial = ui.FieldChange { operation: .Paste, text: "未知", selection: ui.FieldSelection {anchor: 0, caret: 0} }
+    assert scene.edit_field_with(mut s, local_input_id(), initial, draw, search_probe)
+    assert s.search.results.len() == 0
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let replacement = ui.FieldChange { operation: .Paste, text: "Ａｍéｌｉｅ", selection: ui.FieldSelection {anchor: 0, caret: 6} }
+    assert scene.edit_field_with(mut s, local_input_id(), replacement, draw, search_probe)
+    assert s.search.draft == "Ａｍéｌｉｅ"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, search_probe)
+    assert s.status == "title 0"
+}

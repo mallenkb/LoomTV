@@ -15,6 +15,7 @@ fn player_control_mode(section: u64, eligible: bool, idle: u64) -> u64 {
 
 fn sync_player_controls(mut s: State) -> bool needs { Player } {
     if !s.player.embedded || !s.player.running { return false }
+    if s.player.unattended > 0 && Player.viewer_input() == 1 { s.player.unattended = 0 }
     let full = Player.fullscreen() == 1
     let changed = s.player.fullscreen != full
     s.player.fullscreen = full

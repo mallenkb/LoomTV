@@ -54,7 +54,7 @@ fn open_tracks(mut p: PlayerState, page: u64) {
 }
 
 fn tray_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, detail: str, selected: bool, move msg: Msg) {
-    let tint = ui.Color.from_rgb(s.prefs.accent_rgb, 0.25)
+    let tint = ui.Color.from_rgb(0x282828, 1.0).mix_srgb(accent(s), 0.25)
     let style = control_style(mut v, key, ui.Style {
         hover_bg: .Some(if selected { tint } else { white_overlay(0.10) }),
         bg: .Some(if selected { tint } else { white_overlay(0.0) })

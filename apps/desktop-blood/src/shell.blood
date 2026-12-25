@@ -187,6 +187,17 @@ fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
     })
 }
 
+// Blood's frosted glass adds a bright rim of its own. Limit the extra
+// scattering on dark library pages while keeping the backdrop legible.
+priv fn category_surface(s: State) -> ui.Style {
+    let art = !hero_image(s).is_none()
+    ui.Style {
+        overlay: true, blocks_input: false, frost: if art { 0.67 } else { 0.04 },
+        bg: .Some(ui.Color.from_rgb(0x08080a, if art { 0.61 } else { 0.76 })),
+        radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.075))
+    }
+}
+
 fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
     let selected = if s.detail is .Some(i) {
         if is_anime(s, i) { page == .Anime } else if s.items[i].kind == "Series" { page == .Series } else { page == .Movies }
@@ -196,14 +207,22 @@ fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
         radius: 20.0, hover_bg: .Some(white_overlay(0.10))
     })
     let weight = v.spring("selected-$name", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-    let color = ui.Color.from_rgb(0xc3c3c5, 1.0).mix_srgb(black(), weight)
+    let hot = v.hover_within(v.scope_id().child(name))
+    let hover = v.spring("label-$name", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let idle = ink().with_alpha(0.36 + 0.64*hover)
+    let color = idle.mix_srgb(black(), weight)
     let label = type_style(mut v, 12.0, color, true)
     let compact = page == .Favorites
     let inset: f32 = if compact { 16.0 } else { 20.0 }
     v.stack(name, ui.Box { style, w: .Hug, h: .Fixed(38.0) }) { mut v =>
         if selected { selection_capsule(mut v, "library-category", 20.0) }
         v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(inset, 0.0), align: .Center }) { mut v =>
-            if compact { glyph(s, mut v, "saved", if selected { "bookmark-fill-black" } else { "bookmark" }, 16.0) }
+            if compact {
+                let tint = v.style(ui.Style { opacity: if selected { 1.0 } else { 0.36 + 0.64*hover } })
+                v.row("icon", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: tint }) { mut v =>
+                    glyph(s, mut v, "saved", if selected { "bookmark-fill-black" } else { "bookmark" }, 16.0)
+                }
+            }
             else { v.text("label", name, label) }
         }
     }
@@ -211,10 +230,19 @@ fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
 }
 
 fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: Msg) {
-    let surface = v.lookup_style(bar_surface(mut v, 24.0))
-    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.2)), ..surface })
+    let filter = icon == "funnel"
+    let surface = if filter {
+        ui.Style { frost: 0.04, bg: .Some(ui.Color.from_rgb(0, 0.76)), border: .Some(white_overlay(0.12)), ..category_surface(s) }
+    } else { category_surface(s) }
+    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(ui.Color.from_rgb(0x2b2b2e, 0.84)), ..surface })
+    let hot = v.hover_within(v.scope_id().child(key))
+    let amount = v.spring("label-$key", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let tint = v.style(ui.Style { opacity: 0.36 + 0.64*amount })
+    let size: f32 = if filter { 14.0 } else { 16.0 }
     v.col(key, ui.Box { style, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
-        glyph(s, mut v, "icon", icon, 16.0)
+        v.row("symbol", ui.Box { w: .Fixed(size), h: .Fixed(size), style: tint }) { mut v =>
+            glyph(s, mut v, "icon", icon, size)
+        }
     }
     v.on_click(move msg)
     v.on_input(|move _| .Pass)
@@ -222,12 +250,12 @@ fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: M
 
 fn library_header(s: State, mut v: ui.View<Msg>) {
     let inset = frame_inset(mut v)
-    let style = bar_surface(mut v, 24.0)
+    let style = v.style(category_surface(s))
     let filtering = has_catalog(s.page) && s.detail is .None
     v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
         v.space()
         // Frost and its cast shadow need separate layers on the Metal renderer.
-        let cast = v.style(ui.Style { radius: 24.0, shadow_blur: 20.0, shadow_dy: 16.0, shadow_alpha: 0.30 })
+        let cast = v.style(ui.Style { radius: 24.0, shadow_blur: 20.0, shadow_dy: 16.0, shadow_alpha: 0.50 })
         v.row("nav-shadow", ui.Box { style: cast, w: .Hug, h: .Fixed(48.0) }) { mut v =>
             v.row("categories", ui.Box { style, w: .Hug, h: .Fixed(48.0), pad: ui.Insets.xy(5.0, 5.0), align: .Center }) { mut v =>
                 category_link(s, mut v, .Home)
@@ -337,12 +365,13 @@ fn content(s: State, mut v: ui.View<Msg>) {
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     if s.locked { locked_panel(s, mut v); return }
+    if s.player.asking && s.playing != "" { still_watching(s, mut v); return }
     if s.playing != "" && player_embedded(s.player) { player_controls(s, mut v); return }
     if s.commands.active { command_palette(s, mut v); return }
     let canvas = if s.page == .Home && s.detail is .None { black() } else { ui.Color.from_rgb(0, 1.0) }
     let style = v.style(ui.Style { bg: .Some(canvas) })
     v.col("loom", ui.Box { style, h: .Fill }) { mut v =>
-        if !s.searching && !s.profile_menu && !details_modal_open(s) {
+        if !s.searching && !settings_search_open(s) && !s.profile_menu && !details_modal_open(s) {
             if !s.prefs.child { desktop_shortcuts(s, mut v) }
             else { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Commands(.Find)) }
         }
@@ -362,6 +391,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             if s.profile_menu { profile_popup(s, mut v) }
             details_modal(s, mut v)
             local_search_dialog(s, mut v)
+            settings_palette(s, mut v)
         }
         if s.playing != "" && !details_modal_open(s) { player_controls(s, mut v) }
     }

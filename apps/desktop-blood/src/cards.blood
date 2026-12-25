@@ -203,7 +203,7 @@ priv fn play_overlay(s: State, i: u64, strength: f32, hover: bool, mut v: ui.Vie
 
 fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
     let item = s.items[i]
-    let title = type_style(mut v, 14.0, ink(), !s.searching)
+    let title = type_style(mut v, 14.0, ink(), true)
     let soft = type_style(mut v, 12.0, muted(), false)
     let meta = poster_meta(s, i)
     let content = if title_for_item(s, i) is .Some(t) { s.titles.titles[t].content_rating.clone() } else { "" }

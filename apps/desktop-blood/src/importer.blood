@@ -5,6 +5,7 @@ struct ElectronSettings {
     audio_preference: Option<PlaybackPreference> = .None
     subtitle_preference: Option<PlaybackPreference> = .None
     color: str = ""
+    classic_controls: Option<bool> = .None
     featured: Option<bool> = .None
     autoplay: Option<bool> = .None
     skip_back_seconds: Option<u64> = .None
@@ -64,6 +65,7 @@ fn electron_appearance(settings: ElectronSettings) -> str {
     if settings.featured is .Some(enabled) {
         fields.push(if enabled { "Featured on Home" } else { "Continue Watching on Home" })
     }
+    if settings.classic_controls is .Some(classic) { fields.push(if classic { "Classic controls" } else { "Pill controls" }) }
     std.text.join(fields, " · ")
 }
 
@@ -84,6 +86,7 @@ fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appea
         let accent = electron_accent(settings.color)
         if accent != 0 { p.accent_rgb = accent }
         if settings.featured is .Some(enabled) { p.featured_mode = enabled }
+        if settings.classic_controls is .Some(classic) { p.classic_controls = classic }
     }
     if playback {
         if settings.audio_preference is .Some(track) { p.audio_preference = .Some(track.clone()) }

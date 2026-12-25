@@ -194,12 +194,14 @@ static NSWindow *loomWindow(void) {
 // Allow clicks on the movie to reach the Blood view directly beneath it.
 @interface LoomMovieSurface : NSView
 @property(nonatomic) NSTimeInterval lastInput;
+@property(nonatomic) NSTimeInterval openedAt;
 @property(nonatomic) NSPoint lastPointer;
 @property(nonatomic) NSPoint lastClick;
 @property(nonatomic) BOOL pointerInside;
 @property(nonatomic) NSUInteger controlMode;
 @property(nonatomic) NSTimeInterval overlayDeadline;
 @property(nonatomic) BOOL fitPending;
+@property(nonatomic) BOOL classicControls;
 @property(nonatomic) NSRect originalFrame;
 @property(nonatomic) NSRect fittedFrame;
 @end
@@ -263,11 +265,11 @@ static void fitVideoWindow(NSDictionary *params) {
 }
 
 // Mode 0 is the compact bar, 1 expands settings and 2 fills the content view.
-static NSRect videoRect(NSView *root, NSUInteger mode) {
+static NSRect videoRect(NSView *root, NSUInteger mode, BOOL classic) {
     if (mode == 2) return root.bounds;
     NSRect rect = root.bounds;
     CGFloat top = (root.window.styleMask & NSWindowStyleMaskFullScreen) ? 142 : 138;
-    CGFloat bottom = 110;
+    CGFloat bottom = classic ? 140 : 110;
     if (mode == 1) rect.size.width = MAX(1, rect.size.width - 360);
     rect.size.height = MAX(1, rect.size.height - top - bottom);
     rect.origin.y += root.isFlipped ? top : bottom;
@@ -298,7 +300,7 @@ static void syncVideoFrame(LoomMovieSurface *video, NSTimeInterval now) {
     // mount it again without shrinking and stretching the picture on motion.
     if (hidden || hasControlOverlay(video)) video.overlayDeadline = now + 0.35;
     NSRect target = (hidden || now < video.overlayDeadline)
-        ? root.bounds : videoRect(root, video.controlMode);
+        ? root.bounds : videoRect(root, video.controlMode, video.classicControls);
     if (!NSEqualRects(video.frame, target)) video.frame = target;
 }
 
@@ -319,6 +321,18 @@ uint64_t loom_player_nearby_click(void) {
 uint64_t loom_player_fullscreen(void) {
     return embedded && surface && NSThread.isMainThread &&
         (surface.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+// Include key and scroll events without a bound player action. Never inspect
+// key contents or count pointer motion as an answer to a still-watching prompt.
+uint64_t loom_player_viewer_input(void) {
+    if (!embedded || !surface || !NSThread.isMainThread) return 0;
+    LoomMovieSurface *view = (LoomMovieSurface *)surface;
+    NSEvent *event = NSApp.currentEvent;
+    if (!view.window.isKeyWindow || event.window != view.window || event.timestamp <= view.openedAt) return 0;
+    return event.type == NSEventTypeKeyDown || event.type == NSEventTypeScrollWheel ||
+           event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
+           event.type == NSEventTypeOtherMouseDown;
 }
 
 // Only sample the active player window. No global event monitor, cursor changes,
@@ -367,6 +381,17 @@ uint64_t loom_player_idle_ms(uint64_t hold) {
     return (uint64_t)(MAX(0, now - view.lastInput) * 1000);
 }
 
+static BOOL configureNetworkPlayback(LMEngine *core) {
+    const char *settings[][2] = {
+        {"options/access-references", "no"}, {"options/autoload-files", "no"},
+        {"options/tls-verify", "yes"}, {"options/load-unsafe-playlists", "no"}
+    };
+    for (size_t i = 0; i < sizeof settings / sizeof settings[0]; ++i) {
+        if (core->api.mpv_set_property_string(core->player, settings[i][0], settings[i][1]) < 0) return NO;
+    }
+    return YES;
+}
+
 static BOOL attachVideo(BOOL network) {
     NSView *root = loomWindow().contentView;
     if (!root || !NSThread.isMainThread) return NO;
@@ -384,19 +409,16 @@ static BOOL attachVideo(BOOL network) {
     if (!embedded) return NO;
     LMEngine *core = (__bridge LMEngine *)embedded;
     if (network) {
-        const char *settings[][2] = {{"options/access-references", "no"}, {"options/autoload-files", "no"},
-                                     {"options/tls-verify", "yes"}, {"options/load-unsafe-playlists", "no"}};
-        for (size_t i = 0; i < sizeof settings / sizeof settings[0]; ++i) {
-            if (core->api.mpv_set_property_string(core->player, settings[i][0], settings[i][1]) < 0) {
-                loom_player_close();
-                return NO;
-            }
+        if (!configureNetworkPlayback(core)) {
+            loom_player_close();
+            return NO;
         }
     } else {
         core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
     }
     LoomMovieSurface *video = [[LoomMovieSurface alloc] initWithFrame:root.bounds];
-    video.overlayDeadline = NSProcessInfo.processInfo.systemUptime + 0.35;
+    video.openedAt = NSProcessInfo.processInfo.systemUptime;
+    video.overlayDeadline = video.openedAt + 0.35;
     surface = video;
     surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:surface positioned:NSWindowAbove relativeTo:nil];
@@ -452,11 +474,46 @@ uint64_t loom_player_open(uint64_t network) {
     return 0;
 }
 
+// A selected HLS playlist needs references for its media segments. Limit
+// that exception to the HLS demuxer, with no file or cleartext URL schemes.
+static BOOL isHTTPSPlaylist(NSString *source) {
+    if (![source isKindOfClass:NSString.class] ||
+        !loom_player_url((const uint8_t *)source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:source];
+    return [url.path.pathExtension.lowercaseString isEqualToString:@"m3u8"];
+}
+
+static BOOL configureHLSPlayback(LMEngine *core) {
+    const char *settings[][2] = {
+        {"options/demuxer", "lavf"}, {"options/demuxer-lavf-format", "hls"},
+        {"options/demuxer-lavf-o", "protocol_whitelist=[https,tls,tcp,crypto]"},
+        {"options/access-references", "yes"}
+    };
+    for (size_t i = 0; i < sizeof settings / sizeof settings[0]; ++i) {
+        if (core->api.mpv_set_property_string(core->player, settings[i][0], settings[i][1]) < 0) return NO;
+    }
+    return YES;
+}
+
 // Both transports accept the same newline-delimited JSON messages from Blood.
 static BOOL embeddedCommand(NSDictionary *message) {
     LMEngine *core = (__bridge LMEngine *)embedded;
     NSArray *args = message[@"command"];
     if (![args isKindOfClass:NSArray.class] || !args.count) return NO;
+    if ([args[0] isEqual:@"loom-classic-controls"] && args.count == 1) {
+        if (!surface || !NSThread.isMainThread) return NO;
+        ((LoomMovieSurface *)surface).classicControls = YES;
+        return YES;
+    }
+    if (args.count >= 2 && [args[0] isEqual:@"loadfile"] && isHTTPSPlaylist(args[1])) {
+        if (!configureHLSPlayback(core)) return NO;
+    }
+    // The shared bridge accepts a restricted set of commands. Forward only
+    // the two argument-free mpv frame gestures from the desktop controls.
+    if (args.count == 1 && ([args[0] isEqual:@"frame-step"] || [args[0] isEqual:@"frame-back-step"])) {
+        const char *cmd[] = { [args[0] UTF8String], NULL };
+        return core->api.mpv_command_async(core->player, 0, cmd) >= 0;
+    }
     if ([args[0] isEqual:@"loom-fit-video"] && args.count == 1) {
         LoomMovieSurface *video = (LoomMovieSurface *)surface;
         if (!NSThread.isMainThread || !canFitVideo(video.window)) return NO;

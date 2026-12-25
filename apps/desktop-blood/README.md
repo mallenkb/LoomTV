@@ -32,7 +32,7 @@ Use **Settings → Library → Advanced** to refresh or disconnect. Disconnectin
 - Press Command-F to search your library. Filter by Movies, Series or Anime. Use the arrow keys to navigate posters, Return to open a result and Escape to close search. You can search for people, genres, filenames and individual episodes.
 - Press Command-Shift-O to add a folder, Command-O to play a file, Command-R to rescan or Command-K to find a title or command. Use Ctrl on Windows and Linux. Background scans wait for playback to finish. In **Settings → Library**, choose Movies, TV Shows, Anime or Other folders. Older folders keep automatic detection. You can also add one Photos folder.
 - Name episodes with a season and episode number such as `S01E03` or `1x03`. Place `Title-poster.jpg` or `Title.jpg` beside `Title.mkv`, or use a shared `poster` or `folder` image. Use `Title-backdrop.jpg`, `Title-fanart.jpg` or `Title-background.jpg` for the banner and Continue Watching. Use `Title-clearlogo.png` or `Title-logo.png` for a title logo. A shared `backdrop`, `fanart` or `background` image also works. Scans skip hidden files and symlinks inside a folder.
-- Open a title to manage lists, edit metadata or choose artwork. **Find cast and episode details** uses Cinemeta by default. TVmaze works for series without a key. Add TMDB, TheTVDB or OMDb credentials under **Settings → Metadata keys** to choose another provider. TheTVDB is available for series. Search sends the title to the selected provider. Choose a match before saving it. **Save with cast photos** and **Download backdrop** fetch additional artwork on request. Local posters take priority over downloaded artwork. Search also matches genres, cast, directors and episode titles. The Anime page uses imported or matched title information.
+- Open a title to manage lists, edit metadata or choose artwork. **Fix Match** uses Cinemeta by default. TVmaze works for series without a key. Add TMDB, TheTVDB or OMDb credentials under **Settings → Metadata keys** to choose another provider. TheTVDB is available for series. Search sends the title to the selected provider. Choose a match before saving it. **Save with cast photos** and **Download backdrop** fetch additional artwork on request. Local posters take priority over downloaded artwork. Search also matches genres, cast, directors and episode titles. The Anime page uses imported or matched title information.
 - Use **Preview rename** or **Move to library folder** to inspect the proposed names for the video and matching subtitles, artwork and metadata. Confirm the move only after reviewing the list. The destination must support hard links on the same volume. LoomTV refuses existing destinations. A forced shutdown during a move can leave duplicate files. Check both folders before retrying.
 - Pin a title from its More menu. The newest pin appears first. In Settings → Library → **Home layout and shortcuts**, choose which of six shelves to show, arrange them, adjust poster size and spacing, or remap seven keyboard shortcuts. Each profile keeps its own choices.
 - Quick sync checks your library every three days by default. Turning it off leaves folder monitoring and manual scans available.
@@ -44,6 +44,8 @@ Use **Settings → Library → Advanced** to refresh or disconnect. Disconnectin
 
 In **Settings → Metadata keys**, add or replace a key for each service you use. Blood stores keys in macOS Keychain, Windows Credential Manager or Linux Secret Service. Keys are shared across adult profiles on the computer. They stay out of library imports and backups. A saved key has not necessarily been accepted by the service.
 
+Blood also reads a local plain-text `.env` file from `~/.local/state/loomtv-blood/.env` on macOS and Linux, or `%LOCALAPPDATA%\loomtv-blood\.env` on Windows. An absolute `XDG_STATE_HOME` overrides the state directory. Use one `NAME=value` per line with `TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `FANART_API_KEY` or `MDBLIST_API_KEY`. Restrict access to your account. On macOS and Linux, Blood ignores files owned by another account or accessible to the group or others. Use mode `600`. File entries take precedence over the system credential store. Change them in the file. Blood reads the selected key for each request and leaves the file out of app backups.
+
 - TMDB accepts an API key or a read token. OMDb accepts an API key. TheTVDB uses a project API key.
 - On a matched title, use **Fanart.tv** to fill missing artwork using a TMDB movie ID or a TVDB series ID. **MDBList ratings** looks up Rotten Tomatoes and Metacritic scores by IMDb ID. Confirm the provider before sharing an ID.
 
@@ -54,6 +56,8 @@ In an adult profile, open **Settings → Library → Advanced** and choose **Pre
 A database backup can supply folders, favorites, watchlist entries, progress and title information, including cast and episode metadata. Choose which folders to scan, then select **Merge into this profile**. Existing entries take priority. Imported title details are shared by adult profiles. JSON profile exports can supply local progress. Their list IDs cannot be mapped to local videos. Both formats offer optional import of accent color, Home banner mode, autoplay, skip intervals, rewind on resume and default audio and subtitle tracks when present. Existing folder assignments stay intact. Standard exports omit pins, shelf layout and keyboard shortcuts. If history is off, LoomTV skips progress. The import leaves the source file unchanged.
 
 ## Playback and discovery
+
+Choose **Pill** or **Classic** in **Settings → Appearance**. Each profile remembers its control style. The embedded macOS player supports HTTPS HLS playlists with explicit `.m3u8` URLs.
 
 Press Space to pause, Left or Right to seek, F for full screen and Escape to stop. The default intervals are 10 seconds back and 15 seconds forward. Unpausing a video rewinds three seconds. Change these intervals or turn off rewind in **Settings → Playback**. The embedded Mac player fades its controls after three seconds of inactivity. Move the pointer to bring them back. Double-click the video to toggle full screen. Escape leaves full screen before closing playback. Choose an audio or subtitle track to remember that preference for later videos. Select tracks, adjust timing, navigate chapters or set manual skip markers. The player can suggest intro, recap and credit ranges from chapters and local analysis. Save a suggestion to keep it. Profiles remember playback speed, subtitle size and detection preferences.
 
@@ -84,6 +88,10 @@ export XDG_STATE_HOME="$(mktemp -d)" BLOOD_OFFLINE=1
 out/blood-0.0.22/blood test src/*_tests.blood --engine native
 node --test scripts/*.test.mjs scripts/workers/*.test.mjs
 python3 -B -m unittest discover -s portable
+# On macOS after building the app
+bash tests/playback-mac.sh
 ```
+
+The macOS playback check decodes generated video and loopback HTTPS HLS with the bundled libmpv. It renders offscreen with audio output disabled.
 
 The layout and interaction tests use synthetic text metrics and input events. They open no windows. They cannot verify playback, system keyboard focus, real credentials or visual fidelity. Windows and Linux use external mpv and browser windows. The server viewer handles remote playback. **Check for updates** opens the project's releases page. Automatic installation and notarization are unavailable. Import covers the fields listed above and leaves other Electron preferences in place.

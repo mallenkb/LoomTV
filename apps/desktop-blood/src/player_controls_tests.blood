@@ -55,40 +55,44 @@ test "video fills the stage and the right tray never moves the timeline or heade
     s.player.running = true
     s.player.duration = 270
     s.player.embedded = true
-    for width in [920.0f32, 1280.0] {
-        let height: f32 = if width == 920.0 { 640.0 } else { 900.0 }
-        for section in 0..8 {
-            s.player.section = section
-            let v = ui.View.new<Msg>(4096, width, height)
-            draw(s, mut v)
-            let laid = ui.engine.Laid.new(4096)
-            ui.engine.place(v.decl, width, height, ui.TestText.default_fractional(), mut laid)
-            let root = ui.key("movie")
-            let chrome = root.child("chrome")
-            let count = 0u64
-            for i in 0..v.decl.len() {
-                let box = laid.target[i]
-                let id = v.decl.id[i]
-                if id == root.child("movie-toggle") {
-                    assert box.x == 0.0 && box.y == 0.0 && box.w == width && box.h == height
-                    count += 1
+    for classic in [false, true] {
+        s.prefs.classic_controls = classic
+        let bar_height: f32 = if classic { 140.0 } else { 110.0 }
+        for width in [920.0f32, 1280.0] {
+            let height: f32 = if width == 920.0 { 640.0 } else { 900.0 }
+            for section in 0..8 {
+                s.player.section = section
+                let v = ui.View.new<Msg>(4096, width, height)
+                draw(s, mut v)
+                let laid = ui.engine.Laid.new(4096)
+                ui.engine.place(v.decl, width, height, ui.TestText.default_fractional(), mut laid)
+                let root = ui.key("movie")
+                let chrome = root.child("chrome")
+                let count = 0u64
+                for i in 0..v.decl.len() {
+                    let box = laid.target[i]
+                    let id = v.decl.id[i]
+                    if id == root.child("movie-toggle") {
+                        assert box.x == 0.0 && box.y == 0.0 && box.w == width && box.h == height
+                        count += 1
+                    }
+                    if id == chrome.child("player-header") {
+                        assert box.w == width && box.y == 0.0 && box.h == player_header_height(s)
+                        count += 1
+                    }
+                    if id == chrome.child("controls") {
+                        assert box.w == width && box.y == height - bar_height && box.h == bar_height
+                        count += 1
+                    }
+                    if id == root.child("panels").child("panel") {
+                        assert box.x == width - 360.0 && box.w == 360.0 && box.y == 0.0 && box.h == height
+                        count += 1
+                    }
+                    // The tray body scrolls vertically. Its controls must fit the width.
+                    assert box.x + box.w <= width + 0.5
                 }
-                if id == chrome.child("player-header") {
-                    assert box.w == width && box.y == 0.0 && box.h == player_header_height(s)
-                    count += 1
-                }
-                if id == chrome.child("controls") {
-                    assert box.w == width && box.y == height - 110.0 && box.h == 110.0
-                    count += 1
-                }
-                if id == root.child("panels").child("panel") {
-                    assert box.x == width - 360.0 && box.w == 360.0 && box.y == 0.0 && box.h == height
-                    count += 1
-                }
-                // The tray body scrolls vertically. Its controls must fit the width.
-                assert box.x + box.w <= width + 0.5
+                assert count == (if section == PLAYER_BAR { 3u64 } else { 4u64 })
             }
-            assert count == (if section == PLAYER_BAR { 3u64 } else { 4u64 })
         }
     }
 }
@@ -160,6 +164,9 @@ priv fn player_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
         .Pause => "pause"
         .Fullscreen => "fullscreen"
         .Transport(.Surface) => "surface"
+        .Transport(.TimeDisplay) => "clock"
+        .Seek(forward) => if forward { "next" } else { "previous" }
+        .Mute => "mute"
         .Transport(.Scrub(.Edit(edit))) => {
             s.player.scrub = edit
             if edit.kind is .End {
@@ -366,4 +373,126 @@ test "timeline and volume retain pointer capture outside the rail and commit on 
     let _ = scene.step_with(s, mut host, ui.OutlineText {}, range_probe)
     scene.input_with(mut s, .Key { key: .Left }, range_probe, player_probe)
     assert s.prefs.volume == 95
+}
+
+test "default and pill player controls use their own hit areas and show marker position" {
+    let s = addon_fixture()
+    s.playing = if std.path.host_flavor() is .Windows { "C:\\fixture\\movie.mp4" } else { "/fixture/movie.mp4" }
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 1000
+    s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "intro", begin: 100, until: 200 })
+    let root = ui.key("movie").child("chrome").child("controls")
+    let row = root.child("transport")
+    for classic in [true, false] {
+        s.prefs.classic_controls = classic
+        s.player.seconds = 150
+        let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+        scene.prefer(.Instant)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let line = if classic { root.child("timeline") } else { root }
+        let pos = line.child("position")
+        let .Some(track) = scene.rect_of(pos) else { assert false; return }
+        assert track.x == (if classic { 155.0 } else { 12.0 })
+        assert track.w == (if classic { 741.0 } else { 896.0 })
+        let marker = pos.child("visual").child("line").child("track").child("intro")
+        let .Some(begin) = scene.rect_of(marker.child("played")) else { assert false; return }
+        let .Some(end) = scene.rect_of(marker.child("remaining")) else { assert false; return }
+        assert begin.x >= track.x + track.w * 0.10 - 0.5 && begin.x <= track.x + track.w * 0.10 + 0.5
+        assert end.x + end.w <= track.x + track.w * 0.20 + 0.5
+        let clock = if classic { line.child("time") } else { row.child("time") }
+        let .Some(time) = scene.rect_of(clock) else { assert false; return }
+        assert player_tap(mut scene, mut s, time.x + 10.0, time.y + 10.0) == "clock"
+        let .Some(play) = scene.rect_of(row.child("play")) else { assert false; return }
+        assert play.w == (if classic { 56.0 } else { 40.0 })
+        assert player_tap(mut scene, mut s, play.x + 20.0, play.y + 20.0) == "pause"
+        assert player_tap(mut scene, mut s, track.x + track.w * 0.8, track.y + 12.0) == "seek"
+        assert s.player.seconds == 800
+        let volume = row.child("volume").child("level").child("range")
+        if classic {
+            let .Some(level) = scene.rect_of(volume) else { assert false; return }
+            assert level.w == 112.0
+            assert player_tap(mut scene, mut s, level.x + level.w * 0.5, level.y + 12.0) == "volume"
+            assert s.prefs.volume == 50
+        } else { assert scene.rect_of(volume) is .None }
+    }
+}
+
+test "pill volume expands under the pointer and captures the drag without moving the timeline" {
+    let s = addon_fixture()
+    s.playing = "/fixture/movie.mkv"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 6232
+    s.player.seconds = 73
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let row = ui.key("movie").child("chrome").child("controls").child("transport")
+    let volume = row.child("volume")
+    let range = volume.child("level").child("range")
+    let .Some(sound) = scene.rect_of(volume) else { assert false; return }
+    assert sound.x == 281.0
+    assert scene.rect_of(range) is .None
+    scene.input_with(mut s, .Move { x: sound.x + 20.0, y: sound.y + 20.0 }, player_controls, player_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let .Some(slider) = scene.rect_of(range) else { assert false; return }
+    assert slider.w == 65.0 && slider.x == sound.x + 44.0
+    scene.input_with(mut s, .Down { x: slider.x + 4.0, y: slider.y + 12.0 }, player_controls, player_probe)
+    scene.input_with(mut s, .Move { x: slider.x + 60.0, y: 630.0 }, player_controls, player_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    assert dragging(s.player, true)
+    scene.input_with(mut s, .Up { x: slider.x + 66.0, y: 630.0 }, player_controls, player_probe)
+    assert s.prefs.volume == 100 && s.player.seconds == 73
+}
+
+test "G toggles the guide only during live channel playback" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.playing = "stream"
+    s.playing_title = "City"
+    s.hub.channels.push(HubEntry { name: "City" })
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' } }, player_controls, player_probe)
+    assert s.status == "panel 10"
+    s.player.section = 10
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' } }, player_controls, player_probe)
+    assert s.status == "panel 7"
+}
+
+test "episode controls match the reference layout and leave Space bound to playback" {
+    let s = addon_fixture()
+    let base = if std.path.host_flavor() is .Windows { "C:\\fixture" } else { "/fixture" }
+    for n in 1..4 {
+        let name = "Sample.S01E0$n.mkv"
+        s.items.push(describe_video(std.path.join(base, name), name, ""))
+    }
+    s.playing = s.items[1].path.clone()
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 2460
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let row = ui.key("movie").child("chrome").child("controls").child("transport")
+    let .Some(prev) = scene.rect_of(row.child("Previous episode")) else { assert false; return }
+    let .Some(next) = scene.rect_of(row.child("Next episode")) else { assert false; return }
+    let .Some(list) = scene.rect_of(row.child("Episode list")) else { assert false; return }
+    assert prev.x == 924.0 && next.x == 972.0 && list.x == 1034.0 && list.w == 106.0
+    assert player_tap(mut scene, mut s, 1100.0, 868.0) == "panel 8"
+    scene.input_with(mut s, .Key { key: .Space }, player_controls, player_probe)
+    assert s.status == "pause"
 }

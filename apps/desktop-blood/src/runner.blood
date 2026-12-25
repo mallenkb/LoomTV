@@ -1,6 +1,7 @@
 namespace loom
 
 struct Cover {
+    aspect: u64 = 0
     path: str
     image: ui.ImageId
 }
@@ -13,6 +14,9 @@ struct Heading {
 }
 
 struct Posters {
+    viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    pending_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    resize_after: u64 = 0
     motion: LibraryMotion = LibraryMotion {}
     route: RouteMotion = RouteMotion {}
     heading: Heading = Heading {}
@@ -28,7 +32,29 @@ fn poster_id(cache: Posters, path: str) -> ui.ImageId {
     ui.ImageId.none()
 }
 
-priv fn load_cover(mut window: ui.Window, path: str) -> ui.ImageId needs { Platform, ui.WindowHost } {
+// Keep the existing GPU image during a resize gesture. Only the two
+// backdrop crops depend on the viewport, never the poster or rail textures.
+fn poster_viewport(mut cache: Posters, w: f32, h: f32, now: u64) {
+    if w <= 80.0 || h <= 0.0 { return }
+    if w == cache.viewport.w && h == cache.viewport.h { cache.resize_after = 0; return }
+    if cache.viewport.w != 0.0 {
+        if cache.resize_after == 0 || cache.pending_size.w != w || cache.pending_size.h != h {
+            cache.pending_size = ui.Size { w, h }
+            cache.resize_after = now + 100
+        }
+        if now < cache.resize_after { return }
+    }
+    cache.viewport = ui.Size { w, h }
+    cache.resize_after = 0
+}
+
+fn cover_aspect(size: ui.Size, path: str) -> u64 {
+    if size.w <= 80.0 || size.h <= 0.0 || !(path.starts_with("hero|") || path.starts_with("info|")) { return 0 }
+    let height = hero_frame_height(size.h, path.starts_with("info|"))
+    (std.num.clamp<f32>((size.w - 80.0) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
+}
+
+priv fn load_cover(mut window: ui.Window, path: str, aspect: u64) -> ui.ImageId needs { Platform, ui.WindowHost } {
     let mode: u64 = if path.starts_with("logo|") { 5 } else if path.starts_with("info|") { 4 } else if path.starts_with("cast|") { 3 }
         else if path.starts_with("hero|") { 2 } else if path.starts_with("wide|") { 1 } else { 0 }
     let file = if mode == 0 { path.clone() } else { path[5..].clone() }
@@ -36,7 +62,9 @@ priv fn load_cover(mut window: ui.Window, path: str) -> ui.ImageId needs { Platf
     let height: u64 = if mode == 5 { 216 } else if mode == 3 { 128 } else if mode == 4 { 600 } else if mode == 2 { 684 } else if mode == 1 { 270 } else { 480 }
     provide { std.mem.Arena } {
         let pixels: [u8] = std.slice.new<u8>(width * height * 4, 0u8)
-        if Platform.artwork(mode, file, mut pixels) == 0 { return ui.ImageId.none() }
+        // Low byte selects the texture. Upper bits carry the visible aspect
+        // ratio in thousandths, so the fixed-size upload can be pre-cropped.
+        if Platform.artwork(mode + aspect * 256, file, mut pixels) == 0 { return ui.ImageId.none() }
         window.upload_image(pixels, width, height)
     }
 }
@@ -51,7 +79,10 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
         i -= 1
         let keep = false
         for path in paths {
-            if path == cache.entries[i].path { keep = true; break }
+            if path == cache.entries[i].path {
+                keep = cache.entries[i].aspect == cover_aspect(cache.viewport, path)
+                break
+            }
         }
         if !keep {
             window.release_image(cache.entries[i].image)
@@ -67,8 +98,9 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
             if entry.path == path { found = true; break }
         }
         if found { continue }
-        let image = load_cover(mut window, path)
-        cache.entries.push(Cover { path: path.clone(), image })
+        let aspect = cover_aspect(cache.viewport, path)
+        let image = load_cover(mut window, path, aspect)
+        cache.entries.push(Cover { path: path.clone(), image, aspect })
         changed = true
         loaded += 1
         if loaded == 3 { break }
@@ -156,7 +188,10 @@ fn run_desktop(move s: State) -> u8
         let reduced = Platform.reduced_motion() != 0
         let preference_changed = reduced != s.posters.motion.reduced
         s.posters.motion.reduced = reduced
-        let focused = if runner.window(ui.app.MAIN) is .Some(info) { info.focused } else { false }
+        let focused = if runner.window(ui.app.MAIN) is .Some(info) {
+            poster_viewport(mut s.posters, info.w, info.h, clock_ms)
+            info.focused
+        } else { false }
         if !reduced && s.browse.heroes.len() > 1 && focused && is_shelf_view(s) && s.detail is .None {
             if runner.find_slot(ui.app.MAIN) is .Some(ix) {
                 if runner.take_slot(ix) is .Some(slot) {
@@ -190,6 +225,10 @@ fn run_desktop(move s: State) -> u8
         let route_wait = route_wait_ms(s.posters.route, clock_ms)
         let wait = motion_wait_ms(s.posters.motion, clock_ms)
         if route_wait != 0 && (wait == 0 || route_wait < wait) { wait = route_wait }
+        if s.posters.resize_after > clock_ms {
+            let resize_wait = s.posters.resize_after - clock_ms
+            if wait == 0 || resize_wait < wait { wait = resize_wait }
+        }
         runner.set_idle_wait_ms(if wait != 0 { wait } else if scanning || changed { 12u64 } else if s.player.running && s.player.embedded { 80u64 } else if s.hub.pending != 0 || s.hub.downloading || s.hub.covers_loading || jobs_running(s) { 150u64 } else { 1000u64 })
     }
     0u8

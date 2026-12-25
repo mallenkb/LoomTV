@@ -2,8 +2,8 @@ namespace loom
 
 // Blood paints overlay subtrees into its transparent Metal layer above the
 // hosted mpv surface. Keep these control heights in sync with the inset fallback.
-fn player_bar_style(mut v: ui.View<Msg>, embedded: bool, top: bool) -> ui.StyleId {
-    let dark = ui.Color.from_rgb(0, 0.55)
+fn player_bar_style(mut v: ui.View<Msg>, embedded: bool, top: bool, classic: bool) -> ui.StyleId {
+    let dark = ui.Color.from_rgb(0, if classic && !top { 0.95 } else { 0.55 })
     let clear = ui.Color.from_rgb(0, 0.0)
     if !embedded { return v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }
     v.style(ui.Style {
@@ -16,20 +16,44 @@ fn player_pill(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style { radius: 20.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
 }
 
+fn player_transport_height(s: State) -> f32 {
+    if s.prefs.classic_controls { 140.0 } else { 110.0 }
+}
+
 fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32, active: bool, move msg: Msg) {
-    let target = control_style(mut v, label, ui.Style {
-        radius: 20.0, clip_children: true, color: .Some(ui.Color.from_rgb(0, 0.0)),
-        bg: .Some(if active { white_overlay(0.16) } else { ui.Color.from_rgb(0, 0.0) }),
-        hover_bg: .Some(white_overlay(0.23)), pressed_bg: .Some(white_overlay(0.3))
-    })
+    let classic = s.prefs.classic_controls
     let sound = icon == "volume-x" || icon == "volume-2"
-    let key = if sound { "sound" } else { label }
-    v.stack(key, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0) }) { mut v =>
-        v.row("icon", ui.Box { align: .Center, justify: .Center, h: .Fill }) { mut v =>
-            glyph(s, mut v, "glyph", icon, size)
+    let play = icon == "play" || icon == "pause"
+    let key = if sound { "sound" } else if play { "toggle" } else { label }
+    let group = sound || icon == "subtitles" || icon == "sliders-horizontal" || icon == "maximize" || icon == "minimize"
+    let wide = icon == "list-ordered" && v.width() > 900.0
+    let side: f32 = if !classic { 40.0 } else if play { 56.0 } else { 44.0 }
+    let w = if wide { 106.0 } else { side }
+    let radius: f32 = if !classic || play { side * 0.5 } else { 8.0 }
+    let hover = if classic { white_overlay(0.10) } else { ui.Color.from_rgb(0, if group { 0.25 } else { 0.65 }) }
+    let base = if classic || group || play { ui.Color.clear() } else { ui.Color.from_rgb(0, 0.50) }
+    let style = control_style(mut v, key, ui.Style {
+        radius, clip_children: true, frost: if classic || group || play { 0.0 } else { 1.0 },
+        bg: .Some(if active { hover } else { base }), hover_bg: .Some(hover)
+    })
+    let symbol = if icon == "play" && !classic { "play-outline" }
+        else if icon == "pause" && classic { "pause-fill" } else { icon }
+    let glyph_size = if classic && play { 32.0 } else { size }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(side), style }) { mut v =>
+        let hot = v.hover_within(v.scope_id())
+        let fg = v.style(ui.Style { opacity: if play || hot || active { 1.0 } else { 0.85 } })
+        let shift: f32 = if !classic && icon == "play" { 2.0 } else { 0.0 }
+        v.row("icon", ui.Box { style: fg, align: .Center, justify: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: shift } }) { mut v =>
+            glyph(s, mut v, "glyph", symbol, glyph_size)
+            if wide {
+                let text = type_style(mut v, 14.0, ink(), false)
+                v.text("name", if label == "Channel list" { "Channels" } else { "Episodes" }, text)
+            }
         }
-        // Retain the accessible label and focus behavior of a standard button.
-        v.button_box("target", label, .Fill, .Fill, target, move msg)
+        // Render only the icon. Keep the accessible name on the hit target.
+        let target = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), pressed_bg: .Some(white_overlay(0.10)) })
+        v.button_box("target", "", .Fill, .Fill, target, move msg)
+        v.describe(if active { ui.SELECTED } else { 0u8 }, label)
         if sound {
             v.on_input(|move ev| {
                 if ev.kind is .Focus { return .Send(.Transport(.Scrub(.Focus(true, true)))) }
@@ -82,7 +106,7 @@ fn nearby_episode(s: State, index: u64, forward: bool) -> Option<u64> {
 }
 
 fn player_header(s: State, mut v: ui.View<Msg>) {
-    let bg = player_bar_style(mut v, s.player.embedded, true)
+    let bg = player_bar_style(mut v, s.player.embedded, true, s.prefs.classic_controls)
     let height = player_header_height(s)
     let edge = ui.Insets { top: player_header_top(s), left: 24.0, right: 24.0 }
     v.stack("player-header", ui.Box { h: .Fixed(height), style: bg, pad: edge }) { mut v =>
@@ -123,6 +147,43 @@ fn player_time(p: PlayerState) -> str {
     "-${clock_text(left)}"
 }
 
+fn player_time_display(s: State, mut v: ui.View<Msg>) {
+    let classic = s.prefs.classic_controls
+    let now = player_time(s.player)
+    let total = clock_text(s.player.duration)
+    let length = now.len() + total.len()
+    let size: f32 = if !classic { 12.0 } else if length <= 11 { 16.0 } else if length <= 14 { 13.0 } else { 10.0 }
+    let font = ui.Font.sized(size, ui.FACE_MEDIUM)
+    let text = v.style(ui.Style { font, color: .Some(ink()), text_align: .Some(.Center) })
+    let soft = v.style(ui.Style { font, color: .Some(white_overlay(0.60)), text_align: .Some(.Center) })
+    let slash = v.style(ui.Style { font, color: .Some(white_overlay(0.45)) })
+    let frame = control_style(mut v, "time", ui.Style {
+        radius: if classic { 4.0 } else { 20.0 }, frost: if classic { 0.0 } else { 1.0 },
+        bg: .Some(if classic { ui.Color.clear() } else { ui.Color.from_rgb(0, 0.50) }),
+        hover_bg: .Some(if classic { white_overlay(0.1) } else { ui.Color.from_rgb(0, 0.65) })
+    })
+    // Tabular clock widths keep adjacent controls still when digits change.
+    let left = player_clock_width(now, size)
+    let right = player_clock_width(total, size)
+    let w = if classic { 119.0 } else { 46.0 + left + right }
+    let h: f32 = if classic { 24.0 } else { 40.0 }
+    v.row("time", ui.Box { style: frame, w: .Fixed(w), h: .Fixed(h), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        if classic { v.text("time", now, text) } else { v.text_box("time", now, .Fixed(left), .Fixed(18.0), text) }
+        v.text("divider", "/", slash)
+        if classic { v.text("duration", total, soft) } else { v.text_box("duration", total, .Fixed(right), .Fixed(18.0), soft) }
+    }
+    v.on_click(.Transport(.TimeDisplay))
+    v.describe(0u8, if s.player.remaining_time { "Show elapsed time" } else { "Show remaining time" })
+}
+
+priv fn player_clock_width(value: str, size: f32) -> f32 {
+    let width: f32 = 0.0
+    for i in 0..value.len() {
+        width += if std.text.is_ascii_digit(value.byte(i)) { size * 0.625 } else { size * 0.333 }
+    }
+    std.f32.round(width)
+}
+
 fn player_timeline(s: State, mut v: ui.View<Msg>) {
     if live_playback(s) {
         let text = type_style(mut v, 14.0, ink(), true)
@@ -135,8 +196,13 @@ fn player_timeline(s: State, mut v: ui.View<Msg>) {
         }
         v.text_box("now", label, .Fill, .Fixed(24.0), text)
     } else if s.player.duration > 0 {
-        let width = v.width() - 24.0
-        player_range(s, mut v, false, width)
+        let width = v.width()
+        if s.prefs.classic_controls {
+            v.row("timeline", ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
+                player_time_display(s, mut v)
+                player_range(s, mut v, false, width - 179.0)
+            }
+        } else { player_range(s, mut v, false, width - 24.0) }
     } else {
         let text = type_style(mut v, 13.0, muted(), false)
         v.text_box("status", if s.player.loaded { "No timeline available" } else { "Loading…" }, .Fill, .Fixed(24.0), text)
@@ -145,22 +211,33 @@ fn player_timeline(s: State, mut v: ui.View<Msg>) {
 
 fn player_volume_controls(s: State, mut v: ui.View<Msg>) {
     let muted = s.player.muted || s.prefs.volume == 0
-    let pill = player_pill(mut v)
-    v.row("volume", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, style: pill }) { mut v =>
+    let classic = s.prefs.classic_controls
+    let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
+    v.row("volume", ui.Box { w: .Hug, h: .Fixed(if classic { 44.0 } else { 40.0 }), align: .Center, style: pill }) { mut v =>
         let scope = v.scope_id()
         let hover = v.hover_within(scope) || dragging(s.player, true) || s.player.scrub.focus == .Some(true)
-        let phase = ui.clamp01(v.spring("volume-open", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT))
-        if s.prefs.volume == 0 && !s.player.muted {
-            player_button(s, mut v, "Raise volume", "volume-x", 20.0, false, .Volume(5))
+        let phase = if classic { 1.0 } else { ui.clamp01(v.spring("volume-open", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT)) }
+        if s.prefs.volume == 0 {
+            player_button(s, mut v, "Raise volume", "volume-x", 20.0, false, volume_change(5))
         } else {
             player_button(s, mut v, if muted { "Unmute" } else { "Mute" }, if muted { "volume-x" } else { "volume-2" }, 20.0, false, .Mute)
         }
         if phase > 0.02 {
             let reveal = v.style(ui.Style { opacity: phase })
-            v.row("level", ui.Box { w: .Hug, pad: ui.Insets { right: 14.0 * phase }, align: .Center, style: reveal }) { mut v =>
-                player_range(s, mut v, true, 65.0 * phase)
+            v.row("level", ui.Box { w: .Hug, pad: ui.Insets { left: if classic { 8.0 } else { 4.0 * phase }, right: if classic { 0.0 } else { 14.0 * phase } }, align: .Center, style: reveal }) { mut v =>
+                player_range(s, mut v, true, if classic { 112.0 } else { 65.0 * phase })
             }
         }
+    }
+}
+
+priv fn transport_divider(s: State, mut v: ui.View<Msg>) {
+    let classic = s.prefs.classic_controls
+    let color = if classic { white_overlay(0.20) } else { ui.Color.from_rgb(0, 0.65) }
+    let style = v.style(ui.Style { bg: .Some(color), radius: 1.0 })
+    let pad: f32 = if classic { 4.0 } else { 2.0 }
+    v.row("divider", ui.Box { w: .Hug, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { style, w: .Fixed(if classic { 1.0 } else { 2.0 }), h: .Fixed(if classic { 28.0 } else { 26.0 }) })
     }
 }
 
@@ -176,10 +253,10 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
         if previous_channel(guide) is .Some(i) {
             player_button(s, mut v, "Last watched channel", "history", 20.0, false, .MediaOp(.Channel(i)))
         }
+        transport_divider(s, mut v)
         player_button(s, mut v, "Channel list", "list-ordered", 20.0, false, .Transport(.Section(9)))
         player_button(s, mut v, "Guide", "layout-grid", 20.0, false, .Transport(.Section(10)))
     } else if playing_series(s) {
-        player_button(s, mut v, "Episode list", "list-ordered", 20.0, false, .Transport(.Section(8)))
         if find_item(s, s.playing) is .Some(i) {
             if nearby_episode(s, i, false) is .Some(previous) {
                 player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, .Play(previous))
@@ -188,7 +265,9 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
                 player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, .Play(next))
             }
         }
-    }
+        transport_divider(s, mut v)
+        player_button(s, mut v, "Episode list", "list-ordered", 20.0, false, .Transport(.Section(8)))
+    } else { transport_divider(s, mut v) }
 }
 
 fn player_settings(s: State, mut v: ui.View<Msg>) {
@@ -232,28 +311,23 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
     let expanded = section != PLAYER_BAR
     let live = live_playback(s)
     let paused = s.player.paused
-    let fill = player_bar_style(mut v, s.player.embedded, false)
-    let pill = player_pill(mut v)
-    let text = type_style(mut v, 12.0, ink(), false)
-    let soft = type_style(mut v, 12.0, white_overlay(0.60), false)
-    let divider = type_style(mut v, 12.0, white_overlay(0.45), false)
+    let fill = player_bar_style(mut v, s.player.embedded, false, s.prefs.classic_controls)
+    let classic = s.prefs.classic_controls
+    let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
+    let side: f32 = if classic { 24.0 } else { 12.0 }
+    let play_size: f32 = if classic { 56.0 } else { 40.0 }
     if expanded && !s.player.embedded {
         v.row("external-panel", ui.Box { h: .Fixed(252.0), justify: .End }) { mut v => player_tray(s, mut v) }
     }
-    let pad = ui.Insets { left: 12.0, right: 12.0, top: 32.0, bottom: 12.0 }
-    v.col("controls", ui.Box { gap: 2.0, h: .Fixed(110.0), pad, style: fill }) { mut v =>
+    let pad = ui.Insets { left: side, right: side, top: if classic { 40.0 } else { 32.0 }, bottom: 12.0 }
+    v.col("controls", ui.Box { gap: if classic { 8.0 } else { 2.0 }, h: .Fixed(player_transport_height(s)), pad, style: fill }) { mut v =>
         player_timeline(s, mut v)
-        v.row("transport", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
-            v.row("play", ui.Box { style: pill, w: .Hug, h: .Fixed(40.0) }) { mut v =>
+        v.row("transport", ui.Box { h: .Fixed(play_size), align: .Center, gap: 8.0 }) { mut v =>
+            v.row("play", ui.Box { style: pill, w: .Hug, h: .Fixed(play_size) }) { mut v =>
                 player_button(s, mut v, if paused { "Play" } else { "Pause" }, if paused { "play" } else { "pause" }, 23.0, false, .Pause)
             }
             if !live {
-                v.row("time", ui.Box { style: pill, w: .Hug, h: .Fixed(40.0), pad: ui.Insets.xy(14.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
-                    v.text("time", player_time(s.player), text)
-                    v.text("divider", "/", divider)
-                    v.text("duration", clock_text(s.player.duration), soft)
-                }
-                v.on_click(.Transport(.TimeDisplay))
+                if !classic { player_time_display(s, mut v) }
                 player_button(s, mut v, "Skip back ${skip_interval(s.prefs, false)} s", "rotate-ccw", 20.0, false, .Seek(false))
                 player_button(s, mut v, "Skip forward ${skip_interval(s.prefs, true)} s", "rotate-cw", 20.0, false, .Seek(true))
             }
@@ -261,7 +335,7 @@ fn transport_strip(s: State, mut v: ui.View<Msg>) {
             v.space()
             if !live && !s.player.embedded { skip_action(s, mut v) }
             player_neighbors(s, mut v)
-            v.row("options", ui.Box { style: pill, w: .Hug, h: .Fixed(40.0) }) { mut v =>
+            v.row("options", ui.Box { style: pill, w: .Hug, h: .Fixed(if classic { 44.0 } else { 40.0 }) }) { mut v =>
                 if !live {
                     player_button(s, mut v, "Subtitles", "subtitles", 20.0, section == 2,
                         .Transport(.Section(if section == 2 { PLAYER_BAR } else { 2 })))

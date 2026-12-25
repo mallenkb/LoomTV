@@ -582,7 +582,7 @@ fn details_panel(s: State, mut v: ui.View<Msg>) {
                     }
                     if details_trailer(info.trailer) { action(s, mut v, "trailer", "Trailer on YouTube", false, .Details(.Trailer)) }
                 } else {
-                    action(s, mut v, "match", "Find cast and episode details", false, .Details(.Open))
+                    action(s, mut v, "match", "Fix Match", false, .Details(.Open))
                 }
             }
             if record is .Some(t) {

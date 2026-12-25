@@ -7,13 +7,22 @@ fn sidebar_width(mut _v: ui.View<Msg>) -> f32 { 80.0 }
 priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selected: bool, move command: Msg) {
     let fill = white_overlay(0.10)
     let st = control_style(mut v, label, ui.Style {
-        bg: if selected { .Some(fill) } else { .None }
-        hover_bg: .Some(fill), pressed_bg: .Some(white_overlay(0.20))
-        opacity: if selected { 1.0 } else { 0.38 }, hover_opacity: .Some(1.0), radius: 24.0
+        hover_bg: .Some(if selected { white_overlay(0.0) } else { fill }),
+        pressed_bg: .Some(white_overlay(0.20)), radius: 24.0
     })
-    let size: f32 = if symbol.starts_with("discover") { 28.0 } else { 24.0 }
-    v.row(label, ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), style: st, align: .Center, justify: .Center }) { mut v =>
-        glyph(s, mut v, "icon", symbol, size)
+    let size: f32 = if symbol.starts_with("discover") { 26.0 } else if symbol.starts_with("radio") { 28.0 } else { 24.0 }
+    let hot = v.hover_within(v.scope_id().child(label))
+    let weight = v.spring("icon-$label", if hot || selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let tint = v.style(ui.Style { opacity: 0.33 + 0.67*weight })
+    v.stack(label, ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), style: st }) { mut v =>
+        if selected {
+            let disk = v.style(ui.Style { radius: 24.0, bg: .Some(fill), transition: .Curve(ui.motion.SETTLE.enter) })
+            v.rect("active", ui.Box { w: .Fill, h: .Fill, style: disk })
+            v.shared("sidebar-active")
+        }
+        v.row("symbol", ui.Box { style: tint, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", symbol, size)
+        }
     }
     v.on_click(move command)
     if label == "Search library" { v.on_input(|move _| .Pass) }
@@ -71,13 +80,15 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
         if !child && s.scan.active {
             nav_button(s, mut v, "Refreshing library", "refresh-cw", false, .Refresh)
         }
-        let profile = control_style(mut v, "profile", ui.Style {
-            bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0))
-            hover_bg: .Some(accent(s)), radius: 18.0,
+        let profile = control_style(mut v, "profile", ui.Style { radius: 24.0, hover_bg: .Some(white_overlay(0.08)) })
+        let avatar = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0)), radius: 18.0,
             border: .Some(white_overlay(0.20)), border_w: 1.0
         })
-        v.row("profile", ui.Box { style: profile, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
-            glyph(s, mut v, "avatar", "smile", 24.0)
+        v.row("profile", ui.Box { style: profile, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
+            v.row("avatar", ui.Box { style: avatar, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                glyph(s, mut v, "smile", "smile", 24.0)
+            }
         }
         v.on_click(.ProfileMenu)
         v.on_input(|move _| .Pass)

@@ -14,13 +14,18 @@ fn provider_label(provider: str) -> str {
 }
 
 fn metadata_key_ready(provider: str) -> bool needs { SettingsHost } {
-    provider_label(provider) != "" && SettingsHost.key(0, provider) == 1
+    if provider_label(provider) == "" { return false }
+    let status = SettingsHost.key(0, provider)
+    status == 1 || status == 4
 }
 
 fn refresh_keys(mut view: SettingsView) needs { SettingsHost } {
     view.ready_providers.clear()
+    view.file_providers.clear()
     for id in ["tmdb", "tvdb", "fanart", "mdblist", "omdb"] {
-        if metadata_key_ready(id) { view.ready_providers.push(id.clone()) }
+        let status = SettingsHost.key(0, id)
+        if status == 4 { view.file_providers.push(id.clone()) }
+        if status == 1 || status == 4 { view.ready_providers.push(id.clone()) }
     }
 }
 
@@ -47,7 +52,8 @@ fn provider_keys(s: State, mut v: ui.View<Msg>) {
             let ready = s.settings.ready_providers.contains(id)
             if id != "tmdb" { settings_line(mut v, "divider-$id") }
             v.row(id, playback_row()) { mut v =>
-                let hint = if ready { "Saved in the system credential store." } else { match id {
+                let local = s.settings.file_providers.contains(id)
+                let hint = if local { "Loaded from the local .env file." } else if ready { "Saved in the system credential store." } else { match id {
                     "tmdb" => "Search The Movie Database with an API key or read token."
                     "tvdb" => "Match series and episodes using a TheTVDB project key."
                     "fanart" => "Find missing logos, posters and backdrops."
@@ -55,8 +61,10 @@ fn provider_keys(s: State, mut v: ui.View<Msg>) {
                     _ => "Search the Open Movie Database."
                 } }
                 playback_caption(mut v, label, hint)
-                if ready { settings_button(s, mut v, "remove", "Remove", "", false, .Settings(.ProviderKey(id.clone(), true))) }
-                settings_button(s, mut v, "edit", if ready { "Replace key" } else { "Add key" }, "", false, .Settings(.ProviderKey(id.clone(), false)))
+                if local { v.text("configured", "Configured", note) } else {
+                    if ready { settings_button(s, mut v, "remove", "Remove", "", false, .Settings(.ProviderKey(id.clone(), true))) }
+                    settings_button(s, mut v, "edit", if ready { "Replace key" } else { "Add key" }, "", false, .Settings(.ProviderKey(id.clone(), false)))
+                }
             }
         }
     }

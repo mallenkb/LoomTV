@@ -13,7 +13,7 @@ fn text_input(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.S
     let bg = if plain { ui.Color.from_rgb(0, 0.0) } else { ui.Color.from_rgb(0x101012, 1.0) }
     let style = v.style(ui.Style {
         bg: .Some(bg), hover_bg: .Some(if plain { bg } else { ui.Color.from_rgb(0x171719, 1.0) }),
-        pressed_bg: .Some(bg), color: .Some(if value == "" { muted() } else { ink() }),
+        pressed_bg: .Some(bg), color: .Some(if value != "" { ink() } else if plain && height >= 42.0 { ui.Color.from_rgb(0x747476, 1.0) } else { muted() }),
         font: ui.Font.sized(if height >= 42.0 || plain { 15.0 } else { 14.0 }, ui.FACE_REGULAR),
         pad: ui.Insets.xy(inset, (height - 20.0) / 2.0), radius,
         border: if plain { .None } else { .Some(ui.Color.from_rgb(0x2c2c2e, 1.0)) },
@@ -71,13 +71,14 @@ fn input_target(s: State, action: InputAction) -> Option<Msg> {
         }
         .Setting | .Up | .Down => {
             if s.page != .Settings || !s.settings.searching { return .None }
-            let matches = matching_settings(s.settings.query)
+            let matches = settings_hits(s)
             let count = matches.len()
             if count == 0 { return .None }
             let selected = if s.settings.highlighted < count { s.settings.highlighted } else { 0u64 }
-            if action == .Setting { return .Some(.Settings(.Tab(matches[selected]))) }
-            let delta = if action == .Down { 1u64 } else { count - 1 }
-            return .Some(.Settings(.Highlight((selected + delta) % count)))
+            if action == .Setting { return .Some(pick_setting(s, selected)) }
+            let next = if action == .Down { std.num.min<u64>(count - 1, selected + 1) }
+                else if selected > 0 { selected - 1 } else { 0u64 }
+            return .Some(.Settings(.Highlight(next)))
         }
     }
     .None

@@ -35,8 +35,9 @@ priv fn chapter_kind(title: str) -> str {
     match words {
         "intro" | "introduction" | "opening" | "opening theme" | "opening credits" | "op" => "intro",
         "recap" | "previously" | "previously on" | "summary" | "last episode" => "recap",
-        "credits" | "end credits" | "production credits" | "closing credits" | "outro"
-        | "ending" | "ending theme" | "closing theme" | "ed" => "credits",
+        "credits" | "end credits" | "production credits" | "closing credits" => "credits",
+        "outro" | "ending" | "ending theme" | "closing theme" | "ed" => "outro",
+        "preview" | "next episode preview" | "next time" | "on the next episode" => "preview",
         _ => "",
     }
 }

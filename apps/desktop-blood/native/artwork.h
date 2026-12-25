@@ -10,6 +10,16 @@ static const struct { size_t width, height; } loom_art_sizes[] = {
     {320,480}, {480,270}, {HeroWidth,HomeHeight}, {128,128}, {HeroWidth,DetailHeight}, {672,216}
 };
 
+// Preserve the six original texture identifiers. Only backdrops carry an
+// optional display aspect ratio (width / height in thousandths). Older
+// callers omit it and the upload dimensions remain the crop target.
+static int loom_art_request(uint64_t mode, uint64_t *kind, uint64_t *ratio) {
+    *kind = mode & 255;
+    *ratio = mode >> 8;
+    if (*kind >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
+    return !*ratio || ((*kind == 2 || *kind == 4) && *ratio >= 500 && *ratio <= 8000);
+}
+
 // Normalized opacity stops from the desktop's .loom-modern-hero-vignette.
 // Apply once on image upload so resizing and scrolling do not redo the blend.
 typedef struct { float position, opacity; } LoomStop;

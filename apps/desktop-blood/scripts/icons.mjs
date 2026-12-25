@@ -26,7 +26,8 @@ const names = [...Object.keys(vectors),
   'bookmark-fill-black', 'funnel', 'folders', 'clapperboard', 'clapperboard-black', 'play', 'play-black',
   'eye', 'eye-fill', 'circle-help', 'star', 'tv', 'photos', 'folder', 'refresh-cw', 'grip-vertical',
   'check', 'film', 'history', 'list', 'download', 'server', 'radio', 'user-round', 'smile', 'television-placeholder', 'folder-plus-black', 'radio-fill',
-  'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward', 'minimize', 'list-ordered', 'layout-grid', 'chevron-up', 'subtitles',
+  'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward', 'minimize', 'list-ordered', 'layout-grid', 'chevron-up', 'subtitles', 'play-outline', 'pause-fill', 'scan-search', 'scan-search-black',
+  'library', 'key-round', 'puzzle', 'users', 'wifi', 'palette', 'info', 'corner-down-left', 'arrow-up', 'arrow-down',
 ];
 
 function svg(name) {
@@ -45,11 +46,14 @@ function svg(name) {
       .replace(/(?:stroke|fill|clip)[A-Z]\w*/g, attr => attr.replace(/[A-Z]/g, c => '-' + c.toLowerCase()))
       .replaceAll('currentColor', '#fff');
   }
-  const key = (name === 'photos' ? 'image' : name).replace(/-black$/, '').replace(/-fill$/, '')
+  const key = (name === 'photos' ? 'image' : name).replace(/-black$/, '').replace(/-(fill|outline)$/, '')
     .replace(/(^|-)([a-z0-9])/g, (_, prefix, letter) => letter.toUpperCase());
   const fill = (name.includes('-fill') && name !== 'radio-fill') || ['star', 'play', 'play-black', 'clapperboard-black'].includes(name);
   if (!lucide[key]) throw new Error('Missing Lucide icon ' + key);
-  return renderToStaticMarkup(createElement(lucide[key], { color: 'white', fill: fill ? 'white' : 'none' }));
+  const transport = ['play-outline', 'pause', 'volume-2', 'volume-x', 'rotate-ccw', 'rotate-cw',
+    'subtitles', 'maximize', 'minimize', 'sliders-horizontal'];
+  const strokeWidth = transport.includes(name) ? 1.8 : 2;
+  return renderToStaticMarkup(createElement(lucide[key], { color: 'white', strokeWidth, fill: fill ? 'white' : 'none' }));
 }
 
 // One printable byte describes up to 31 transparent or opaque pixels, or one

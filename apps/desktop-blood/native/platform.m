@@ -104,7 +104,8 @@ static void straightAlpha(uint8_t *out, size_t bytes) {
 // Blood owns the destination bytes and the window's GPU image handles.
 uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t *out, size_t capacity) {
     @autoreleasepool {
-        if (mode >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
+        uint64_t ratio;
+        if (!loom_art_request(mode, &mode, &ratio)) return 0;
         const size_t width = loom_art_sizes[mode].width, height = loom_art_sizes[mode].height;
         if (!length || capacity != width * height * 4) return 0;
         NSString *file = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
@@ -131,11 +132,16 @@ uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t
             CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
             CGContextDrawImage(ctx, CGRectMake(0, 0, w * scale, h * scale), image);
         } else {
-            CGFloat scale = MAX(width / w, height / h);
+            // Crop the original image against the actual viewport before
+            // fitting it into the fixed-size texture used by the vignette.
+            CGFloat target = ratio ? ratio / 1000.0 : (CGFloat)width / height;
+            CGFloat source = w / h;
+            CGFloat drawWidth = width * MAX(1.0, source / target);
+            CGFloat drawHeight = height * MAX(1.0, target / source);
             CGContextSetRGBFillColor(ctx, 0.08, 0.09, 0.11, 1);
             CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-            CGContextDrawImage(ctx, CGRectMake((width - w * scale) / 2, (height - h * scale) / 2,
-                                              w * scale, h * scale), image);
+            CGContextDrawImage(ctx, CGRectMake((width - drawWidth) / 2, (height - drawHeight) / 2,
+                                              drawWidth, drawHeight), image);
         }
         CGContextRelease(ctx);
         CGImageRelease(image);
@@ -168,19 +174,27 @@ uint64_t loom_heading(uint64_t rgb, const uint8_t *bytes, size_t length, uint8_t
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
         CGContextConcatCTM(ctx, CGAffineTransformMake(1, 0, 0.122785, 1, 0, 0));
-        NSPoint origin = NSMakePoint(3, (144 - size.height) / 2 - 12);
-        // A single soft drop shadow follows the glyphs at the texture's 2x scale.
+        // Keep the stroke and descenders inside the bitmap. The Blood
+        // layout offsets the leading gutter to align the ink with the copy.
+        NSRect ink = [text boundingRectWithSize:NSMakeSize(2048, 144)
+                                        options:NSStringDrawingUsesDeviceMetrics attributes:style];
+        CGFloat baseline = size.height - font.ascender;
+        CGFloat y = MAX((144 - size.height) / 2 - 14, 3 - NSMinY(ink) - baseline);
+        NSPoint origin = NSMakePoint(MAX(4, 2 - NSMinX(ink)), y);
+        // Two offset shadows and the dark blue stroke sit behind the fill.
         NSShadow *shadow = [NSShadow new];
-        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.80];
-        shadow.shadowOffset = NSMakeSize(0, -6);
-        shadow.shadowBlurRadius = 8;
+        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.42];
+        shadow.shadowOffset = NSMakeSize(0, -8);
+        shadow.shadowBlurRadius = 1;
         style[NSShadowAttributeName] = shadow;
         style[NSForegroundColorAttributeName] = [NSColor colorWithWhite:0 alpha:0.6];
         style[NSStrokeWidthAttributeName] = @3.33;
         style[NSStrokeColorAttributeName] = [NSColor colorWithSRGBRed:0 green:0.09 blue:0.18 alpha:0.95];
         [text drawAtPoint:origin withAttributes:style];
-        [style removeObjectForKey:NSShadowAttributeName];
         [style removeObjectForKey:NSStrokeWidthAttributeName];
+        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.35];
+        shadow.shadowOffset = NSMakeSize(6, -8);
+        style[NSShadowAttributeName] = shadow;
         style[NSForegroundColorAttributeName] = accent;
         [text drawAtPoint:origin withAttributes:style];
         [NSGraphicsContext restoreGraphicsState];

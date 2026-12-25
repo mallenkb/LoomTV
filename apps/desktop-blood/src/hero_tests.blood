@@ -164,3 +164,25 @@ test "The Home banner can feature shows while keeping the resume rail" {
     assert s.browse.heroes == [1u64,2u64] && s.browse.continuing == [0u64]
     assert hero_runtime(60) == "1h" && hero_runtime(108) == "1h 48m"
 }
+
+test "hero artwork follows centered Home and detail aspect after a resize settles" {
+    let posters = Posters {}
+    let home = "hero|/sample"
+    let detail = "info|/sample"
+    assert cover_aspect(posters.viewport, home) == 0
+    poster_viewport(mut posters, 1280.0, 900.0, 1)
+    assert cover_aspect(posters.viewport, home) == 1754
+    assert cover_aspect(posters.viewport, detail) == 2000
+    assert cover_aspect(posters.viewport, "wide|/sample") == 0
+    assert cover_aspect(posters.viewport, "logo|/sample") == 0
+    poster_viewport(mut posters, 1100.0, 760.0, 100)
+    poster_viewport(mut posters, 920.0, 640.0, 150)
+    poster_viewport(mut posters, 920.0, 640.0, 249)
+    assert cover_aspect(posters.viewport, home) == 1754
+    poster_viewport(mut posters, 920.0, 640.0, 250)
+    assert cover_aspect(posters.viewport, home) == 1382
+    assert cover_aspect(posters.viewport, detail) == 1400
+    assert posters.resize_after == 0
+    poster_viewport(mut posters, 0.0, 0.0, 330)
+    assert cover_aspect(posters.viewport, home) == 1382
+}

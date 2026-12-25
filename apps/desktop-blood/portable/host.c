@@ -237,9 +237,10 @@ uint64_t loom_heading(uint64_t rgb, LOOM_INPUT, LOOM_OUT) {
 }
 #include "../native/artwork.h"
 uint64_t loom_artwork(uint64_t mode, LOOM_INPUT, LOOM_OUT) {
-    if (mode >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
+    uint64_t request = mode, ratio;
+    if (!loom_art_request(request, &mode, &ratio)) return 0;
     if (cap != loom_art_sizes[mode].width * loom_art_sizes[mode].height * 4) return 0;
-    if (rpc(2,mode,a,n,NULL,0,dst,cap) != (int64_t)cap) return 0;
+    if (rpc(2,request,a,n,NULL,0,dst,cap) != (int64_t)cap) return 0;
     if (mode == 2 || mode == 4) loom_shade_backdrop(dst, mode == 4);
     return 1;
 }

@@ -24,6 +24,9 @@ def choose(mode):
 
 
 def poster(path, mode=0):
+    ratio, mode = divmod(mode, 256)
+    if mode > 5 or (ratio and (mode not in (2, 4) or not 500 <= ratio <= 8000)):
+        return 0
     size = ((320, 480), (480, 270), (1200, 684), (128, 128), (1200, 600), (672, 216))[mode]
     from PIL import Image, ImageOps
     if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
@@ -37,6 +40,12 @@ def poster(path, mode=0):
             canvas = Image.new("RGBA", size)
             canvas.paste(thumb.convert("RGBA"), (0, size[1] - thumb.height))
             return canvas.tobytes()
+        if ratio:
+            source = ImageOps.exif_transpose(image)
+            target = ratio / 1000
+            w, h = min(source.width, source.height * target), min(source.height, source.width / target)
+            x, y = (source.width - w) / 2, (source.height - h) / 2
+            return source.resize(size, Image.Resampling.BICUBIC, box=(x, y, x+w, y+h)).convert("RGBA").tobytes()
         thumb = ImageOps.fit(ImageOps.exif_transpose(image), size)
         return thumb.convert("RGBA").tobytes()
 

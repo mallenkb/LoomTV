@@ -67,7 +67,7 @@ priv fn preview_probe(s: State, mut v: ui.View<Msg>) {
 priv fn preview_probe_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     s.status = match msg {
         .Pause => "surface"
-        .SeekTo(until) => "skip $until"
+        .Prompt(_, .Skip(_, until)) => "skip $until"
         .Previews(.Jump) => "jump"
         .Previews(.Retry) => "retry"
         .Previews(.Cancel) => "cancel"

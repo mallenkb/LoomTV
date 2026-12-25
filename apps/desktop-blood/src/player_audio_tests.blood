@@ -17,8 +17,8 @@ test "audio effect changes compose and remove the desktop mpv filters" {
 
 priv fn audio_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
-        .Transport(.Sound(.Dialogue)) => s.prefs.dialogue_emphasis = !s.prefs.dialogue_emphasis
-        .Transport(.Sound(.Normalize)) => s.prefs.normalize_volume = !s.prefs.normalize_volume
+        .Transport(.Sound(.Dialogue)) => s.player.sound.dialogue = !s.player.sound.dialogue
+        .Transport(.Sound(.Normalize)) => s.player.sound.normalize = !s.player.sound.normalize
         .Transport(.AudioDelay(ms)) => s.player.audio_delay = ms
         _ => {}
     }
@@ -41,11 +41,61 @@ test "audio tray matches desktop hit targets and supports keyboard sync" {
         scene.input_with(mut s, .Up { x: 960.0, y }, player_controls, audio_test_on)
         let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
     }
-    assert s.prefs.dialogue_emphasis && s.prefs.normalize_volume
+    assert s.player.sound.dialogue && s.player.sound.normalize
     scene.input_with(mut s, .Down { x: 1100.0, y: 401.0 }, player_controls, audio_test_on)
     scene.input_with(mut s, .Up { x: 1258.0, y: 401.0 }, player_controls, audio_test_on)
     assert s.player.audio_delay == 5000
     let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
     scene.input_with(mut s, .Key { key: .Left }, player_controls, audio_test_on)
     assert s.player.audio_delay == 4950
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    scene.input_with(mut s, .Down { x: 1236.0, y: 369.0 }, player_controls, audio_test_on)
+    scene.input_with(mut s, .Up { x: 1236.0, y: 369.0 }, player_controls, audio_test_on)
+    assert s.player.audio_delay == 0
+}
+
+test "sound and speed follow the title inside one profile and survive file moves" {
+    let p = initial_preferences(1)
+    p.playback_speed = 125
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture" } else { "/fixture" }
+    let a = std.path.join(folder, "A.mkv")
+    let b = std.path.join(folder, "B.mkv")
+    let moved = std.path.join(folder, "Moved.mkv")
+    let sound = title_sound(p, a, "")
+    assert sound.speed == 125 && !sound.dialogue && !sound.normalize
+    sound.dialogue = true
+    sound.speed = 175
+    assert remember_title_sound(mut p, sound)
+    assert !remember_title_sound(mut p, sound)
+    sound.normalize = true
+    assert remember_title_sound(mut p, sound)
+    assert p.title_sounds.len() == 1 && p.playback_speed == 125 && !p.normalize_volume
+    assert title_sound(p, b, "").speed == 125 && !title_sound(p, b, "").dialogue
+    activate_profile(mut p, LocalProfile { profile: "Second" })
+    assert title_sound(p, a, "").speed == 100 && !title_sound(p, a, "").normalize
+    move_preference_paths(mut p, a, moved)
+    let restored = std.json.decode<Preferences>(std.json.encode(p))?
+    let first = restored.others.try_remove(0) ?? LocalProfile { profile: "Missing" }
+    activate_profile(mut restored, move first)
+    let after = title_sound(restored, moved, "")
+    assert after.dialogue && after.normalize && after.speed == 175
+    assert title_sound(restored, a, "").speed == 125
+    forget_file(mut restored, moved)
+    assert restored.title_sounds.len() == 0
+}
+
+test "stream preferences keep only validated title IDs and distinguish episodes" {
+    let p = initial_preferences(1)
+    let sound = title_sound(p, "stream", "tt7654321:1:2")
+    sound.normalize = true
+    assert remember_title_sound(mut p, sound)
+    assert title_sound(p, "stream", "tt7654321:1:2").normalize
+    assert !title_sound(p, "stream", "tt7654321:1:3").normalize
+    let direct = title_sound(p, "stream", "https://live.example/one.m3u8")
+    assert direct.key == "" && !remember_title_sound(mut p, direct)
+    assert !valid_title_sounds([TitleSound { key: "https://live.example/two.m3u8" }])
+    assert !valid_title_sounds([TitleSound { key: "tt7654321", speed: 401 }])
+    assert !valid_title_sounds([sound.clone(), sound.clone()])
+    assert valid_title_sounds(p.title_sounds)
+    assert !std.json.encode(p).contains("live.example")
 }

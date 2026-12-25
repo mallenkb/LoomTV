@@ -34,8 +34,10 @@ fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
 
 enum MarkerAction { Begin, End, Clear, Use(u64, u64) }
 
-priv fn marker_kind(page: u64) -> str {
-    if page == 5 { "recap" } else if page == 6 { "credits" } else { "intro" }
+priv fn marker_kind(p: PlayerState) -> str {
+    if p.section == 5 { return "recap" }
+    if p.section != 6 { return "intro" }
+    if p.end_marker == 1 { "outro" } else if p.end_marker == 2 { "preview" } else { "credits" }
 }
 
 // The duration is outside the valid start interval. An end of zero is unfinished.
@@ -51,7 +53,7 @@ fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u64) {
 fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerAction)
     needs { std.sys.Fs, std.sys.Env } {
     if m.version != 1 || !is_local_media_path(path) || p.duration == 0 { return }
-    let kind = marker_kind(p.section)
+    let kind = marker_kind(p)
     let (start, end) = marker_range(m, path, kind, p.duration)
     let now = p.seconds
     let (begin, until) = match move edit {
@@ -78,6 +80,7 @@ fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerActio
 
 fn marker_editor(s: State, mut v: ui.View<Msg>) {
     let section = s.player.section
+    let kind = marker_kind(s.player)
     let style = type_style(mut v, 13.0, ink(), false)
     if s.markers.version == 0 { v.text("warning", "Skip markers are read-only.", style); return }
     let group = tray_segments(mut v)
@@ -86,10 +89,14 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
         v.row("types", group) { mut v =>
             tray_option(mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
             tray_option(mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
-            tray_option(mut v, "credits", "Credits", section == 6, .Transport(.Section(6)))
+            tray_option(mut v, "credits", "Credits", kind == "credits", .Transport(.Section(6)))
+        }
+        let endings = tray_segments(mut v)
+        v.row("endings", endings) { mut v =>
+            tray_option(mut v, "outro", "Outro", kind == "outro", .Transport(.EndMarker(1)))
+            tray_option(mut v, "preview", "Preview", kind == "preview", .Transport(.EndMarker(2)))
         }
     }
-    let kind = marker_kind(section)
     let manual = marker_range(s.markers, s.playing, kind, s.player.duration)
     let offered = suggestion(s, kind, 0)
     let auto = manual.0 == s.player.duration && offered.1 > 0
@@ -117,21 +124,33 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
 
 struct SkipOffer { kind: str, until: u64 }
 
+// A single click clears overlapping opening and recap ranges. An adjacent
+// marker starts a separate block, and credits never extend a nonterminal skip.
+fn skip_target(s: State, until: u64) -> u64 {
+    let target = until
+    for _ in 0..4 {
+        let previous = target
+        for kind in ["recap", "intro", "outro", "preview"] {
+            if !skip_prompt(s, kind) { continue }
+            let manual = marker_range(s.markers, s.playing, kind, s.player.duration)
+            let range = if manual.0 < s.player.duration { manual } else { suggestion(s, kind, target) }
+            if range.0 < target && range.1 > target && range.1 <= s.player.duration { target = range.1 }
+        }
+        if target == previous { break }
+    }
+    target
+}
+
 fn current_skip(s: State) -> Option<SkipOffer> {
     if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return .None }
-    for r in s.markers.ranges {
-        if r.path == s.playing && skip_prompt(s, r.kind) && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
-            return .Some(SkipOffer { kind: r.kind.clone(), until: r.until })
-        }
-    }
-    if !s.detection.enabled { return .None }
-    for kind in ["recap", "intro", "credits"] {
+    for kind in ["recap", "intro", "outro", "preview", "credits"] {
         if !skip_prompt(s, kind) { continue }
-        // An unfinished manual edit also overrides the detector.
-        if marker_range(s.markers, s.playing, kind, s.player.duration).0 < s.player.duration { continue }
-        let (begin, until) = suggestion(s, kind, s.player.seconds)
+        // An unfinished manual edit also overrides the detector for this type.
+        let manual = marker_range(s.markers, s.playing, kind, s.player.duration)
+        let (begin, until) = if manual.0 < s.player.duration { manual }
+            else { suggestion(s, kind, s.player.seconds) }
         if begin <= s.player.seconds && s.player.seconds < until {
-            return .Some(SkipOffer { kind: kind.clone(), until })
+            return .Some(SkipOffer { kind: kind.clone(), until: skip_target(s, until) })
         }
     }
     .None
@@ -139,6 +158,6 @@ fn current_skip(s: State) -> Option<SkipOffer> {
 
 fn skip_action(s: State, mut v: ui.View<Msg>) {
     if current_skip(s) is .Some(offer) {
-        action(s, mut v, "skip", player_skip_label(offer.kind), true, .SeekTo(offer.until))
+        action(s, mut v, "skip", player_skip_label(offer.kind), true, .Prompt(s.generation, .Skip(offer.kind.clone(), offer.until)))
     }
 }

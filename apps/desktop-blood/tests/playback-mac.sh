@@ -1,0 +1,127 @@
+#!/bin/bash
+# Real bundled libmpv, synthetic video, no window or audio device.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app="$PWD/out/LoomTV Blood.app/Contents"
+tmp=$(mktemp -d "/tmp/loom-playback.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+ulimit -c 0
+umask 077
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+export HOME="$tmp" XDG_STATE_HOME="$tmp" TMPDIR="$tmp"
+printf '1\n00:00:00,100 --> 00:00:07,900\nSample\n' >"$tmp/sample.srt"
+"$app/Resources/ffmpeg/mac/ffmpeg" -nostdin -loglevel error \
+  -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+  -map 0:v -map 1:a -map 1:a -c:v mpeg4 -g 12 -c:a aac -ac 2 -t 9 -threads 2 "$tmp/sample.mkv"
+"$app/Resources/ffmpeg/mac/ffmpeg" -nostdin -loglevel error -i "$tmp/sample.mkv" \
+  -map 0:v -map 0:a:0 -c:v libx264 -threads 2 -preset ultrafast -g 24 -sc_threshold 0 -c:a copy \
+  -hls_time 1 -hls_playlist_type vod -hls_segment_filename "$tmp/clip-%02d.ts" "$tmp/index.m3u8"
+
+cat >"$tmp/tls.cnf" <<'CFG'
+[req]
+prompt = no
+distinguished_name = name
+x509_extensions = fixture
+[name]
+CN = 127.0.0.1
+[fixture]
+subjectAltName = IP:127.0.0.1
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign
+extendedKeyUsage = serverAuth
+CFG
+/usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -config "$tmp/tls.cnf" \
+  -keyout "$tmp/key.pem" -out "$tmp/fixture.pem" 2>"$tmp/openssl.log"
+/usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -config "$tmp/tls.cnf" \
+  -keyout "$tmp/other-key.pem" -out "$tmp/other.pem" 2>>"$tmp/openssl.log"
+
+xcrun clang -std=c17 -fobjc-arc -Wno-deprecated-declarations -I native/mpv-headers -framework AppKit \
+  -framework QuartzCore -framework OpenGL -framework IOKit -framework MediaPlayer -framework CoreMedia \
+  -framework AVFoundation tests/playback-mac.m -o "$tmp/probe"
+cd "$tmp"
+# Use the kernel's ephemeral port allocation. The handler can serve only the
+# fixture assets, never directory listings, test binaries or private keys.
+python3 -I - "$app/Resources/mpv/lib/libmpv.dylib" <<'PYTHON'
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import threading
+
+files = {'/index.m3u8': (Path('index.m3u8').read_bytes(), 'application/vnd.apple.mpegurl')}
+for clip in Path('.').glob('clip-*.ts'):
+    files['/' + clip.name] = (clip.read_bytes(), 'video/mp2t')
+requested = set()
+plaintext = set()
+untrusted = set()
+
+def playlist(url):
+    return (f'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n{url}\n#EXT-X-ENDLIST\n'.encode(),
+            'application/vnd.apple.mpegurl')
+
+class Media(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.server == trap:
+            plaintext.add(self.path)
+        if self.server == other:
+            untrusted.add(self.path)
+        if self.path == '/redirect.ts':
+            requested.add(self.path)
+            self.send_response(302)
+            self.send_header('Location', cleartext_url)
+            self.end_headers()
+            return
+        if self.path not in files:
+            self.send_error(404)
+            return
+        content, kind = files[self.path]
+        self.send_response(200)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+        requested.add(self.path)
+
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain('fixture.pem', 'key.pem')
+wrong_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+wrong_tls.load_cert_chain('other.pem', 'other-key.pem')
+def loopback():
+    return ThreadingHTTPServer(('127.0.0.1', 0), Media)
+
+with loopback() as server, loopback() as trap, loopback() as other:
+    files['/local.m3u8'] = playlist(Path('clip-00.ts').resolve().as_uri())
+    cleartext_url = f'http://127.0.0.1:{trap.server_port}/clip-00.ts'
+    files['/cleartext.m3u8'] = playlist(cleartext_url)
+    files['/downgrade.m3u8'] = playlist('redirect.ts')
+    files['/untrusted.m3u8'] = playlist(f'https://127.0.0.1:{other.server_port}/clip-00.ts')
+    other.socket = wrong_tls.wrap_socket(other.socket, server_side=True)
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    workers = [threading.Thread(target=s.serve_forever, daemon=True) for s in (server, trap, other)]
+    for worker in workers:
+        worker.start()
+    try:
+        url = f'https://127.0.0.1:{server.server_port}/index.m3u8'
+        result = subprocess.run(['./probe', sys.argv[1], url, str(Path('fixture.pem').resolve()),
+                                 str(Path('other.pem').resolve())], timeout=45)
+        if result.returncode:
+            raise SystemExit(1)
+        if untrusted:
+            raise SystemExit('Unexpected request to untrusted server')
+        if plaintext:
+            raise SystemExit('Unexpected HTTP request')
+        if not {'/index.m3u8', '/clip-00.ts', '/clip-01.ts', '/local.m3u8', '/cleartext.m3u8',
+                '/downgrade.m3u8', '/redirect.ts', '/untrusted.m3u8'} <= requested:
+            raise SystemExit('Incomplete HLS fixture requests')
+    finally:
+        server.shutdown()
+        trap.shutdown()
+        other.shutdown()
+        for worker in workers:
+            worker.join()
+PYTHON

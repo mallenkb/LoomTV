@@ -343,11 +343,17 @@ fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs }
 
 fn launch_stream(mut s: State, url: str, label: str, mut cmds: ui.Cmds<Msg>)
     needs { Player, std.sys.Fs, std.sys.Env } {
+    launch_provider_stream(mut s, url, label, "", mut cmds)
+}
+
+fn launch_provider_stream(mut s: State, url: str, label: str, video: str, mut cmds: ui.Cmds<Msg>)
+    needs { Player, std.sys.Fs, std.sys.Env } {
     if !media_https(url) { s.status = "Choose a direct HTTPS stream."; return }
     finish(mut s)
     s.status = player_stream(mut s.player, url, s.prefs)
     if s.status != "" { return }
     s.playing = "stream"
+    if valid_subtitle_target(video) { s.player.subtitle_video = video.clone() }
     s.playing_title = label.clone()
     s.generation += 1
     player_volume(s.prefs.volume)
@@ -514,9 +520,7 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             let url = s.hub.streams[i].url.clone()
             let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
             let video = s.hub.provider.video.clone()
-            let before = s.generation
-            launch_stream(mut s, url, label, mut cmds)
-            if s.generation != before && valid_subtitle_target(video) { s.player.subtitle_video = move video }
+            launch_provider_stream(mut s, url, label, video, mut cmds)
         }
         .Download => {
             let url = media_input(3)

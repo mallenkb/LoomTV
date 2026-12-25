@@ -18,7 +18,7 @@ function fixture(t) {
     CREATE TABLE profiles(id TEXT, kind TEXT, has_pin INTEGER);
     INSERT INTO profiles VALUES ('p','adult',0), ('q','adult',0);
     CREATE TABLE native_profile_ui(profile_id TEXT, payload_json TEXT);
-    INSERT INTO native_profile_ui VALUES ('p','{"appModernHeroMode":"featured","appThemeColor":"blue","playbackRewindOnResumeSeconds":1}');
+    INSERT INTO native_profile_ui VALUES ('p','{"appModernHeroMode":"featured","appPlayerControlStyle":"default","appThemeColor":"blue","playbackRewindOnResumeSeconds":1}');
     CREATE TABLE profile_preferences(profile_id TEXT, payload_json TEXT);
     INSERT INTO profile_preferences VALUES ('q','{"skipForwardSeconds":99}'),('p','{"themeColor":"red","skipForwardSeconds":15,"autoplayNextEnabled":true}');
     CREATE TABLE library_roots(id TEXT, locator TEXT, state TEXT, kind TEXT, created_at INTEGER);
@@ -52,7 +52,7 @@ test('closed canonical library stays byte-identical, with no new sidecars', t =>
   assert.equal(result.issue, undefined);
   assert.equal(result.catalog.length, 1);
   assert.equal(result.catalog[0].title, 'Beacon');
-  assert.deepEqual(result.settings, { color:'red', featured:true, autoplay:true, skip_forward_seconds:15, rewind_seconds:1 });
+  assert.deepEqual(result.settings, { color:'red', featured:true, classic_controls:true, autoplay:true, skip_forward_seconds:15, rewind_seconds:1 });
   assert.deepEqual(result.favorites, []);
   assert.deepEqual(readdirSync(dir), ['loomtv-canonical.sqlite']);
   assert.ok(readFileSync(path).equals(before));

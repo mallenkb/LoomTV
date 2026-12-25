@@ -34,45 +34,48 @@ fn search_trigger(header: bool) -> ui.Id {
 
 fn local_input_id() -> ui.Id { local_search_id().child("input").child("query") }
 
-// Fold common Latin diacritics and decomposed accents. Keep non-Latin
-// characters intact and avoid rebuilding the string for ASCII-only titles.
+priv fn search_offset(offsets: str, i: u64) -> u64 {
+    (offsets.byte(i).to_u64() - 48) * 64 + offsets.byte(i + 1).to_u64() - 48
+}
+
+// The desktop search lowercases, applies NFKD, then removes combining marks
+// in U+0300..036F. Most titles need no lookup at all. Reuse the last page
+// for adjacent characters in one script.
 fn search_fold(text: str) -> str {
     let value = std.text.lower(text.trim())
     let ascii = true
     for i in 0..value.len() { if value.byte(i) >= 128 { ascii = false; break } }
     if ascii { return move value }
     let result: str = ""
-    for scalar in value.chars() {
-        if scalar >= 0x300 && scalar <= 0x36f { continue }
-        // Full-width ASCII is common in Japanese title metadata.
-        let cp: u32 = if scalar >= 0xff01 && scalar <= 0xff5e { scalar - 0xfee0 }
-            else if scalar == 0x3000 { ' ' } else { scalar }
-        let letter: u32 = if cp >= 0x1ea0 && cp <= 0x1ef9 {
-            // Vietnamese precomposed vowels with tone marks.
-            if cp <= 0x1eb7 { 'a' } else if cp <= 0x1ec7 { 'e' }
-            else if cp <= 0x1ecb { 'i' } else if cp <= 0x1ee3 { 'o' }
-            else if cp <= 0x1ef1 { 'u' } else { 'y' }
-        } else if cp >= 'A' && cp <= 'Z' { cp + 32 } else { match cp {
-            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 | 0x101 | 0x103 | 0x105 | 0x1ce => 'a'
-            0xe7 | 0x107 | 0x109 | 0x10b | 0x10d => 'c'
-            0x10f => 'd'
-            0xe8 | 0xe9 | 0xea | 0xeb | 0x113 | 0x115 | 0x117 | 0x119 | 0x11b => 'e'
-            0x11d | 0x11f | 0x121 | 0x123 => 'g'
-            0xec | 0xed | 0xee | 0xef | 0x129 | 0x12b | 0x12d | 0x12f | 0x1d0 => 'i'
-            0x13a | 0x13c | 0x13e => 'l'
-            0xf1 | 0x144 | 0x146 | 0x148 => 'n'
-            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0x14d | 0x14f | 0x151 | 0x1a1 | 0x1d2 => 'o'
-            0x155 | 0x157 | 0x159 => 'r'
-            0x15b | 0x15d | 0x15f | 0x161 | 0x219 => 's'
-            0x163 | 0x165 | 0x21b => 't'
-            0xf9 | 0xfa | 0xfb | 0xfc | 0x169 | 0x16b | 0x16d | 0x16f | 0x171 | 0x173 | 0x1b0 | 0x1d4 => 'u'
-            0xfd | 0xff | 0x177 => 'y'
-            0x17a | 0x17c | 0x17e => 'z'
-            _ => cp
-        } }
-        std.text.push_scalar(mut result, letter)
+    let page: u32 = 0xffffffff
+    let offsets = ""
+    let values = ""
+    for cp in value.chars() {
+        if cp < 128 { std.text.push_scalar(mut result, cp); continue }
+        if cp >= 0x300 && cp <= 0x36f { continue }
+        if cp >= 0xff01 && cp <= 0xff5e { std.text.push_scalar(mut result, cp - 0xfee0); continue }
+        if cp >= 0xac00 && cp <= 0xd7a3 {
+            let syllable = cp - 0xac00
+            std.text.push_scalar(mut result, 0x1100 + syllable / 588)
+            std.text.push_scalar(mut result, 0x1161 + (syllable / 28) % 21)
+            if syllable % 28 != 0 { std.text.push_scalar(mut result, 0x11a7 + syllable % 28) }
+            continue
+        }
+        if page != cp / 256 {
+            page = cp / 256
+            let (index, data) = search_decomposition_page(page)
+            offsets = move index
+            values = move data
+        }
+        if offsets != "" {
+            let pos = (cp % 256).to_u64() * 2
+            let start = search_offset(offsets, pos)
+            let end = search_offset(offsets, pos + 2)
+            if end > start { result.push(values[start..end]); continue }
+        }
+        std.text.push_scalar(mut result, cp)
     }
-    move result
+    result.trim()
 }
 
 // Attach provider-only episodes to one playable title. Keep the actual
@@ -227,7 +230,7 @@ fn local_search_action(mut s: State, move action: SearchAction, mut cmds: ui.Cmd
     }
 }
 
-priv fn search_divider(mut v: ui.View<Msg>, key: str) {
+fn search_divider(mut v: ui.View<Msg>, key: str) {
     let style = v.style(ui.Style { bg: .Some(white_overlay(if key == "input-line" { 0.16 } else { 0.12 })) })
     v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style })
 }
@@ -289,10 +292,19 @@ fn reveal_search_tile(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
 }
 
 fn reveal_search_result(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>) {
-    if s.search.reveal.is_none() || !s.searching || s.locked { return }
+    if s.locked { return }
+    let settings = s.page == .Settings && !s.prefs.child && s.detail is .None && s.settings.locate != ""
+    if !settings && (s.search.reveal.is_none() || !s.searching) { return }
     let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
     let .Some(slot) = runner.take_slot(ix) else { return }
     defer runner.restore_slot(ix, move slot)
+    if settings {
+        if scroll_to_setting(mut s, mut slot.session.scene) { slot.session.dirty = true }
+        if s.settings.locate != "" {
+            if slot.session.scene.needs_routes_step() { runner.wake_now() } else { s.settings.locate = "" }
+        }
+        return
+    }
     if reveal_search_tile(mut s, mut slot.session.scene) { slot.session.dirty = true }
     // A page change can reach the runner before its first layout.
     if !s.search.reveal.is_none() { runner.wake_now() }
@@ -378,10 +390,9 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
                     }
                     text_input(mut v, "query", search_placeholder(s.page), s.search.draft, .Fill, 46.0, .Plain,
                         |move value| .LocalSearch(.Change(move value)))
-                    if start < end {
-                        v.on_key(.Down, ui.Mods {}, .LocalSearch(.Result(start, grid.columns)))
-                        v.on_key(.Enter, ui.Mods {}, .LocalSearch(.OpenFirst))
-                    }
+                    // The current input and Return can arrive in one frame.
+                    v.on_key(.Down, ui.Mods {}, .LocalSearch(.Result(start, grid.columns)))
+                    v.on_key(.Enter, ui.Mods {}, .LocalSearch(.OpenFirst))
                 }
                 search_divider(mut v, "input-line")
                 v.row("kinds", ui.Box { h: .Fixed(48.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
