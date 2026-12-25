@@ -1,4 +1,4 @@
-#import <AppKit/AppKit.h>
+#import "form_input.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Quartz/Quartz.h>
 
@@ -40,6 +40,7 @@ static NSURL *secureURL(NSString *text) {
 // URL prompts keep playlist addresses and access parameters out of the catalog.
 uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return 0;
         if (kind == 0 || kind == 8) {
             NSOpenPanel *panel = NSOpenPanel.openPanel;
             panel.allowedContentTypes = kind == 8 ? @[UTTypeXML, [UTType typeWithFilenameExtension:@"xmltv"]] : @[[UTType typeWithFilenameExtension:@"m3u"],
@@ -54,18 +55,39 @@ uint64_t loom_media_input(uint64_t kind, uint8_t *out, size_t capacity) {
         prompt.messageText = titles[kind];
         prompt.informativeText = kind == 6 ? @"Send this search to the selected catalog provider." :
             kind == 5 ? @"Send this title to Cinemeta to find matching movies or series." :
-            kind == 4 ? @"Use a trusted Stremio manifest URL. LoomTV requests its catalog and direct HTTPS streams." :
+            kind == 4 ? @"Enter a trusted https:// or stremio:// manifest link. LoomTV uses HTTPS for catalogs and streams." :
             @"Enter an HTTPS address you trust. LoomTV only keeps the address for this session.";
-        NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
+        NSTextField *input = [[LoomFormField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
         input.placeholderString = (kind == 5 || kind == 6) ? @"Title" : kind == 4 ? @"https://example.org/manifest.json" : @"https://";
+        input.accessibilityLabel = (kind == 5 || kind == 6) ? @"Title" : @"HTTPS address";
         prompt.accessoryView = input;
-        prompt.window.initialFirstResponder = input;
-        [prompt addButtonWithTitle:@"Continue"];
+        BOOL titleSearch = kind == 5 || kind == 6;
+        [prompt addButtonWithTitle:titleSearch ? @"Search" : @"Continue"];
         [prompt addButtonWithTitle:@"Cancel"];
-        if ([prompt runModal] != NSAlertFirstButtonReturn) return 0;
-        NSString *text = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (kind == 5 || kind == 6) text = [text stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
-        return copyResult(text, out, capacity);
+        prompt.window.initialFirstResponder = input;
+        while (NSApp.isActive && [prompt runModal] == NSAlertFirstButtonReturn) {
+            NSString *text = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (kind == 4 && [text.lowercaseString hasPrefix:@"stremio://"]) {
+                text = [@"https://" stringByAppendingString:[text substringFromIndex:@"stremio://".length]];
+            }
+            if (!titleSearch && !secureURL(text)) {
+                prompt.informativeText = @"Enter an HTTPS address without a username, password or fragment.";
+                continue;
+            }
+            if (titleSearch && !text.length) {
+                prompt.informativeText = @"Enter a title to search.";
+                continue;
+            }
+            if (titleSearch) text = [text stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+            uint64_t size = copyResult(text, out, capacity);
+            if (size) {
+                input.stringValue = @"";
+                return size;
+            }
+            prompt.informativeText = titleSearch ? @"Use a shorter search." : @"Use a shorter address.";
+        }
+        input.stringValue = @"";
+        return 0;
     }
 }
 
@@ -156,6 +178,7 @@ int64_t loom_media_start(const uint8_t *url, size_t length, uint64_t download) {
         LoomTransfer *job = LoomTransfer.new;
         job.poster = coverMode(download);
         if (download == 1) {
+            if (!LoomCanPresentForm()) return 0;
             if (movie) return -2;
             NSSavePanel *picker = NSSavePanel.savePanel;
             picker.message = @"Save a direct video file under a new name. Existing files are never replaced.";
@@ -238,6 +261,7 @@ uint64_t loom_media_local(const uint8_t *path, size_t length, uint8_t *out, size
 static LoomPreview *preview;
 
 void loom_media_show(const uint8_t *path, size_t length, uint64_t reveal) {
+    if (!LoomCanPresentForm()) return;
     NSString *name = stringFrom(path, length);
     if (!name.absolutePath) return;
     NSURL *url = [NSURL fileURLWithPath:name];

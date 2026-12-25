@@ -23,7 +23,7 @@ class _Job:
         self.done = threading.Event()
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             'PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR',
-            'XDG_STATE_HOME', 'FFMPEG_PATH', 'LANG', 'LOOMTV_DATA_DIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}}
+            'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'APPDATA', 'FFMPEG_PATH', 'LANG', 'LOOMTV_DATA_DIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}}
         self.proc = subprocess.Popen(
             [node, '--no-warnings', str(entry)], cwd=entry.parent, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -68,6 +68,9 @@ def handle(op, slot, a, b):
         script = a.decode()
         if not re.fullmatch('[a-z-]{1,40}', script):
             return 0
+        if script in ('details', 'enrich'):
+            from provider_key import inject
+            b = inject(b, script)
         _jobs[slot] = _Job(script, b)
         return 1
     if op == 35:

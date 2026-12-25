@@ -1,0 +1,118 @@
+namespace loom
+
+fn tray_heading(mut v: ui.View<Msg>, label: str) {
+    let text = type_style(mut v, 12.0, ink(), true)
+    v.text_box("title", label, .Fill, .Fixed(16.0), text)
+}
+
+fn tray_card(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(white_overlay(0.10)), radius: 8.0, clip_children: true })
+}
+
+fn tray_option(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = control_style(mut v, key, ui.Style {
+        radius: 6.0, text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        bg: .Some(if active { ink() } else { white_overlay(0.0) }),
+        color: .Some(if active { black() } else { white_overlay(0.83) }),
+        hover_bg: .Some(if active { ink() } else { white_overlay(0.12) })
+    })
+    v.button_box(key, label, .Fill, .Fixed(32.0), style, move msg)
+    if active { v.describe(ui.SELECTED, label) }
+}
+
+fn tray_action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let style = control_style(mut v, key, ui.Style {
+        radius: 8.0, text_align: .Some(.Center), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ink()),
+        bg: .Some(white_overlay(0.08)), hover_bg: .Some(white_overlay(0.15))
+    })
+    v.button_box(key, label, .Fill, .Fixed(34.0), style, move msg)
+}
+
+fn tray_segments(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box { style: tray_card(mut v), gap: 2.0, pad: ui.Insets.all(2.0), h: .Fixed(36.0) }
+}
+
+fn player_menu_header(s: State, mut v: ui.View<Msg>) {
+    let section = s.player.section
+    let title = if section == 2 { "Subtitles" } else { "Playback settings" }
+    let heading = type_style(mut v, 16.0, ink(), true)
+    v.col("header", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("title", title, .Fill, .Fixed(22.0), heading)
+            let close = control_style(mut v, "close", ui.Style { radius: 14.0, hover_bg: .Some(white_overlay(0.10)) })
+            v.row("close", ui.Box { style: close, w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                glyph(s, mut v, "x", "x", 16.0)
+            }
+            v.on_click(.Transport(.Section(PLAYER_BAR)))
+            v.describe(0u8, "Close $title")
+        }
+        let tabs = tray_segments(mut v)
+        if section != 2 {
+            v.row("tabs", tabs) { mut v =>
+                tray_option(mut v, "audio", "Audio", section == 1, .Transport(.Section(1)))
+                tray_option(mut v, "video", "Video", section != 1, .Transport(.Section(0)))
+            }
+        } else if can_search_subtitles(s) {
+            let files = caption_browser_open(s) && s.captions.online
+            v.row("tabs", tabs) { mut v =>
+                tray_option(mut v, "tracks", "Subtitles", !files, .Captions(.Cancel))
+                tray_option(mut v, "files", "Open Subtitles", files, .Captions(.Online))
+            }
+        }
+    }
+}
+
+fn player_delay(s: State, mut v: ui.View<Msg>, subtitle: bool) {
+    if !subtitle { audio_sync_slider(s, mut v); return }
+    let ms = s.player.sub_delay
+    v.col("delay", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Subtitle delay")
+        v.row("buttons", ui.Box { gap: 4.0 }) { mut v =>
+            tray_action(mut v, "earlier", "−100 ms", .Transport(.CaptionDelay(ms - 100)))
+            tray_action(mut v, "reset", "$ms ms", .Transport(.CaptionDelay(0)))
+            v.describe(0u8, "Reset delay")
+            tray_action(mut v, "later", "+100 ms", .Transport(.CaptionDelay(ms + 100)))
+        }
+    }
+}
+
+fn player_subtitle_options(s: State, mut v: ui.View<Msg>) {
+    player_track_choices(s, s.player.subtitles, true, mut v)
+    if !s.prefs.child && !s.locked {
+        v.row("local", ui.Box { gap: 8.0 }) { mut v =>
+            tray_action(mut v, "add", "Add subtitle file", .AddSubtitle)
+            if can_find_captions(s) { tray_action(mut v, "find", "Find local files", .Captions(.Find)) }
+        }
+    }
+    player_delay(s, mut v, true)
+    let scale = s.player.sub_scale
+    v.col("size", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Subtitle size")
+        v.row("buttons", ui.Box { gap: 4.0 }) { mut v =>
+            tray_action(mut v, "smaller", "A−", .Transport(.CaptionSize(scale - 10)))
+            tray_action(mut v, "reset", "${scale}%", .Transport(.CaptionSize(100)))
+            v.describe(0u8, "Reset subtitle size")
+            tray_action(mut v, "larger", "A+", .Transport(.CaptionSize(scale + 10)))
+        }
+    }
+}
+
+fn player_chapter_list(s: State, mut v: ui.View<Msg>) {
+    let p = s.player
+    let card = tray_card(mut v)
+    v.col("chapters", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Chapters")
+        if p.chapter_titles.len() == 0 {
+            let muted_text = type_style(mut v, 12.0, muted(), false)
+            v.text("empty", "This video has no chapters.", muted_text)
+        } else {
+            v.col("list", ui.Box { style: card }) { mut v =>
+                for i in 0..p.chapter_titles.len() {
+                    let time = if i < p.chapter_times.len() { clock_text(p.chapter_times[i]) } else { "" }
+                    let title = if p.chapter_titles[i] == "" { "Chapter ${i + 1}" } else { p.chapter_titles[i].clone() }
+                    tray_choice(s, mut v, "chapter-$i", title, time, i == p.chapter, .Transport(.Chapter(i)))
+                }
+            }
+        }
+    }
+}

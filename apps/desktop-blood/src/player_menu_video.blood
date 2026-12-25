@@ -1,0 +1,226 @@
+namespace loom
+
+pub struct PlayerPicture { aspect: u64 = 0, crop: u64 = 0, rotation: u64 = 0 }
+@derive(Copy)
+enum PictureChoice { Aspect(u64), Crop(u64), Rotation(u64) }
+
+fn picture_command(choice: PictureChoice) -> str {
+    let ratios = ["-1", "4:3", "16:9", "16:10", "21:9", "5:4"]
+    match choice {
+        .Aspect(i) => {
+            if i >= ratios.len() { return "" }
+            "{\"command\":[\"set_property\",\"video-aspect-override\",\"${ratios[i]}\"]}\n"
+        }
+        .Rotation(i) => {
+            if i > 3 { return "" }
+            "{\"command\":[\"set_property\",\"video-rotate\",${i * 90}]}\n"
+        }
+        .Crop(i) => {
+            if i >= ratios.len() { return "" }
+            if i == 0 { return "{\"command\":[\"vf\",\"remove\",\"@loomcrop\"]}\n" }
+            // A labelled filter replaces only our own crop. Centre the crop
+            // against the decoded dimensions, including on resolution changes.
+            let ratio = ratios[i].replace(":", "/")
+            let crop = "@loomcrop:lavfi=[crop=w='min(iw,ih*$ratio)':h='min(ih,iw/($ratio))']"
+            "{\"command\":[\"vf\",\"add\",\"$crop\"]}\n"
+        }
+    }
+}
+
+fn change_picture(mut s: State, choice: PictureChoice) needs { Player } {
+    let command = picture_command(choice)
+    // The embedded renderer owns its filter chain and only accepts property
+    // changes. External mpv may already have user filters, so keep those.
+    if s.player.embedded && choice is .Crop(i) && command != "" {
+        command = if i == 0 { "{\"command\":[\"set_property\",\"vf\",\"\"]}\n" }
+            else { command.replace("\"vf\",\"add\"", "\"set_property\",\"vf\"") }
+    }
+    if command == "" { return }
+    if Player.write(command) != 1 { s.status = "Could not change the picture."; return }
+    match choice {
+        .Aspect(i) => s.player.picture.aspect = i
+        .Crop(i) => s.player.picture.crop = i
+        .Rotation(i) => s.player.picture.rotation = i
+    }
+}
+
+priv fn video_segment(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = control_style(mut v, key, ui.Style {
+        radius: 6.0, bg: .Some(white_overlay(if active { 0.2 } else { 0.0 })),
+        hover_bg: .Some(white_overlay(if active { 0.24 } else { 0.1 }))
+    })
+    // Avoid the button's horizontal padding in six-column groups.
+    let text = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(white_overlay(if active { 1.0 } else { 0.76 })), text_align: .Some(.Center) })
+    v.row(key, ui.Box { style, w: .Fill, h: .Fixed(30.4), align: .Center }) { mut v =>
+        v.text_box("label", label, .Fill, .Fixed(18.0), text)
+    }
+    v.on_click(move msg)
+    v.describe(if active { ui.SELECTED } else { 0u8 }, label)
+}
+
+priv fn video_group(mut v: ui.View<Msg>) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(white_overlay(0.08)), radius: 8.0 })
+    ui.Box { style, gap: 2.0, pad: ui.Insets.all(2.0) }
+}
+
+priv fn picture_ratio(mut v: ui.View<Msg>, crop: bool, selected: u64) {
+    let labels = [if crop { "None" } else { "Default" }, "4:3", "16:9", "16:10", "21:9", "5:4"]
+    let group = video_group(mut v)
+    v.row(if crop { "crop" } else { "aspect" }, group) { mut v =>
+        for i in 0..labels.len() {
+            let choice: PictureChoice = if crop { .Crop(i) } else { .Aspect(i) }
+            video_segment(mut v, "ratio-$i", labels[i], i == selected, .Transport(.Picture(choice)))
+        }
+    }
+}
+
+priv fn picture_options(p: PlayerState, mut v: ui.View<Msg>) {
+    let card = tray_card(mut v)
+    let label = type_style(mut v, 12.0, white_overlay(0.76), false)
+    v.col("picture", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Picture")
+        v.col("controls", ui.Box { gap: 12.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.col("aspect-mode", ui.Box { gap: 6.0 }) { mut v =>
+                v.text_box("label", "Aspect ratio", .Fill, .Fixed(16.0), label)
+                picture_ratio(mut v, false, p.picture.aspect)
+            }
+            v.col("crop-mode", ui.Box { gap: 6.0 }) { mut v =>
+                v.text_box("label", "Crop", .Fill, .Fixed(16.0), label)
+                picture_ratio(mut v, true, p.picture.crop)
+            }
+            v.col("rotate-mode", ui.Box { gap: 6.0 }) { mut v =>
+                v.text_box("label", "Rotation", .Fill, .Fixed(16.0), label)
+                let rotation = video_group(mut v)
+                v.row("rotation", rotation) { mut v =>
+                    for i in 0..4 {
+                        video_segment(mut v, "rotate-$i", "${i * 90}°", p.picture.rotation == i, .Transport(.Picture(.Rotation(i))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn display_sleep(s: State, mut v: ui.View<Msg>) {
+    let minutes = s.prefs.display_awake_minutes
+    let card = tray_card(mut v)
+    let note = type_style(mut v, 11.0, white_overlay(0.6), false)
+    let state = type_style(mut v, 10.0, white_overlay(0.6), false)
+    let durations: Vec<u64> = [0, 15, 30, 45, 60, 90, 120]
+    let names = ["Never", "15m", "30m", "45m", "1h", "1.5h", "2h"]
+    v.col("sleep", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            tray_heading(mut v, "Display sleep")
+            v.text("state", display_sleep_label(s.player, minutes), state)
+        }
+        v.col("controls", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+            let group = video_group(mut v)
+            v.col("durations", group) { mut v =>
+                for row in 0..2 {
+                    v.row("row-$row", ui.Box { gap: 2.0 }) { mut v =>
+                        for col in 0..4 {
+                            let i = row * 4 + col
+                            if i < durations.len() {
+                                video_segment(mut v, "duration-$i", names[i], minutes == durations[i], .Settings(.DisplayAwake(durations[i])))
+                            } else { v.rect("filler", ui.Box { w: .Fill, h: .Fixed(30.4) }) }
+                        }
+                    }
+                }
+            }
+            let hint = if minutes == 0 { "The display stays awake while a video plays." }
+                else { "Playback pauses when the timer ends. Pausing resets the countdown." }
+            v.text_box("hint", hint, .Fill, .Hug, note)
+        }
+    }
+}
+
+priv fn playback_info_row(mut v: ui.View<Msg>, key: str, value: str) {
+    if value == "" { return }
+    let label = type_style(mut v, 12.0, white_overlay(0.7), false)
+    let text = type_style(mut v, 12.0, white_overlay(0.86), false)
+    if value.len() > 24 {
+        v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+            v.text_box("name", key, .Fill, .Fixed(16.0), label)
+            v.text_box("value", value, .Fill, .Hug, text)
+        }
+    } else {
+        v.row(key, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text_box("name", key, .Fill, .Fixed(16.0), label)
+            v.text("value", value, text)
+        }
+    }
+}
+
+priv fn active_video_label(p: PlayerState) -> str {
+    for track in p.video { if track.selected { return track.name.clone() } }
+    "Not selected"
+}
+
+priv fn playback_information(p: PlayerState, mut v: ui.View<Msg>) {
+    tray_heading(mut v, "Playback information")
+    v.col("info", ui.Box { gap: 8.0 }) { mut v =>
+        playback_info_row(mut v, "Engine", "mpv")
+        playback_info_row(mut v, "Mode", if p.embedded { "Native" } else { "External" })
+        playback_info_row(mut v, "Video", active_video_label(p))
+        let spec = p.video_specs
+        if spec.width > 0 && spec.height > 0 { playback_info_row(mut v, "Resolution", "${spec.width} × ${spec.height}") }
+        playback_info_row(mut v, "Video format", spec.codec)
+        playback_info_row(mut v, "Color", spec.color)
+        if spec.fps > 0 { playback_info_row(mut v, "Frame rate", video_fps(spec.fps)) }
+        if spec.bitrate > 0 { playback_info_row(mut v, "Bitrate", "${spec.bitrate} kbps") }
+        playback_info_row(mut v, "Audio", p.audio_track)
+        playback_info_row(mut v, "Subtitles", p.sub_track)
+    }
+}
+
+fn player_video_options(s: State, mut v: ui.View<Msg>) {
+    let p = s.player
+    let adult = !s.prefs.child && !s.locked
+    let card = tray_card(mut v)
+    let soft = type_style(mut v, 14.0, white_overlay(0.70), false)
+    v.col("video-tracks", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Video track")
+        v.col("list", ui.Box { style: card }) { mut v =>
+            if p.video.len() == 0 || !adult {
+                v.row("status", ui.Box { pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                    let label = if p.video.len() == 0 { "No video tracks found" } else { active_video_label(p) }
+                    v.text_box("name", label, .Fill, .Fixed(20.0), soft)
+                }
+            } else {
+                for track in p.video {
+                    tray_choice(s, mut v, "track-${track.id}", track.name, "", track.selected, .Transport(.VideoTrack(track.id)))
+                }
+            }
+        }
+    }
+    if adult { picture_options(p, mut v) }
+    v.col("speed", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Speed")
+        v.col("controls", ui.Box { style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+            let group = video_group(mut v)
+            let rates: Vec<u64> = [50, 75, 100, 125, 150, 200]
+            let names = ["0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"]
+            v.row("rates", group) { mut v =>
+                for i in 0..rates.len() {
+                    video_segment(mut v, "speed-$i", names[i], p.speed == rates[i], .Transport(.Speed(rates[i])))
+                }
+            }
+        }
+    }
+    if adult { display_sleep(s, mut v) }
+    v.col("advanced", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Advanced")
+        v.col("controls", ui.Box { gap: 12.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+            let local = adult && !live_playback(s) && is_local_media_path(s.playing) && p.duration > 0
+            if local {
+                tray_action(mut v, "markers", "Correct automatic skip timing", .Transport(.Section(4)))
+                let line = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
+                v.rect("divider", ui.Box { h: .Fixed(1.0), w: .Fill, style: line })
+            }
+            playback_information(p, mut v)
+            if !live_playback(s) { tray_action(mut v, "chapters", "Chapters", .Transport(.Section(3))) }
+            if local { tray_action(mut v, "preview", "Preview", .Previews(.Open)) }
+        }
+    }
+}

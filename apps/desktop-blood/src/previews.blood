@@ -4,6 +4,7 @@ namespace loom
 // the poster cache or profile backups. The window owns one temporary texture.
 struct Previews {
     active: bool = false
+    hover: bool = false
     generation: u64 = 0
     selected: u64 = 0
     requested: u64 = 0
@@ -18,7 +19,7 @@ struct PreviewRequest { path: str, seconds: u64 }
 @derive(std.Json)
 struct PreviewFrame { pixels: str }
 
-enum PreviewAction { Open, Select(u64), Retry, Jump, Cancel }
+enum PreviewAction { Open, Select(u64), Retry, Jump, Cancel, Hover(u64), Leave }
 
 fn preview_allowed(s: State) -> bool {
     !s.locked && !s.prefs.child && s.player.running && s.player.duration > 0 && is_local_media_path(s.playing)
@@ -27,6 +28,8 @@ fn preview_allowed(s: State) -> bool {
 fn preview_open(s: State) -> bool {
     s.previews.active && s.previews.generation == s.generation && preview_allowed(s)
 }
+
+fn explicit_preview(s: State) -> bool { preview_open(s) && !s.previews.hover }
 
 fn preview_time(seconds: u64, duration: u64) -> u64 {
     if duration == 0 { return 0 }
@@ -48,6 +51,10 @@ priv fn close_preview(mut s: State) needs { WorkerHost } {
     s.previews = Previews {}
 }
 
+fn leave_preview(mut s: State) needs { WorkerHost } {
+    if s.previews.hover { close_preview(mut s) }
+}
+
 fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost, Player } {
     if msg is .Open {
         if !preview_allowed(s) { return }
@@ -58,7 +65,22 @@ fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost, Pl
         request_frame(mut s)
         return
     }
-    if !preview_open(s) { return }
+    if msg is .Leave { leave_preview(mut s); return }
+    if msg is .Hover(seconds) {
+        if !preview_allowed(s) || !s.player.embedded || s.player.controls_hidden ||
+            s.player.section != PLAYER_BAR || explicit_preview(s) { return }
+        let target = preview_time(seconds, s.player.duration)
+        if !preview_open(s) {
+            close_preview(mut s)
+            s.previews = Previews { active: true, hover: true, generation: s.generation, selected: target }
+            request_frame(mut s)
+        } else if target != s.previews.selected {
+            s.previews.selected = target
+            if !s.previews.running { request_frame(mut s) }
+        }
+        return
+    }
+    if !explicit_preview(s) { return }
     match move msg {
         .Select(seconds) => {
             let target = preview_time(seconds, s.player.duration)
@@ -73,13 +95,13 @@ fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost, Pl
         }
         .Retry => if !s.previews.running { request_frame(mut s) }
         .Cancel => close_preview(mut s)
-        .Open => {}
+        .Open | .Leave | .Hover(_) => {}
     }
 }
 
 fn previews_poll(mut s: State) -> bool needs { WorkerHost } {
     if !s.previews.active { return false }
-    if !preview_open(s) {
+    if !preview_open(s) || (s.previews.hover && (!s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR)) {
         close_preview(mut s)
         return true
     }
@@ -142,7 +164,7 @@ fn sync_preview(mut p: Previews, mut texture: Option<ui.ImageId>, mut window: ui
     true
 }
 
-// The embedded player reserves the lower 204 points for all controls.
+// The external player keeps a separate preview panel in the library window.
 fn previews_panel(s: State, mut v: ui.View<Msg>) {
     let strip = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(22.0, 14.0) })
     let text = type_style(mut v, 14.0, ink(), true)

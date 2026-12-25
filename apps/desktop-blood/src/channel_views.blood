@@ -152,9 +152,7 @@ priv fn live_picker(s: State, mut v: ui.View<Msg>, key: str, menu: GuideMenu, wi
     v.describe(0u8, key)
 }
 
-priv fn live_options(s: State, mut v: ui.View<Msg>) {
-    let g = s.hub.guide
-    if g.menu == .Closed { return }
+fn live_menu_options(g: Guide) -> Vec<str> {
     let options: Vec<str> = match g.menu {
         .Collection => ["All channels", "Favorites", "Recently watched"]
         .Availability => ["All channels", "Hide geo-blocked", "Only geo-blocked"]
@@ -165,12 +163,21 @@ priv fn live_options(s: State, mut v: ui.View<Msg>) {
     }
     if g.menu == .Group { for name in g.groups { options.push(name.clone()) } }
     if g.menu == .Subcategory { for name in g.subcategories { options.push(name.clone()) } }
+    move options
+}
+
+priv fn live_options(s: State, mut v: ui.View<Msg>) {
+    let g = s.hub.guide
+    if g.menu == .Closed { return }
+    let options = live_menu_options(g)
     let current = live_choice(s.hub, g.menu)
     let style = v.style(ui.Style { bg: .Some(panel()), radius: 14.0 })
     v.col("menu", ui.Box { w: .Fixed(260.0), style, gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
         if g.menu == .Group || g.menu == .Subcategory {
-            v.field("find", if g.menu == .Group { "Search groups" } else { "Search subcategories" }, g.group_search, ui.FieldSpec {},
-                |move text| .MediaOp(.Guide(.Search(move text))))
+            let placeholder = if g.menu == .Group { "Search groups" } else { "Search subcategories" }
+            text_input(mut v, "find", placeholder, g.group_search, .Fill, 36.0, .Search, |move text| .MediaOp(.Guide(.Search(move text))))
+            v.on_key(.Escape, ui.Mods {}, .MediaOp(.Guide(.Menu(g.menu))))
+            v.on_key(.Enter, ui.Mods {}, .Input(.Group))
         }
         let query = std.text.lower(g.group_search.trim())
         let count: u64 = 0
@@ -218,16 +225,18 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
                     bg: .Some(ui.Color.from_rgb(0x0a0a0c, 1.0)), border: .Some(ui.Color.from_rgb(0x222224, 1.0)),
                     border_w: 1.0, radius: 20.0
                 })
-                let input = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
                 let w = std.num.min<f32>(352.0, width * 0.48)
                 v.row("search", ui.Box { style: field, w: .Fixed(w), h: .Fixed(40.0), gap: 12.0,
                     pad: ui.Insets.xy(17.0, 0.0), align: .Center }) { mut v =>
                     glyph(s, mut v, "search-icon", "search", 16.0)
-                    v.field("query", "Search channels", s.hub.filter, ui.FieldSpec { style: input, w: .Fill },
+                    text_input(mut v, "query", "Search channels", s.hub.filter, .Fill, 36.0, .Plain,
                         |move q| .MediaOp(.Filter(move q)))
+                    v.on_key(.Escape, ui.Mods {}, .MediaOp(.Filter("")))
+                    v.on_key(.Enter, ui.Mods {}, .Input(.Live))
                     if s.hub.filter != "" {
                         glyph(s, mut v, "clear", "x", 16.0)
                         v.on_click(.MediaOp(.Filter("")))
+                        v.describe(0u8, "Clear channel search")
                     }
                 }
             }

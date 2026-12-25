@@ -1,0 +1,419 @@
+namespace loom
+
+// A draft belongs to the palette. Keep the library's scroll position and
+// filters unchanged until the user closes it or opens a matching title.
+struct SearchEntry {
+    index: u64
+    kind: u64
+    text: str = ""
+}
+
+struct LocalSearch {
+    from_header: bool = false
+    draft: str = ""
+    kind: u64 = 0
+    entries: Vec<SearchEntry> = []
+    results: Vec<u64> = []
+    offset: u64 = 0
+    generation: u64 = 0
+    retained: u64 = 0
+    reveal: ui.Id = ui.Id.none()
+}
+
+enum SearchAction { Change(str), Filter(u64), Focus(ui.Id), Result(u64, u64), Page(u64), OpenFirst, Close }
+
+fn local_search_id() -> ui.Id {
+    ui.key("loom").child("stage").child("library-search").child("position").child("dialog")
+}
+
+fn search_trigger(header: bool) -> ui.Id {
+    let desktop = ui.key("loom").child("stage").child("desktop")
+    if header { return desktop.child("body").child("surface").child("header").child("Search library") }
+    desktop.child("sidebar").child("nav").child("links").child("Search library")
+}
+
+fn local_input_id() -> ui.Id { local_search_id().child("input").child("query") }
+
+// Fold common Latin diacritics and decomposed accents. Keep non-Latin
+// characters intact and avoid rebuilding the string for ASCII-only titles.
+fn search_fold(text: str) -> str {
+    let value = std.text.lower(text.trim())
+    let ascii = true
+    for i in 0..value.len() { if value.byte(i) >= 128 { ascii = false; break } }
+    if ascii { return move value }
+    let result: str = ""
+    for scalar in value.chars() {
+        if scalar >= 0x300 && scalar <= 0x36f { continue }
+        // Full-width ASCII is common in Japanese title metadata.
+        let cp: u32 = if scalar >= 0xff01 && scalar <= 0xff5e { scalar - 0xfee0 }
+            else if scalar == 0x3000 { ' ' } else { scalar }
+        let letter: u32 = if cp >= 0x1ea0 && cp <= 0x1ef9 {
+            // Vietnamese precomposed vowels with tone marks.
+            if cp <= 0x1eb7 { 'a' } else if cp <= 0x1ec7 { 'e' }
+            else if cp <= 0x1ecb { 'i' } else if cp <= 0x1ee3 { 'o' }
+            else if cp <= 0x1ef1 { 'u' } else { 'y' }
+        } else if cp >= 'A' && cp <= 'Z' { cp + 32 } else { match cp {
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 | 0x101 | 0x103 | 0x105 | 0x1ce => 'a'
+            0xe7 | 0x107 | 0x109 | 0x10b | 0x10d => 'c'
+            0x10f => 'd'
+            0xe8 | 0xe9 | 0xea | 0xeb | 0x113 | 0x115 | 0x117 | 0x119 | 0x11b => 'e'
+            0x11d | 0x11f | 0x121 | 0x123 => 'g'
+            0xec | 0xed | 0xee | 0xef | 0x129 | 0x12b | 0x12d | 0x12f | 0x1d0 => 'i'
+            0x13a | 0x13c | 0x13e => 'l'
+            0xf1 | 0x144 | 0x146 | 0x148 => 'n'
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0x14d | 0x14f | 0x151 | 0x1a1 | 0x1d2 => 'o'
+            0x155 | 0x157 | 0x159 => 'r'
+            0x15b | 0x15d | 0x15f | 0x161 | 0x219 => 's'
+            0x163 | 0x165 | 0x21b => 't'
+            0xf9 | 0xfa | 0xfb | 0xfc | 0x169 | 0x16b | 0x16d | 0x16f | 0x171 | 0x173 | 0x1b0 | 0x1d4 => 'u'
+            0xfd | 0xff | 0x177 => 'y'
+            0x17a | 0x17c | 0x17e => 'z'
+            _ => cp
+        } }
+        std.text.push_scalar(mut result, letter)
+    }
+    move result
+}
+
+// Attach provider-only episodes to one playable title. Keep the actual
+// file as the search target when that episode exists in the library.
+struct SearchEpisodes {
+    ready: bool = false
+    first: Map<u64, u64> = Map.new<u64, u64>()
+    files: Map<str, bool> = Map.new<str, bool>()
+}
+
+priv fn index_search_episodes(s: State, mut episodes: SearchEpisodes) {
+    episodes.ready = true
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if item.kind != "Series" { continue }
+        let .Some(t) = title_for_item(s, i) else { continue }
+        if !episodes.first.contains(t) { episodes.first.insert(t, i) }
+        episodes.files.insert("$t/${item.episode_order}", true)
+    }
+}
+
+fn search_text(s: State, i: u64, mut episodes: SearchEpisodes) -> str {
+    if s.locked || !child_item(s, i) { return "" }
+    let item = s.items[i]
+    let text = "${item.title} ${item.year} ${item.episode} ${item.episode_title} ${item.description} ${media_name(item.path)}"
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        text.push(" ${info.title} ${info.year} ${info.summary} ${info.content_rating}")
+        for genre in info.genres { text.push(" $genre") }
+        for person in info.cast { text.push(" ${person.name} ${person.role}") }
+        for person in info.crew { text.push(" ${person.name} ${person.role}") }
+        if item.kind == "Series" && info.episodes.len() > 0 {
+            if !episodes.ready { index_search_episodes(s, mut episodes) }
+            let first = episodes.first.get_cloned(t) == .Some(i)
+            for ep in info.episodes {
+                if ep.order != item.episode_order && (!first || episodes.files.contains("$t/${ep.order}")) { continue }
+                text.push(" ${ep.title} ${ep.summary} ${ep.air_date} S${two_digits(ep.order / 1000)}E${two_digits(ep.order % 1000)}")
+                if !first { break }
+            }
+        }
+    }
+    search_fold(text)
+}
+
+// filter_items rebuilds the index on a library change. A series may have
+// several matching files, so collapse episodes only after checking the query.
+fn refresh_search(mut s: State) {
+    let phrase = search_fold(s.search.draft)
+    let episodes = SearchEpisodes {}
+    s.search.reveal = ui.Id.none()
+    s.search.offset = 0
+    s.search.generation += 1
+    let matches = Vec.new<u64>()
+    let series = Vec.new<u64>()
+    let films = Vec.new<u64>()
+    let seen = Map.new<str, bool>()
+    if !s.locked && phrase != "" {
+        // Keep opening the palette cheap on large libraries. Materialize
+        // searchable fields on demand and retain at most 4 MiB per session.
+        let entries = std.mem.replace(mut s.search.entries, Vec.new<SearchEntry>())
+        for entry in mut entries {
+            let i = entry.index
+            if !child_item(s, i) || (s.search.kind != 0 && entry.kind != s.search.kind) { continue }
+            if entry.text == "" {
+                let text = search_text(s, i, mut episodes)
+                let matched = text.contains(phrase)
+                if s.search.retained + text.len() + 64 <= 4194304 {
+                    s.search.retained += text.len() + 64
+                    entry.text = move text
+                }
+                if !matched { continue }
+            } else if !entry.text.contains(phrase) { continue }
+            if s.items[i].kind == "Series" {
+                let key = title_key(s.items[i])
+                if seen.contains(key) { continue }
+                seen.insert(move key, true)
+            }
+            // Modern Home supplies anime, TV and movies in that order.
+            // Within a media type, keep the library's source order.
+            if s.page == .Home && entry.kind == 1 { films.push(i) }
+            else if s.page == .Home && entry.kind == 2 { series.push(i) }
+            else { matches.push(i) }
+        }
+        s.search.entries = move entries
+    }
+    for i in series { matches.push(i) }
+    for i in films { matches.push(i) }
+    s.search.results = move matches
+}
+
+fn start_search(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.locked || details_modal_open(s) { return }
+    let scope: Page = if s.detail is .Some(i) && i < s.items.len() {
+        if is_anime(s, i) { .Anime } else if s.items[i].kind == "Series" { .Series } else { .Movies }
+    } else { s.page }
+    let kind: u64 = match scope { .Movies => 1, .Series => 2, .Anime => 3, _ => 0 }
+    s.search = LocalSearch { draft: s.query.clone(), kind }
+    s.searching = true
+    let featured = s.browse.featured
+    filter_items(mut s)
+    if featured is .Some(i) { hero_select(mut s, i) }
+    cmds.focus(local_input_id())
+}
+
+fn finish_search(mut s: State, apply: bool, mut cmds: ui.Cmds<Msg>) {
+    if !s.searching { return }
+    s.searching = false
+    let search = std.mem.replace(mut s.search, LocalSearch {})
+    if apply && has_catalog(s.page) && s.detail is .None && s.query != search.draft.trim() {
+        s.query = search.draft.trim()
+        s.offset = 0
+        filter_items(mut s)
+    }
+    cmds.focus(ui.Id.none())
+}
+
+fn local_search_action(mut s: State, move action: SearchAction, mut cmds: ui.Cmds<Msg>) {
+    if !s.searching || s.locked { return }
+    s.search.reveal = ui.Id.none()
+    match move action {
+        .Change(value) => { s.search.draft = move value; refresh_search(mut s) }
+        .Filter(kind) => {
+            if kind > 3 { return }
+            s.search.kind = kind
+            refresh_search(mut s)
+            cmds.focus(local_input_id())
+        }
+        .Page(first) => {
+            if first >= s.search.results.len() { return }
+            s.search.offset = first
+            cmds.focus(local_input_id())
+        }
+        .Focus(id) => cmds.focus(id)
+        .Result(pos, columns) => {
+            if columns == 0 || pos >= s.search.results.len() || !child_item(s, s.search.results[pos]) { return }
+            s.search.offset = pos / PAGE_SIZE * PAGE_SIZE
+            s.search.reveal = search_tile_id(s.search, pos, columns)
+            cmds.focus(s.search.reveal)
+        }
+        .OpenFirst => {
+            let pos = s.search.offset
+            if pos < s.search.results.len() {
+                let i = s.search.results[pos]
+                if child_item(s, i) { cmds.send(.Detail(i)) }
+            }
+        }
+        .Close => {
+            let origin = search_trigger(s.search.from_header)
+            finish_search(mut s, true, mut cmds)
+            cmds.focus(origin)
+        }
+    }
+}
+
+priv fn search_divider(mut v: ui.View<Msg>, key: str) {
+    let style = v.style(ui.Style { bg: .Some(white_overlay(if key == "input-line" { 0.16 } else { 0.12 })) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style })
+}
+
+priv fn search_filter(s: State, mut v: ui.View<Msg>, title: str, kind: u64) {
+    let active = kind == s.search.kind
+    let capsule = control_style(mut v, title, ui.Style {
+        radius: 16.0, hover_bg: .Some(white_overlay(0.12))
+    })
+    let weight = v.spring("selected-$title", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let color = ui.Color.from_rgb(0xb7b7b9, 1.0).mix_srgb(black(), weight)
+    let text = type_style(mut v, 12.0, color, true)
+    v.stack(title, ui.Box { w: .Hug, h: .Fixed(32.0), style: capsule }) { mut v =>
+        if active { selection_capsule(mut v, "search-type", 16.0) }
+        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(16.0, 0.0), align: .Center }) { mut v =>
+            v.text("title", title, text)
+        }
+    }
+    v.on_click(.LocalSearch(.Filter(kind)))
+    v.describe(if active { ui.SELECTED } else { 0u8 }, title)
+}
+
+fn search_results_key(search: LocalSearch) -> str {
+    "results-${search.generation}-${search.offset}"
+}
+
+// Keep focus on the actual poster link. The host reveals it when its row
+// scrolls off screen, and the search field retains its native editing keys.
+fn search_tile_id(search: LocalSearch, pos: u64, columns: u64) -> ui.Id {
+    if pos >= search.results.len() || pos < search.offset { return local_input_id() }
+    let first = pos - (pos - search.offset) % columns
+    local_search_id().child(search_results_key(search)).index(first).index(search.results[pos])
+}
+
+// Blood can only focus a visible tile. Once the results page is laid out,
+// reveal the selected poster in its own scroll view, then let the next frame
+// resolve focus. Wheel and trackpad scrolling never set a reveal request.
+fn reveal_search_tile(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let target = s.search.reveal
+    if target.is_none() || !s.searching || s.locked { return false }
+    let list = local_search_id().child(search_results_key(s.search))
+    let .Some(area) = scene.rect_of(list) else {
+        if !scene.needs_routes_step() { s.search.reveal = ui.Id.none() }
+        return false
+    }
+    s.search.reveal = ui.Id.none()
+    let .Some(tile) = scene.rect_of(target) else { return false }
+    let .Some(range) = scene.scroll_range(area.x + area.w * 0.5, area.y + area.h * 0.5) else { return false }
+    if range.key != list.bits { return false }
+    let above = tile.y - area.y - 20.0
+    let below = tile.y + tile.h - (area.y + area.h - 20.0)
+    let dy = if above < 0.0 || tile.h > area.h - 40.0 { above } else { std.num.max<f32>(0.0, below) }
+    if dy == 0.0 || !scene.eph.scroll_by(list, dy, range.most, scene.now_ns) { return false }
+    if scene.focused().is_none() && scene.authority.right(target.bits) is .Some(right) && right.enabled {
+        scene.pending_focus = .Some(right.target)
+    }
+    scene.invalidate()
+    true
+}
+
+fn reveal_search_result(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>) {
+    if s.search.reveal.is_none() || !s.searching || s.locked { return }
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(slot) = runner.take_slot(ix) else { return }
+    defer runner.restore_slot(ix, move slot)
+    if reveal_search_tile(mut s, mut slot.session.scene) { slot.session.dirty = true }
+    // A page change can reach the runner before its first layout.
+    if !s.search.reveal.is_none() { runner.wake_now() }
+}
+
+priv fn search_grid(s: State, mut v: ui.View<Msg>, grid: PosterGrid, end: u64, height: f32) {
+    let start = s.search.offset
+    let cols = grid.columns
+    v.scroll(search_results_key(s.search), ui.Box { h: .Fixed(height), pad: ui.Insets.all(20.0), gap: grid.gap }) { mut v =>
+        for row in start..end {
+            if (row - start) % cols != 0 { continue }
+            v.row_ix(row, ui.Box { gap: grid.gap, h: .Fixed(grid.height) }) { mut v =>
+                for j in 0..cols {
+                    let pos = row + j
+                    if pos >= end { break }
+                    let i = s.search.results[pos]
+                    if !child_item(s, i) { continue }
+                    tile(s, i, grid.cell, mut v)
+                    // Blood resolves deferred focus on a new page only for buttons
+                    // or input handlers. Keep the tile’s own click and key bindings.
+                    v.on_input(|move event| .Pass)
+                    let last = s.search.results.len() - 1
+                    if pos < cols { v.on_key(.Up, ui.Mods {}, .LocalSearch(.Focus(local_input_id()))) }
+                    else { v.on_key(.Up, ui.Mods {}, .LocalSearch(.Result(pos - cols, cols))) }
+                    v.on_key(.Down, ui.Mods {}, .LocalSearch(.Result(std.num.min<u64>(pos + cols, last), cols)))
+                    if pos > 0 { v.on_key(.Left, ui.Mods {}, .LocalSearch(.Result(pos - 1, cols))) }
+                    if pos < last { v.on_key(.Right, ui.Mods {}, .LocalSearch(.Result(pos + 1, cols))) }
+                    v.on_key(.Home, ui.Mods {}, .LocalSearch(.Result(0, cols)))
+                    v.on_key(.End, ui.Mods {}, .LocalSearch(.Result(last, cols)))
+                }
+            }
+        }
+    }
+}
+
+priv fn search_placeholder(page: Page) -> str {
+    match page {
+        .Movies => "Search movies"
+        .Series => "Search TV shows"
+        .Anime => "Search anime"
+        .Favorites => "Search My List"
+        .History => "Search history"
+        .Pinned => "Search pinned titles"
+        _ => "Search your library"
+    }
+}
+
+fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
+    let open = v.spring("search-open", if s.searching && !s.locked { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    if s.locked || !s.searching { return }
+    let width = std.num.min<f32>(1040.0, v.width() - 32.0)
+    let top = v.height() * 0.12 + 6.0*(1.0-open)
+    // Use a native alpha track: the engine admits a newly focused text field
+    // during its parent's entrance, even on the first transparent frame.
+    let overlay = v.style(ui.Style {
+        overlay: true, blocks_input: true, fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter)
+        bg: .Some(ui.Color.from_rgb(0, 0.967))
+    })
+    let surface = v.style(ui.Style {
+        overlay: true, blocks_input: true, frost: 1.0, radius: 16.0, clip_children: true,
+        border_w: 1.0, border: .Some(white_overlay(0.09)), bg: .Some(ui.Color.from_rgb(0x272727, 0.50)),
+    })
+    let soft = type_style(mut v, 14.0, muted(), false)
+    let note = type_style(mut v, 12.0, muted(), false)
+    let grid = poster_grid(width - 42.0, poster_scale(s), grid_spacing(s))
+    let total = s.search.results.len()
+    let start = s.search.offset
+    let end = std.num.min<u64>(total, start + PAGE_SIZE)
+    let footer: f32 = if total > PAGE_SIZE { 46.0 } else { 32.0 }
+    let rows = (end - start + grid.columns - 1) / grid.columns
+    let content = std.num.min<f32>(v.height() * 0.80 - 100.0 - footer, rows.to_f32() * (grid.height + grid.gap) - grid.gap + 40.0)
+    v.stack("library-search", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.LocalSearch(.Close))
+        v.col("position", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
+            v.col("dialog", ui.Box { style: surface, w: .Fixed(width), pad: ui.Insets.all(1.0) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .LocalSearch(.Close))
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .LocalSearch(.Focus(local_input_id())))
+                v.row("input", ui.Box { h: .Fixed(47.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                    let icon_style = v.style(ui.Style { opacity: 0.38 })
+                    v.row("icon", ui.Box { style: icon_style, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
+                        glyph(s, mut v, "search", "search", 16.0)
+                    }
+                    text_input(mut v, "query", search_placeholder(s.page), s.search.draft, .Fill, 46.0, .Plain,
+                        |move value| .LocalSearch(.Change(move value)))
+                    if start < end {
+                        v.on_key(.Down, ui.Mods {}, .LocalSearch(.Result(start, grid.columns)))
+                        v.on_key(.Enter, ui.Mods {}, .LocalSearch(.OpenFirst))
+                    }
+                }
+                search_divider(mut v, "input-line")
+                v.row("kinds", ui.Box { h: .Fixed(48.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                    search_filter(s, mut v, "All", 0)
+                    if !s.prefs.child { search_filter(s, mut v, "Anime", 3) }
+                    search_filter(s, mut v, "Series", 2)
+                    search_filter(s, mut v, "Movies", 1)
+                }
+                search_divider(mut v, "tabs-line")
+                if start < end {
+                    search_grid(s, mut v, grid, end, content)
+                } else {
+                    let prompt = if s.search.draft.trim() == "" { "Type a title to search." }
+                        else if s.scan.active { "Loading your library..." } else { "No local matches found." }
+                    v.row("blank", ui.Box { h: .Fixed(108.0), align: .Center, justify: .Center }) { mut v =>
+                        v.text("message", prompt, soft)
+                    }
+                }
+                search_divider(mut v, "footer-line")
+                // The hero controls occupy a separate native overlay. Keep the
+                // shortcut legend opaque so they cannot show through the text.
+                let legend = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)) })
+                v.row("help", ui.Box { style: legend, h: .Fixed(footer), align: .Center, pad: ui.Insets.xy(20.0, 0.0), gap: 10.0 }) { mut v =>
+                    v.text("help", "Arrow keys navigate · Return opens · Esc closes", note)
+                    if total > PAGE_SIZE {
+                        v.space()
+                        if start >= PAGE_SIZE { action(s, mut v, "prev", "Previous", false, .LocalSearch(.Page(start - PAGE_SIZE))) }
+                        v.text("count", "${start+1}–$end of $total", note)
+                        if end < total { action(s, mut v, "next", "Next", false, .LocalSearch(.Page(end))) }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -10,4 +10,6 @@ for (const name of ['creditCardClassifier', 'movieCreditsDetector', 'fingerprint
   writeFileSync(join(target, name + '.mjs'), stripTypeScriptTypes(code)
     .replace('./creditCardClassifier.ts', './creditCardClassifier.mjs'));
 }
-copyFileSync(join(import.meta.dirname, 'detection.mjs'), join(target, 'detection.mjs'));
+for (const file of ['detection.mjs', 'skip-limits.mjs']) {
+  copyFileSync(join(import.meta.dirname, file), join(target, file));
+}

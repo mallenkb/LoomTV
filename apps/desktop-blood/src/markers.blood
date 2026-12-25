@@ -80,9 +80,15 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
     let section = s.player.section
     let style = type_style(mut v, 13.0, ink(), false)
     if s.markers.version == 0 { v.text("warning", "Skip markers are read-only.", style); return }
-    action(s, mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
-    action(s, mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
-    action(s, mut v, "credits", "Credits", section == 6, .Transport(.Section(6)))
+    let group = tray_segments(mut v)
+    v.col("type", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Skip markers")
+        v.row("types", group) { mut v =>
+            tray_option(mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
+            tray_option(mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
+            tray_option(mut v, "credits", "Credits", section == 6, .Transport(.Section(6)))
+        }
+    }
     let kind = marker_kind(section)
     let manual = marker_range(s.markers, s.playing, kind, s.player.duration)
     let offered = suggestion(s, kind, 0)
@@ -97,11 +103,16 @@ fn marker_editor(s: State, mut v: ui.View<Msg>) {
         else { "No marker" }
     v.text_box("range", label, .Fill, .Fixed(20.0), style)
     let enabled = s.detection.enabled
-    action(s, mut v, "detection", if enabled { "Detect on" } else { "Detect off" }, enabled, .Transport(.Detection))
-    if auto { action(s, mut v, "save-detected", "Save", false, .Transport(.Marker(.Use(begin, until)))) }
-    action(s, mut v, "start", "Set start", false, .Transport(.Marker(.Begin)))
-    if s.player.seconds > manual.0 { action(s, mut v, "end", "Set end", false, .Transport(.Marker(.End))) }
-    if manual.0 < s.player.duration { action(s, mut v, "clear", "Clear", false, .Transport(.Marker(.Clear))) }
+    v.row("detection", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.text_box("label", "Detect intros and outros", .Fill, .Fixed(20.0), style)
+        preference_switch(s, mut v, "switch", "Detect intros and outros", enabled, .Transport(.Detection))
+    }
+    v.col("edit", ui.Box { gap: 8.0 }) { mut v =>
+        if auto { tray_action(mut v, "save-detected", "Save detected marker", .Transport(.Marker(.Use(begin, until)))) }
+        tray_action(mut v, "start", "Set start", .Transport(.Marker(.Begin)))
+        if s.player.seconds > manual.0 { tray_action(mut v, "end", "Set end", .Transport(.Marker(.End))) }
+        if manual.0 < s.player.duration { tray_action(mut v, "clear", "Clear marker", .Transport(.Marker(.Clear))) }
+    }
 }
 
 struct SkipOffer { kind: str, until: u64 }
@@ -109,12 +120,13 @@ struct SkipOffer { kind: str, until: u64 }
 fn current_skip(s: State) -> Option<SkipOffer> {
     if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return .None }
     for r in s.markers.ranges {
-        if r.path == s.playing && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
+        if r.path == s.playing && skip_prompt(s, r.kind) && r.begin <= s.player.seconds && s.player.seconds < r.until && r.until <= s.player.duration {
             return .Some(SkipOffer { kind: r.kind.clone(), until: r.until })
         }
     }
     if !s.detection.enabled { return .None }
     for kind in ["recap", "intro", "credits"] {
+        if !skip_prompt(s, kind) { continue }
         // An unfinished manual edit also overrides the detector.
         if marker_range(s.markers, s.playing, kind, s.player.duration).0 < s.player.duration { continue }
         let (begin, until) = suggestion(s, kind, s.player.seconds)
@@ -127,6 +139,6 @@ fn current_skip(s: State) -> Option<SkipOffer> {
 
 fn skip_action(s: State, mut v: ui.View<Msg>) {
     if current_skip(s) is .Some(offer) {
-        action(s, mut v, "skip", "Skip ${offer.kind}", true, .SeekTo(offer.until))
+        action(s, mut v, "skip", player_skip_label(offer.kind), true, .SeekTo(offer.until))
     }
 }

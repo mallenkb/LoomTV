@@ -1,0 +1,148 @@
+namespace loom
+
+// Keep the preview independent of mpv's position updates. A canceled drag
+// leaves the playhead and the saved volume where they were.
+enum RangeAction { Edit(Scrub), Focus(bool, bool) }
+
+@derive(Copy)
+struct Scrub {
+    focus: Option<bool> = .None
+    kind: ui.DragKind = .End
+    volume: bool = false
+    value: u64 = 0
+    was_muted: bool = false
+}
+
+fn dragging(p: PlayerState, volume: bool) -> bool {
+    p.scrub.volume == volume && (p.scrub.kind is .Start | .Move)
+}
+
+fn scrub_player(mut s: State, action: RangeAction) needs { Player, WorkerHost, std.sys.Fs, std.sys.Env } {
+    let previous = s.player.scrub
+    if action is .Focus(volume, gained) {
+        if gained { s.player.scrub.focus = .Some(volume) }
+        else if previous.focus == .Some(volume) { s.player.scrub.focus = .None }
+        return
+    }
+    let .Edit(edit) = action else { return }
+    let next = edit
+    next.focus = previous.focus
+    if edit.kind is .Start { next.was_muted = s.player.muted }
+    else if dragging(s.player, edit.volume) { next.was_muted = previous.was_muted }
+    s.player.scrub = next
+    if !edit.volume {
+        if edit.kind is .End | .Cancel { leave_preview(mut s) }
+        else { previews_action(mut s, .Hover(edit.value)) }
+        if edit.kind is .End { player_seek_to(mut s.player, edit.value) }
+        return
+    }
+    if edit.kind is .Cancel {
+        player_volume(s.prefs.volume)
+        let muted = if next.was_muted { "true" } else { "false" }
+        let _ = Player.write("{\"command\":[\"set_property\",\"mute\",$muted]}\n")
+        return
+    }
+    if edit.value > 100 { return }
+    player_volume(edit.value)
+    if edit.value > 0 && s.player.muted {
+        let _ = Player.write("{\"command\":[\"set_property\",\"mute\",false]}\n")
+    }
+    if edit.kind is .End && s.prefs.volume != edit.value {
+        s.prefs.volume = edit.value
+        persist(mut s)
+    }
+}
+
+fn volume_change(value: u64) -> Msg {
+    .Transport(.Scrub(.Edit(Scrub { volume: true, value })))
+}
+
+fn scrub_step(value: u64, limit: u64, distance: u64, forward: bool) -> u64 {
+    if forward {
+        if value < limit && distance < limit - value { value + distance } else { limit }
+    } else if value > distance { value - distance } else { 0 }
+}
+
+fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
+    let limit = if volume { 100u64 } else { s.player.duration }
+    if limit == 0 || width < 1.0 { return }
+    let active = dragging(s.player, volume)
+    let picking = !volume && explicit_preview(s)
+    let level = if s.player.muted { 0u64 } else { s.prefs.volume }
+    let value = if picking { s.previews.selected } else if active { s.player.scrub.value } else if volume { level } else { s.player.seconds }
+    let ratio = ui.clamp01(value.to_f32() / limit.to_f32())
+    let color = accent(s)
+    let focused = s.player.scrub.focus == .Some(volume)
+    let label = if volume { "Volume" } else { "Playback position" }
+    let key = if volume { "range" } else { "position" }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(24.0) }) { mut v =>
+        let scope = v.scope_id()
+        let owner = scope.child("action")
+        let visible = volume || active || focused || v.hover_within(scope)
+        let alpha = ui.clamp01(v.spring("thumb", if visible { 1.0 } else { 0.0 }, ui.motion.SWIFT))
+        let target = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+        })
+        let next = scrub_step(value, limit, 5, true)
+        let action: Msg = if volume { volume_change(next) } else { .Seek(true) }
+        v.button_box("action", label, .Fill, .Fill, target, move action)
+        v.describe_u64(0u8, std.f32.round(ratio * 100.0).to_u64())
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            let raw = ev.ratio_x() * limit.to_f32()
+            let scaled = if volume { std.f32.round(raw / 5.0) * 5.0 } else { std.f32.round(raw) }
+            let target = std.num.min<u64>(scaled.to_u64(), limit)
+            if ev.kind is .Move && active && target == value { return .None }
+            if picking {
+                if ev.kind is .Cancel { return .None }
+                return .Some(.Previews(.Select(target)))
+            }
+            .Some(.Transport(.Scrub(.Edit(Scrub { kind: ev.kind, volume, value: target }))))
+        })
+        if volume {
+            let prev = scrub_step(value, limit, 5, false)
+            v.on_key(.Left, ui.Mods {}, volume_change(prev))
+            v.on_key(.Down, ui.Mods {}, volume_change(prev))
+            v.on_key(.Right, ui.Mods {}, volume_change(next))
+            v.on_key(.Up, ui.Mods {}, volume_change(next))
+            v.on_key(.Home, ui.Mods {}, volume_change(0))
+            v.on_key(.End, ui.Mods {}, volume_change(100))
+        } else {
+            let page = std.num.max<u64>(1, limit / 10)
+            v.on_key(.PageDown, ui.Mods {}, .SeekTo(scrub_step(value, limit, page, false)))
+            v.on_key(.PageUp, ui.Mods {}, .SeekTo(scrub_step(value, limit, page, true)))
+        }
+
+        v.on_input(|move ev| {
+            if ev.kind is .Focus { return .Send(.Transport(.Scrub(.Focus(volume, true)))) }
+            if ev.kind is .Blur { return .Send(.Transport(.Scrub(.Focus(volume, false)))) }
+            if volume || picking { return .Pass }
+            if ev.kind is .Leave { return .Send(.Previews(.Leave)) }
+            if ev.kind is .Move && !active && ev.rect.w > 0.0 {
+                let ratio = ui.clamp01(ev.x / ev.rect.w)
+                let target = std.f32.round(ratio * limit.to_f32()).to_u64()
+                return .Send(.Previews(.Hover(target)))
+            }
+            .Pass
+        })
+
+        // A full-width target keeps both timeline endpoints reachable.
+        let diameter = std.num.min<f32>(width, 12.0)
+        let x = std.num.clamp<f32>(width * ratio - diameter / 2.0, 0.0, width - diameter)
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
+                let track = v.style(ui.Style { corners: .Capsule, bg: .Some(white_overlay(0.4)), clip_children: true })
+                v.row("track", ui.Box { h: .Fixed(5.0), w: .Fill, style: track }) { mut v =>
+                    if ratio > 0.0 {
+                        let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(color) })
+                        v.col("fill", ui.Box { h: .Fill, w: .Fixed(width * ratio), style: fill }) { mut _v => }
+                    }
+                }
+            }
+            v.row("grip", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
+                let thumb = v.style(ui.Style { corners: .Circle, bg: .Some(color), opacity: alpha, focus_for: owner })
+                v.col("thumb", ui.Box { h: .Fixed(diameter), w: .Fixed(diameter), style: thumb }) { mut _v => }
+            }
+        }
+    }
+}

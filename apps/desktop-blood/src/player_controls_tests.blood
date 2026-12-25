@@ -48,30 +48,48 @@ test "compact playback, settings and live controls fit synthetic windows" {
     check_layout(s, 920.0, 640.0)
 }
 
-test "native video and Blood controls share the same vertical bounds" {
+test "video fills the stage and the right tray never moves the timeline or header" {
     let s = addon_fixture()
     s.playing = "/fixture/film.mp4"
     s.playing_title = "Sample"
     s.player.running = true
     s.player.duration = 270
     s.player.embedded = true
-    for section in 0..8 {
-        s.player.section = section
-        let v = ui.View.new<Msg>(4096, 920.0, 640.0)
-        draw(s, mut v)
-        let laid = ui.engine.Laid.new(4096)
-        ui.engine.place(v.decl, 920.0, 640.0, ui.TestText.default_fractional(), mut laid)
-        let height: f32 = if section == PLAYER_BAR { 94.0 } else { 204.0 }
-        let video = false
-        let header = false
-        let bar = false
-        for box in laid.target {
-            if box.w == 920.0 && box.y == 60.0 && box.h == 580.0 - height { video = true }
-            if box.w == 920.0 && box.y == 0.0 && box.h == 60.0 { header = true }
-            if box.w == 920.0 && box.y == 640.0 - height && box.h == height { bar = true }
-            assert box.x + box.w <= 920.5 && box.y + box.h <= 640.5
+    for width in [920.0f32, 1280.0] {
+        let height: f32 = if width == 920.0 { 640.0 } else { 900.0 }
+        for section in 0..8 {
+            s.player.section = section
+            let v = ui.View.new<Msg>(4096, width, height)
+            draw(s, mut v)
+            let laid = ui.engine.Laid.new(4096)
+            ui.engine.place(v.decl, width, height, ui.TestText.default_fractional(), mut laid)
+            let root = ui.key("movie")
+            let chrome = root.child("chrome")
+            let count = 0u64
+            for i in 0..v.decl.len() {
+                let box = laid.target[i]
+                let id = v.decl.id[i]
+                if id == root.child("movie-toggle") {
+                    assert box.x == 0.0 && box.y == 0.0 && box.w == width && box.h == height
+                    count += 1
+                }
+                if id == chrome.child("player-header") {
+                    assert box.w == width && box.y == 0.0 && box.h == player_header_height(s)
+                    count += 1
+                }
+                if id == chrome.child("controls") {
+                    assert box.w == width && box.y == height - 110.0 && box.h == 110.0
+                    count += 1
+                }
+                if id == root.child("panels").child("panel") {
+                    assert box.x == width - 360.0 && box.w == 360.0 && box.y == 0.0 && box.h == height
+                    count += 1
+                }
+                // The tray body scrolls vertically. Its controls must fit the width.
+                assert box.x + box.w <= width + 0.5
+            }
+            assert count == (if section == PLAYER_BAR { 3u64 } else { 4u64 })
         }
-        assert video && header && bar
     }
 }
 
@@ -124,4 +142,228 @@ test "immersive layout drops toolbar hit targets and keeps the full video click 
         assert box.y == 0.0 && box.h == 900.0
         assert box.x == 0.0 && box.w == 1280.0
     }
+}
+
+test "double click guard accepts only two nearby clicks inside the desktop interval" {
+    assert !surface_double_click(0, 200, true)
+    assert !surface_double_click(250, 200, true)
+    assert !surface_double_click(250, 250, true)
+    assert !surface_double_click(250, 400, false)
+    assert surface_double_click(250, 470, true)
+    assert !surface_double_click(250, 471, true)
+}
+
+// Intercept messages before they can call any system or playback services.
+priv fn player_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.status = match msg {
+        .Stop => "close"
+        .Pause => "pause"
+        .Fullscreen => "fullscreen"
+        .Transport(.Surface) => "surface"
+        .Transport(.Scrub(.Edit(edit))) => {
+            s.player.scrub = edit
+            if edit.kind is .End {
+                if edit.volume { s.prefs.volume = edit.value }
+                else { s.player.seconds = edit.value }
+            }
+            if edit.volume { "volume" } else { "seek" }
+        }
+        .Transport(.Speed(rate)) => "speed $rate"
+        .Transport(.SelectTrack(false, id)) => "audio $id"
+        .Transport(.Section(n)) => "panel $n"
+        .Transport(.Minute(forward)) => if forward { "forward" } else { "back" }
+        .Subtitles | .Transport(.ToggleCaptions) => "subtitles"
+        .SeekTo(pos) => { s.player.seconds = pos; "seek" }
+        _ => "other"
+    }
+    cmds
+}
+
+priv fn player_tap(mut scene: ui.Scene<Msg>, mut s: State, x: f32, y: f32) -> str {
+    s.status = ""
+    scene.input_with(mut s, .Down { x, y }, player_controls, player_probe)
+    scene.input_with(mut s, .Up { x, y }, player_controls, player_probe)
+    s.status.clone()
+}
+
+test "player overlays route controls separately from video gestures and shortcuts" {
+    let s = addon_fixture()
+    s.playing = "/fixture/film.mp4"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.loaded = true
+    s.player.duration = 270
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    assert player_tap(mut scene, mut s, 64.0, player_header_top(s) + 20.0) == "close"
+    assert player_tap(mut scene, mut s, 460.0, 320.0) == "surface"
+    assert player_tap(mut scene, mut s, 32.0, 608.0) == "pause"
+    assert player_tap(mut scene, mut s, 848.0, 608.0) == "panel 0"
+    assert player_tap(mut scene, mut s, 888.0, 608.0) == "fullscreen"
+    assert player_tap(mut scene, mut s, 422.0, 570.0) == "seek"
+    s.player.section = 2
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    assert player_tap(mut scene, mut s, 460.0, 320.0) == "panel 7"
+    s.player.section = PLAYER_BAR
+    s.player.controls_hidden = true
+    s.player.fullscreen = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    assert player_tap(mut scene, mut s, 32.0, 608.0) == "surface"
+    scene.input_with(mut s, .Key { key: .Escape }, player_controls, player_probe)
+    assert s.status == "fullscreen"
+    scene.input_with(mut s, .Key { key: .Right, mods: ui.Mods { shift: true } }, player_controls, player_probe)
+    assert s.status == "forward"
+    scene.input_with(mut s, .Key { key: .Char { ch: 'c' } }, player_controls, player_probe)
+    assert s.status == "subtitles"
+    scene.input_with(mut s, .Key { key: .Char { ch: ']' } }, player_controls, player_probe)
+    assert s.status == "speed 125"
+    scene.input_with(mut s, .Key { key: .Char { ch: '[' } }, player_controls, player_probe)
+    assert s.status == "speed 75"
+    scene.input_with(mut s, .Key { key: .Char { ch: '7' } }, player_controls, player_probe)
+    assert s.status == "seek" && s.player.seconds == 189
+    scene.input_with(mut s, .Key { key: .End }, player_controls, player_probe)
+    assert s.player.seconds == 270
+    scene.input_with(mut s, .Key { key: .Home }, player_controls, player_probe)
+    assert s.player.seconds == 0
+}
+
+test "mpv track changes use stream ids and restore the last selected subtitle" {
+    let s = addon_fixture()
+    s.playing = "/fixture/film.mp4"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.loaded = true
+    s.player.duration = 120
+    s.player.section = 1
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"track-list","data":[{"id":1,"type":"video"},{"type":"audio","id":4,"lang":"eng","selected":true},{"type":"audio","id":19,"title":"Commentary"},{"type":"sub","id":7,"lang":"fra"},{"type":"sub","id":10,"lang":"spa","selected":true}]}"#)
+    assert s.player.audio.len() == 2 && s.player.audio_track == "eng"
+    assert s.player.subtitles.len() == 2 && s.player.sub_track == "spa"
+    assert caption_toggle(s.player) == 0
+    assert track_command(s.player, false, 19) == "{\"command\":[\"set_property\",\"aid\",19]}\n"
+    assert track_command(s.player, false, 0) == ""
+    assert track_command(s.player, false, 7) == ""
+    assert track_command(s.player, true, 0) == "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n"
+    open_tracks(mut s.player, 0)
+    assert s.player.track_picker
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let tray = ui.key("movie").child("panels").child("panel").child("settings").child("tray")
+    let option = tray.child("body-1-false").child("tracks").child("list").child("track-19")
+    let .Some(track) = scene.rect_of(option) else { assert false; return }
+    assert player_tap(mut scene, mut s, track.x + 12.0, track.y + track.h / 2.0) == "audio 19"
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"track-list","data":[{"type":"audio","id":19,"title":"Commentary","selected":true},{"type":"sub","id":7},{"type":"sub","id":10}]}"#)
+    assert s.player.audio_track == "Commentary" && s.player.sub_track == "Off"
+    assert track_command(s.player, false, 4) == ""
+    assert caption_toggle(s.player) == 10
+    assert track_command(s.player, true, 10) == "{\"command\":[\"set_property\",\"sid\",10]}\n"
+    s.player.section = 2
+    check_layout(s, 920.0, 640.0)
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"track-list","data":[]}"#)
+    assert s.player.audio_track == "Off" && !s.player.track_picker
+    assert track_command(s.player, true, 10) == ""
+}
+
+test "frame stepping preserves mpv timestamps between adjacent frames" {
+    let p = new_player()
+    p.stepping = true
+    let pause = "{\"command\":[\"set_property\",\"pause\",true]}\n"
+    assert frame_command(true) == "${pause}{\"command\":[\"frame-step\"]}\n"
+    assert frame_command(false) == "${pause}{\"command\":[\"frame-back-step\"]}\n"
+    mpv_event(mut p, r#"{"event":"property-change","name":"pause","data":true}"#)
+    mpv_event(mut p, r#"{"event":"property-change","name":"time-pos","data":62.0416667}"#)
+    assert p.paused && p.seconds == 62 && p.millis == 42
+    assert player_time(p) == "1:02.042"
+    mpv_event(mut p, r#"{"event":"property-change","name":"time-pos","data":62.0833333}"#)
+    assert player_time(p) == "1:02.083"
+    mpv_event(mut p, r#"{"event":"property-change","name":"time-pos","data":62.0416667}"#)
+    assert player_time(p) == "1:02.042"
+    mpv_event(mut p, r#"{"event":"property-change","name":"pause","data":false}"#)
+    assert !p.stepping && player_time(p) == "1:02"
+}
+
+test "embedded player advertises its visible bars and panel as overlay roots" {
+    let s = addon_fixture()
+    s.playing = "/fixture/movie.mp4"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.duration = 270
+    for phase in 0..4 {
+        s.player.controls_hidden = phase == 2
+        s.player.embedded = phase != 3
+        s.player.section = if phase == 1 { 2 } else { PLAYER_BAR }
+        let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+        player_controls(s, mut v)
+        let overlays: u64 = 0
+        for i in 0..v.decl.len() {
+            if v.decl.is_overlay(i) { overlays += 1 }
+        }
+        assert overlays == (if phase == 0 { 2 } else if phase == 1 { 3 } else { 0 })
+    }
+}
+
+test "display timer tracks uninterrupted playback and restarts after pause or a settings change" {
+    let p = new_player()
+    p.running = true
+    assert !sleep_due(mut p, 15, 0)
+    p.loaded = true
+    assert !sleep_due(mut p, 15, 1500)
+    p.speed = 150
+    p.seconds = 5000
+    assert !sleep_due(mut p, 15, 901499)
+    assert sleep_due(mut p, 15, 901500)
+    p.sleep_requested = true
+    assert !sleep_due(mut p, 15, 903000)
+    p.paused = true
+    assert !sleep_due(mut p, 15, 904000)
+    p.paused = false
+    assert !sleep_due(mut p, 15, 999000)
+    assert !sleep_due(mut p, 30, 1800000)
+    assert !sleep_due(mut p, 30, 3599999)
+    assert sleep_due(mut p, 30, 3600000)
+    assert !sleep_due(mut p, 0, 99999999)
+    assert !sleep_due(mut p, 481, 99999999)
+    p.running = false
+    assert !sleep_due(mut p, 15, 99999999)
+}
+
+priv fn range_probe(s: State, mut v: ui.View<Msg>) {
+    v.col("ranges", ui.Box.fill()) { mut v =>
+        player_range(s, mut v, false, 400.0)
+        player_range(s, mut v, true, 65.0)
+    }
+}
+
+test "timeline and volume retain pointer capture outside the rail and commit on release" {
+    let s = addon_fixture()
+    s.player.duration = 200
+    s.player.seconds = 10
+    s.prefs.volume = 60
+    let scene = ui.Scene.open<Msg>(1024, 500.0, 160.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, range_probe)
+    scene.input_with(mut s, .Down { x: 100.0, y: 12.0 }, range_probe, player_probe)
+    assert dragging(s.player, false) && player_time(s.player) == "0:50"
+    scene.input_with(mut s, .Move { x: 250.0, y: 96.0 }, range_probe, player_probe)
+    assert s.player.seconds == 10 && s.player.scrub.value == 125
+    scene.input_with(mut s, .Up { x: 450.0, y: 96.0 }, range_probe, player_probe)
+    assert !dragging(s.player, false) && s.player.seconds == 200
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, range_probe)
+    scene.input_with(mut s, .Key { key: .PageDown }, range_probe, player_probe)
+    assert s.player.seconds == 180
+    scene.input_with(mut s, .Down { x: 32.0, y: 36.0 }, range_probe, player_probe)
+    assert dragging(s.player, true) && s.player.scrub.value == 50
+    scene.input_with(mut s, .Move { x: 80.0, y: 120.0 }, range_probe, player_probe)
+    assert s.prefs.volume == 60 && s.player.scrub.value == 100
+    scene.input_with(mut s, .Up { x: 80.0, y: 120.0 }, range_probe, player_probe)
+    assert !dragging(s.player, true) && s.prefs.volume == 100
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, range_probe)
+    scene.input_with(mut s, .Key { key: .Left }, range_probe, player_probe)
+    assert s.prefs.volume == 95
 }

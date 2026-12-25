@@ -1,0 +1,151 @@
+namespace loom
+
+const SLOT_COVERAGE: u64 = 11
+
+struct Coverage {
+    running: bool = false
+    pending: bool = false
+    completed: u64 = 0
+    total: u64 = 0
+    notice: str = ""
+    automatic: bool = false
+    busy: bool = false
+    generation: u64 = 0
+    failed: u64 = 0
+    found: u64 = 0
+    reused: u64 = 0
+    sources: Map<str, bool> = Map.new<str, bool>()
+    queue: Vec<u64> = []
+}
+
+@derive(std.Json)
+struct CoverageResult { found: u64, cached: bool }
+
+// Called before merging connected Electron records. Only files returned by
+// the scan of this profile's local folders can enter the analysis queue.
+fn coverage_sources(mut c: Coverage, files: Vec<Media>) {
+    c.sources = Map.new<str, bool>()
+    for item in files { c.sources.insert(item.path.clone(), true) }
+}
+
+fn coverage_root(s: State, path: str) -> str {
+    if s.locked || s.prefs.child || s.prefs.pin_required || !s.prefs.detect_skips ||
+       !s.coverage.sources.contains(path) || !video_file(path) || !is_local_media_path(path) ||
+       path.contains("\0") || path.starts_with("//") || path.starts_with("\\\\") { return "" }
+    for root in s.prefs.roots {
+        if !local_path(root) || root.len() < 2 || path.len() <= root.len() || !path.starts_with(root) { continue }
+        let c = path.byte(root.len())
+        if c == '/' || (std.path.host_flavor() is .Windows && c == '\\') { return root.clone() }
+    }
+    ""
+}
+
+fn coverage_cache() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(std.path.join(base, "loomtv-blood"), "coverage")
+}
+
+fn coverage_stop(mut s: State) needs { WorkerHost } {
+    if s.coverage.busy { WorkerHost.cancel(SLOT_COVERAGE) }
+    if s.coverage.running { s.coverage.notice = "Analysis stopped." }
+    s.coverage.queue.clear()
+    s.coverage.busy = false
+    s.coverage.running = false
+    s.coverage.pending = false
+}
+
+fn coverage_request(s: State, i: u64) -> Option<DetectionRequest> {
+    if !analyze_episode(s, i) { return .None }
+    let path = s.items[i].path
+    let root = coverage_root(s, path)
+    if root == "" { return .None }
+    let unknown: u64 = 86401
+    let opening = marker_range(s.markers, path, "intro", unknown).0
+    let peer = if opening == unknown && analyze_intro(s, i) { detection_peer(s, i, root) } else { "" }
+    let intro = peer != ""
+    let recap = analyze_kind(s, "recap") && (intro || (opening >= 10 && opening <= 180)) &&
+        marker_range(s.markers, path, "recap", unknown).0 == unknown
+    let credits = analyze_kind(s, "credits") && marker_range(s.markers, path, "credits", unknown).0 == unknown
+    if !(intro || recap || credits) { return .None }
+    .Some(DetectionRequest { path: path.clone(), root, peer, duration: 0, intro, recap, credits,
+        opening: if opening == unknown { 0 } else { opening }, profile: s.prefs.profile.clone(),
+        automatic: s.coverage.automatic, limits: s.prefs.skipping.limits.clone(), movie: s.items[i].kind == "Movie" })
+}
+
+fn coverage_allowed(s: State, automatic: bool) -> bool {
+    !s.locked && !s.prefs.child && !s.prefs.pin_required && s.prefs.detect_skips &&
+    s.prefs.roots.len() > 0 && (!automatic || s.prefs.analyze_new_media)
+}
+
+fn coverage_scan(mut s: State, automatic: bool) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if s.coverage.running { return }
+    s.coverage.pending = false
+    if !coverage_allowed(s, automatic) {
+        if !automatic { s.coverage.notice = "Select a local library folder in an unprotected adult profile." }
+        return
+    }
+    if s.scan.active { s.coverage.pending = automatic; s.coverage.notice = "Wait for the folder scan to finish."; return }
+    let sources = std.mem.replace(mut s.coverage.sources, Map.new<str, bool>())
+    s.coverage = Coverage { automatic, sources, generation: s.profile_generation }
+    for i in 0..s.items.len() {
+        if analyze_episode(s, i) && coverage_root(s, s.items[i].path) != "" { s.coverage.queue.push(i) }
+    }
+    s.coverage.total = s.coverage.queue.len()
+    if s.coverage.total == 0 {
+        if !automatic { s.coverage.notice = "No eligible videos in your scanned folders." }
+        return
+    }
+    s.coverage.running = true
+    s.coverage.notice = "Analyzing local videos…"
+    let _ = coverage_poll(mut s)
+}
+
+fn coverage_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if !s.coverage.running { return false }
+    if s.coverage.generation != s.profile_generation || !coverage_allowed(s, s.coverage.automatic) ||
+       s.scan.active || s.organize.applying || s.importer.running {
+        coverage_stop(mut s)
+        return true
+    }
+    if s.coverage.busy {
+        let reply = worker_poll(SLOT_COVERAGE)
+        if reply is .Running { return false }
+        s.coverage.busy = false
+        s.coverage.completed += 1
+        if reply is .Done(text) {
+            let result = try { std.json.decode<CoverageResult>(text)? } catch { _ => {
+                s.coverage.failed += 1
+                return true
+            } }
+            if result.cached { s.coverage.reused += 1 }
+            if result.found > 0 { s.coverage.found += 1 }
+        } else { s.coverage.failed += 1 }
+    }
+    // One process and one file at a time. Pause between files during playback.
+    if s.coverage.completed < s.coverage.total && s.playing != "" {
+        if s.coverage.notice == "Paused during playback." { return false }
+        s.coverage.notice = "Paused during playback."
+        return true
+    }
+    while s.coverage.completed < s.coverage.total {
+        let index = s.coverage.queue[s.coverage.completed]
+        let .Some(request) = coverage_request(s, index) else { s.coverage.completed += 1; continue }
+        request.cache = coverage_cache()
+        if request.cache == "" || WorkerHost.start(SLOT_COVERAGE, "coverage", std.json.encode(request)) != 1i32 {
+            coverage_stop(mut s)
+            s.coverage.notice = "Could not start local skip analysis."
+            return true
+        }
+        s.coverage.busy = true
+        s.coverage.notice = "Analyzing local videos…"
+        return true
+    }
+    s.coverage.running = false
+    s.coverage.queue.clear()
+    let c = s.coverage
+    let notice = "Checked ${c.completed} videos. Found skip suggestions in ${c.found}."
+    if c.failed > 0 { notice.push(" Could not analyze ${c.failed}.") }
+    s.coverage.notice = move notice
+    true
+}

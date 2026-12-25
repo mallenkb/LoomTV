@@ -1,0 +1,84 @@
+namespace loom
+
+@derive(Eq, Copy)
+enum InputLook { Plain, Search, Form }
+
+// Keep the native text field as the last declaration. Its stable ID owns
+// selection, composition, horizontal scrolling, undo and scoped key bindings.
+fn text_input(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.Sizing, height: f32,
+    look: InputLook, send: |move str| -> Msg) {
+    let plain = look == .Plain
+    let inset: f32 = if plain { 0.0 } else if look == .Search { 16.0 } else { 12.0 }
+    let radius: f32 = if plain { 0.0 } else if look == .Search { height / 2.0 } else { 10.0 }
+    let bg = if plain { ui.Color.from_rgb(0, 0.0) } else { ui.Color.from_rgb(0x101012, 1.0) }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if plain { bg } else { ui.Color.from_rgb(0x171719, 1.0) }),
+        pressed_bg: .Some(bg), color: .Some(if value == "" { muted() } else { ink() }),
+        font: ui.Font.sized(if height >= 42.0 || plain { 15.0 } else { 14.0 }, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(inset, (height - 20.0) / 2.0), radius,
+        border: if plain { .None } else { .Some(ui.Color.from_rgb(0x2c2c2e, 1.0)) },
+        border_w: if plain { 0.0 } else { 1.0 }, focus_for: v.scope_id().child(key)
+    })
+    v.field(key, label, value, ui.FieldSpec { style, w: width, h: .Fixed(height) }, send)
+}
+
+fn page_scroll_key(s: State) -> str {
+    "${title_for(s.page)}-${s.offset}-${s.watch_filter}-${s.sort_order}-${s.query}"
+}
+
+fn page_frame_id(s: State) -> ui.Id {
+    ui.key("loom").child("stage").child("desktop").child("body").child("surface").child(page_scroll_key(s)).child("frame")
+}
+
+// A text edit and Return can arrive in the same frame. Resolve the target in
+// the reducer so the key binding always uses the latest results.
+@derive(Copy, Eq)
+enum InputAction { Discover, Live, Group, Server, Setting, Up, Down }
+
+fn input_target(s: State, action: InputAction) -> Option<Msg> {
+    if s.locked || s.prefs.child || s.searching || s.detail is .Some(_) { return .None }
+    match action {
+        .Discover => {
+            if s.page != .Discover || !s.hub.discover_search || s.hub.discover_query.trim() == "" { return .None }
+            let results = discover_items(s)
+            if results.len() > 0 { return .Some(.Detail(results[0])) }
+        }
+        .Live => {
+            if s.page != .Live || s.hub.filter.trim() == "" { return .None }
+            let results = matching_channels(s)
+            if s.hub.channel_page < results.len() { return .Some(.MediaOp(.Channel(results[s.hub.channel_page]))) }
+        }
+        .Group => {
+            let guide = s.hub.guide
+            if s.page != .Live || !(guide.menu is .Group | .Subcategory) { return .None }
+            let labels = live_menu_options(guide)
+            let term = std.text.lower(guide.group_search.trim())
+            let skip = guide.group_page
+            for i in 0..labels.len() {
+                if term != "" && !std.text.lower(labels[i]).contains(term) { continue }
+                if skip == 0 { return .Some(.MediaOp(.Guide(.Select(i)))) }
+                skip -= 1
+            }
+        }
+        .Server => {
+            let c = s.server_catalog
+            if s.page != .Server || c.loading || c.library.scope == "" || c.query.trim() == "" { return .None }
+            let matches = server_search_matches(c)
+            let first = if c.offset < matches.len() { c.offset } else { 0u64 }
+            if first < matches.len() && c.library.rows[matches[first]].available {
+                return .Some(.Server(.Catalog(.Play(matches[first]))))
+            }
+        }
+        .Setting | .Up | .Down => {
+            if s.page != .Settings || !s.settings.searching { return .None }
+            let matches = matching_settings(s.settings.query)
+            let count = matches.len()
+            if count == 0 { return .None }
+            let selected = if s.settings.highlighted < count { s.settings.highlighted } else { 0u64 }
+            if action == .Setting { return .Some(.Settings(.Tab(matches[selected]))) }
+            let delta = if action == .Down { 1u64 } else { count - 1 }
+            return .Some(.Settings(.Highlight((selected + delta) % count)))
+        }
+    }
+    .None
+}

@@ -111,6 +111,14 @@ def _choose_profile(profiles):
     return item["id"], pin
 
 
+class SyncFailure(Exception):
+    """Numeric issue codes shared with scripts/server-sync.mjs and src/sync.blood."""
+
+    def __init__(self, issue):
+        super().__init__(issue)
+        self.issue = issue
+
+
 def _segment(value):
     if not value or value in (".", ".."):
         raise ValueError
@@ -138,7 +146,7 @@ class Session:
         try:
             conn.connect()
             if self.local and conn.sock.getpeercert(binary_form=True) != base64.b64decode(self.local["leaf"]):
-                raise PermissionError
+                raise SyncFailure(8)
             headers = {"Origin": self.origin, "Accept": "application/json"}
             if self.cookies:
                 headers["Cookie"] = "; ".join(f"{key}={c.value}" for key, c in self.cookies.items())
@@ -152,16 +160,22 @@ class Session:
             conn.request(method, "/api/v1/" + route,
                          json.dumps(payload) if payload is not None else None, headers)
             response = conn.getresponse()
-            if response.status in (401, 403):
-                raise PermissionError
             if not 200 <= response.status < 300:
-                raise ValueError
+                if response.status == 401 and route == "auth/session":
+                    raise SyncFailure(13)
+                if response.status == 404 and method != "GET" and route.startswith("profiles/"):
+                    raise SyncFailure(3)
+                raise SyncFailure({401: 1, 403: 4, 404: 12, 409: 5, 426: 8, 429: 10}.get(response.status, 2))
             for name, value in response.getheaders():
                 if name.lower() == "set-cookie":
                     self.cookies.load(value)
-            data = json.loads(response.read(16 * 1024 * 1024))
+            limit = 16 * 1024 * 1024
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise SyncFailure(7)
+            data = json.loads(raw)
             if not data.get("ok"):
-                raise ValueError
+                raise SyncFailure(12)
             return data["data"]
         finally:
             conn.close()
@@ -170,7 +184,7 @@ class Session:
         state = self.call("setup/state")
         create = not state["ownerConfigured"]
         if create and not (self.local and self.local.get("claim")):
-            raise PermissionError
+            raise SyncFailure(9)
         name, password = _dialog(self, lambda: _credentials(self.origin, create))
         if create:
             self.call("setup/owner", "POST", {"name": name, "password": password, "sessionMode": "cookie",
@@ -186,7 +200,7 @@ class Session:
             self.call("auth/session", "POST", {"username": name, "password": password, "sessionMode": "cookie"})
         profiles = self.call("profiles")["profiles"]
         if not profiles:
-            raise PermissionError
+            raise SyncFailure(11)
         profile, pin = _dialog(self, lambda: _choose_profile(profiles))
         self.call("profiles/" + _segment(profile) + "/select", "POST", {"pin": pin} if pin else {})
 
@@ -195,9 +209,10 @@ class Session:
         choice = self.call("profiles/selection").get("selection")
         if not choice or choice.get("locked") or not choice.get("profileId"):
             raise PermissionError
-        identity = user, choice["profileId"], choice.get("revision")
+        revision = choice.get("selectionRevision", choice.get("revision"))
+        identity = user, choice["profileId"], revision
         if self.identity and identity != self.identity:
-            raise PermissionError
+            raise SyncFailure(5)
         if not self.identity:
             self.identity = identity
             self.scope = secrets.token_hex(16)
@@ -212,7 +227,7 @@ class Session:
         prefix = "profiles/" + _segment(profile)
         if op:
             if req["scope"] != self.scope:
-                raise PermissionError
+                raise SyncFailure(5)
             item = _segment(req["id"])
             if op == 3 or (op == 5 and req.get("history")):
                 self.call(prefix + "/progress/" + item, "PUT", {
@@ -244,18 +259,31 @@ class Session:
         return {"label": label, "scope": self.scope, "rows": rows}
 
     def work(self, op, req):
+        issue = 0
         try:
             data = json.dumps(self.sync(op, req), ensure_ascii=False).encode()
             if len(data) > MAX:
-                raise ValueError
+                raise SyncFailure(7)
+        except SyncFailure as failure:
+            issue = failure.issue
         except PermissionError:
-            self.cookies.clear()
-            self.identity = None
-            data = b'{"issue":1}'
+            issue = 1
+        except ssl.SSLError:
+            issue = 8
+        except OSError:
+            issue = 6
+        except (ValueError, TypeError, KeyError, StopIteration):
+            issue = 12
         except Exception:
-            self.cookies.clear()
-            self.identity = None
-            data = b'{"issue":2}'
+            issue = 2
+        if issue:
+            # Clear expired sessions, but don't prompt for passwords again on
+            # a temporary outage. Never forward private server response text.
+            if issue in (1, 4, 5, 8, 13) or not self.identity:
+                self.cookies.clear()
+                self.identity = None
+                self.scope = ""
+            data = json.dumps({"issue": issue}).encode()
         _events.put(("snapshot", self, data))
 
 

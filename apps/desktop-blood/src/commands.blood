@@ -23,7 +23,7 @@ struct Commands {
 }
 
 enum CommandAction {
-    Open, Close, Find, Change(str), Previous, Next, Accept, Choose(u64), Play, Reveal
+    Open, Close, Find, FindHeader, Change(str), Previous, Next, Accept, Choose(u64), Play, Reveal
 }
 
 fn reset_commands(mut s: State) {
@@ -41,7 +41,9 @@ fn palette_add(mut rows: Vec<PaletteRow>, q: str, label: str, hint: str, pick: P
 }
 
 fn palette_rows(s: State, query: str) -> Vec<PaletteRow> {
-    let q = std.text.lower(query.trim())
+    if s.locked || s.prefs.child { return [] }
+    let q = search_fold(query)
+    let episodes = SearchEpisodes {}
     let rows = Vec.new<PaletteRow>()
     let cmd = command_modifier()
     let add_folder = if std.os.target() is .MacOs { "⇧⌘O" } else { "Ctrl+Shift+O" }
@@ -61,14 +63,14 @@ fn palette_rows(s: State, query: str) -> Vec<PaletteRow> {
     }
     for path in s.prefs.recent_files {
         let name = media_name(path)
-        if q == "" || std.text.lower(name).contains(q) {
+        if q == "" || search_fold(name).contains(q) {
             rows.push(PaletteRow { label: move name, hint: "Recent file", pick: .Recent, path: path.clone() })
         }
     }
     if q == "" { return move rows }
     for i in 0..s.items.len() {
         let item = s.items[i]
-        if catalog_matches(s, i, q) || std.text.lower(media_name(item.path)).contains(q) {
+        if search_text(s, i, mut episodes).contains(q) {
             let duplicate = false
             for path in s.prefs.recent_files { if path == item.path { duplicate = true; break } }
             if duplicate { continue }
@@ -109,6 +111,7 @@ fn palette_select(mut s: State, index: u64, play: bool, reveal: bool, mut cmds: 
 }
 
 fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) {
+    let header = op is .FindHeader
     let count = s.commands.rows.len()
     let selected = s.commands.selected
     match move op {
@@ -121,19 +124,14 @@ fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) 
             reset_commands(mut s)
             cmds.focus(ui.Id.none())
         }
-        .Find => {
+        .Find | .FindHeader => {
             reset_commands(mut s)
-            if !has_catalog(s.page) {
-                s.page = .Home
-                s.offset = 0
-                s.watch_filter = 0
-                s.sort_order = 0
-                s.query = ""
-                filter_items(mut s)
+            if !s.prefs.child && s.page == .Settings && s.detail is .None {
+                cmds.send(.Settings(.OpenSearch))
+            } else {
+                start_search(mut s, mut cmds)
+                s.search.from_header = header
             }
-            s.detail = .None
-            s.searching = true
-            cmds.focus(ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("tools").child("search"))
         }
         .Change(value) => {
             if !s.commands.active { return }
@@ -188,13 +186,9 @@ fn palette_entry(s: State, i: u64, mut v: ui.View<Msg>) {
 
 fn command_palette(s: State, mut v: ui.View<Msg>) {
     let backdrop = v.style(ui.Style { bg: .Some(black()) })
-    let frame = v.style(ui.Style { bg: .Some(panel()), radius: 17.0, pad: ui.Insets.all(20.0) })
+    let frame = v.style(ui.Style { bg: .Some(panel()), radius: 17.0, pad: ui.Insets.all(20.0), fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter) })
     let title = type_style(mut v, 18.0, ink(), true)
     let subtle = type_style(mut v, 13.0, muted(), false)
-    let input = v.style(ui.Style {
-        bg: .Some(black()), border: .Some(accent(s)), border_w: 1.0
-        radius: 10.0, color: .Some(ink()), pad: ui.Insets.xy(12.0, 6.0)
-    })
     let start = s.commands.selected / 7 * 7
     let total = s.commands.rows.len()
     v.col("commands", ui.Box { style: backdrop, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -208,8 +202,8 @@ fn command_palette(s: State, mut v: ui.View<Msg>) {
                 v.space()
                 action(s, mut v, "close", "Close  Esc", false, .Commands(.Close))
             }
-            v.field("query", "Search commands and files", s.commands.query,
-                ui.FieldSpec { h: .Fixed(42.0), style: input }, |move q| .Commands(.Change(move q)))
+            text_input(mut v, "query", "Search commands and files", s.commands.query, .Fill, 42.0, .Form,
+                |move q| .Commands(.Change(move q)))
             v.on_key(.Enter, ui.Mods {}, .Commands(.Accept))
             v.on_key(.Enter, ui.Mods { cmd: true }, .Commands(.Play))
             v.on_key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Commands(.Reveal))

@@ -1,0 +1,65 @@
+namespace loom
+
+// Credentials never cross the Blood state, preference or backup boundaries.
+// Only a readiness flag and the outcome of an explicit edit reach the UI.
+fn provider_label(provider: str) -> str {
+    match provider {
+        "tmdb" => "TMDB"
+        "omdb" => "OMDb"
+        "tvdb" => "TheTVDB"
+        "fanart" => "Fanart.tv"
+        "mdblist" => "MDBList"
+        _ => ""
+    }
+}
+
+fn metadata_key_ready(provider: str) -> bool needs { SettingsHost } {
+    provider_label(provider) != "" && SettingsHost.key(0, provider) == 1
+}
+
+fn refresh_keys(mut view: SettingsView) needs { SettingsHost } {
+    view.ready_providers.clear()
+    for id in ["tmdb", "tvdb", "fanart", "mdblist", "omdb"] {
+        if metadata_key_ready(id) { view.ready_providers.push(id.clone()) }
+    }
+}
+
+fn change_provider_key(mut s: State, provider: str, remove: bool) needs { SettingsHost } {
+    if s.locked || s.prefs.child || s.settings.tab != 2 || provider_label(provider) == "" { return }
+    let title = provider_label(provider)
+    if remove && SettingsHost.confirm("Remove the $title key?", "This affects all Blood profiles on this computer.") != 1 { return }
+    let result = SettingsHost.key(if remove { 2 } else { 1 }, provider)
+    refresh_keys(mut s.settings)
+    s.settings.key_notice = match result {
+        1 => if remove { "$title key removed." } else { "$title key saved." }
+        2 => "Could not access the system credential store."
+        3 => "Enter the complete key without spaces."
+        _ => ""
+    }
+}
+
+fn provider_keys(s: State, mut v: ui.View<Msg>) {
+    let style = settings_card(mut v, 0.0)
+    let note = type_style(mut v, 13.0, muted(), false)
+    v.col("keys", ui.Box { style }) { mut v =>
+        for id in ["tmdb", "tvdb", "fanart", "mdblist", "omdb"] {
+            let label = "${provider_label(id)} API Key"
+            let ready = s.settings.ready_providers.contains(id)
+            if id != "tmdb" { settings_line(mut v, "divider-$id") }
+            v.row(id, playback_row()) { mut v =>
+                let hint = if ready { "Saved in the system credential store." } else { match id {
+                    "tmdb" => "Search The Movie Database with an API key or read token."
+                    "tvdb" => "Match series and episodes using a TheTVDB project key."
+                    "fanart" => "Find missing logos, posters and backdrops."
+                    "mdblist" => "Look up Rotten Tomatoes and Metacritic scores."
+                    _ => "Search the Open Movie Database."
+                } }
+                playback_caption(mut v, label, hint)
+                if ready { settings_button(s, mut v, "remove", "Remove", "", false, .Settings(.ProviderKey(id.clone(), true))) }
+                settings_button(s, mut v, "edit", if ready { "Replace key" } else { "Add key" }, "", false, .Settings(.ProviderKey(id.clone(), false)))
+            }
+        }
+    }
+    if s.settings.key_notice != "" { v.text("notice", s.settings.key_notice, note) }
+    v.text_box("privacy", "Keys are shared by adult profiles on this computer and excluded from backups. Searches send the title to the provider you select.", .Fill, .Hug, note)
+}

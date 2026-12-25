@@ -1,4 +1,4 @@
-#import <AppKit/AppKit.h>
+#import "form_input.h"
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -18,20 +18,19 @@ static NSAlert *dialog(NSString *title, NSString *body, NSString *button) {
 
 static BOOL confirm(NSAlert *a) {
     [a addButtonWithTitle:@"Cancel"];
-    return a.runModal == NSAlertFirstButtonReturn;
+    return NSApp.isActive && a.runModal == NSAlertFirstButtonReturn;
 }
 
 static void explain(NSString *text) {
-    [dialog(@"LoomTV", text, @"OK") runModal];
+    if (NSApp.isActive) [dialog(@"LoomTV", text, @"OK") runModal];
 }
 
 static NSTextField *input(NSView *form, NSUInteger row, NSString *label, NSString *value) {
     NSTextField *caption = [NSTextField labelWithString:label];
     caption.frame = NSMakeRect(0, row * 32 + 3, 94, 21);
     [form addSubview:caption];
-    NSTextField *field = [NSTextField textFieldWithString:value ?: @""];
-    field.frame = NSMakeRect(98, row * 32, 320, 25);
-    field.usesSingleLineMode = YES;
+    NSTextField *field = [[LoomFormField alloc] initWithFrame:NSMakeRect(98, row * 32, 320, 25)];
+    field.stringValue = value ?: @"";
     field.accessibilityLabel = label;
     [form addSubview:field];
     return field;
@@ -41,38 +40,84 @@ static NSString *clean(NSTextField *field) {
     return [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
+@interface LoomDescriptionEditor : NSTextView
+@end
+
+@implementation LoomDescriptionEditor
+- (void)insertTab:(id)sender { [self.window selectNextKeyView:self]; }
+- (void)insertBacktab:(id)sender { [self.window selectPreviousKeyView:self]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return LoomHandleEditCommand(self, event) || [super performKeyEquivalent:event];
+}
+@end
+
+static NSTextView *descriptionInput(NSView *form, NSString *value) {
+    NSTextField *label = [NSTextField labelWithString:@"Description"];
+    label.frame = NSMakeRect(0, 99, 94, 21);
+    [form addSubview:label];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(98, 32, 320, 90)];
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.borderType = NSBezelBorder;
+    NSTextView *editor = [[LoomDescriptionEditor alloc] initWithFrame:(NSRect){NSZeroPoint, scroll.contentSize}];
+    editor.richText = NO;
+    editor.importsGraphics = NO;
+    editor.font = [NSFont systemFontOfSize:NSFont.systemFontSize];
+    editor.minSize = NSMakeSize(0, scroll.contentSize.height);
+    editor.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    editor.verticallyResizable = YES;
+    editor.horizontallyResizable = NO;
+    editor.autoresizingMask = NSViewWidthSizable;
+    editor.textContainer.widthTracksTextView = YES;
+    editor.textContainerInset = NSMakeSize(2, 4);
+    editor.accessibilityLabel = label.stringValue;
+    LoomConfigureEditor(editor);
+    editor.string = value ?: @"";
+    scroll.documentView = editor;
+    [form addSubview:scroll];
+    return editor;
+}
+
 static BOOL editDetails(NSMutableDictionary *item) {
     NSAlert *a = dialog(@"Edit details", @"Changes stay in LoomTV on this Mac. The video file stays unchanged.", @"Save");
-    NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 162)];
-    NSTextField *title = input(form, 4, @"Title", item[@"title"]);
-    NSTextField *year = input(form, 3, @"Year", item[@"year"]);
-    NSTextField *episode = input(form, 2, @"Episode", item[@"episode"]);
+    NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 220)];
+    NSTextField *title = input(form, 6, @"Title", item[@"title"]);
+    NSTextField *year = input(form, 5, @"Year", item[@"year"]);
+    NSTextField *episode = input(form, 4, @"Episode", item[@"episode"]);
     episode.placeholderString = @"S01E03";
-    NSTextField *desc = input(form, 1, @"Description", item[@"description"]);
+    NSTextView *desc = descriptionInput(form, item[@"description"]);
     NSButton *series = [NSButton checkboxWithTitle:@"Part of a series" target:nil action:nil];
     series.state = [item[@"kind"] isEqual:@"Series"] ? NSControlStateValueOn : NSControlStateValueOff;
     series.frame = NSMakeRect(98, 0, 300, 22);
     [form addSubview:series];
+    title.nextKeyView = year;
+    year.nextKeyView = episode;
+    episode.nextKeyView = desc;
+    desc.nextKeyView = series;
     a.accessoryView = form;
     a.window.initialFirstResponder = title;
     [a addButtonWithTitle:@"Cancel"];
-    while (a.runModal == NSAlertFirstButtonReturn) {
+    while (NSApp.isActive && a.runModal == NSAlertFirstButtonReturn) {
         NSString *name = clean(title), *release = clean(year), *code = clean(episode).uppercaseString;
-        if (!name.length || name.length > 256 || clean(desc).length > 2048) {
+        NSString *summary = [desc.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!name.length || name.length > 256 || summary.length > 2048) {
+            a.window.initialFirstResponder = (!name.length || name.length > 256) ? (NSView *)title : desc;
             explain(@"Use a title of 1 to 256 characters and a description of up to 2,048 characters.");
             continue;
         }
         if (release.length && [release rangeOfString:@"^[0-9]{4}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+            a.window.initialFirstResponder = year;
             explain(@"Use a four-digit year or leave it blank.");
             continue;
         }
         if (code.length && [code rangeOfString:@"^S[0-9]{1,2}E[0-9]{1,3}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+            a.window.initialFirstResponder = episode;
             explain(@"Use an episode code such as S01E03 or leave it blank.");
             continue;
         }
         item[@"title"] = name;
         item[@"year"] = release;
-        item[@"description"] = clean(desc);
+        item[@"description"] = summary;
         item[@"episode"] = code;
         item[@"kind"] = code.length || series.state == NSControlStateValueOn ? @"Series" : @"Movie";
         return YES;
@@ -107,6 +152,7 @@ static BOOL editDetails(NSMutableDictionary *item) {
 @end
 
 static NSArray *catalogResults(NSString *query, NSString *kind) {
+    if (!NSApp.isActive) return nil;
     NSString *encodedQuery = [query stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
     NSString *endpoint = [NSString stringWithFormat:@"https://v3-cinemeta.strem.io/catalog/%@/top/search=%@.json", kind, encodedQuery];
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -332,6 +378,7 @@ static int64_t organize(NSMutableDictionary *item, NSArray *roots, uint8_t *outp
 int64_t loom_metadata_present(uint64_t mode, const uint8_t *input, size_t length,
                               const uint8_t *config, size_t configLength, uint8_t *output, size_t capacity) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return 0;
         NSMutableDictionary *item = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:input length:length]
                                                                      options:NSJSONReadingMutableContainers error:nil];
         if (![item isKindOfClass:NSMutableDictionary.class]) return -1;

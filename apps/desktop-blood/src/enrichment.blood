@@ -1,0 +1,51 @@
+namespace loom
+
+@derive(std.Json)
+struct ProviderRatings { rotten_tomatoes: u64, metacritic: u64 }
+
+fn fanart_id(info: TitleInfo) -> str {
+    let id = if info.kind == "Series" { info.tvdb.clone() } else { info.tmdb.clone() }
+    if valid_tvmaze(id) { move id } else { "" }
+}
+
+fn needs_fanart(info: TitleInfo, item: Media, op: str) -> bool {
+    if fanart_id(info) == "" { return false }
+    match op {
+        "poster" => info.poster == "" && item.poster == ""
+        "backdrop" => info.backdrop == "" && item.backdrop == ""
+        "logo" => info.logo == "" && item.logo == ""
+        _ => false
+    }
+}
+
+fn enrich_options(s: State, i: u64, info: TitleInfo, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    let art = fanart_id(info) != ""
+    if !art && info.imdb == "" { return }
+    v.row("supplement", ui.Box { gap: 8.0 }) { mut v =>
+        if info.imdb != "" { action(s, mut v, "ratings", "MDBList ratings", false, .Details(.Enrich("ratings"))) }
+        if art {
+            for key in ["logo", "poster", "backdrop"] {
+                if needs_fanart(info, s.items[i], key) {
+                    action(s, mut v, key, "Fanart.tv $key", false, .Details(.Enrich(key.clone())))
+                }
+            }
+        }
+    }
+}
+
+// Preserve ratings from other providers and any values absent from a partial reply.
+fn merge_ratings(mut info: TitleInfo, id: str, data: ProviderRatings) -> bool {
+    if id == "" || info.imdb != id || data.rotten_tomatoes > 100 || data.metacritic > 100 { return false }
+    if data.rotten_tomatoes == 0 && data.metacritic == 0 { return false }
+    if data.rotten_tomatoes > 0 {
+        info.scores.retain(|entry: Score| -> bool { entry.source != "Rotten Tomatoes" })
+        info.scores.push(Score { source: "Rotten Tomatoes", value: "${data.rotten_tomatoes}%" })
+    }
+    if data.metacritic > 0 {
+        info.scores.retain(|entry: Score| -> bool { entry.source != "Metacritic" })
+        info.scores.push(Score { source: "Metacritic", value: "${data.metacritic}/100" })
+    }
+    info.from_desktop = false
+    true
+}

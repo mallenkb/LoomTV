@@ -1,7 +1,7 @@
-// A preview reads only an explicitly selected Electron export. Never initialize
-// Electron, inspect the live app directory or resolve media paths while reading it.
+// Backup previews and the optional desktop connection share the schema reader.
+// Only the dedicated desktop worker can open the active database with its WAL.
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { extname, isAbsolute, normalize, parse, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, normalize, parse, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
@@ -59,6 +59,23 @@ function watch(result, path, value) {
   });
 }
 
+// File-specific track indexes have no meaning in a different edition.
+function playbackDefaults(result, preference) {
+  for (const key of ['audio', 'subtitle']) {
+    const item = preference?.[key];
+    if (typeof item?.enabled !== 'boolean') continue;
+    const choice = { enabled: item.enabled };
+    for (const [field, limit] of [['language', 48], ['title', 128], ['codec', 48]]) {
+      if (typeof item[field] === 'string' && Buffer.byteLength(item[field]) <= limit && !/[\\/\p{Cc}]/u.test(item[field])) {
+        const value = text(item[field], limit);
+        if (value) choice[field] = value;
+      }
+    }
+    if (item.forced === true) choice.forced = true;
+    result.settings[key + '_preference'] = choice;
+  }
+}
+
 function profile(bundle) {
   if (bundle?.format !== 'loomtv.profile.v1' || !['owner', 'standard'].includes(bundle.profile?.type) ||
       !bundle.progress || typeof bundle.progress !== 'object' || Array.isArray(bundle.progress)) {
@@ -66,6 +83,7 @@ function profile(bundle) {
   }
   const result = snapshot();
   profileSettings(result, bundle.preferences);
+  playbackDefaults(result, bundle.trackPreferences?.['player:defaults']);
   const rows = Object.entries(bundle.progress);
   if (rows.length > maxRows) return { issue: 'size' };
   rows.sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0));
@@ -75,71 +93,297 @@ function profile(bundle) {
   return result;
 }
 
+const list = value => Array.isArray(value) ? value : [];
+const text = (value, length = 180) => typeof value === 'string'
+  ? value.replace(/\p{Cc}/gu, ' ').trim().slice(0, length).toWellFormed() : '';
+const names = values => [...new Set(list(values).slice(0, 32).map(v => text(v?.name ?? v, 90)).filter(Boolean))];
+const rating = value => Number.isFinite(value) && value > 0 && value <= 10 ? Math.round(10 * value) : 0;
+const numericId = value => /^(?:[1-9]\d{0,11})$/.test(String(value)) ? String(value) : '';
+const timestamp = value => Number.isSafeInteger(value) && value > 0 ? Math.floor(value > 1e11 ? value / 1000 : value) : 0;
+const columns = (db, table) => new Set(db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(c => c.name));
+const image = /\.(?:png|webp|gif|avif|jpe?g|heic)$/i;
+const underRoot = (roots, file) => roots.some(root => file.startsWith(root + sep));
+
+function extension(value) {
+  try {
+    const item = JSON.parse(value || '{}');
+    return item && typeof item === 'object' && !Array.isArray(item) ? item : null;
+  } catch { return null; }
+}
+
+// Mirror Electron's artworkCacheOwner without fetching an original or exposing
+// the provider URL. TMDB and locally resized copies can have different keys.
+function rendition(source) {
+  const base = source.replace(/#loom-width=\d+$/, '');
+  const owner = base.replace(/^(https?:\/\/image\.tmdb\.org\/t\/p\/)(w\d+|original)\//, '$1*/');
+  const size = source.match(/#loom-width=(\d+)$/)?.[1] || source.match(/\/t\/p\/w(\d+)\//)?.[1];
+  return { owner, width: size ? Number(size) : Infinity };
+}
+
+function imageResolver(db, roots, live) {
+  const main = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file;
+  const cache = main ? join(dirname(main), 'artwork-cache') : '';
+  const cached = new Map();
+  const attrs = columns(db, 'artwork_cache');
+  const regular = path => {
+    try {
+      const st = lstatSync(path);
+      return st.isFile() && st.size > 0 && st.size <= 32 * 1024 * 1024;
+    } catch { return false; }
+  };
+  if (cache && attrs.has('source_url') && attrs.has('cache_path') &&
+      lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) {
+    const entries = db.prepare('SELECT source_url,cache_path FROM artwork_cache WHERE length(source_url)<=4096 AND length(cache_path)<=4096 LIMIT ' + maxRows);
+    for (const row of entries.iterate()) {
+      const path = local(row.cache_path, true);
+      if (!path || !image.test(path) || typeof row.source_url !== 'string') continue;
+      // SQLite expands macOS /var and /tmp aliases when reporting the main database.
+      const parent = dirname(path);
+      if (parent !== cache && !(process.platform === 'darwin' && /^\/(?:var|tmp)\//.test(parent) &&
+          '/private' + parent === cache)) continue;
+      const { owner, width } = rendition(row.source_url);
+      if ((cached.get(owner)?.width ?? 0) < width && regular(path)) cached.set(owner, { path, width });
+    }
+  }
+  return (...choices) => {
+    for (const source of choices) {
+      if (typeof source !== 'string' || !source || source.length > 4096) continue;
+      const entry = cached.get(rendition(source).owner);
+      if (entry) return entry.path;
+      // An exported backup must not cause arbitrary paths from its JSON to
+      // be opened. Only the user's live library can name local sidecars.
+      if (!live) continue;
+      const file = local(source, true);
+      if (file && image.test(file) && underRoot(roots, file) && regular(file)) return file;
+    }
+    return '';
+  };
+}
+
+function titleRecord(row, ext, art) {
+  const meta = ext.metadata ?? {};
+  const ids = ext.providerIds ?? meta.providerIds ?? {};
+  const artwork = field => art(meta[field], ext.artwork?.[field], ...list(meta[field + 'Candidates']).slice(0, 16));
+  const people = values => list(values).slice(0, 24).flatMap(person => {
+    const name = text(person?.name ?? person?.voiceActorName ?? person, 90);
+    if (!name) return [];
+    const role = text(person?.character || person?.characterName || person?.role, 90);
+    const image = art(person?.image, person?.voiceActorImage, person?.characterImage);
+    return [{ name, ...(role && { role }), ...(image && { image }) }];
+  });
+  const scores = [];
+  for (const [key, source, scale] of [['imdb', 'IMDb', 10], ['rottenTomatoes', 'Rotten Tomatoes', 100],
+    ['popcornmeter', 'Popcornmeter', 100], ['metacritic', 'Metacritic', 100]]) {
+    const score = meta.providerRatings?.[key];
+    if (score?.scale === scale && Number.isFinite(score.value) && score.value >= 0 && score.value <= scale) {
+      scores.push({ source, value: score.value + '/' + scale });
+    }
+  }
+  const info = {
+    title: text(row.title, 500), kind: row.media_kind === 'movie' ? 'Movie' : 'Series',
+    year: /^[12]\d{3}$/.test(row.year) ? String(row.year) : '', anime: row.anime_likely === 1,
+    summary: text(ext.summary ?? meta.summary, 2500),
+  };
+  const optional = {
+    poster: artwork('poster'), backdrop: artwork('backdrop'), logo: artwork('logo'),
+    rating: rating(ext.rating ?? meta.rating), scores, content_rating: text(meta.contentRating, 30),
+    genres: names(ext.genres ?? meta.genres), runtime: text(meta.runtime, 40), status: text(meta.showStatus ?? meta.status, 60),
+    tagline: text(meta.tagline), cast: people(meta.cast), crew: people(meta.crew), studios: names(meta.studios),
+    providers: names(meta.streamingProviders), added: timestamp(row.created_at), updated: timestamp(row.updated_at),
+    imdb: typeof ids.imdbId === 'string' && /^tt\d{7,12}$/.test(ids.imdbId) ? ids.imdbId : '',
+    tmdb: numericId(ids.tmdbId), tvdb: numericId(ids.tvdbId), tvmaze: numericId(ids.tvmazeId),
+    anilist: numericId(ids.anilistId ?? ids.aniListId),
+    trailer: typeof meta.trailerUrl === 'string' && /^https:\/\/www\.youtube\.com\/watch\?v=[a-zA-Z0-9_-]{11}$/.test(meta.trailerUrl)
+      ? meta.trailerUrl : '',
+  };
+  for (const [key, value] of Object.entries(optional)) {
+    if (Array.isArray(value) ? value.length : value) info[key] = value;
+  }
+  return info;
+}
+
+function readCatalog(db, sourceRows, result, live, files) {
+  const art = imageResolver(db, result.roots, live);
+  const attrs = columns(db, 'catalog_items');
+  const extra = ['id', 'series_season', 'series_episode', 'created_at', 'updated_at'].filter(c => attrs.has(c));
+  const titles = new Map();
+  const sources = new Map();
+  const seenEpisodes = new Map();
+  const firstEpisode = new Map();
+  // Parent IDs are authoritative. Two releases can share a series title.
+  const items = db.prepare('SELECT ' + [...extra, 'media_kind', 'title', 'year', 'anime_likely', 'extension_json'].join(',') +
+    " FROM catalog_items WHERE media_kind IN ('movie','series','episode') AND COALESCE(length(extension_json),0)<=1048576" +
+    " ORDER BY media_kind='episode' LIMIT " + (maxRows + 1));
+  let count = 0;
+  for (const row of items.iterate()) {
+    if (++count > maxRows) throw new RangeError();
+    const ext = extension(row.extension_json);
+    if (!ext) { result.skipped++; continue; }
+    if (ext.nativeRemoved || ext.nativeEpisodeHidden) continue;
+    if (row.media_kind !== 'episode') {
+      if (typeof row.title !== 'string' || !row.title.trim() || row.title.length > 500) { result.skipped++; continue; }
+      const title = titleRecord(row, ext, art);
+      result.titles.push(title);
+      if (row.id != null) {
+        if (title.kind === 'Series') titles.set(row.id, title);
+        else if (live) sources.set(row.id, { title });
+      }
+      continue;
+    }
+    const title = titles.get(ext.seriesId);
+    const season = row.series_season, number = row.series_episode;
+    if (!title || !Number.isInteger(season) || !Number.isInteger(number) ||
+        season < 0 || season > 99 || number < 1 || number > 999) continue;
+    const order = season * 1000 + number;
+    // Series favorites are keyed by the series ID, but local files belong
+    // to individual episodes. Use the earliest available episode as the anchor.
+    const path = files.get(row.id);
+    const first = firstEpisode.get(ext.seriesId);
+    if (path && (!first || order < first.order)) firstEpisode.set(ext.seriesId, { order, path });
+    const meta = ext.metadata ?? {};
+    const episode = 'S' + String(season).padStart(2, '0') + 'E' + String(number).padStart(2, '0');
+    const name = text(row.title);
+    if (live && row.id != null) sources.set(row.id, { title, episode, order, name });
+    if (!seenEpisodes.has(title)) seenEpisodes.set(title, new Set());
+    const orders = seenEpisodes.get(title);
+    if (orders.has(order)) continue;
+    orders.add(order);
+    const entry = { order, title: name };
+    const summary = text(ext.summary ?? meta.summary, 1600);
+    if (summary) entry.summary = summary;
+    const still = art(meta.still, ext.artwork?.still, meta.thumbnail);
+    if (still) entry.still = still;
+    const score = rating(ext.rating ?? meta.rating);
+    if (score) entry.rating = score;
+    if (typeof meta.airDate === 'string' && /^\d{4}-\d\d-\d\d$/.test(meta.airDate)) entry.air_date = meta.airDate;
+    const duration = meta.localMetadata?.durationSeconds;
+    if (Number.isFinite(duration) && duration > 0 && duration < 86400) entry.runtime = Math.round(duration / 60);
+    (title.episodes ??= []).push(entry);
+  }
+  for (const title of titles.values()) title.episodes?.sort((a, b) => a.order - b.order);
+  for (const [id, first] of firstEpisode) {
+    if (!files.has(id)) files.set(id, first.path);
+  }
+  if (!live) return;
+  result.catalog = [];
+  const seen = new Set();
+  for (const row of sourceRows) {
+    const match = sources.get(row.media_id);
+    const path = local(row.locator);
+    if (!match || !path || seen.has(path) || !underRoot(result.roots, path)) continue;
+    seen.add(path);
+    const { title, episode, order, name } = match;
+    const item = { path, title: title.title, kind: title.kind, year: title.year };
+    if (episode) {
+      item.episode = episode;
+      item.episode_order = order;
+      item.episode_title = text(extension(row.extra)?.title) || name;
+    }
+    result.catalog.push(item);
+  }
+}
+
 function database(path) {
   if (['-wal', '-journal', '-shm'].some(suffix => existsSync(path + suffix))) return { issue: 'live' };
   // immutable=1 also suppresses SQLite's normal WAL and shared-memory files.
   const db = new DatabaseSync(pathToFileURL(path).href + '?mode=ro&immutable=1', { readOnly: true });
   try {
-    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY');
-    const rows = (query, ...values) => {
-      const data = db.prepare(query + ' LIMIT ' + (maxRows + 1)).all(...values);
-      if (data.length > maxRows) throw new RangeError();
-      return data;
-    };
-    const owner = db.prepare(`SELECT id, has_pin FROM profiles WHERE kind='adult' AND
-      id=(SELECT value FROM meta WHERE key='native_owner_profile')`).get();
-    if (!owner || owner.has_pin !== 0) return { issue: 'owner' };
-    const result = snapshot();
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='profile_preferences'").get()) {
-      const row = db.prepare(`SELECT preferences_json FROM profile_preferences
-        WHERE profile_id=? AND length(preferences_json) <= 1048576`).get(owner.id);
-      if (typeof row?.preferences_json === 'string') {
-        try { profileSettings(result, JSON.parse(row.preferences_json)); }
-        catch { result.skipped++; }
-      }
-    }
-    const hasKind = db.prepare("SELECT 1 FROM pragma_table_info('library_roots') WHERE name='kind'").get();
-    const rootKind = hasKind ? 'kind' : "'' AS kind";
-    for (const row of rows(`SELECT locator, ${rootKind} FROM library_roots WHERE state!='removed' ORDER BY created_at`)) {
-      const root = local(row.locator, true);
-      if (!root) { result.skipped++; continue; }
-      result.roots.push(root);
-      result.root_kinds.push(['movies', 'tvShows', 'anime', 'others'].includes(row.kind) ? row.kind : '');
-    }
-    const files = new Map();
-    for (const source of rows("SELECT media_id, locator FROM media_sources ORDER BY state='online' DESC, indexed_at DESC")) {
-      const file = local(source.locator);
-      if (file && !files.has(source.media_id)) files.set(source.media_id, file);
-    }
-    const watched = new Map();
-    for (const row of rows(`SELECT p.media_id, l.locator, p.position_seconds AS position, p.duration_seconds AS duration,
-      p.watched FROM watch_progress p LEFT JOIN native_progress_locators l ON p.media_id=l.media_id AND p.profile_id=l.profile_id
-      WHERE p.profile_id=? ORDER BY p.updated_at DESC`, owner.id)) {
-      const file = files.get(row.media_id) || local(row.locator);
-      if (file) watched.set(file, row);
-      else result.skipped++;
-    }
-    for (const row of rows('SELECT media_id, kind FROM profile_list_entries WHERE profile_id=? ORDER BY created_at DESC', owner.id)) {
-      const file = files.get(row.media_id);
-      if (!file) result.skipped++;
-      else if (row.kind === 'favorite') result.favorites.push(file);
-      else if (row.kind === 'watchlist') result.watchlist.push(file);
-      else if (row.kind === 'watched') watched.set(file, { position: 0, duration: 0, ...watched.get(file), watched: 1 });
-      else result.skipped++;
-    }
-    for (const [file, row] of watched) watch(result, file, row);
-    for (const row of rows(`SELECT media_kind, title, year, anime_likely,
-      substr(COALESCE(json_extract(extension_json,'$.summary'),json_extract(extension_json,'$.metadata.summary'),''),1,2500) AS summary
-      FROM catalog_items WHERE media_kind IN ('movie','series') AND COALESCE(json_extract(extension_json,'$.nativeRemoved'),0)=0`)) {
-      if (typeof row.title !== 'string' || !row.title.trim() || row.title.length > 500) { result.skipped++; continue; }
-      result.titles.push({ title: row.title.trim(), kind: row.media_kind === 'movie' ? 'Movie' : 'Series',
-        year: /^[12]\d{3}$/.test(row.year) ? String(row.year) : '', anime: row.anime_likely === 1,
-        summary: typeof row.summary === 'string' ? row.summary : '' });
-    }
-    return result;
+    return readSnapshot(db);
   } finally {
     db.close();
   }
+}
+
+// The desktop connection supplies a read-only transaction. An exported
+// backup instead uses the immutable connection above.
+export function readSnapshot(db, live = false) {
+  db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY');
+  const rows = (query, ...values) => {
+    const data = db.prepare(query + ' LIMIT ' + (maxRows + 1)).all(...values);
+    if (data.length > maxRows) throw new RangeError();
+    return data;
+  };
+  const owner = db.prepare(`SELECT id, has_pin FROM profiles WHERE kind='adult' AND
+    id=(SELECT value FROM meta WHERE key='native_owner_profile')`).get();
+  if (!owner || owner.has_pin !== 0) return { issue: 'owner' };
+  const result = snapshot();
+  // Electron exposes preferences_json through a temporary view. The
+  // canonical file itself uses two payload_json tables. Apply shared
+  // preferences last to match the desktop's native profile projection.
+  for (const [table, field] of [
+    ['native_profile_ui', 'payload_json'],
+    ['profile_preferences', 'preferences_json'],
+    ['profile_preferences', 'payload_json'],
+  ]) {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) ||
+        !db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table, field)) continue;
+    const row = db.prepare(`SELECT ${field} AS payload FROM ${table}
+      WHERE profile_id=? AND length(${field}) <= 1048576`).get(owner.id);
+    if (typeof row?.payload !== 'string') continue;
+    try {
+      const value = JSON.parse(row.payload);
+      if (table === 'profile_preferences' && field === 'payload_json') {
+        profileSettings(result, {
+          appThemeColor: value?.themeColor, autoplayNextEnabled: value?.autoplayNextEnabled,
+          playbackSkipBackSeconds: value?.skipBackSeconds, playbackSkipForwardSeconds: value?.skipForwardSeconds,
+          playbackRewindOnResumeSeconds: value?.rewindOnResumeSeconds,
+        });
+      } else profileSettings(result, value);
+    } catch { result.skipped++; }
+  }
+  for (const [table, field] of [
+    ['playback_track_preferences', 'preferences_json'],
+    ['track_preferences', 'payload_json'],
+  ]) {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) ||
+        !columns(db, table).has(field)) continue;
+    const defaults = db.prepare(`SELECT ${field} AS data FROM ${table}
+      WHERE profile_id=? AND scope='player:defaults' AND length(${field})<=65536`).get(owner.id);
+    if (typeof defaults?.data !== 'string') continue;
+    try { playbackDefaults(result, JSON.parse(defaults.data)); }
+    catch { result.skipped++; }
+  }
+  const hasKind = db.prepare("SELECT 1 FROM pragma_table_info('library_roots') WHERE name='kind'").get();
+  const rootKind = hasKind ? 'kind' : "'' AS kind";
+  for (const row of rows(`SELECT locator, ${rootKind} FROM library_roots WHERE state!='removed' ORDER BY created_at`)) {
+    const root = local(row.locator, true);
+    if (!root) { result.skipped++; continue; }
+    result.roots.push(root);
+    result.root_kinds.push(['movies', 'tvShows', 'anime', 'others'].includes(row.kind) ? row.kind : '');
+  }
+  const files = new Map();
+  // Use the same active sources for playback, list anchors and progress.
+  // Otherwise a missing episode can hide a later playable series favorite.
+  const attrs = columns(db, 'media_sources');
+  const rootCheck = live && attrs.has('root_id') && columns(db, 'library_roots').has('id')
+    ? " AND root_id IN (SELECT id FROM library_roots WHERE state!='removed')" : '';
+  const extra = live && attrs.has('extension_json') ? ',substr(extension_json,1,65536) AS extra' : '';
+  const where = live ? " WHERE state!='missing'" + rootCheck : '';
+  const sourceRows = rows("SELECT media_id, locator" + extra + " FROM media_sources" +
+    where + " ORDER BY state='online' DESC, indexed_at DESC");
+  for (const source of sourceRows) {
+    const file = local(source.locator);
+    if (file && (!live || underRoot(result.roots, file)) && !files.has(source.media_id)) files.set(source.media_id, file);
+  }
+  readCatalog(db, sourceRows, result, live, files);
+  const watched = new Map();
+  for (const row of rows(`SELECT p.media_id, l.locator, p.position_seconds AS position, p.duration_seconds AS duration,
+    p.watched FROM watch_progress p LEFT JOIN native_progress_locators l ON p.media_id=l.media_id AND p.profile_id=l.profile_id
+    WHERE p.profile_id=? ORDER BY p.updated_at DESC`, owner.id)) {
+    const file = files.get(row.media_id) || local(row.locator);
+    if (file && (!live || underRoot(result.roots, file))) watched.set(file, row);
+    else result.skipped++;
+  }
+  for (const row of rows('SELECT media_id, kind FROM profile_list_entries WHERE profile_id=? ORDER BY created_at DESC', owner.id)) {
+    const file = files.get(row.media_id);
+    if (!file) result.skipped++;
+    else if (row.kind === 'favorite') result.favorites.push(file);
+    else if (row.kind === 'watchlist') result.watchlist.push(file);
+    else if (row.kind === 'watched') watched.set(file, { position: 0, duration: 0, ...watched.get(file), watched: 1 });
+    else result.skipped++;
+  }
+  for (const [file, row] of watched) watch(result, file, row);
+  return result;
 }
 
 export function preview(path) {

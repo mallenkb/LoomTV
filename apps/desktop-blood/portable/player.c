@@ -279,3 +279,10 @@ uint64_t loom_player_idle_ms(uint64_t hold) {
     (void)hold;
     return 0;
 }
+
+uint64_t loom_player_fullscreen(void) {
+    // External mpv handles its own fullscreen state and Escape shortcut.
+    return 0;
+}
+
+uint64_t loom_player_nearby_click(void) { return 0; }

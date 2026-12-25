@@ -53,7 +53,7 @@ def _prompt(mode):
             1: ("Open an M3U playlist", "Enter an HTTPS playlist address."),
             2: ("Play a stream", "Enter a direct HTTPS stream address."),
             3: ("Download a video", "Enter a direct HTTPS video address."),
-            4: ("Open an add-on", "Enter a trusted HTTPS manifest URL ending in /manifest.json."),
+            4: ("Open an add-on", "Enter a trusted https:// or stremio:// link ending in /manifest.json."),
             5: ("Search Cinemeta", "Which title should LoomTV send to Cinemeta?"),
             6: ("Search add-on", "Which title should LoomTV send to this catalog provider?"),
             7: ("Load XMLTV guide", "Enter an HTTPS XMLTV address."),

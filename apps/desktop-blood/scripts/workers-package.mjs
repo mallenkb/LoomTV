@@ -16,6 +16,7 @@ cpSync(join(import.meta.dirname, 'workers'), target, {
 // import must also be listed here. Only modules without Electron or npm imports fit.
 export const shared = [
   'main/subtitleLanguage.ts',
+  'lib/openSubtitlesV3.ts',
 ];
 const source = resolve(import.meta.dirname, '../../desktop/src');
 for (const path of shared) {

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
-import { preview } from './import.mjs';
+import { preview, readSnapshot } from './import.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'loom-import-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -137,4 +137,96 @@ test('corrupt owner preferences do not discard watch history or import another p
   assert.deepEqual(result.settings, {});
   assert.equal(result.history.length, 1);
   assert.equal(result.history[0].position_seconds, 45);
+});
+
+test('canonical series, offline episodes and cached renditions use the matched parent, never a same-name release', () => {
+  const root = mkdtempSync(join(dir, 'fixture-'));
+  const path = join(root, 'loomtv-canonical.sqlite');
+  backup(path);
+  const cache = join(root, 'artwork-cache');
+  mkdirSync(cache);
+  const poster = join(cache, 'poster.jpg'), logo = join(cache, 'logo.png'), still = join(cache, 'still.webp');
+  const photo = join(cache, 'photo.jpg'), backdrop = join(cache, 'backdrop.jpg');
+  const episode = join(dir, 'Offline', 'unrelated filename.mkv');
+  for (const file of [poster, logo, still, photo, backdrop]) writeFileSync(file, 'fixture');
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      ALTER TABLE catalog_items ADD COLUMN id TEXT;
+      ALTER TABLE catalog_items ADD COLUMN series_season INTEGER;
+      ALTER TABLE catalog_items ADD COLUMN series_episode INTEGER;
+      ALTER TABLE catalog_items ADD COLUMN created_at INTEGER;
+      ALTER TABLE catalog_items ADD COLUMN updated_at INTEGER;
+      UPDATE catalog_items SET id='v';
+      CREATE TABLE artwork_cache(source_url TEXT, cache_path TEXT);
+      INSERT INTO catalog_items VALUES ('series','Same Name',2000,0,'{}','other',NULL,NULL,0,0);
+      INSERT INTO catalog_items VALUES ('episode','Hidden',NULL,0,'{"seriesId":"series","nativeEpisodeHidden":true}','hidden',1,1,0,0);
+      INSERT INTO catalog_items VALUES ('movie','Removed',1998,0,'{"nativeRemoved":true}','removed',NULL,NULL,0,0);
+      INSERT INTO catalog_items VALUES ('episode','Arrival',NULL,0,'{"seriesId":"series","metadata":{"still":"https://example.invalid/still","airDate":"2024-03-22","localMetadata":{"durationSeconds":2580}},"rating":8.5,"summary":"Story"}','e',2,3,0,0);
+    `);
+    const cacheImage = db.prepare('INSERT INTO artwork_cache VALUES (?,?)');
+    cacheImage.run('https://image.tmdb.org/t/p/w342/p.jpg', poster);
+    cacheImage.run('https://example.invalid/logo', logo);
+    cacheImage.run('https://example.invalid/still', still);
+    cacheImage.run('https://example.invalid/photo#loom-width=185', photo);
+    cacheImage.run('https://example.invalid/backdrop', backdrop);
+    const source = db.prepare('INSERT INTO media_sources VALUES (?,?,?,9)');
+    source.run(episode, 'e', 'offline');
+    source.run(join(dir, 'Hidden.mkv'), 'hidden', 'online');
+    source.run(join(dir, 'Removed.mkv'), 'removed', 'online');
+    source.run('https://example.invalid/not-local.mkv', 'v', 'online');
+    db.prepare("INSERT INTO catalog_items VALUES ('series','Same Name',2024,1,?,'series',NULL,NULL,1700000000000,1700000001000)")
+      .run(JSON.stringify({
+        summary: 'Preferred summary', artwork: { logo: 'https://example.invalid/logo' },
+        providerIds: { imdbId: 'tt0000001', tmdbId: '42' }, genres: ['Drama'], rating: 7.9,
+        metadata: { summary: 'Old summary', contentRating: 'TV-14', runtime: '43 min', poster: 'https://image.tmdb.org/t/p/original/p.jpg',
+          backdropCandidates: ['https://example.invalid/backdrop'], providerRatings: { imdb: { value: 8, scale: 10 } },
+          cast: [{ name: 'Actor', character: 'Lead', image: 'https://example.invalid/photo' }],
+          streamingProviders: [{ name: 'Stream', logoUrl: 'https://example.invalid/private' }] },
+      }));
+    const result = readSnapshot(db, true);
+    assert.equal(result.catalog.length, 2);
+    assert.deepEqual(result.catalog.find(item => item.path === episode),
+      { path: episode, title: 'Same Name', kind: 'Series', year: '2024', episode_order: 2003, episode: 'S02E03', episode_title: 'Arrival' });
+    const title = result.titles.find(item => item.year === '2024');
+    assert.equal(title.summary, 'Preferred summary');
+    assert.equal(title.added, 1700000000);
+    assert.equal(title.rating, 79);
+    assert.equal(title.content_rating, 'TV-14');
+    assert.equal(title.imdb, 'tt0000001');
+    assert.deepEqual(title.providers, ['Stream']);
+    assert.deepEqual(title.scores, [{ source: 'IMDb', value: '8/10' }]);
+    assert.deepEqual([title.poster, title.logo, title.backdrop], [poster, logo, backdrop]);
+    assert.deepEqual(title.cast, [{ name: 'Actor', role: 'Lead', image: photo }]);
+    assert.deepEqual(title.episodes, [{ order: 2003, title: 'Arrival', summary: 'Story', still, air_date: '2024-03-22', rating: 85, runtime: 43 }]);
+    assert.ok(!result.titles.find(item => item.year === '2000').episodes);
+    assert.ok(!JSON.stringify(result).includes('https:'));
+    assert.equal(readSnapshot(db).catalog, undefined);
+  } finally { db.close(); }
+});
+
+test('untrusted cache paths, remote links and unapproved local files never become artwork', () => {
+  const root = mkdtempSync(join(dir, 'guard-'));
+  const path = join(root, 'library.sqlite');
+  backup(path);
+  const cache = join(root, 'artwork-cache');
+  mkdirSync(cache);
+  const foreign = join(root, 'outside.jpg');
+  writeFileSync(foreign, 'fixture');
+  const linked = join(cache, 'linked.jpg');
+  if (process.platform !== 'win32') symlinkSync(foreign, linked);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('CREATE TABLE artwork_cache(source_url TEXT, cache_path TEXT)');
+    const put = db.prepare('INSERT INTO artwork_cache VALUES (?,?)');
+    put.run('https://example.invalid/one', linked);
+    put.run('https://example.invalid/two', foreign);
+    db.prepare('UPDATE catalog_items SET extension_json=?').run(JSON.stringify({ metadata: {
+      poster: 'https://example.invalid/one', logo: 'https://example.invalid/two', backdrop: foreign,
+      cast: [{ name: 'Name', image: 'https://example.invalid/uncached' }], trailerUrl: 'https://example.invalid/watch',
+    } }));
+    const item = readSnapshot(db).titles[0];
+    assert.ok(!item.poster && !item.logo && !item.backdrop && !item.trailer);
+    assert.deepEqual(item.cast, [{ name: 'Name' }]);
+  } finally { db.close(); }
 });

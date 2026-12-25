@@ -1,0 +1,27 @@
+namespace loom
+
+test "shared catalog snapshots expose playback without edits or linked file sync" {
+    let s = addon_fixture()
+    s.page = .Server
+    let sample = r#"{"scope":"sample","label":"Shared library","shared":true,"rows":[{"id":"film","title":"Example","info":"Movie","available":true,"favorite":false,"listed":false,"completed":false,"position":0,"duration":0}]}"#
+    s.server_catalog.library = std.json.decode<ServerLibrary>(sample)?
+    for shared in [true, false] {
+        s.server_catalog.library.shared = shared
+        let v = ui.View.new<Msg>(512, 920.0, 640.0)
+        v.col("catalog", ui.Box { h: .Fill }) { mut v => catalog_panel(s, mut v) }
+        let row = ui.key("catalog").index(0)
+        assert v.decl.find(row.child("entry").child("play")) is .Some(_)
+        if shared {
+            assert v.decl.find(row.child("entry").child("star")) is .None
+            assert v.decl.find(row.child("entry").child("list")) is .None
+            assert v.decl.find(row.child("state")) is .None
+        } else {
+            assert v.decl.find(row.child("entry").child("star")) is .Some(_)
+            assert v.decl.find(row.child("state").child("link")) is .Some(_)
+        }
+    }
+    let old = std.json.decode<ServerLibrary>(r#"{"scope":"fixture","label":"User","rows":[]}"#)?
+    assert !old.shared
+    let stale = std.json.decode<ServerLibrary>(r#"{"issue":5}"#)?
+    assert stale.scope == "" && stale.rows.len() == 0 && catalog_issue(stale.issue).contains("profile")
+}

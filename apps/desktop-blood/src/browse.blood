@@ -82,6 +82,9 @@ fn library_matches(s: State, i: u64, progress: u64, saved: bool, favorite: bool)
 
 fn filter_items(mut s: State) {
     let shelves = Browse {}
+    let phrase = search_fold(s.query)
+    let episodes = SearchEpisodes {}
+    let entries = Vec.new<SearchEntry>()
     if !s.locked && !s.prefs.child {
         for folder in s.prefs.folder_kinds {
             if folder.kind == "movies" { shelves.has_movies = true }
@@ -153,7 +156,15 @@ fn filter_items(mut s: State) {
             .History => history.contains(item.path)
             _ => false
         }
-        if !include || !library_matches(s, i, progress, saved, favorite) || !catalog_matches(s, i, s.query) {
+        let eligible = library_matches(s, i, progress, saved, favorite)
+        let global = s.detail is .Some(_) || !has_catalog(s.page)
+        let categories = s.page is .Home | .Movies | .Series | .Anime
+        if s.searching && !s.locked && (global || (eligible && (include || categories))) {
+            let kind: u64 = if is_anime(s, i) { 3 } else if item.kind == "Series" { 2 } else { 1 }
+            entries.push(SearchEntry { index: i, kind })
+        }
+        let matched = include && eligible && (phrase == "" || search_text(s, i, mut episodes).contains(phrase))
+        if !matched {
             if s.page == .History || landing {
                 if history.get_cloned(item.path) is .Some(n) { timeline[n] = .None }
             }
@@ -203,6 +214,7 @@ fn filter_items(mut s: State) {
     sort_results(s, mut indices)
     s.results = move indices
     s.browse = move shelves
+    if s.searching { s.search.entries = move entries; s.search.retained = 0; refresh_search(mut s) }
     if landing { select_heroes(mut s) }
     if s.offset >= s.results.len() { s.offset = 0 }
 }
@@ -218,6 +230,19 @@ fn add_poster(mut paths: Vec<str>, s: State, i: u64) {
 
 fn visible_posters(s: State) -> Vec<str> {
     if s.locked { return [] }
+    let paths = page_posters(s)
+    if s.player.section == 8 && s.playing != "" { visible_player_stills(s, mut paths) }
+    if s.searching {
+        let last = std.num.min<u64>(s.search.offset + PAGE_SIZE, s.search.results.len())
+        for pos in s.search.offset..last {
+            let i = s.search.results[pos]
+            if child_item(s, i) { add_poster(mut paths, s, i) }
+        }
+    }
+    move paths
+}
+
+priv fn page_posters(s: State) -> Vec<str> {
     if s.page == .Discover && s.detail is .None { return discover_posters(s) }
     if s.page == .Photos && s.detail is .None { return photo_paths(s) }
     let posters = Vec.new<str>()
@@ -230,7 +255,7 @@ fn visible_posters(s: State) -> Vec<str> {
     }
     if s.detail is .Some(i) {
         add_poster(mut posters, s, i)
-        visible_cast_posters(s, mut posters)
+        visible_detail_artwork(s, mut posters)
     } else if is_shelf_view(s) {
         for i in visible_landscapes(s) {
             let path = backdrop_path(s, i)

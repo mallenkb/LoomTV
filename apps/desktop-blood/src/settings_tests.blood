@@ -188,3 +188,23 @@ test "legacy five-shelf backups add Pinned first and preserve hidden rows and sc
         assert read_backup("duplicate.json") is .None
     }
 }
+
+test "settings results reveal the relevant library and playback controls" {
+    let view = SettingsView { searching: true, query: "Desktop database" }
+    assert settings_matches(0, view.query)
+    reveal_setting(mut view, 0)
+    assert view.expanded == NEW_LIBRARY && view.advanced
+    view.query = "Quick sync schedule"
+    reveal_setting(mut view, 0)
+    assert view.expanded == SYNC_OPTIONS
+    view.query = "Advanced skipping"
+    assert settings_matches(1, view.query)
+    reveal_setting(mut view, 1)
+    assert view.expanded == SKIPPING_GROUP
+    assert settings_matches(1, "Keep display awake")
+    assert settings_matches(7, "Home banner")
+    view.searching = false
+    view.query = "Compare editions"
+    reveal_setting(mut view, 0)
+    assert view.expanded == SKIPPING_GROUP
+}

@@ -1,3 +1,4 @@
+#import "provider_key.h"
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
@@ -28,6 +29,18 @@ int32_t loom_worker_start(uint64_t slot, const uint8_t *name, size_t name_length
         NSString *script = [[NSString alloc] initWithBytes:name length:name_length encoding:NSUTF8StringEncoding];
         NSCharacterSet *other = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz-"] invertedSet];
         if (!script || [script rangeOfCharacterFromSet:other].location != NSNotFound) return 0;
+        NSData *request = [NSData dataWithBytes:bytes length:count];
+        if ([script isEqual:@"details"] || [script isEqual:@"enrich"]) {
+            id raw = [NSJSONSerialization JSONObjectWithData:request options:NSJSONReadingMutableContainers error:nil];
+            if (![raw isKindOfClass:NSMutableDictionary.class]) return 0;
+            NSMutableDictionary *payload = raw;
+            [payload removeObjectForKey:@"api_key"];
+            NSString *provider = payload[@"provider"];
+            BOOL supplemental = [provider isEqual:@"fanart"] || [provider isEqual:@"mdblist"];
+            if (supplemental == [script isEqual:@"enrich"] && LoomKeyQuery(provider)) payload[@"api_key"] = LoomReadKey(provider) ?: @"";
+            request = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!request) return 0;
+        }
         loom_worker_cancel(slot);
         NSURL *root = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Server/workers"];
         NSURL *entry = [root URLByAppendingPathComponent:[script stringByAppendingString:@".mjs"]];
@@ -51,7 +64,6 @@ int32_t loom_worker_start(uint64_t slot, const uint8_t *name, size_t name_length
         LoomJob *job = [LoomJob new];
         job.task = task;
         jobs[slot] = job;
-        NSData *request = [NSData dataWithBytes:bytes length:count];
         NSFileHandle *writer = input.fileHandleForWriting, *reader = output.fileHandleForReading;
         fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1);
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);

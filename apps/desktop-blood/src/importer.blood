@@ -1,12 +1,9 @@
 namespace loom
 
 @derive(std.Json)
-struct ImportedTitle {
-    title: str, kind: str, year: str, anime: bool, summary: str
-}
-
-@derive(std.Json)
 struct ElectronSettings {
+    audio_preference: Option<PlaybackPreference> = .None
+    subtitle_preference: Option<PlaybackPreference> = .None
     color: str = ""
     featured: Option<bool> = .None
     autoplay: Option<bool> = .None
@@ -17,6 +14,7 @@ struct ElectronSettings {
 
 @derive(std.Json)
 struct ElectronData {
+    catalog: Vec<Media> = []
     issue: str = ""
     roots: Vec<str> = []
     root_kinds: Vec<str> = []
@@ -24,7 +22,7 @@ struct ElectronData {
     favorites: Vec<str> = []
     watchlist: Vec<str> = []
     history: Vec<Watch> = []
-    titles: Vec<ImportedTitle> = []
+    titles: Vec<TitleInfo> = []
     skipped: u64 = 0
 }
 
@@ -75,6 +73,8 @@ fn electron_playback(settings: ElectronSettings) -> str {
     if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Back ${n}s") }
     if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Forward ${n}s") }
     if settings.rewind_seconds is .Some(n) && n <= 30 { fields.push("Rewind on resume ${n}s") }
+    if settings.audio_preference is .Some(_) { fields.push("Audio preference") }
+    if settings.subtitle_preference is .Some(track) { fields.push(if track.enabled { "Subtitle preference" } else { "Subtitles off" }) }
     std.text.join(fields, " · ")
 }
 
@@ -86,6 +86,8 @@ fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appea
         if settings.featured is .Some(enabled) { p.featured_mode = enabled }
     }
     if playback {
+        if settings.audio_preference is .Some(track) { p.audio_preference = .Some(track.clone()) }
+        if settings.subtitle_preference is .Some(track) { p.subtitle_preference = .Some(track.clone()) }
         if settings.autoplay is .Some(enabled) { p.autoplay = enabled }
         if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_back_seconds = n }
         if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_forward_seconds = n }
@@ -138,16 +140,51 @@ fn merge_electron(mut p: Preferences, data: ElectronData, selected: Vec<str>) {
     }
 }
 
-fn merge_electron_titles(mut book: TitleBook, titles: Vec<ImportedTitle>) {
+fn merge_electron_titles(mut book: TitleBook, titles: Vec<TitleInfo>) {
     for entry in titles {
+        if entry.title == "" || (entry.kind != "Movie" && entry.kind != "Series") { continue }
         let key = title_key_parts(entry.kind, entry.title, entry.year)
-        if book.index.contains(key) { continue }
-        put_title(mut book, TitleInfo {
-            key: move key, title: entry.title.clone(), kind: entry.kind.clone(),
-            year: entry.year.clone(), anime: entry.anime, summary: entry.summary.clone()
-        })
+        if book.index.get_cloned(key) is .Some(i) {
+            complete_import(mut book.titles[i], entry)
+            continue
+        }
+        let imported = entry.clone()
+        imported.key = move key
+        put_title(mut book, move imported)
     }
     index_titles(mut book)
+}
+
+// Older imports saved only title, year, anime status and summary. Fill the
+// missing fields on reimport, leaving local changes and manual matches alone.
+priv fn complete_import(mut saved: TitleInfo, incoming: TitleInfo) {
+    if saved.locked || (saved.imdb != "" && incoming.imdb != "" && saved.imdb != incoming.imdb) ||
+       (saved.tmdb != "" && incoming.tmdb != "" && saved.tmdb != incoming.tmdb) ||
+       (saved.tvdb != "" && incoming.tvdb != "" && saved.tvdb != incoming.tvdb) { return }
+    if saved.summary == "" { saved.summary = incoming.summary.clone() }
+    if saved.tagline == "" { saved.tagline = incoming.tagline.clone() }
+    if saved.content_rating == "" { saved.content_rating = incoming.content_rating.clone() }
+    if saved.runtime == "" { saved.runtime = incoming.runtime.clone() }
+    if saved.status == "" { saved.status = incoming.status.clone() }
+    if saved.trailer == "" { saved.trailer = incoming.trailer.clone() }
+    if saved.poster == "" { saved.poster = incoming.poster.clone() }
+    if saved.backdrop == "" { saved.backdrop = incoming.backdrop.clone() }
+    if saved.logo == "" { saved.logo = incoming.logo.clone() }
+    if saved.imdb == "" { saved.imdb = incoming.imdb.clone() }
+    if saved.tmdb == "" { saved.tmdb = incoming.tmdb.clone() }
+    if saved.tvdb == "" { saved.tvdb = incoming.tvdb.clone() }
+    if saved.tvmaze == "" { saved.tvmaze = incoming.tvmaze.clone() }
+    if saved.anilist == "" { saved.anilist = incoming.anilist.clone() }
+    if saved.genres.len() == 0 { saved.genres = incoming.genres.clone() }
+    if saved.scores.len() == 0 { saved.scores = incoming.scores.clone() }
+    if saved.cast.len() == 0 { saved.cast = incoming.cast.clone() }
+    if saved.crew.len() == 0 { saved.crew = incoming.crew.clone() }
+    if saved.providers.len() == 0 { saved.providers = incoming.providers.clone() }
+    if saved.studios.len() == 0 { saved.studios = incoming.studios.clone() }
+    if saved.episodes.len() == 0 { saved.episodes = incoming.episodes.clone() }
+    if saved.rating == 0 { saved.rating = incoming.rating }
+    if saved.added == 0 { saved.added = incoming.added }
+    if saved.updated == 0 { saved.updated = incoming.updated }
 }
 
 priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env } {

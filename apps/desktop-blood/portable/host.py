@@ -95,6 +95,9 @@ def handle(op, mode, a, b):
             from tkinter import messagebox
             messagebox.showerror("LoomTV", "Could not open the releases page.")
         return 0
+    if op == 39:
+        from provider_key import configure
+        return configure(a.decode(), mode)
     if 32 <= op <= 38:
         import worker
         return worker.handle(op, mode, a, b)

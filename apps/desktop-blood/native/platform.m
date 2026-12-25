@@ -1,9 +1,64 @@
-#import <AppKit/AppKit.h>
+#import "form_input.h"
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+// Blood's window does not install the AppKit Edit menu. Route its standard
+// shortcuts to the active form's field editor without a process-wide monitor.
+BOOL LoomHandleEditCommand(NSTextView *editor, NSEvent *event) {
+    if (!editor || event.type != NSEventTypeKeyDown || !LoomCanPresentForm() ||
+        event.window != editor.window || !editor.window.isKeyWindow ||
+        editor.window.firstResponder != editor || editor.hasMarkedText) return NO;
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift);
+    BOOL redo = flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    if (flags != NSEventModifierFlagCommand && !redo) return NO;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if ([key isEqual:@"z"]) {
+        if (redo) [editor.undoManager redo]; else [editor.undoManager undo];
+    } else if (redo) return NO;
+    else if ([key isEqual:@"a"]) [editor selectAll:nil];
+    else if ([key isEqual:@"c"]) [editor copy:nil];
+    else if ([key isEqual:@"x"]) [editor cut:nil];
+    else if ([key isEqual:@"v"]) [editor pasteAsPlainText:nil];
+    else return NO;
+    return YES;
+}
+
+void LoomConfigureEditor(NSTextView *editor) {
+    editor.allowsUndo = YES;
+    editor.automaticTextCompletionEnabled = NO;
+    editor.automaticSpellingCorrectionEnabled = NO;
+    editor.automaticTextReplacementEnabled = NO;
+    editor.automaticQuoteSubstitutionEnabled = NO;
+    editor.automaticDashSubstitutionEnabled = NO;
+    editor.continuousSpellCheckingEnabled = NO;
+}
+
+@implementation LoomFormField
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.usesSingleLineMode = YES;
+        self.cell.scrollable = YES;
+    }
+    return self;
+}
+- (void)textDidBeginEditing:(NSNotification *)notification {
+    [super textDidBeginEditing:notification];
+    if ([self.currentEditor isKindOfClass:NSTextView.class]) {
+        LoomConfigureEditor((NSTextView *)self.currentEditor);
+    }
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ([self.currentEditor isKindOfClass:NSTextView.class] &&
+        LoomHandleEditCommand((NSTextView *)self.currentEditor, event)) return YES;
+    return [super performKeyEquivalent:event];
+}
+@end
+
 uint64_t loom_choose_path(uint64_t mode, uint8_t *output, size_t size) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return 0;
         NSOpenPanel *picker = [NSOpenPanel openPanel];
         BOOL folder = mode == 1;
         picker.canChooseDirectories = folder;
@@ -139,12 +194,15 @@ uint64_t loom_monotonic_ms(void) {
     return (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
 }
 
+uint64_t loom_settings_reduced_motion(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+}
+
 // The carousel's clock stops during interaction and while the window is hidden.
 uint64_t loom_hero_time(void) {
     @autoreleasepool {
         NSWindow *window = NSApp.keyWindow;
-        if (!window || !(window.occlusionState & NSWindowOcclusionStateVisible) ||
-            NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return 0;
+        if (!window || !(window.occlusionState & NSWindowOcclusionStateVisible)) return 0;
         NSView *view = window.contentView;
         NSPoint p = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
         CGFloat y = view.isFlipped ? p.y : NSHeight(view.bounds) - p.y;

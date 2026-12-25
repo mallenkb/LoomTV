@@ -66,6 +66,10 @@ fn organize_action(mut s: State, move msg: OrganizeAction)
     }
     let .Some(i) = s.detail else { return }
     if i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
+    if desktop_file(s, s.items[i].path) {
+        s.status = "Use the original desktop app to move files in its library."
+        return
+    }
     if !organize_ready(s) {
         s.status = "Stop playback, finish background tasks and check library permissions first."
         return
@@ -179,6 +183,10 @@ fn organize_panel(s: State, mut v: ui.View<Msg>) {
     let .Some(i) = s.detail else { return }
     if s.locked || s.prefs.child || i >= s.items.len() || !is_local_media_path(s.items[i].path) { return }
     let normal = type_style(mut v, 13.0, ink(), false)
+    if desktop_file(s, s.items[i].path) {
+        v.text("connected", "Manage this file in the original desktop library.", normal)
+        return
+    }
     v.col("organizer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         let preview = s.organize.preview.files
         if preview.len() > 0 && organize_matches(s.organize.request, s.items[i]) {

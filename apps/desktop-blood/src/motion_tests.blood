@@ -1,0 +1,228 @@
+namespace loom
+
+test "hero motion follows the desktop timing and discards outgoing artwork" {
+    let m = LibraryMotion {}
+    assert !advance_motion(mut m, "hero|a", 1, 1, true)
+    assert m.outgoing == "" && m.artwork == 1.0
+    assert advance_motion(mut m, "hero|b", 1, 100, true)
+    assert m.outgoing == "hero|a" && m.artwork == 0.0 && m.copy == 0.0
+    assert motion_wait_ms(m, 105) == 11
+    assert !advance_motion(mut m, "hero|b", 1, 106, true)
+    assert motion_wait_ms(m, 116) == 0
+    assert advance_motion(mut m, "hero|b", 1, 300, true)
+    assert m.artwork > 0.5 && m.artwork < m.copy && m.copy < 1.0
+    assert advance_motion(mut m, "hero|b", 1, 520, true)
+    assert m.copy == 1.0 && m.artwork < 1.0
+    assert advance_motion(mut m, "hero|b", 1, 900, true)
+    assert m.outgoing == "" && m.artwork == 1.0
+    assert !advance_motion(mut m, "hero|b", 1, 901, true)
+}
+
+test "motion stops across profile, focus and reduced-motion changes" {
+    let m = LibraryMotion {}
+    let _ = advance_motion(mut m, "a", 1, 10, true)
+    let _ = advance_motion(mut m, "b", 1, 30, true)
+    let _ = advance_motion(mut m, "c", 2, 50, true)
+    assert m.outgoing == "" && m.copy == 1.0
+    animate_shelf(mut m, .Movies, 0, 4)
+    assert advance_motion(mut m, "c", 2, 60, false)
+    assert m.slide is .None
+    m.reduced = true
+    animate_shelf(mut m, .History, 0, 3)
+    assert !advance_motion(mut m, "d", 2, 80, true)
+    assert m.outgoing == "" && m.artwork == 1.0 && m.slide is .None
+    m.reduced = false
+    assert advance_motion(mut m, "e", 2, 90, true)
+    let _ = advance_motion(mut m, "e", 2, 9, true)
+    assert m.outgoing == "" && m.artwork == 1.0
+}
+
+test "a rail preserves card width and pitch at a fractional scroll position" {
+    let s = sample_state()
+    s.items.clear()
+    for n in 0..10 {
+        s.items.push(Media { title: "Film $n", path: "/sample/$n.mkv" })
+        s.browse.continuing.push(n)
+    }
+    s.rail.watching = 3
+    s.posters.motion.slide = .Some(RailSlide { page: .History, from: 0.0, to: 3, position: 1.5 })
+    let v = ui.View.new<Msg>(1024, 1280.0, 900.0)
+    shelf(s, "Continue Watching", s.browse.continuing, .History, 0, mut v)
+    let laid = ui.engine.Laid.new(1024)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let row = ui.Id.root().child("Continue Watching").child("titles")
+    let n: u64 = 1
+    for j in 0..v.decl.len() {
+        if v.decl.id[j] == row.index(n) {
+            assert laid.target[j].w == 280.0
+            assert laid.target[j].x == (n.to_f32() - 1.5) * 296.0
+            n += 1
+        }
+    }
+    assert n == 6
+    assert visible_landscapes(s)[0] == 1
+}
+
+test "rapid shelf reversals start at the current displayed position" {
+    let m = LibraryMotion {}
+    animate_shelf(mut m, .Movies, 0, 5)
+    assert advance_motion(mut m, "", 0, 100, true)
+    assert advance_motion(mut m, "", 0, 180, true)
+    let x = slide_position(m, .Movies, 5)
+    assert x > 0.0 && x < 5.0
+    animate_shelf(mut m, .Movies, 5, 0)
+    assert slide_position(m, .Movies, 0) == x
+    assert slide_position(m, .Series, 4) == 4.0
+    let _ = advance_motion(mut m, "", 0, 200, true)
+    let _ = advance_motion(mut m, "", 0, 621, true)
+    assert slide_position(m, .Movies, 0) == 0.0 && m.slide is .None
+}
+
+test "the active search indicator fits the label while the selection changes" {
+    let s = sample_state()
+    s.searching = true
+    for kind in [0u64, 1, 2, 3] {
+        s.search.kind = kind
+        let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+        local_search_dialog(s, mut v)
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+        let title = match kind { 0 => "All", 1 => "Movies", 2 => "Series", _ => "Anime" }
+        let tab = ui.Id.root().child("library-search").child("position").child("dialog").child("kinds").child(title)
+        let found: u64 = 0
+        let x: f32 = 0.0
+        let width: f32 = 0.0
+        for i in 0..v.decl.len() {
+            if v.decl.id[i] == tab {
+                x = laid.target[i].x
+                width = laid.target[i].w
+                assert width >= 42.0 && width <= 110.0
+                found += 1
+            }
+            if v.decl.id[i] == tab.child("selection") {
+                assert laid.target[i].x == x && laid.target[i].w == width && laid.target[i].h == 32.0
+                found += 1
+            }
+        }
+        assert found == 2
+    }
+}
+
+// Drive the actual Blood scene with a synthetic clock, text engine and frame
+// sink. No platform, filesystem or player services are installed.
+priv fn motion_input(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !profile_permits(s, msg) { return move cmds }
+    match move msg {
+        .ProfileMenu => toggle_profile_popup(mut s, mut cmds)
+        .Commands(op) => command_action(mut s, move op, mut cmds)
+        .LocalSearch(action) => local_search_action(mut s, move action, mut cmds)
+        _ => {}
+    }
+    move cmds
+}
+
+priv fn presented_alpha(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let .Some(index) = scene.slab.shown.find(id) else { return -1.0 }
+    scene.slab.shown.alpha[index]
+}
+
+priv fn motion_frame(mut scene: ui.Scene<Msg>, mut s: State, mut host: ui.FakeShell, at: u64) {
+    scene.input_with(mut s, .Tick { now_ns: at * 1000000 }, draw, motion_input)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+}
+
+test "opening and dismissing animated overlays admits keyboard focus and preserves scroll" {
+    let s = sample_state()
+    filter_items(mut s)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    let scroll = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child(page_scroll_key(s))
+    motion_frame(mut scene, mut s, mut host, 1000)
+    assert !scene.wants_frame() && presented_alpha(scene, scroll) == 1.0
+    let _ = scene.eph.scroll_by(scroll, 128.0, 500.0, scene.now_ns)
+    scene.invalidate()
+    motion_frame(mut scene, mut s, mut host, 2000)
+    let offset = scene.scroll_of(scroll)
+    assert offset > 0.0
+    let clock: u64 = 2000
+    for n in 0u64..3u64 {
+        let target = if n == 0 { profile_current() } else { local_input_id() }
+        // A focused button uses pressed_opacity in Blood. Measure the
+        // overlay itself, independently of its keyboard highlight.
+        let overlay = ui.key("loom").child("stage").child(if n == 0 { "profiles" } else { "library-search" })
+        let origin = if n == 0 { profile_trigger() } else { search_trigger(n == 2) }
+        let msg: Msg = if n == 0 { .ProfileMenu } else if n == 1 { .Commands(.Find) } else { .Commands(.FindHeader) }
+        ui.dispatch_with(mut scene, mut s, move msg, draw, motion_input)
+        motion_frame(mut scene, mut s, mut host, clock)
+        assert presented_alpha(scene, overlay) == 0.0 && scene.wants_frame()
+        motion_frame(mut scene, mut s, mut host, clock + 16)
+        let early = presented_alpha(scene, overlay)
+        assert scene.eph.focus == target && early > 0.0 && early < 0.5
+        motion_frame(mut scene, mut s, mut host, clock + 100)
+        assert presented_alpha(scene, overlay) > early && presented_alpha(scene, overlay) < 1.0
+        motion_frame(mut scene, mut s, mut host, clock + 400)
+        assert presented_alpha(scene, overlay) == 1.0
+        scene.input_with(mut s, .Key { key: .Escape }, draw, motion_input)
+        clock += 500
+        motion_frame(mut scene, mut s, mut host, clock)
+        assert scene.slab.shown.find(target) is .None && scene.eph.focus == origin
+        assert scene.scroll_of(scroll) == offset
+    }
+}
+
+test "route frames use the desktop opacity curve without first-paint or reduced-motion fades" {
+    let s = sample_state()
+    filter_items(mut s)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    let body = ui.key("loom").child("stage").child("desktop").child("body")
+    assert !advance_route(mut s, 1000, true)
+    motion_frame(mut scene, mut s, mut host, 1000)
+    assert presented_alpha(scene, body) == 1.0
+    s.detail = .Some(0)
+    for elapsed in [0u64, 16, 50, 100, 140] {
+        let now = 2000+elapsed
+        assert advance_route(mut s, now, true)
+        scene.invalidate()
+        motion_frame(mut scene, mut s, mut host, now)
+        let expected = 0.82 + 0.18*modern_ease(elapsed, 140)
+        assert (presented_alpha(scene, body) - expected).abs() < 0.001
+    }
+    assert !advance_route(mut s, 2160, true)
+    assert s.posters.route.started == 0
+    s.detail = .None
+    s.posters.motion.reduced = true
+    scene.prefer(.Instant)
+    assert !advance_route(mut s, 2200, true)
+    scene.invalidate()
+    motion_frame(mut scene, mut s, mut host, 2200)
+    assert presented_alpha(scene, body) == 1.0
+    ui.dispatch_with(mut scene, mut s, .ProfileMenu, draw, motion_input)
+    motion_frame(mut scene, mut s, mut host, 2300)
+    assert presented_alpha(scene, ui.key("loom").child("stage").child("profiles")) == 1.0
+}
+
+test "hero rotation waits a full interval after pointer and keyboard interaction" {
+    let s = sample_state()
+    filter_items(mut s)
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    motion_frame(mut scene, mut s, mut host, 1000)
+    let hero = ui.key("loom").child("stage").child("desktop").child("body")
+        .child("surface").child(page_scroll_key(s)).child("hero")
+    let play = hero.child("copy").child("controls").child("play")
+    assert !hero_engaged(s, scene)
+    assert !advance_hero(mut s, 1000)
+    scene.input_with(mut s, .Move { x: 940.0, y: 220.0 }, draw, motion_input)
+    assert hero_engaged(s, scene)
+    assert !advance_hero(mut s, 0)
+    scene.input_with(mut s, .Move { x: 36.0, y: 220.0 }, draw, motion_input)
+    assert !hero_engaged(s, scene)
+    scene.input_with(mut s, .Focus { id: play }, draw, motion_input)
+    assert scene.focused() == play && hero_engaged(s, scene)
+    scene.input_with(mut s, .Focus { id: profile_trigger() }, draw, motion_input)
+    assert scene.focused() == profile_trigger() && !hero_engaged(s, scene)
+    assert !advance_hero(mut s, 10000)
+    assert !advance_hero(mut s, 17999)
+    assert advance_hero(mut s, 18000)
+}

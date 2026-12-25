@@ -7,7 +7,7 @@ import { syncProfile } from './server-sync.mjs';
 // There is no real browser, network, credential store or media library here.
 function viewer() {
   const origin = 'https://viewer.invalid';
-  const selection = { profileId: 'sample', revision: 1 };
+  const selection = { profileId: 'sample', selectionRevision: 1 };
   const data = {
     'auth/me': { user: { id: 'fixture' } },
     'profiles/selection': { selection },
@@ -18,7 +18,7 @@ function viewer() {
   };
   let calls = 0;
   const global = {
-    AbortSignal, origin, window: {}, crypto: { randomUUID: () => 'scope-' + selection.revision },
+    AbortSignal, URL, origin, window: {}, crypto: { randomUUID: () => 'scope-' + selection.selectionRevision },
     location: { origin, pathname: '/app/' },
     document: { getElementById: () => ({ classList: { contains: () => false } }) },
     fetch: async (url, options) => {
@@ -31,7 +31,7 @@ function viewer() {
     },
   };
   const run = runInNewContext('(' + syncProfile.toString() + ')', global);
-  return { global, selection, calls: () => calls, sync: (op = 0, request = {}) => run(origin, op, request) };
+  return { global, data, selection, calls: () => calls, sync: (op = 0, request = {}) => run(origin, op, request) };
 }
 
 test('server sync returns display fields and an opaque selection handle', async () => {
@@ -59,8 +59,30 @@ test('a stale server selection cannot change another profile', async () => {
   const browser = viewer();
   const { scope } = await browser.sync();
   const before = browser.calls();
-  browser.selection.revision += 1;
+  browser.selection.selectionRevision += 1;
   const result = await browser.sync(1, { scope, id: 'video', value: true });
-  assert.equal(result.issue, 1);
+  assert.equal(result.issue, 5);
   assert.equal(browser.calls() - before, 2);
+});
+
+test('invitation sessions see only the permitted catalog and never request profile resources', async () => {
+  const browser = viewer();
+  browser.data['auth/me'].invitation = { profileId: 'shared' };
+  const catalog = await browser.sync();
+  assert.equal(catalog.shared, true);
+  assert.equal(catalog.rows[0].favorite, false);
+  assert.equal(browser.calls(), 3);
+  const result = await browser.sync(1, { id: 'video', value: true, scope: catalog.scope });
+  assert.equal(result.issue, 4);
+  assert.equal(browser.calls(), 4);
+});
+
+test('server sync accepts equivalent HTTPS origins and reports API errors without private content', async () => {
+  const browser = viewer();
+  const run = runInNewContext('(' + syncProfile.toString() + ')', browser.global);
+  assert.equal((await run('https://VIEWER.invalid:443', 0, {})).label, 'Viewer');
+  for (const [status, issue] of [[401, 1], [403, 4], [429, 10], [426, 8], [503, 2]]) {
+    browser.global.fetch = async () => ({ status, ok: false, json: () => ({ error: 'private server details' }) });
+    assert.equal(JSON.stringify(await browser.sync()), JSON.stringify({ issue }));
+  }
 });

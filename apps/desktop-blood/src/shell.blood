@@ -25,7 +25,7 @@ fn type_style(mut v: ui.View<Msg>, size: f32, color: ui.Color, strong: bool) -> 
 }
 
 fn action(s: State, mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
-    let st = v.style(ui.Style {
+    let st = control_style(mut v, key, ui.Style {
         pad: ui.Insets.xy(13.0, 8.0), radius: 20.0
         bg: .Some(if primary { accent(s) } else { ui.Color.from_rgb(0x242428, 1.0) })
         hover_bg: .Some(if primary { accent(s).mix_srgb(ink(), 0.2) } else { ui.Color.from_rgb(0x39393d, 1.0) })
@@ -119,11 +119,11 @@ fn onboarding(s: State, mut v: ui.View<Msg>) {
 fn empty_library(s: State, mut v: ui.View<Msg>) {
     let heading = type_style(mut v, 26.0, ink(), true)
     let soft = type_style(mut v, 15.0, muted(), false)
-    if s.scan.active {
-        v.text("scan", "Looking for movies and episodes…", soft)
+    if s.scan.active || s.desktop.running {
+        v.text("scan", if s.desktop.running { "Reading the desktop library…" } else { "Looking for movies and episodes…" }, soft)
         return
     }
-    let blank = !s.prefs.child && s.prefs.roots.len() == 0
+    let blank = !s.prefs.child && s.prefs.roots.len() == 0 && s.items.len() == 0
     if s.prefs.child && s.items.len() == 0 {
         let note = type_style(mut v, 16.0, muted(), false)
         v.text("empty-child", "Ask a parent to add videos to this profile.", note)
@@ -166,50 +166,8 @@ fn folders(s: State, mut v: ui.View<Msg>) {
             action(s, mut v, "remove", "Remove", false, .RemoveFolder(i))
         }
     }
-    if s.prefs.roots.len() == 0 { empty_library(s, mut v) }
-}
-
-fn episode_links(s: State, i: u64, mut v: ui.View<Msg>) {
-    let item = s.items[i]
-    if item.episode == "" { return }
-    let episodes = Vec.new<u64>()
-    let selected: u64 = 0
-    for j in 0..s.items.len() {
-        if s.items[j].title == item.title && s.items[j].year == item.year && s.items[j].episode != "" {
-            if j == i { selected = episodes.len() }
-            episodes.push(j)
-        }
-    }
-    if episodes.len() < 2 { return }
-    let soft = type_style(mut v, 13.0, muted(), false)
-    let heading = type_style(mut v, 17.0, ink(), true)
-    let gold = type_style(mut v, 14.0, accent(s), true)
-    let start = selected / 12 * 12
-    v.row("episodes", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.text("count", "${episodes.len()} episodes", heading)
-        v.space()
-        if start > 0 { action(s, mut v, "previous", "Earlier episodes", false, .Detail(episodes[start - 1])) }
-        if start + 12 < episodes.len() { action(s, mut v, "next", "More episodes", false, .Detail(episodes[start + 12])) }
-        if selected + 1 < episodes.len() {
-            action(s, mut v, "play", "Play next episode", true, .Play(episodes[selected + 1]))
-        }
-    }
-    for index in start..start + 12 {
-        if index >= episodes.len() { break }
-        let j = episodes[index]
-        let ep = s.items[j]
-        let season = ep.episode_order / 1000
-        if index == start || s.items[episodes[index - 1]].episode_order / 1000 != season {
-            v.text("season$index", "Season $season", heading)
-        }
-        let progress = resume_seconds(s.prefs, ep.path)
-        v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            action(s, mut v, "episode", ep.episode, i == j, .Detail(j))
-            v.text_box("file", episode_label(s, j), .Fill, .Fixed(20.0), soft)
-            if watched(s.prefs, ep.path) { v.text("seen", "Watched", gold) }
-            action(s, mut v, "play", if progress > 0 { "Resume" } else { "Play" }, false, .Play(j))
-        }
-    }
+    if s.prefs.roots.len() == 0 && !s.prefs.desktop_library { empty_library(s, mut v) }
+    if s.prefs.desktop_library { desktop_source_row(s, mut v) }
 }
 
 // The shared desktop frame has two insets after the fixed 80 pt rail.
@@ -233,43 +191,39 @@ fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
     let selected = if s.detail is .Some(i) {
         if is_anime(s, i) { page == .Anime } else if s.items[i].kind == "Series" { page == .Series } else { page == .Movies }
     } else { s.page == page }
-    let style = v.style(ui.Style {
-        radius: 20.0
-        bg: if selected { .Some(ink()) } else { .None }
-        hover_bg: .Some(if selected { ink() } else { white_overlay(0.10) })
+    let name = title_for(page)
+    let style = control_style(mut v, name, ui.Style {
+        radius: 20.0, hover_bg: .Some(white_overlay(0.10))
     })
-    let label = type_style(mut v, 12.0, if selected { black() } else { ui.Color.from_rgb(0xc3c3c5, 1.0) }, true)
+    let weight = v.spring("selected-$name", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let color = ui.Color.from_rgb(0xc3c3c5, 1.0).mix_srgb(black(), weight)
+    let label = type_style(mut v, 12.0, color, true)
     let compact = page == .Favorites
     let inset: f32 = if compact { 16.0 } else { 20.0 }
-    v.row(title_for(page), ui.Box { style, w: .Hug, h: .Fixed(38.0), pad: ui.Insets.xy(inset, 0.0), align: .Center }) { mut v =>
-        if compact { glyph(s, mut v, "saved", if selected { "bookmark-fill-black" } else { "bookmark" }, 16.0) }
-        else { v.text("label", title_for(page), label) }
+    v.stack(name, ui.Box { style, w: .Hug, h: .Fixed(38.0) }) { mut v =>
+        if selected { selection_capsule(mut v, "library-category", 20.0) }
+        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(inset, 0.0), align: .Center }) { mut v =>
+            if compact { glyph(s, mut v, "saved", if selected { "bookmark-fill-black" } else { "bookmark" }, 16.0) }
+            else { v.text("label", name, label) }
+        }
     }
     v.on_click(.Go(page))
 }
 
 fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: Msg) {
-    let style = bar_surface(mut v, 24.0)
+    let surface = v.lookup_style(bar_surface(mut v, 24.0))
+    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.2)), ..surface })
     v.col(key, ui.Box { style, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
         glyph(s, mut v, "icon", icon, 16.0)
     }
     v.on_click(move msg)
+    v.on_input(|move _| .Pass)
 }
 
 fn library_header(s: State, mut v: ui.View<Msg>) {
     let inset = frame_inset(mut v)
     let style = bar_surface(mut v, 24.0)
     let filtering = has_catalog(s.page) && s.detail is .None
-    if s.detail is .None && (s.searching || s.query != "") {
-        let field = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(16.0, ui.FACE_REGULAR) })
-        v.row("tools", ui.Box { pad: ui.Insets { left: inset, right: inset, top: 24.0 }, gap: 12.0, align: .Center }) { mut v =>
-            v.field("search", "Search your library", s.query, ui.FieldSpec {
-                w: .Fill, h: .Fixed(48.0), style: field
-            }, |move value| .Query(move value))
-            header_button(s, mut v, "Close search", "x", .Clear)
-        }
-        return
-    }
     v.row("header", ui.Box { pad: ui.Insets { top: 24.0, left: inset, right: inset }, align: .Center }) { mut v =>
         v.space()
         // Frost and its cast shadow need separate layers on the Metal renderer.
@@ -284,15 +238,18 @@ fn library_header(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.rect("spacing", ui.Box { w: .Fixed(12.0) })
-        header_button(s, mut v, "Search library", "search", .Commands(.Find))
+        header_button(s, mut v, "Search library", "search", .Commands(.FindHeader))
         v.row("right", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            if filtering && s.query != "" { header_button(s, mut v, "Clear search", "x", .Clear) }
             if filtering { header_button(s, mut v, "Filter library", "funnel", .ToggleFilters) }
         }
     }
+    let progress = v.spring("filter-open", if filtering && s.filters { 1.0 } else { 0.0 }, ui.motion.SWIFT)
     if filtering && s.filters {
         v.key(.Escape, ui.Mods {}, .ToggleFilters)
-        let card = bar_surface(mut v, 18.0)
-        v.row("menu-position", ui.Box { pad: ui.Insets { top: 80.0, right: inset }, justify: .End }) { mut v =>
+        let surface = v.lookup_style(bar_surface(mut v, 18.0))
+        let card = v.style(ui.Style { opacity: progress, ..surface })
+        v.row("menu-position", ui.Box { pad: ui.Insets { top: 74.0 + progress*6.0, right: inset }, justify: .End }) { mut v =>
             v.col("menu", ui.Box { w: .Fixed(210.0), gap: 4.0, style: card, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
                 let soft = type_style(mut v, 12.0, muted(), true)
                 v.text("filter", "Filter library", soft)
@@ -317,8 +274,7 @@ fn page_body(s: State, mut v: ui.View<Msg>) {
         v.scroll("detail$i", ui.Box { h: .Fill }) { mut v =>
             feature(s, i, true, mut v)
             v.col("below", ui.Box { gap: 20.0, pad: ui.Insets { left: inset, right: inset, top: 28.0, bottom: 64.0 } }) { mut v =>
-                if !s.prefs.child { details_panel(s, mut v) }
-                episode_links(s, i, mut v)
+                title_sections(s, i, mut v)
                 list_actions(s, i, mut v)
                 if !s.prefs.child {
                     metadata_panel(s, i, mut v)
@@ -328,7 +284,7 @@ fn page_body(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    let scroll_key = "${title_for(s.page)}-${s.offset}-${s.watch_filter}-${s.sort_order}-${s.query}"
+    let scroll_key = page_scroll_key(s)
     if is_shelf_view(s) {
         v.scroll(scroll_key, ui.Box { h: .Fill }) { mut v => home_shelves(s, mut v) }
         return
@@ -386,21 +342,26 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let canvas = if s.page == .Home && s.detail is .None { black() } else { ui.Color.from_rgb(0, 1.0) }
     let style = v.style(ui.Style { bg: .Some(canvas) })
     v.col("loom", ui.Box { style, h: .Fill }) { mut v =>
-        if !s.prefs.child && !s.profile_menu && !details_modal_open(s) { desktop_shortcuts(s, mut v) }
-        if !s.profile_menu && s.detail is .None && has_catalog(s.page) {
-            if s.query != "" || s.searching { v.key(.Escape, ui.Mods {}, .Clear) }
+        if !s.searching && !s.profile_menu && !details_modal_open(s) {
+            if !s.prefs.child { desktop_shortcuts(s, mut v) }
+            else { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Commands(.Find)) }
+        }
+        if !s.searching && !s.profile_menu && s.detail is .None && has_catalog(s.page) {
+            if s.query != "" { v.key(.Escape, ui.Mods {}, .Clear) }
             if s.offset > 0 { v.key(.Left, ui.Mods { cmd: true, shift: true }, .Previous) }
             if page_end(s) < s.results.len() && !is_shelf_view(s) { v.key(.Right, ui.Mods { cmd: true, shift: true }, .Next) }
         }
         v.stack("stage", ui.Box { h: .Fill }) { mut v =>
             v.row("desktop", ui.Box { h: .Fill }) { mut v =>
                 navigate(s, mut v)
-                v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let route = v.style(ui.Style { opacity: route_opacity(s) })
+                v.col("body", ui.Box { w: .Fill, h: .Fill, style: route }) { mut v =>
                     content(s, mut v)
                 }
             }
             if s.profile_menu { profile_popup(s, mut v) }
             details_modal(s, mut v)
+            local_search_dialog(s, mut v)
         }
         if s.playing != "" && !details_modal_open(s) { player_controls(s, mut v) }
     }

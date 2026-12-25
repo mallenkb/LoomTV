@@ -233,3 +233,90 @@ test "TVmaze series without an IMDb ID stay distinct and accept only their own a
     let saved = std.json.decode<TitleInfo>(std.json.encode(info))?
     assert saved.tvmaze == "41" && saved.imdb == "" && saved.poster == file
 }
+
+test "movie metadata sources require configured keys and keep the user query" {
+    let d = Details { query: "Title", matches: [DetailsMatch { title: "Title", year: "2024", id: "tt1234567" }] }
+    change_provider(mut d, false, "tmdb")
+    change_provider(mut d, false, "omdb")
+    assert d.provider == "cinemeta" && d.matches.len() == 1
+    d.tmdb_ready = true
+    d.omdb_ready = true
+    change_provider(mut d, false, "tmdb")
+    assert d.provider == "tmdb" && d.query == "Title" && d.matches.len() == 0
+    change_provider(mut d, false, "omdb")
+    assert d.provider == "omdb" && d.tmdb_ready && d.omdb_ready
+    assert details_error("omdb", "credentials").contains("Settings")
+    assert details_error("tmdb", "rate_limit").contains("limit")
+}
+
+test "saved provider IDs stay distinct and TMDB artwork respects local files" {
+    let item = Media { title: "Film", path: "/film.mkv", kind: "Movie" }
+    let info = TitleInfo { metadata_source: "tmdb", tmdb: "401", imdb: "tt0101010" }
+    let job = Details { provider: "tmdb", id: "401", operation: "logo" }
+    assert details_match_id(info, job)
+    assert !details_match_id(info, Details { provider: "omdb", id: "tt0101010" })
+    assert details_slot("logo") == SLOT_DETAILS_ART
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\art" } else { "/fixture/art" }
+    let path = std.path.join(std.path.join(folder, "tmdb-123"), "logo.png")
+    item.logo = "sidecar.png"
+    assert !attach_artwork(mut info, item, job, folder, path)
+    item.logo = ""
+    assert attach_artwork(mut info, item, job, folder, path)
+    assert info.logo == path
+    let saved = std.json.decode<TitleInfo>(std.json.encode(info))?
+    assert details_match_id(saved, job)
+    let omdb = TitleInfo { metadata_source: "omdb", imdb: "tt0101010", tmdb: "401" }
+    assert details_match_id(omdb, Details { provider: "omdb", id: "tt0101010" })
+    assert missing_artwork(omdb, item, "poster")
+    assert !missing_artwork(omdb, item, "backdrop") && !missing_artwork(omdb, item, "logo")
+}
+
+test "provider updates keep fresh scores and fill only missing details from a prior match" {
+    let old = TitleInfo {
+        imdb: "tt1000000", added: 500, logo: "local.png", studios: ["Old"], providers: ["Old"],
+        scores: [Score { source: "IMDb", value: "6" }]
+    }
+    let info = TitleInfo {
+        metadata_source: "tmdb", imdb: "tt1000000", tmdb: "42", studios: ["New"], providers: ["New"],
+        scores: [Score { source: "TMDB", value: "7" }]
+    }
+    merge_title_metadata(mut info, old)
+    assert info.added == 500 && info.logo == "local.png" && info.tmdb == "42"
+    assert info.scores[0].value == "7" && info.studios[0] == "New" && info.providers[0] == "New"
+    let wrong = TitleInfo { tmdb: "43", imdb: "tt1000000" }
+    merge_title_metadata(mut wrong, info)
+    assert wrong.logo == "" && wrong.studios.len() == 0
+}
+
+test "series requests include only local season numbers for the selected title" {
+    let s = detail_fixture()
+    s.items.push(describe_video("/c.mkv", "Sample.S03E01.mkv", ""))
+    s.items.push(describe_video("/d.mkv", "Sample.S01E02.mkv", ""))
+    s.items.push(describe_video("/e.mkv", "Other.S02E01.mkv", ""))
+    let seasons = details_seasons(s, 0, "tmdb")
+    assert seasons.len() == 2 && seasons[0] == 1 && seasons[1] == 3
+    assert details_seasons(s, 0, "cinemeta").len() == 0
+    let request = DetailsRequest { operation: "metadata", kind: "series", id: "42", provider: "tmdb", seasons }
+    let encoded = std.json.encode(request)
+    assert !encoded.contains("api_key") && !encoded.contains("mkv")
+}
+
+test "TheTVDB remains series-only even with credentials and several provider IDs" {
+    let d = Details { query: "Sample" }
+    change_provider(mut d, true, "tvdb")
+    assert d.provider == "cinemeta"
+    d.tvdb_ready = true
+    change_provider(mut d, false, "tvdb")
+    assert d.provider == "cinemeta"
+    change_provider(mut d, true, "tvdb")
+    assert d.provider == "tvdb" && d.tvdb_ready && d.query == "Sample"
+    let s = detail_fixture()
+    assert details_seasons(s, 0, "tvdb").len() == 1
+    let info = TitleInfo { kind: "Series", metadata_source: "tvdb", tvdb: "54", tvmaze: "19", tmdb: "21", imdb: "tt1234567" }
+    assert details_match_id(info, Details { provider: "tvdb", id: "54" })
+    assert !details_match_id(info, Details { provider: "tvdb", id: "19" })
+    assert !details_match_id(info, Details { provider: "tmdb", id: "21" })
+    assert missing_artwork(info, s.items[0], "logo")
+    assert same_title_match(info, TitleInfo { kind: "Series", tvdb: "54" })
+    assert !same_title_match(info, TitleInfo { kind: "Series", tvdb: "55", imdb: "tt1234567" })
+}

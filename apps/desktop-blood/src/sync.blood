@@ -20,6 +20,7 @@ struct ServerLibrary {
     scope: str = ""
     label: str = ""
     issue: u64 = 0
+    shared: bool = false
     rows: Vec<ServerTitle> = []
 }
 
@@ -91,6 +92,26 @@ priv fn pull_title(mut s: State, id: str) needs { std.sys.Fs, std.sys.Env } {
     filter_items(mut s)
 }
 
+// Keep these codes aligned with the WebKit and portable HTTPS clients.
+fn catalog_issue(issue: u64) -> str {
+    match issue {
+        1 => if std.os.target() is .MacOs { "Sign in and select an unlocked profile in the viewer." }
+             else { "Choose Sync profile to sign in and unlock a profile." }
+        3 => "This title is unavailable. Sync again or check the server library."
+        4 => "Access denied. Check the selected profile and its library permissions."
+        5 => "The active profile changed. Sync again before updating this library."
+        6 => "The server did not respond. Check the address and connection, then retry."
+        7 => "This catalog is too large to sync. Browse the library in the server viewer."
+        8 => "Check the server’s HTTPS address and certificate, then reconnect."
+        9 => "Finish account setup on the server before connecting."
+        10 => "The server is limiting requests. Wait a moment before retrying."
+        11 => "Create a profile on the server, then sync again."
+        12 => "Check that the address points to a compatible LoomTV server."
+        13 => "Sign-in failed. Check your account name and password."
+        _ => "Could not sync the library. Check the server and try again."
+    }
+}
+
 fn receive_catalog(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys.Env } {
     let epoch = ServerHost.epoch()
     if epoch == s.server_catalog.epoch { return false }
@@ -108,8 +129,7 @@ fn receive_catalog(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys
     let library = try { std.json.decode<ServerLibrary>(text)? }
         catch { _ => ServerLibrary { issue: 2 } }
     if library.issue != 0 || library.scope == "" {
-        let notice = if library.issue == 1 { "Sign in and select an unlocked profile in the viewer." }
-            else { "Could not sync the library. Check the viewer and reconnect." }
+        let notice = catalog_issue(library.issue)
         s.server_catalog = ServerCatalog { epoch, notice: move notice }
         return true
     }
@@ -124,6 +144,7 @@ fn receive_catalog(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys
 
 priv fn update_title(mut s: State, index: u64, op: i32) needs { ServerHost, Platform } {
     if index >= s.server_catalog.library.rows.len() { return }
+    if s.server_catalog.library.shared && op != 4i32 { return }
     let row = s.server_catalog.library.rows[index]
     let id = row.id.clone()
     let request = CatalogRequest { scope: s.server_catalog.library.scope.clone(), id: id.clone() }
@@ -197,7 +218,8 @@ priv fn catalog_button(s: State, mut v: ui.View<Msg>, key: str, title: str, move
 priv fn catalog_row(s: State, i: u64, mut v: ui.View<Msg>) {
     let row = s.server_catalog.library.rows[i]
     let linked = matched_path(s.server_catalog, row.id)
-    let progress = if row.completed { "Watched" } else if row.position > 0 {
+    let shared = s.server_catalog.library.shared
+    let progress = if shared { "" } else if row.completed { "Watched" } else if row.position > 0 {
         "Resume at ${clock_text(row.position)}"
     } else { "Not watched" }
     v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
@@ -207,9 +229,12 @@ priv fn catalog_row(s: State, i: u64, mut v: ui.View<Msg>) {
                 let title = if std.os.target() is .MacOs { "Play" } else { "Open viewer" }
                 catalog_button(s, mut v, "play", title, .Play(i))
             }
-            catalog_button(s, mut v, "star", if row.favorite { "Unfavorite" } else { "Favorite" }, .Favorite(i))
-            catalog_button(s, mut v, "list", if row.listed { "Unlist" } else { "List" }, .List(i))
+            if !shared {
+                catalog_button(s, mut v, "star", if row.favorite { "Unfavorite" } else { "Favorite" }, .Favorite(i))
+                catalog_button(s, mut v, "list", if row.listed { "Unlist" } else { "List" }, .List(i))
+            }
         }
+        if shared { return }
         v.row("state", ui.Box { gap: 7.0, align: .Center }) { mut v =>
             if linked != "" {
                 media_caption(mut v, media_name(linked), "Linked for this session")
@@ -224,11 +249,21 @@ priv fn catalog_row(s: State, i: u64, mut v: ui.View<Msg>) {
     }
 }
 
+fn server_search_matches(c: ServerCatalog) -> Vec<u64> {
+    let needle = std.text.lower(c.query.trim())
+    let matches = Vec.new<u64>()
+    for i in 0..c.library.rows.len() {
+        if needle == "" || std.text.lower(c.library.rows[i].title).contains(needle) { matches.push(i) }
+    }
+    move matches
+}
+
 fn catalog_panel(s: State, mut v: ui.View<Msg>) {
     let c = s.server_catalog
     let head = type_style(mut v, 19.0, ink(), true)
     let soft = type_style(mut v, 13.0, muted(), false)
-    let title = if c.library.scope == "" { "Profile library" } else { "Watching as ${c.library.label}" }
+    let title = if c.library.scope == "" { "Profile library" } else if c.library.shared { "Shared library" }
+        else { "Watching as ${c.library.label}" }
     v.row("sync", ui.Box { gap: 9.0, align: .Center }) { mut v =>
         v.text_box("profile", title, .Fill, .Fixed(26.0), head)
         if !c.loading { catalog_button(s, mut v, "sync", "Sync profile", .Refresh) }
@@ -242,18 +277,15 @@ fn catalog_panel(s: State, mut v: ui.View<Msg>) {
         v.text_box("hint", hint, .Fill, .Fixed(36.0), soft)
         return
     }
-    let field = v.style(ui.Style { bg: .Some(panel()), color: .Some(ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
-    let needle = std.text.lower(c.query.trim())
-    let matches = Vec.new<u64>()
-    for i in 0..c.library.rows.len() {
-        if needle == "" || std.text.lower(c.library.rows[i].title).contains(needle) { matches.push(i) }
-    }
+    let matches = server_search_matches(c)
     let first = if c.offset < matches.len() { c.offset } else { 0u64 }
     let end = if first + 8 < matches.len() { first + 8 } else { matches.len() }
     v.row("filter", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-        v.field("find", "Search server titles", c.query, ui.FieldSpec {
-            w: .Fixed(224.0), h: .Fixed(34.0), style: field
-        }, |move value| .Server(.Catalog(.Search(move value))))
+        text_input(mut v, "find", "Search server titles", c.query, .Fixed(248.0), 40.0, .Search,
+            |move value| .Server(.Catalog(.Search(move value))))
+        v.on_key(.Escape, ui.Mods {}, .Server(.Catalog(.Search(""))))
+        v.on_key(.Enter, ui.Mods {}, .Input(.Server))
+        if c.query != "" { catalog_button(s, mut v, "clear", "Clear", .Search("")) }
         v.text("count", "${matches.len()} titles", soft)
         v.space()
         if first > 0 { catalog_button(s, mut v, "back", "Previous", .Page(first - 8)) }

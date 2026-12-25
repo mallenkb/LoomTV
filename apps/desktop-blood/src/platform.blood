@@ -1,6 +1,7 @@
 namespace loom
 
 pub extern service Platform {
+    fn reduced_motion() -> u64 = "loom_settings_reduced_motion"
     fn choose(mode: u64, mut path: [u8]) -> u64 = "loom_choose_path"
     fn artwork(mode: u64, path: [u8], mut pixels: [u8]) -> u64 = "loom_artwork"
     fn monotonic_ms() -> u64 = "loom_monotonic_ms"

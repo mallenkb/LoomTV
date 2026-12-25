@@ -193,10 +193,31 @@ fn choose_channel_option(mut hub: MediaHub, option: u64) {
 }
 
 fn guide_attribute(line: str, field: str) -> str {
-    let parts = std.text.split(line, "$field=\"")
-    if parts.len() < 2 { return "" }
-    let end = parts[1].find("\"") ?? 0
-    parts[1][..end].clone()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) <= 32 || line.byte(i) == ',') { i += 1 }
+        let start = i
+        while i < n && line.byte(i) > 32 && line.byte(i) != '=' && line.byte(i) != ',' { i += 1 }
+        let end = i
+        while i < n && line.byte(i) <= 32 { i += 1 }
+        if i >= n || line.byte(i) != '=' { continue }
+        i += 1
+        while i < n && line.byte(i) <= 32 { i += 1 }
+        if i >= n { break }
+        let quote: u8 = if line.byte(i) == 34 || line.byte(i) == 39 { line.byte(i) } else { 0 }
+        if quote != 0 { i += 1 }
+        let from = i
+        if quote == 0 {
+            while i < n && line.byte(i) > 32 && line.byte(i) != ',' { i += 1 }
+        } else {
+            while i < n && line.byte(i) != quote { i += 1 }
+            if i >= n { return "" }
+        }
+        if std.text.ascii_lower_str(line[start..end].clone()) == field { return line[from..i].trim().clone() }
+        if quote != 0 { i += 1 }
+    }
+    ""
 }
 
 fn remember_playlist(mut s: State, path: str) {
@@ -216,7 +237,7 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
         .ScheduleFile => {
             let path = media_input(8)
             if path == "" { return }
-            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
             let text = media_text(2, path)
             if text == "" { s.status = "Choose a readable XMLTV file up to 4 MB."; return }
             import_schedule(mut s, text)
@@ -226,7 +247,7 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
             if url != "" { request_feed(mut s, url, 6) }
         }
         .ClearSchedule => {
-            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
             s.hub.guide.schedule = .None
         }
         .Manage => {
@@ -243,7 +264,7 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
         .Select(i) => choose_channel_option(mut s.hub, i)
         .Groups(n) => s.hub.guide.group_page = n
         .Open(i) => if i < s.prefs.playlists.len() {
-            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
             let path = s.prefs.playlists[i].clone()
             let text = media_text(2, path)
             import_channels(mut s, text)

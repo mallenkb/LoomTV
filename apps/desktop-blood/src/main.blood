@@ -4,7 +4,11 @@ namespace loom
 enum Page { Home, Pinned, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
 
 enum Msg {
-    Commands(CommandAction), PlayPath(str), RevealPath(str)
+    CoverageScan, CoverageAuto
+    SeriesOp(SeriesOp)
+    Input(InputAction)
+    Desktop(DesktopAction)
+    LocalSearch(SearchAction), Commands(CommandAction), PlayPath(str), RevealPath(str)
     ProfileMenu, ManageProfiles, Hero(u64), HeroMore, Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
     Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
     AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
@@ -22,6 +26,7 @@ struct State {
     locked: bool = false
     profile_generation: u64 = 0
     detection: Detection = Detection {}
+    coverage: Coverage = Coverage {}
     server_catalog: ServerCatalog = ServerCatalog {}
     commands: Commands = Commands {}
     settings: SettingsView = SettingsView {}
@@ -31,6 +36,7 @@ struct State {
     hero_more: bool = false
     hero_started_ms: u64 = 0
     searching: bool = false
+    search: LocalSearch = LocalSearch {}
     filters: bool = false
     markers: Markers = Markers {}
     sort_order: u64 = 0
@@ -42,6 +48,7 @@ struct State {
     hub: MediaHub = MediaHub {}
     titles: TitleBook = TitleBook {}
     importer: Importer = Importer {}
+    desktop: DesktopSource = DesktopSource {}
     details: Details = Details {}
     organize: Organize = Organize {}
     captions: Captions = Captions {}
@@ -55,6 +62,7 @@ struct State {
     offset: u64 = 0
     query: str = ""
     detail: Option<u64> = .None
+    series_panel: SeriesPanel = SeriesPanel {}
     status: str = ""
     playing: str = ""
     playing_title: str = ""
@@ -89,6 +97,11 @@ fn advance_scan(mut s: State) needs { std.sys.Fs } {
     if scan.skipped == 1 { s.status = "Could not read one folder. Check its permissions and scan again." }
     if scan.skipped > 1 { s.status = "Could not read ${scan.skipped} folders. Check their permissions and scan again." }
     s.metadata.skipped = scan.skipped
+    if s.prefs.analyze_new_media && s.prefs.detect_skips && !s.locked && !s.prefs.child && s.prefs.roots.len() > 0 {
+        s.coverage.pending = true
+    }
+    coverage_sources(mut s.coverage, scan.found)
+    if desktop_allowed(s) { include_desktop(mut scan.found, s.desktop.files) }
     apply_metadata(mut scan.found, s.metadata)
     classify_folders(mut scan.found, s.prefs)
     scan.found.sort_by(|a: Media, b: Media| -> std.Ordering {
@@ -148,7 +161,7 @@ fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.
     }
     finish(mut s)
     let resume = if restart { 0u64 } else { resume_seconds(s.prefs, path) }
-    s.status = player_play(mut s.player, path, resume)
+    s.status = player_play(mut s.player, path, resume, s.prefs)
     if s.status != "" { return }
     s.playing = path.clone()
     s.playing_title = title.clone()
@@ -175,7 +188,7 @@ fn next_episode(s: State) -> Option<u64> {
 }
 
 fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
-    needs { std.sys.Fs, std.sys.Env, Player } {
+    needs { std.sys.Fs, std.sys.Env, Player, Platform } {
     if generation != s.generation || s.playing == "" { return }
     if !player_active(mut s.player) {
         let next = next_episode(s)
@@ -192,6 +205,8 @@ fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
         }
         return
     }
+    check_sleep_timer(mut s.player, s.prefs.display_awake_minutes, Platform.monotonic_ms())
+    apply_track_defaults(mut s)
     let pos = player_position(s.player)
     if pos >= s.last_saved + 15 || pos < s.last_saved { save_progress(mut s) }
     cmds.after(std.time.seconds(1), .Tick(generation))
@@ -204,40 +219,79 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if s.organize.applying && !(msg is .Tick(_)) { return }
     s.hero_started_ms = 0
     if !(msg is .ProfileMenu | .Tick(_)) { s.profile_menu = false }
+    if s.searching && msg is .Detail(_) | .Play(_) | .Restart(_) {
+        finish_search(mut s, true, mut cmds)
+    }
     if msg is .Go(_) | .Detail(_) | .Back | .Settings(_) | .Commands(_) {
         s.hero_more = false
         s.filters = false
-        s.searching = false
+        if s.searching { finish_search(mut s, false, mut cmds) }
     }
+    if msg is .Detail(_) | .Go(_) | .Back { s.series_panel = SeriesPanel {} }
     match move msg {
+        .SeriesOp(a) => series_action(mut s, move a)
+        .Input(a) => if input_target(s, a) is .Some(target) { cmds.send(move target) }
+        .LocalSearch(a) => local_search_action(mut s, move a, mut cmds)
         .Commands(a) => command_action(mut s, move a, mut cmds)
         .RevealPath(path) => MediaHost.show(path, 1)
         .PlayPath(path) => open_local(mut s, path, mut cmds)
         .Server(a) => server_action(mut s, move a)
-        .Transport(a) => transport(mut s, move a)
+        .Transport(a) => {
+            transport(mut s, move a)
+            if !s.prefs.detect_skips && (s.coverage.running || s.coverage.pending) { coverage_stop(mut s) }
+        }
+        .CoverageScan => {
+            if s.coverage.running { coverage_stop(mut s) }
+            else if s.prefs.detect_skips { coverage_scan(mut s, false) }
+        }
+        .CoverageAuto => {
+            s.prefs.analyze_new_media = !s.prefs.analyze_new_media
+            if !s.prefs.analyze_new_media && (s.coverage.automatic || s.coverage.pending) { coverage_stop(mut s) }
+            persist(mut s)
+        }
         .Metadata(a) => metadata_action(mut s, move a)
         .Settings(a) => {
+            if a is .SkipEdit(.Save) | .Skipping(_) | .Exclusion(.Add) | .Exclusion(.Remove(_)) {
+                coverage_stop(mut s)
+                if s.detection.running { DetectionHost.cancel() }
+                s.detection = Detection { enabled: s.detection.enabled, generation: s.generation }
+            }
             let profile_generation = s.profile_generation
             let was_locked = s.locked
+            let focus_language = a is .Language(.Edit(_))
+            let editing_language = s.settings.language_edit != 0
             let focus_settings = a is .OpenSearch
+            let close_search = s.settings.searching && a is .CloseSearch | .Tab(_)
             settings_action(mut s, move a)
+            if focus_language && s.settings.language_edit != 0 {
+                let row = if s.settings.language_edit == 2 { "caption-default" } else { "audio-default" }
+                let settings = ui.key("loom").child("stage").child("desktop").child("body").child("settings")
+                cmds.focus(settings.child("section-1-false").child("playback").child(row).child("language"))
+            } else if editing_language && s.settings.language_edit == 0 { cmds.focus(ui.Id.none()) }
             if focus_settings {
                 cmds.focus(ui.key("loom").child("stage").child("desktop").child("body").child("settings").child("tabs").child("query"))
             }
+            if close_search { cmds.focus(ui.Id.none()) }
             if was_locked != s.locked || s.profile_generation != profile_generation {
+                s.series_panel = SeriesPanel {}
                 server_detach(mut s)
                 DetectionHost.cancel()
                 s.detection = Detection {}
+                coverage_stop(mut s)
+                s.coverage = Coverage {}
                 close_monitor()
                 s.metadata = MetadataBook {}
                 s.markers = Markers {}
                 s.hub = MediaHub {}
                 s.rail = RailState {}
                 s.settings = SettingsView {}
+                s.search = LocalSearch {}
+                s.searching = false
                 MediaHost.shutdown()
                 worker_shutdown()
                 s.titles = TitleBook {}
                 s.importer = Importer {}
+                s.desktop = DesktopSource {}
                 s.details = Details {}
                 s.organize = Organize {}
                 s.captions = Captions {}
@@ -255,6 +309,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                     s.markers = load_markers()
                     s.titles = load_titles()
                     load_hub(mut s)
+                    desktop_request(mut s)
                 }
                 reload(mut s)
                 s.sort_order = 0
@@ -264,8 +319,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .MediaOp(a) => media_action(mut s, move a, mut cmds)
         .Import(a) => import_action(mut s, move a)
+        .Desktop(a) => desktop_action(mut s, move a)
         .Details(a) => {
-            let opening = a is .Open
+            let opening = a is .Open | .Provider(_)
             let closing = a is .Cancel
             details_action(mut s, move a)
             if opening && details_modal_open(s) { cmds.focus(details_query_id()) }
@@ -276,11 +332,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Previews(a) => previews_action(mut s, move a)
         .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
         .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
-        .ProfileMenu => {
-            s.profile_menu = !s.profile_menu
-            s.filters = false
-            s.hero_more = false
-        }
+        .ProfileMenu => toggle_profile_popup(mut s, mut cmds)
         .ManageProfiles => {
             s.settings = SettingsView { tab: 5 }
             cmds.send(.Go(.Settings))
@@ -317,7 +369,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.detail = .None
             filter_items(mut s)
         }
-        .Clear => { s.searching = false; s.query = ""; s.offset = 0; filter_items(mut s) }
+        .Clear => { finish_search(mut s, false, mut cmds); s.query = ""; s.offset = 0; filter_items(mut s) }
         .Next => if s.offset + PAGE_SIZE < s.results.len() { s.offset += PAGE_SIZE }
         .Previous => if s.offset >= PAGE_SIZE { s.offset -= PAGE_SIZE }
         .Detail(i) => if i < s.items.len() { s.detail = .Some(i) }
@@ -334,11 +386,13 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .RemoveFolder(i) => {
             if i >= s.prefs.roots.len() { return }
             let path = s.prefs.roots[i].clone()
+            coverage_stop(mut s)
             remove_root(mut s.prefs, path)
             reload(mut s)
             persist(mut s)
         }
         .Refresh => {
+            desktop_request(mut s)
             reload(mut s)
             if s.page == .Photos { scan_photos(mut s) }
         }
@@ -383,6 +437,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if path != "" {
                 if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
                 s.captions = Captions {}
+                s.player.captions_applied = true
                 player_add_subtitle(path)
             }
         }
@@ -393,8 +448,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             persist(mut s)
         }
         .Mute => player_mute()
-        .Audio => player_audio()
-        .Subtitles => player_subtitles()
+        .Audio => cycle_preferred_track(mut s, false)
+        .Subtitles => cycle_preferred_track(mut s, true)
         .Fullscreen => player_fullscreen()
         .Dismiss => s.status = ""
     }
@@ -417,6 +472,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
     }
     provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
         if !s.locked && !s.prefs.child { load_hub(mut s) }
+        desktop_request(mut s)
         run_desktop(move s)
     }
 }

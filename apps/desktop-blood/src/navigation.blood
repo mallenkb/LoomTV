@@ -6,7 +6,7 @@ fn sidebar_width(mut _v: ui.View<Msg>) -> f32 { 80.0 }
 
 priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selected: bool, move command: Msg) {
     let fill = white_overlay(0.10)
-    let st = v.style(ui.Style {
+    let st = control_style(mut v, label, ui.Style {
         bg: if selected { .Some(fill) } else { .None }
         hover_bg: .Some(fill), pressed_bg: .Some(white_overlay(0.20))
         opacity: if selected { 1.0 } else { 0.38 }, hover_opacity: .Some(1.0), radius: 24.0
@@ -16,11 +16,12 @@ priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selec
         glyph(s, mut v, "icon", symbol, size)
     }
     v.on_click(move command)
+    if label == "Search library" { v.on_input(|move _| .Pass) }
     v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
 }
 
 priv fn nav_link(s: State, page: Page, symbol: str, mut v: ui.View<Msg>) {
-    let active = s.page == page && !s.searching
+    let active = s.page == page
     let selected = if active && glyph_index("$symbol-fill") < ICON_COUNT { "$symbol-fill" } else { symbol.clone() }
     nav_button(s, mut v, title_for(page), selected, active, .Go(page))
 }
@@ -43,7 +44,7 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
     v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, pad: inset, align: .Center, gap: 12.0 }) { mut v =>
         v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
             v.col("links", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                nav_button(s, mut v, "Search library", "search", s.searching, .Commands(.Find))
+                nav_button(s, mut v, "Search library", "search", false, .Commands(.Find))
                 nav_link(s, .Home, "house", mut v)
                 if visible_category(s, .Anime) {
                     nav_link(s, .Anime, "anime", mut v)
@@ -70,7 +71,7 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
         if !child && s.scan.active {
             nav_button(s, mut v, "Refreshing library", "refresh-cw", false, .Refresh)
         }
-        let profile = v.style(ui.Style {
+        let profile = control_style(mut v, "profile", ui.Style {
             bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0))
             hover_bg: .Some(accent(s)), radius: 18.0,
             border: .Some(white_overlay(0.20)), border_w: 1.0
@@ -79,23 +80,40 @@ fn navigate(s: State, mut v: ui.View<Msg>) {
             glyph(s, mut v, "avatar", "smile", 24.0)
         }
         v.on_click(.ProfileMenu)
+        v.on_input(|move _| .Pass)
         v.describe(0u8, "${s.prefs.profile}, profiles and settings")
     }
 }
 
 priv fn profile_item(s: State, mut v: ui.View<Msg>, key: str, name: str, symbol: str, move msg: Msg) {
-    let style = v.style(ui.Style { hover_bg: .Some(white_overlay(0.12)), radius: 8.0 })
+    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.12)), radius: 8.0 })
     let label = type_style(mut v, 14.0, ink(), true)
     v.row(key, ui.Box { style, h: .Fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         glyph(s, mut v, "symbol", symbol, 16.0)
         v.text_box("name", name, .Fill, .Fixed(18.0), label)
     }
     v.on_click(move msg)
+    v.on_input(|move _| .Pass)
     v.describe(0u8, name)
 }
 
+fn profile_trigger() -> ui.Id {
+    ui.key("loom").child("stage").child("desktop").child("sidebar").child("profile")
+}
+
+fn profile_current() -> ui.Id {
+    ui.key("loom").child("stage").child("profiles").child("anchor").child("menu").child("list").child("current")
+}
+
+fn toggle_profile_popup(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.profile_menu = !s.profile_menu
+    s.filters = false
+    s.hero_more = false
+    cmds.focus(if s.profile_menu { profile_current() } else { profile_trigger() })
+}
+
 fn profile_popup(s: State, mut v: ui.View<Msg>) {
-    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter) })
     let card = v.style(ui.Style {
         overlay: true, blocks_input: false, frost: 1.0, radius: 12.0
         bg: .Some(ui.Color.from_rgb(0x111111, 0.94)), border_w: 1.0,

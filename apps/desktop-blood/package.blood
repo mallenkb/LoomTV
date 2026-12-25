@@ -13,7 +13,7 @@ Package {
         linux: Link {
             c_sources: ["portable/host.c", "portable/player.c"]
             c_flags: ["-std=c23"]
-            libs: ["pthread"]
+            libs: ["pthread", "dl"]
         }
         windows: Link {
             c_sources: ["portable/host.c", "portable/player.c"]

@@ -1,0 +1,127 @@
+namespace loom
+
+@derive(Copy)
+enum SoundOption { Dialogue, Normalize }
+
+// These are the two filters used by the desktop libmpv backend. Always replace
+// the complete chain so turning either control off leaves the other in place.
+fn audio_filter_command(dialogue: bool, normalize: bool) -> str {
+    let filters = ""
+    if dialogue { filters.push("lavfi=[equalizer=f=2400:t=q:w=1:g=4]") }
+    if normalize {
+        if dialogue { filters.push(",") }
+        filters.push("lavfi=[dynaudnorm=f=150:g=5:p=0.9]")
+    }
+    "{\"command\":[\"set_property\",\"af\",\"$filters\"]}\n"
+}
+
+fn apply_audio_filters(mut p: PlayerState, dialogue: bool, normalize: bool) -> bool needs { Player } {
+    let ok = Player.write(audio_filter_command(dialogue, normalize)) == 1
+    p.sound_error = if ok { "" } else { "Could not apply the audio settings." }
+    ok
+}
+
+fn change_sound(mut s: State, option: SoundOption) needs { Player, std.sys.Env, std.sys.Fs } {
+    let voice = if option is .Dialogue { !s.prefs.dialogue_emphasis } else { s.prefs.dialogue_emphasis }
+    let normalize = if option is .Normalize { !s.prefs.normalize_volume } else { s.prefs.normalize_volume }
+    if !apply_audio_filters(mut s.player, voice, normalize) { return }
+    s.prefs.dialogue_emphasis = voice
+    s.prefs.normalize_volume = normalize
+    persist(mut s)
+}
+
+priv fn sound_toggle(s: State, mut v: ui.View<Msg>, key: str, label: str, checked: bool, option: SoundOption) {
+    let tick = v.style(ui.Style {
+        radius: 2.0, border_w: 1.0, border: .Some(if checked { accent(s) } else { white_overlay(0.42) }),
+        bg: .Some(if checked { accent(s) } else { white_overlay(0.09) })
+    })
+    let text = type_style(mut v, 12.0, ink(), false)
+    v.row(key, ui.Box { h: .Fixed(16.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), style: tick, align: .Center, justify: .Center }) { mut v =>
+            if checked { glyph(s, mut v, "check", "check", 11.0) }
+        }
+        v.text_box("label", label, .Fill, .Fixed(16.0), text)
+    }
+    v.on_click(.Transport(.Sound(option)))
+    v.describe(if checked { ui.SELECTED } else { 0u8 }, label)
+}
+
+fn player_audio_options(s: State, mut v: ui.View<Msg>) {
+    let note = type_style(mut v, 12.0, white_overlay(0.70), false)
+    let card = tray_card(mut v)
+    v.col("sound", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        sound_toggle(s, mut v, "dialogue", "Dialogue emphasis", s.prefs.dialogue_emphasis, .Dialogue)
+        sound_toggle(s, mut v, "normalize", "Normalize volume", s.prefs.normalize_volume, .Normalize)
+        v.text_box("note", "Saved with your profile’s playback settings.", .Fill, .Fixed(16.0), note)
+        if s.player.sound_error != "" { v.text_box("error", s.player.sound_error, .Fill, .Hug, note) }
+    }
+    player_track_choices(s, s.player.audio, false, mut v)
+    player_delay(s, mut v, false)
+}
+
+fn sync_offset_text(ms: i64) -> str {
+    if ms == 0 { return "In sync" }
+    let hundredths = if ms < 0 { -(ms / 10) } else { ms / 10 }
+    let fraction = hundredths % 100
+    let decimal = if fraction < 10 { "0$fraction" } else { "$fraction" }
+    let direction = if ms < 0 { "earlier" } else { "later" }
+    "${hundredths / 100}.${decimal}s $direction"
+}
+
+fn audio_sync_target(ratio: f32) -> i64 {
+    std.f32.round(ui.clamp01(ratio) * 200.0).to_i64() * 50 - 5000
+}
+
+fn audio_sync_slider(s: State, mut v: ui.View<Msg>) {
+    let ms = std.num.clamp<i64>(s.player.audio_delay, -5000, 5000)
+    let fraction = (ms + 5000).to_f32() / 10000.0
+    let card = tray_card(mut v)
+    let label = type_style(mut v, 14.0, white_overlay(0.70), false)
+    let value = type_style(mut v, 14.0, ink(), false)
+    v.col("delay", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Audio delay")
+        v.col("sync", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+            v.row("labels", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                v.text("caption", "Sync", label)
+                v.space()
+                let reset = sync_offset_text(ms)
+                v.text("value", reset, value)
+                v.on_click(.Transport(.AudioDelay(0)))
+                v.describe(0u8, "Reset audio delay")
+            }
+            v.stack("slider", ui.Box { w: .Fill, h: .Fixed(24.0) }) { mut v =>
+                let owner = v.scope_id().child("action")
+                let target = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+                v.button_box("action", "Audio delay", .Fill, .Fill, target, .Transport(.AudioDelay(0)))
+                v.describe(0u8, sync_offset_text(ms))
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    if ev.kind is .Cancel { return .None }
+                    let next = audio_sync_target(ev.ratio_x())
+                    if next == ms { return .None }
+                    .Some(.Transport(.AudioDelay(next)))
+                })
+                let before = std.num.max<i64>(-5000, ms - 50)
+                let after = std.num.min<i64>(5000, ms + 50)
+                v.on_key(.Left, ui.Mods {}, .Transport(.AudioDelay(before)))
+                v.on_key(.Down, ui.Mods {}, .Transport(.AudioDelay(before)))
+                v.on_key(.Right, ui.Mods {}, .Transport(.AudioDelay(after)))
+                v.on_key(.Up, ui.Mods {}, .Transport(.AudioDelay(after)))
+                v.on_key(.Home, ui.Mods {}, .Transport(.AudioDelay(-5000)))
+                v.on_key(.End, ui.Mods {}, .Transport(.AudioDelay(5000)))
+                v.stack("visual", ui.Box.fill()) { mut v =>
+                    v.decorative()
+                    let bar = v.style(ui.Style { bg: .Some(white_overlay(0.15)), corners: .Capsule })
+                    v.row("track", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
+                        v.rect("rail", ui.Box { h: .Fixed(10.0), w: .Fill, style: bar })
+                    }
+                    // 360pt tray, 1pt divider, 20pt margins and 12pt card padding.
+                    v.row("thumb", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: 285.0 * fraction } }) { mut v =>
+                        let grip = v.style(ui.Style { bg: .Some(ink()), corners: .Capsule, focus_for: owner,
+                            shadow_alpha: 0.40, shadow_blur: 3.0, shadow_dy: 1.0 })
+                        v.rect("handle", ui.Box { h: .Fixed(16.0), w: .Fixed(10.0), style: grip })
+                    }
+                }
+            }
+        }
+    }
+}

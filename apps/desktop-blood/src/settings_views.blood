@@ -19,7 +19,7 @@ fn settings_title(i: u64, compact: bool) -> str {
 fn settings_hint(i: u64) -> str {
     match i {
         0 => "Folders, library health, shortcuts, automatic sync, file organization, backups and Electron import"
-        1 => "Volume, history, resume, skip back, skip forward, rewind, autoplay, intro detection, speed and subtitles"
+        1 => "Volume, history, resume, skip back, skip forward, rewind, autoplay, intro detection, speed, audio and subtitle languages"
         2 => "Match titles with Cinemeta or TVmaze, edit details, choose posters and lock metadata"
         3 => "Stremio manifests, catalogs and streaming sources"
         4 => "M3U playlists, channels and XMLTV program guides"
@@ -31,12 +31,47 @@ fn settings_hint(i: u64) -> str {
 }
 
 fn settings_matches(tab: u64, query: str) -> bool {
-    let keywords = if tab == 0 { "library type kinds movies tv shows anime photos mixed automatic detection home layout rows pinned poster size scale grid spacing player shortcuts quick sync interval schedule hours scan unmatched compare editions rename files refresh metadata tasks" } else { "" }
+    let keywords = match tab {
+        0 => "library type kinds movies tv shows anime photos mixed automatic detection desktop database new connect disconnect advanced restore home layout rows pinned poster size scale grid spacing player keyboard shortcuts quick sync interval schedule hours scan unmatched compare editions rename files refresh metadata review background tasks"
+        1 => "fit resize window video keep display awake timeout sleep timer analysis skipping detect intros outros recap credits advanced season specials first episodes show skip button library coverage scan new media automatically language tracks defaults exclusions paths length limits"
+        2 => "api tmdb omdb tvdb thetvdb fanart.tv mdblist ratings read token key credential provider"
+        5 => "adult child lock unlock approvals rename remove"
+        7 => "home banner featured continue watching"
+        _ => ""
+    }
     let fields = std.text.lower("${settings_title(tab, false)} ${settings_hint(tab)} $keywords")
-    for word in std.text.split_whitespace(std.text.lower(query)) {
+    for word in std.text.split_whitespace(search_fold(query)) {
         if !fields.contains(word) { return false }
     }
     true
+}
+
+// A search result and its Return shortcut must reveal the same disclosure.
+// Navigation from the tab strip preserves the current disclosure instead.
+fn reveal_setting(mut view: SettingsView, tab: u64) {
+    if !view.searching || view.query.trim() == "" { return }
+    let term = search_fold(view.query)
+    if tab == 1 {
+        for keyword in ["advanced", "skipping", "special", "season", "episode", "recap", "credits", "button", "exclu", "length", "limit", "path"] {
+            if term.contains(keyword) { view.expanded = SKIPPING_GROUP; return }
+        }
+    }
+    if tab != 0 { return }
+    view.review_offset = 0
+    if term.contains("backup") || term.contains("restore") || term.contains("import") ||
+       term.contains("electron") || term.contains("disconnect") || term.contains("advanced") {
+        view.advanced = true
+    } else if term.contains("desktop") || term.contains("database") || term.contains("connect") || term.contains("new library") {
+        view.expanded = NEW_LIBRARY
+        view.advanced = true
+    } else if term.contains("home") || term.contains("layout") || term.contains("shortcut") ||
+        term.contains("keyboard") || term.contains("poster") || term.contains("spacing") || term.contains("rows") || term.contains("pinned") {
+        view.expanded = HOME_SHORTCUTS
+    } else if term.contains("edition") || term.contains("compare") { view.expanded = EDITIONS }
+    else if term.contains("unmatched") { view.expanded = UNMATCHED }
+    else if term.contains("rename") { view.expanded = RENAME_FILES }
+    else if term.contains("task") || term.contains("review") { view.expanded = FILE_TASKS }
+    else if term.contains("sync") || term.contains("schedule") || term.contains("interval") { view.expanded = SYNC_OPTIONS }
 }
 
 fn settings_card(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
@@ -47,12 +82,22 @@ fn settings_card(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
     })
 }
 
-priv fn settings_rail(mut v: ui.View<Msg>, active: bool, pad: f32) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: if active { .Some(ink()) } else { .None },
-        hover_bg: .Some(if active { ink() } else { ui.Color.from_rgb(0x2c2c2c, 1.0) }),
-        radius: 18.0, pad: ui.Insets.xy(pad, 0.0)
-    })
+priv fn settings_indexed(mut v: ui.View<Msg>, i: u64, base: ui.Color, hover: ui.Color, radius: f32) -> ui.StyleId {
+    let hot = v.hover_within(v.scope_id().index(i))
+    let weight = v.spring("hover-$i", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    v.style(control_motion(ui.Style {
+        bg: .Some(base.mix_srgb(hover, weight)), pressed_bg: .Some(hover), radius
+    }))
+}
+
+priv fn settings_disclosure(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
+    control_style(mut v, key, ui.Style { radius: 8.0, hover_bg: .Some(white_overlay(0.07)) })
+}
+
+fn matching_settings(query: str) -> Vec<u64> {
+    let results = Vec.new<u64>()
+    for i in 0..9 { if settings_matches(i, query) { results.push(i) } }
+    move results
 }
 
 priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
@@ -60,38 +105,45 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
     let small = v.width() < 1000.0
     let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 16.75 }
     let font = if small { 13.0 } else { 14.0 }
-    let active = settings_rail(mut v, true, pad)
-    let idle = settings_rail(mut v, false, pad)
-    let bar = v.style(ui.Style {
+    let glass = ui.Style {
         overlay: true, blocks_input: false, frost: 1.0,
         bg: .Some(ui.Color.from_rgb(0x0a0a0c, 0.94)), radius: 23.0, pad: ui.Insets.all(5.0),
         border: .Some(ui.Color.from_rgb(0x171719, 1.0)), border_w: 1.0
-    })
+    }
+    let bar = v.style(glass)
     v.row("tabs", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
         if s.settings.searching {
-            let field = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x181818, 1.0)), color: .Some(ink()),
-                radius: 23.0, pad: ui.Insets.xy(16.0, 5.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR)
-            })
-            v.field("query", "Search settings", s.settings.query, ui.FieldSpec {
-                style: field, w: .Fill, h: .Fixed(46.0)
-            }, |move q| .Settings(.Search(move q)))
+            glyph(s, mut v, "find", "search", 16.0)
+            text_input(mut v, "query", "Search settings", s.settings.query, .Fill, 46.0, .Search,
+                |move q| .Settings(.Search(move q)))
             v.on_key(.Escape, ui.Mods {}, .Settings(.CloseSearch))
+            v.on_key(.Enter, ui.Mods {}, .Input(.Setting))
+            v.on_key(.Down, ui.Mods {}, .Input(.Down))
+            v.on_key(.Up, ui.Mods {}, .Input(.Up))
+            if s.settings.query != "" { action(s, mut v, "clear", "Clear", false, .Settings(.Search(""))) }
             action(s, mut v, "close", "Cancel", false, .Settings(.CloseSearch))
         } else {
             v.row("sections", ui.Box { w: .Hug, h: .Fixed(46.0), style: bar, align: .Center }) { mut v =>
                 for i in 0..9 {
                     let selected = s.settings.tab == i
                     let label = settings_title(i, compact)
-                    let text = type_style(mut v, font, if selected { black() } else { muted() }, false)
-                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style: if selected { active } else { idle }, align: .Center }) { mut v =>
-                        v.text("label", label, text)
+                    let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+                    let text = type_style(mut v, font, muted().mix_srgb(black(), weight), false)
+                    let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
+                    v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
+                        if selected { selection_capsule(mut v, "settings-tab", 18.0) }
+                        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(pad, 0.0), align: .Center }) { mut v =>
+                            v.text("label", label, text)
+                        }
                     }
                     v.on_click(.Settings(.Tab(i)))
                     v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
                 }
             }
-            v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: bar }) { mut v =>
+            let search = control_style(mut v, "search-settings", ui.Style {
+                hover_bg: .Some(ui.Color.from_rgb(0x242426, 0.94)), ..glass
+            })
+            v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: search }) { mut v =>
                 settings_icon(s, mut v, "search", "search", 16.0)
             }
             v.on_click(.Settings(.OpenSearch))
@@ -105,11 +157,12 @@ priv fn settings_results(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 13.0, muted(), false)
     let panel_style = settings_card(mut v, 0.0)
     v.col("matches", ui.Box { style: panel_style }) { mut v =>
-        let found = false
-        for i in 0..9 {
-            if !settings_matches(i, s.settings.query) { continue }
-            found = true
-            v.row_ix(i, ui.Box { pad: ui.Insets.xy(16.0, 12.0), align: .Center }) { mut v =>
+        let matches = matching_settings(s.settings.query)
+        for pos in 0..matches.len() {
+            let i = matches[pos]
+            let base = white_overlay(if pos == s.settings.highlighted { 0.10 } else { 0.0 })
+            let row = settings_indexed(mut v, i, base, white_overlay(0.14), 10.0)
+            v.row_ix(i, ui.Box { style: row, pad: ui.Insets.xy(16.0, 12.0), align: .Center }) { mut v =>
                 v.col("description", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     v.text("title", settings_title(i, false), label)
                     v.text("help", settings_hint(i), note)
@@ -118,11 +171,12 @@ priv fn settings_results(s: State, mut v: ui.View<Msg>) {
             }
             v.on_click(.Settings(.Tab(i)))
         }
-        if !found { v.text("none", "No matching settings.", note) }
+        if matches.len() == 0 { v.text("none", "No matching settings.", note) }
     }
 }
 
 struct LibrarySummary {
+    connected: Vec<str> = []
     folders: Vec<u64> = []
     count: u64 = 0
     missing: u64 = 0
@@ -134,6 +188,14 @@ fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
     // in their selected row, even while empty or waiting for a scan.
     let kinds = Vec.new<u64>()
     let mixed = Vec.new<u64>()
+    if desktop_allowed(s) {
+        for folder in s.desktop.folders {
+            let i = folder_kind_index(folder.kind)
+            if i < 4 && !s.prefs.roots.contains(folder.root) {
+                rows[i].connected.push(folder.root.clone())
+            }
+        }
+    }
     for j in 0..s.prefs.roots.len() {
         let index = folder_kind_index(configured_folder_kind(s.prefs, s.prefs.roots[j]))
         if index < 4 { rows[index].folders.push(j) }
@@ -165,21 +227,23 @@ fn summarize_libraries(s: State) -> Vec<LibrarySummary> {
     move rows
 }
 
-priv fn settings_line(mut v: ui.View<Msg>, name: str) {
+fn settings_line(mut v: ui.View<Msg>, name: str) {
     let border = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1d1d1d, 1.0)) })
     v.rect(name, ui.Box { h: .Fixed(1.0), w: .Fill, style: border })
 }
 
-priv fn settings_icon(s: State, mut v: ui.View<Msg>, key: str, symbol: str, size: f32) {
-    let faint = v.style(ui.Style { opacity: 0.38, hover_opacity: .Some(1.0) })
+fn settings_icon(s: State, mut v: ui.View<Msg>, key: str, symbol: str, size: f32) {
+    let hot = v.hover_within(v.scope_id())
+    let amount = v.spring("icon-$key", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let faint = v.style(ui.Style { opacity: 0.38 + 0.62*amount })
     v.row(key, ui.Box { style: faint, w: .Fixed(size), h: .Fixed(size) }) { mut v =>
         glyph(s, mut v, "icon", symbol, size)
     }
 }
 
-priv fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, symbol: str, primary: bool, move msg: Msg) {
+fn settings_button(s: State, mut v: ui.View<Msg>, key: str, label: str, symbol: str, primary: bool, move msg: Msg) {
     let bg = if primary { accent(s) } else { ui.Color.from_rgb(0x0b0b0b, 1.0) }
-    let style = v.style(ui.Style {
+    let style = control_style(mut v, key, ui.Style {
         bg: .Some(bg), hover_bg: .Some(bg.mix_srgb(ink(), 0.12)), radius: 18.0,
         border_w: 1.0, border: .Some(if primary { bg } else { ui.Color.from_rgb(0x191919, 1.0) }),
         pad: ui.Insets.xy(13.0, 0.0)
@@ -235,11 +299,13 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
     let label = type_style(mut v, 14.0, ink(), true)
     let note = type_style(mut v, 12.0, muted(), false)
     let badge = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.from_rgb(0x232325, 1.0)) })
-    let folders = if row.folders.len() == 1 { "1 folder" } else { "${row.folders.len()} folders" }
+    let count_roots = row.folders.len() + row.connected.len()
+    let folders = if count_roots == 1 { "1 folder" } else { "$count_roots folders" }
     let count = if i == 3 { "Mixed media" } else if row.count == 1 { "1 item" } else { "${row.count} items" }
     v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(13.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
-            v.row("info", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            let info_style = settings_disclosure(mut v, "info")
+            v.row("info", ui.Box { style: info_style, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
                 v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: badge, align: .Center, justify: .Center }) { mut v =>
                     settings_icon(s, mut v, "type", symbol, 20.0)
                 }
@@ -250,7 +316,8 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
             }
             v.on_click(.Settings(.Expand(i + 1)))
             settings_button(s, mut v, "add", "Add folder", "plus", false, .Settings(.LibraryKind("", i)))
-            v.row("expand", ui.Box { w: .Fixed(32.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+            let expand_style = settings_disclosure(mut v, "expand")
+            v.row("expand", ui.Box { style: expand_style, w: .Fixed(32.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
                 settings_icon(s, mut v, "arrow", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
             }
             v.on_click(.Settings(.Expand(i + 1)))
@@ -258,6 +325,13 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
         if expanded {
             v.col("paths", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
                 v.text("hint", "Other folders use automatic detection. Removing a folder leaves your files in place.", note)
+                for n in 0..row.connected.len() {
+                    v.row("desktop$n", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        glyph(s, mut v, "folder", "folder", 16.0)
+                        v.text_box("name", row.connected[n], .Fill, .Hug, label)
+                        v.text("source", "Desktop library", note)
+                    }
+                }
                 for j in row.folders {
                     let root = s.prefs.roots[j]
                     let kind = folder_kind_index(configured_folder_kind(s.prefs, root))
@@ -285,7 +359,7 @@ const RENAME_FILES: u64 = 9
 const REVIEW_SIZE: u64 = 12
 
 priv fn settings_tool(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
-    let style = v.style(ui.Style {
+    let style = control_style(mut v, key, ui.Style {
         radius: 19.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x141414, 1.0)),
         hover_bg: .Some(panel()), pad: ui.Insets.xy(17.0, 0.0)
     })
@@ -372,6 +446,7 @@ priv fn settings_tools(s: State, mut v: ui.View<Msg>) {
     } else if s.settings.expanded == FILE_TASKS {
         v.col("tasks", ui.Box { style: inset, gap: 10.0 }) { mut v =>
             folder_health(s, mut v)
+            if s.desktop.running { v.text("desktop", "Reading the desktop library…", note) }
             if s.scan.active { v.text("scan", "Scanning library folders…", note) }
             if s.details.running { v.text("match", "Looking up titles…", note) }
             if s.importer.running { v.text("import", "Importing library…", note) }
@@ -397,7 +472,9 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
     let inset = settings_card(mut v, 16.0)
     let rows = summarize_libraries(s)
     let total = rows[0].count + rows[1].count + rows[2].count
-    let folders = if s.prefs.roots.len() == 1 { "1 library" } else { "${s.prefs.roots.len()} libraries" }
+    let library_count = s.prefs.roots.len()
+    for row in rows { library_count += row.connected.len() }
+    let folders = if library_count == 1 { "1 library" } else { "$library_count libraries" }
     let items = if total == 1 { "1 item" } else { "$total items" }
     v.col("libraries", ui.Box {}) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
@@ -410,12 +487,13 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             v.col("new-library", ui.Box { style: inset, gap: 10.0 }) { mut v =>
                 v.text("label", "Choose a library type, then select a folder.", label)
                 folder_options(s, mut v, "")
+                if !s.prefs.desktop_library { desktop_source_row(s, mut v) }
             }
         }
         v.col("list", ui.Box { style: card }) { mut v =>
             let visible: u64 = 0
             for i in [2u64, 1, 0, 3] {
-                if s.settings.hide_empty && rows[i].count == 0 && rows[i].folders.len() == 0 { continue }
+                if s.settings.hide_empty && rows[i].count == 0 && rows[i].folders.len() == 0 && rows[i].connected.len() == 0 { continue }
                 if visible > 0 { settings_line(mut v, "line$i") }
                 library_type_row(s, mut v, i, rows[i])
                 visible += 1
@@ -430,7 +508,8 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             if visible == 0 { v.text("empty", "No libraries yet. Use New library to add your first folder.", note) }
             if visible < (if s.prefs.photo_root == "" { 4u64 } else { 5u64 }) || !s.settings.hide_empty {
                 settings_line(mut v, "footer")
-                v.row("filter", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
+                let filter_style = settings_disclosure(mut v, "filter")
+                v.row("filter", ui.Box { style: filter_style, h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
                     let text = if s.settings.hide_empty { "Show more library types" } else { "Hide empty library types" }
                     v.text("label", text, note)
                 }
@@ -452,7 +531,8 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                     let expanded = s.settings.expanded == UNMATCHED
                     let badge = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x332910, 1.0)) })
                     let yellow = type_style(mut v, 12.0, ui.Color.from_rgb(0xffdf88, 1.0), true)
-                    v.row("missing", ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
+                    let missing_style = settings_disclosure(mut v, "missing")
+                    v.row("missing", ui.Box { style: missing_style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.col("details", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                             v.text("title", "Not matched", label)
                             v.text("hint", "LoomTV could not identify these titles. Open one and choose Find cast and episode details.", note)
@@ -482,7 +562,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
                 v.text("heading", "SYNC AND ORGANISE", headline)
                 v.text("count", "$folders · $items", note)
             }
-            if !s.scan.active {
+            if !s.scan.active && !s.desktop.running {
                 settings_button(s, mut v, "quick", "Quick sync", "refresh-cw", false, .Settings(.QuickSync))
                 v.spacer("gap", .Fixed(8.0), .Fill)
                 settings_button(s, mut v, "scan", "Full scan", "", true, .Refresh)
@@ -537,7 +617,8 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.col("advanced", ui.Box { style: inset, gap: 14.0 }) { mut v =>
-        v.row("header", ui.Box { align: .Center }) { mut v =>
+        let header_style = settings_disclosure(mut v, "header")
+        v.row("header", ui.Box { style: header_style, align: .Center }) { mut v =>
             v.col("text", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                 v.text("title", "Advanced", label)
                 v.text("hint", "Profile backups and Electron library import", note)
@@ -545,11 +626,13 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             settings_icon(s, mut v, "more", if s.settings.advanced { "chevron-down" } else { "chevron-right" }, 16.0)
         }
         v.on_click(.Settings(.Advanced))
+        if s.settings.advanced || s.prefs.desktop_library { desktop_source_row(s, mut v) }
         if s.settings.advanced { settings_backup(s, mut v) }
     }
 }
 
 priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
+    provider_keys(s, mut v)
     let label = type_style(mut v, 14.0, ink(), true)
     let note = type_style(mut v, 13.0, muted(), false)
     let panel_style = settings_card(mut v, 16.0)

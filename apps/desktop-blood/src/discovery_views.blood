@@ -78,13 +78,15 @@ fn discover_navigation(s: State, mut v: ui.View<Msg>) {
         }
     }
     if s.hub.discover_search && s.hub.heading == "" {
-        let input = v.style(ui.Style {
-            bg: .Some(panel()), radius: 20.0, color: .Some(ink()),
-            pad: ui.Insets.xy(16.0, 8.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
-        })
         v.row("search-box", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.field("query", "Search your library", s.hub.discover_query, ui.FieldSpec { style: input, w: .Fill },
+            glyph(s, mut v, "icon", "search", 16.0)
+            text_input(mut v, "query", "Search your library", s.hub.discover_query, .Fill, 44.0, .Search,
                 |move query| .MediaOp(.DiscoverQuery(move query)))
+            v.on_key(.Escape, ui.Mods {}, .MediaOp(.DiscoverSearch))
+            v.on_key(.Enter, ui.Mods {}, .Input(.Discover))
+            if s.hub.discover_query != "" {
+                action(s, mut v, "clear", "Clear", false, .MediaOp(.DiscoverQuery("")))
+            }
             if kind != "anime" { action(s, mut v, "remote", "Search Cinemeta", false, .MediaOp(.Search(kind.clone()))) }
             action(s, mut v, "cancel", "Cancel", false, .MediaOp(.DiscoverSearch))
         }

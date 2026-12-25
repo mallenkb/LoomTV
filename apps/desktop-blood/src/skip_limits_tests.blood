@@ -1,0 +1,40 @@
+namespace loom
+
+test "skip duration defaults and limits survive profile serialization" {
+    let p = initial_preferences(1)
+    assert p.skipping.limits.intro.minimum == 15 && p.skipping.limits.intro.maximum == 180
+    assert p.skipping.limits.recap.maximum == 120
+    assert p.skipping.limits.credits.maximum == 300 && p.skipping.limits.movie_credits.maximum == 900
+    set_skip_limit(mut p.skipping.limits, "intro", false, 0)
+    set_skip_limit(mut p.skipping.limits, "recap", false, 9999)
+    assert p.skipping.limits.intro.minimum == 1
+    assert p.skipping.limits.recap.minimum == 900 && p.skipping.limits.recap.maximum == 900
+    set_skip_limit(mut p.skipping.limits, "movieCredits", true, 9999)
+    let saved = std.json.decode<Preferences>(std.json.encode(p))?
+    assert saved.skipping.limits.movie_credits.maximum == 1800
+    assert saved.skipping.limits.credits.maximum == 300
+}
+
+test "length settings filter cached ranges and chapters but retain explicit manual markers" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\sample.mkv" } else { "/fixture/sample.mkv" }
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        playing: path.clone(), items: [Media { title: "Sample", path: path.clone() }], results: [] }
+    s.player.duration = 1800
+    s.player.seconds = 20
+    s.player.chapter_titles = ["Opening", "Main"]
+    s.player.chapter_times = [0, 80]
+    set_skip_limit(mut s.prefs.skipping.limits, "intro", true, 79)
+    assert current_skip(s) is .None
+    set_skip_limit(mut s.prefs.skipping.limits, "intro", true, 80)
+    assert current_skip(s) is .Some(_)
+    s.player.chapter_titles.clear()
+    s.player.chapter_times.clear()
+    s.player.seconds = 1400
+    s.detection.generation = s.generation
+    s.detection.suggestions = [DetectedRange { kind: "credits", begin: 1380, until: 1800 }]
+    assert current_skip(s) is .Some(_)
+    set_skip_limit(mut s.prefs.skipping.limits, "movieCredits", true, 300)
+    assert current_skip(s) is .None
+    s.markers.ranges.push(SkipRange { path, kind: "credits", begin: 1380, until: 1800 })
+    assert current_skip(s) is .Some(_)
+}

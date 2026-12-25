@@ -1,10 +1,11 @@
-#import <AppKit/AppKit.h>
+#import "form_input.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 
 void loom_settings_updates(void) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return;
         NSURL *releases = [NSURL URLWithString:@"https://github.com/mallenkb/LoomTV/releases"];
         if (![NSWorkspace.sharedWorkspace openURL:releases]) {
             NSAlert *alert = [NSAlert new];
@@ -20,6 +21,7 @@ void loom_settings_updates(void) {
 uint64_t loom_settings_prompt(uint64_t kind, const uint8_t *seed, size_t seedLength,
                               uint8_t *out, size_t capacity) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return 0;
         NSString *value;
         if (kind == 2 || kind == 3 || kind == 4) {
             NSSavePanel *panel = kind == 2 ? NSSavePanel.savePanel : NSOpenPanel.openPanel;
@@ -47,20 +49,20 @@ uint64_t loom_settings_prompt(uint64_t kind, const uint8_t *seed, size_t seedLen
             NSString *subject = kind == 0 ? @"profile" : @"list";
             dialog.messageText = [NSString stringWithFormat:@"%@ %@", seedLength ? @"Rename" : @"New", subject];
             dialog.informativeText = @"Choose a name up to 40 characters long.";
-            NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 310, 26)];
+            NSTextField *field = [[LoomFormField alloc] initWithFrame:NSMakeRect(0, 0, 310, 26)];
             if (seedLength) field.stringValue = [[NSString alloc] initWithBytes:seed length:seedLength encoding:NSUTF8StringEncoding] ?: @"";
+            field.placeholderString = kind == 0 ? @"Profile name" : @"List name";
+            field.accessibilityLabel = field.placeholderString;
             dialog.accessoryView = field;
             [dialog addButtonWithTitle:seedLength ? @"Rename" : @"Create"];
             [dialog addButtonWithTitle:@"Cancel"];
             dialog.window.initialFirstResponder = field;
-            if ([dialog runModal] != NSAlertFirstButtonReturn) return 0;
-            value = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if ([value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
-                value.length > 40) {
-                NSAlert *warning = [NSAlert new];
-                warning.messageText = @"Use a single line of up to 40 characters.";
-                [warning runModal];
-                return 0;
+            for (;;) {
+                if (!NSApp.isActive || [dialog runModal] != NSAlertFirstButtonReturn) return 0;
+                value = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (value.length && value.length <= 40 &&
+                    [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound) break;
+                dialog.informativeText = @"Enter a name on one line using 1 to 40 characters.";
             }
         }
         NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
@@ -73,6 +75,7 @@ uint64_t loom_settings_prompt(uint64_t kind, const uint8_t *seed, size_t seedLen
 uint64_t loom_settings_confirm(const uint8_t *title, size_t titleLength,
                                const uint8_t *message, size_t messageLength) {
     @autoreleasepool {
+        if (!LoomCanPresentForm()) return 0;
         NSAlert *alert = [NSAlert new];
         alert.messageText = [[NSString alloc] initWithBytes:title length:titleLength encoding:NSUTF8StringEncoding];
         alert.informativeText = [[NSString alloc] initWithBytes:message length:messageLength encoding:NSUTF8StringEncoding];
@@ -93,8 +96,10 @@ static NSData *guardianEntry(NSString *title, BOOL creating) {
         : @"Enter the guardian PIN for this Mac.";
     NSSecureTextField *first = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, creating ? 34 : 0, 290, 26)];
     first.placeholderString = @"Guardian PIN";
+    first.accessibilityLabel = first.placeholderString;
     NSSecureTextField *second = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 290, 26)];
     second.placeholderString = @"Confirm PIN";
+    second.accessibilityLabel = second.placeholderString;
     NSView *fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 290, creating ? 60 : 26)];
     [fields addSubview:first];
     if (creating) {
@@ -105,18 +110,18 @@ static NSData *guardianEntry(NSString *title, BOOL creating) {
     [dialog addButtonWithTitle:creating ? @"Save PIN" : @"Continue"];
     [dialog addButtonWithTitle:@"Cancel"];
     dialog.window.initialFirstResponder = first;
-    if ([dialog runModal] != NSAlertFirstButtonReturn) return nil;
-    if (first.stringValue.length < 6 || first.stringValue.length > 12 ||
-        [first.stringValue rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location != NSNotFound ||
-        (creating && ![first.stringValue isEqualToString:second.stringValue])) {
+    BOOL submitted = NSApp.isActive && [dialog runModal] == NSAlertFirstButtonReturn;
+    BOOL valid = submitted && first.stringValue.length >= 6 && first.stringValue.length <= 12 &&
+        [first.stringValue rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location == NSNotFound &&
+        (!creating || [first.stringValue isEqualToString:second.stringValue]);
+    NSData *data = valid ? [first.stringValue dataUsingEncoding:NSASCIIStringEncoding] : nil;
+    first.stringValue = @"";
+    second.stringValue = @"";
+    if (submitted && !valid && NSApp.isActive) {
         NSAlert *issue = [NSAlert new];
         issue.messageText = creating ? @"Enter the same 6 to 12 digits twice." : @"Enter 6 to 12 digits.";
         [issue runModal];
-        return nil;
     }
-    NSData *data = [first.stringValue dataUsingEncoding:NSASCIIStringEncoding];
-    first.stringValue = @"";
-    second.stringValue = @"";
     return data;
 }
 
@@ -143,7 +148,7 @@ static BOOL authenticateGuardianOwner(void) {
 uint64_t loom_settings_pin(uint64_t mode) {
     @autoreleasepool {
         if (mode == 3 || mode == 5) return 1;
-        if (mode > 4) return 0;
+        if (mode > 4 || !LoomCanPresentForm()) return 0;
         if (mode == 4 && !authenticateGuardianOwner()) return 0;
         static NSUInteger failures;
         static NSTimeInterval retryAfter;
@@ -194,5 +199,47 @@ uint64_t loom_settings_pin(uint64_t mode) {
         if (!replacement) return 0;
         NSDictionary *update = @{(__bridge id)kSecValueData: replacement};
         return SecItemUpdate((__bridge CFDictionaryRef)key, (__bridge CFDictionaryRef)update) == errSecSuccess;
+    }
+}
+
+#import "provider_key.h"
+
+// 0 checks presence without retrieving the secret, 1 edits, 2 removes.
+uint64_t loom_settings_key(uint64_t mode, const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        NSString *provider = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        NSDictionary *query = LoomKeyQuery(provider);
+        if (!query || mode > 2) return 0;
+        if (mode == 0) return SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL) == errSecSuccess;
+        if (!LoomCanPresentForm()) return 0;
+        if (mode == 2) {
+            OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+            return status == errSecSuccess || status == errSecItemNotFound ? 1 : 2;
+        }
+        NSString *name = @{@"tmdb":@"TMDB", @"omdb":@"OMDb", @"tvdb":@"TheTVDB", @"fanart":@"Fanart.tv", @"mdblist":@"MDBList"}[provider];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = [name stringByAppendingString:@" API key"];
+        alert.informativeText = @"The key is saved in your Mac’s Keychain. Replacing a key affects all adult Blood profiles.";
+        NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0,0,350,28)];
+        field.placeholderString = [provider isEqual:@"tmdb"] ? @"API key or read token" : @"API key";
+        [field setAccessibilityLabel:alert.messageText];
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"Save"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] != NSAlertFirstButtonReturn) return 0;
+        NSString *key = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        field.stringValue = @"";
+        NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+        if (!key.length || key.length > 2048 || [key rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return 3;
+        NSDictionary *attributes = @{(__bridge id)kSecValueData: [key dataUsingEncoding:NSUTF8StringEncoding]};
+        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
+        if (status == errSecItemNotFound) {
+            NSMutableDictionary *entry = [query mutableCopy];
+            [entry addEntriesFromDictionary:attributes];
+            entry[(__bridge id)kSecAttrLabel] = [@"LoomTV Blood " stringByAppendingString:name];
+            status = SecItemAdd((__bridge CFDictionaryRef)entry, NULL);
+        }
+        return status == errSecSuccess ? 1 : 2;
     }
 }

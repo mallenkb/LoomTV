@@ -6,6 +6,7 @@
 #pragma clang diagnostic pop
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/CALayer.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -148,8 +149,11 @@ static void endMediaSession(void) {
     center.nowPlayingInfo = nil;
 }
 
+static void restoreVideoWindow(void);
+
 void loom_player_close(void) {
     endMediaSession();
+    restoreVideoWindow();
     if (embedded) {
         void *engine = embedded;
         embedded = NULL;
@@ -191,11 +195,131 @@ static NSWindow *loomWindow(void) {
 @interface LoomMovieSurface : NSView
 @property(nonatomic) NSTimeInterval lastInput;
 @property(nonatomic) NSPoint lastPointer;
+@property(nonatomic) NSPoint lastClick;
 @property(nonatomic) BOOL pointerInside;
+@property(nonatomic) NSUInteger controlMode;
+@property(nonatomic) NSTimeInterval overlayDeadline;
+@property(nonatomic) BOOL fitPending;
+@property(nonatomic) NSRect originalFrame;
+@property(nonatomic) NSRect fittedFrame;
 @end
 @implementation LoomMovieSurface
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 @end
+
+// Change only the active, visible player window. Never activate a
+// window or leave fullscreen, and never move the window to a different display.
+static BOOL canFitVideo(NSWindow *window) {
+    return NSThread.isMainThread && NSApp.active && window.isKeyWindow && window.visible &&
+        window.isOnActiveSpace && window.screen && !window.miniaturized && !window.zoomed &&
+        (window.occlusionState & NSWindowOcclusionStateVisible) && !window.inLiveResize &&
+        !window.attachedSheet && !(window.styleMask & NSWindowStyleMaskFullScreen);
+}
+
+static void restoreVideoWindow(void) {
+    LoomMovieSurface *video = (LoomMovieSurface *)surface;
+    if (!video || !NSThread.isMainThread || NSIsEmptyRect(video.fittedFrame)) return;
+    NSWindow *window = video.window;
+    if (canFitVideo(window) && NSEqualRects(window.frame, video.fittedFrame) &&
+        NSContainsRect(window.screen.visibleFrame, video.originalFrame)) {
+        [window setFrame:video.originalFrame display:YES animate:NO];
+    }
+}
+
+// Preserve Blood's minimum usable layout. Skip ratios that cannot fit safely.
+static NSRect fittedVideoFrame(NSRect frame, NSRect area, NSSize content, NSSize minimum, CGFloat ratio) {
+    if (!isfinite(ratio) || ratio < 0.1 || ratio > 10 || NSIsEmptyRect(area)) return NSZeroRect;
+    CGFloat borderX = MAX(0, frame.size.width - content.width);
+    CGFloat borderY = MAX(0, frame.size.height - content.height);
+    CGFloat minWidth = MAX(minimum.width - borderX, (minimum.height - borderY) * ratio);
+    CGFloat maxWidth = MIN(area.size.width - borderX, (area.size.height - borderY) * ratio);
+    if (minWidth > maxWidth || maxWidth <= 0) return NSZeroRect;
+    CGFloat width = MIN(MAX(content.width, minWidth), maxWidth);
+    CGFloat w = round(width) + borderX, h = round(width / ratio) + borderY;
+    CGFloat x = MAX(NSMinX(area), MIN(NSMaxX(area) - w, round(NSMidX(frame) - w / 2)));
+    CGFloat y = MAX(NSMinY(area), MIN(NSMaxY(area) - h, round(NSMidY(frame) - h / 2)));
+    return NSMakeRect(x, y, w, h);
+}
+
+static void fitVideoWindow(NSDictionary *params) {
+    LoomMovieSurface *video = (LoomMovieSurface *)surface;
+    if (!NSThread.isMainThread || !video.fitPending || ![params isKindOfClass:NSDictionary.class]) return;
+    if (![params[@"dw"] isKindOfClass:NSNumber.class] || ![params[@"dh"] isKindOfClass:NSNumber.class]) return;
+    CGFloat dw = [params[@"dw"] doubleValue], dh = [params[@"dh"] doubleValue];
+    if (!(dw > 0 && dh > 0)) return;
+    NSInteger rotation = [params[@"rotate"] isKindOfClass:NSNumber.class] ? [params[@"rotate"] integerValue] : 0;
+    video.fitPending = NO;
+    NSWindow *window = video.window;
+    if (!canFitVideo(window) || !NSEqualRects(window.frame, video.originalFrame)) return;
+    NSSize minimum = window.minSize;
+    NSSize content = window.contentView.bounds.size;
+    minimum.width = MAX(minimum.width, 920 + MAX(0, window.frame.size.width - content.width));
+    minimum.height = MAX(minimum.height, 640 + MAX(0, window.frame.size.height - content.height));
+    NSRect target = fittedVideoFrame(window.frame, window.screen.visibleFrame, content,
+                                    minimum, rotation % 180 == 0 ? dw / dh : dh / dw);
+    if (NSIsEmptyRect(target) || NSEqualRects(target, window.frame)) return;
+    [window setFrame:target display:YES animate:NO];
+    video.fittedFrame = window.frame;
+}
+
+// Mode 0 is the compact bar, 1 expands settings and 2 fills the content view.
+static NSRect videoRect(NSView *root, NSUInteger mode) {
+    if (mode == 2) return root.bounds;
+    NSRect rect = root.bounds;
+    CGFloat top = (root.window.styleMask & NSWindowStyleMaskFullScreen) ? 142 : 138;
+    CGFloat bottom = 110;
+    if (mode == 1) rect.size.width = MAX(1, rect.size.width - 360);
+    rect.size.height = MAX(1, rect.size.height - top - bottom);
+    rect.origin.y += root.isFlipped ? top : bottom;
+    return rect;
+}
+
+// Blood mounts a transparent Metal view above a hosted NSView when it has
+// overlay paint. Use the whole viewport there. Retain the inset fallback for
+// hosts without this plane, including an overlay lost during a display change.
+static BOOL hasControlOverlay(LoomMovieSurface *video) {
+    NSView *root = video.superview;
+    BOOL above = NO;
+    for (NSView *sibling in root.subviews) {
+        if (sibling == video) { above = YES; continue; }
+        if (!above || sibling.hidden || sibling.alphaValue == 0) continue;
+        CALayer *layer = sibling.layer;
+        if ([layer isKindOfClass:NSClassFromString(@"CAMetalLayer")] && !layer.opaque &&
+            NSContainsRect(sibling.frame, NSInsetRect(root.bounds, 1, 1))) return YES;
+    }
+    return NO;
+}
+
+static void syncVideoFrame(LoomMovieSurface *video, NSTimeInterval now) {
+    NSView *root = video.superview;
+    if (!root) return;
+    BOOL hidden = video.controlMode == 2;
+    // The overlay is released when idle. Give the next Blood frame time to
+    // mount it again without shrinking and stretching the picture on motion.
+    if (hidden || hasControlOverlay(video)) video.overlayDeadline = now + 0.35;
+    NSRect target = (hidden || now < video.overlayDeadline)
+        ? root.bounds : videoRect(root, video.controlMode);
+    if (!NSEqualRects(video.frame, target)) video.frame = target;
+}
+
+// Blood's button message has no coordinates. Compare surface taps locally,
+// exposing just the five-point proximity decision to the playback state.
+uint64_t loom_player_nearby_click(void) {
+    if (!embedded || !surface || !NSThread.isMainThread) return 0;
+    LoomMovieSurface *view = (LoomMovieSurface *)surface;
+    NSWindow *window = view.window;
+    if (!window.isKeyWindow) return 0;
+    NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (!NSPointInRect(point, view.bounds)) return 0;
+    NSPoint first = view.lastClick;
+    view.lastClick = point;
+    return hypot(point.x - first.x, point.y - first.y) <= 5.0;
+}
+
+uint64_t loom_player_fullscreen(void) {
+    return embedded && surface && NSThread.isMainThread &&
+        (surface.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
 
 // Only sample the active player window. No global event monitor, cursor changes,
 // timer or input data survives this surface. Pointer sampling covers events
@@ -205,6 +329,7 @@ uint64_t loom_player_idle_ms(uint64_t hold) {
     LoomMovieSurface *view = (LoomMovieSurface *)surface;
     NSWindow *window = view.window;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    syncVideoFrame(view, now);
     if (hold || !window.isKeyWindow || !(window.occlusionState & NSWindowOcclusionStateVisible) ||
         window.inLiveResize || NSWorkspace.sharedWorkspace.voiceOverEnabled ||
         NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
@@ -242,16 +367,6 @@ uint64_t loom_player_idle_ms(uint64_t hold) {
     return (uint64_t)(MAX(0, now - view.lastInput) * 1000);
 }
 
-// Mode 0 is the compact bar, 1 expands settings and 2 fills the content view.
-static NSRect videoRect(NSView *root, NSUInteger mode) {
-    if (mode == 2) return root.bounds;
-    NSRect rect = root.bounds;
-    CGFloat top = 60, bottom = mode == 1 ? 204 : 94;
-    rect.size.height = MAX(1, rect.size.height - top - bottom);
-    rect.origin.y += root.isFlipped ? top : bottom;
-    return rect;
-}
-
 static BOOL attachVideo(BOOL network) {
     NSView *root = loomWindow().contentView;
     if (!root || !NSThread.isMainThread) return NO;
@@ -280,7 +395,9 @@ static BOOL attachVideo(BOOL network) {
     } else {
         core->api.mpv_set_property_string(core->player, "options/sub-auto", "exact");
     }
-    surface = [[LoomMovieSurface alloc] initWithFrame:videoRect(root, 0)];
+    LoomMovieSurface *video = [[LoomMovieSurface alloc] initWithFrame:root.bounds];
+    video.overlayDeadline = NSProcessInfo.processInfo.systemUptime + 0.35;
+    surface = video;
     surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:surface positioned:NSWindowAbove relativeTo:nil];
     if (loom_mpv_attach(embedded, (__bridge void *)surface, reason, sizeof reason) < 0) {
@@ -340,12 +457,21 @@ static BOOL embeddedCommand(NSDictionary *message) {
     LMEngine *core = (__bridge LMEngine *)embedded;
     NSArray *args = message[@"command"];
     if (![args isKindOfClass:NSArray.class] || !args.count) return NO;
+    if ([args[0] isEqual:@"loom-fit-video"] && args.count == 1) {
+        LoomMovieSurface *video = (LoomMovieSurface *)surface;
+        if (!NSThread.isMainThread || !canFitVideo(video.window)) return NO;
+        video.originalFrame = video.window.frame;
+        video.fitPending = YES;
+        return YES;
+    }
     if ([args[0] isEqual:@"loom-controls"] && args.count == 2) {
         NSView *root = surface.superview;
         if (!root || !NSThread.isMainThread || ![args[1] isKindOfClass:NSNumber.class]) return NO;
         NSUInteger mode = [args[1] unsignedIntegerValue];
         if (mode > 2) return NO;
-        surface.frame = videoRect(root, mode);
+        LoomMovieSurface *video = (LoomMovieSurface *)surface;
+        video.controlMode = mode;
+        syncVideoFrame(video, NSProcessInfo.processInfo.systemUptime);
         return YES;
     }
     if ([args[0] isEqual:@"observe_property"] && args.count == 3) {
@@ -410,6 +536,13 @@ int64_t loom_player_read(uint8_t *out, size_t capacity) {
                 if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
                     mpv_event_property *prop = event->data;
                     if (!prop || !prop->name) continue;
+                    if (strcmp(prop->name, "video-params") == 0) {
+                        if (((LoomMovieSurface *)surface).fitPending && prop->data && prop->format == MPV_FORMAT_NODE) {
+                            unsigned budget = 128;
+                            fitVideoWindow(nodeValue(prop->data, 0, &budget));
+                        }
+                        continue;
+                    }
                     if (event->reply_userdata < 100 && ![@[@"time-pos", @"duration", @"pause", @"mute",
                             @"track-list", @"speed", @"eof-reached"] containsObject:@(prop->name)]) continue;
                 } else if (event->event_id != MPV_EVENT_FILE_LOADED && event->event_id != MPV_EVENT_END_FILE) continue;

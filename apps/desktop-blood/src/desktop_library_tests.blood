@@ -1,0 +1,122 @@
+namespace loom
+
+fn sample_desktop_data() -> ElectronData {
+    let path = if std.path.host_flavor() is .Windows { "C:\\fiction\\a.mkv" } else { "/fiction/a.mkv" }
+    ElectronData {
+        roots: [std.path.parent(path) ?? ""], root_kinds: ["movies"]
+        catalog: [Media { path: path.clone(), title: "Beacon", year: "2025" }]
+        titles: [TitleInfo { title: "Beacon", year: "2025", genres: ["Mystery"], summary: "A lighthouse." }]
+        favorites: [path.clone()]
+        history: [Watch { path: path.clone(), position_seconds: 51, duration_seconds: 90, completed: false }]
+        settings: ElectronSettings { featured: .Some(true), skip_forward_seconds: .Some(20) }
+    }
+}
+
+test "connected desktop catalog is searchable without a recursive scan" {
+    let s = sample_state()
+    s.prefs.desktop_library = true
+    desktop_update(mut s, sample_desktop_data())
+    assert s.desktop.ready && s.prefs.desktop_seeded
+    assert s.prefs.roots.len() == 0
+    assert s.prefs.featured_mode && s.prefs.skip_forward_seconds == 20
+    assert s.prefs.favorites.len() == 1 && s.prefs.history.len() == 1
+    provide { std.sys.MemFs } {
+        reload(mut s)
+        advance_scan(mut s)
+    }
+    assert s.items.len() == 1 && s.items[0].title == "Beacon"
+    assert title_for_item(s, 0) is .Some(_)
+    assert desktop_file(s, s.items[0].path)
+    let summary = summarize_libraries(s)
+    assert summary[0].connected.len() == 1 && summary[0].folders.len() == 0
+    s.searching = true
+    s.search.draft = "lighthouse"
+    filter_items(mut s)
+    refresh_search(mut s)
+    assert s.search.results.len() == 1
+    s.prefs.favorites.clear()
+    s.prefs.history.clear()
+    s.prefs.skip_forward_seconds = 30
+    desktop_update(mut s, sample_desktop_data())
+    assert s.prefs.history.len() == 0 && s.prefs.favorites.len() == 0
+    assert s.prefs.skip_forward_seconds == 30
+    assert s.titles.titles.len() == 1
+    clear_desktop_titles(mut s.titles)
+    assert s.titles.titles.len() == 0
+}
+
+test "local art and metadata overrides win without duplicate files" {
+    let s = sample_state()
+    s.prefs.desktop_library = true
+    let data = sample_desktop_data()
+    let local = data.catalog.clone()
+    local[0].title = "Raw filename"
+    local[0].poster = "folder.jpg"
+    put_title(mut s.titles, TitleInfo { key: title_key(data.catalog[0]), title: "Beacon", summary: "Local edit" })
+    desktop_update(mut s, move data)
+    include_desktop(mut local, s.desktop.files)
+    assert local.len() == 1 && local[0].title == "Beacon"
+    assert local[0].poster == "folder.jpg"
+    clear_desktop_titles(mut s.titles)
+    assert s.titles.titles.len() == 1 && s.titles.titles[0].summary == "Local edit"
+}
+
+test "switching profiles, locked sessions and children cannot inherit a desktop source" {
+    let s = sample_state()
+    desktop_update(mut s, sample_desktop_data())
+    assert !s.desktop.ready
+    s.prefs.desktop_library = true
+    s.locked = true
+    assert !profile_permits(s, .Desktop(.Connect))
+    desktop_update(mut s, sample_desktop_data())
+    assert !s.desktop.ready
+    s.locked = false
+    s.prefs.child = true
+    assert !profile_permits(s, .Desktop(.Refresh))
+    desktop_update(mut s, sample_desktop_data())
+    assert !s.desktop.ready && s.prefs.history.len() == 0
+    s.prefs.child = false
+    activate_profile(mut s.prefs, LocalProfile { profile: "Guest" })
+    assert !desktop_allowed(s)
+    assert s.prefs.others[0].desktop_library
+}
+
+test "a desktop-only library supports scheduled refresh and skips disabled tracking" {
+    let s = sample_state()
+    s.prefs.track_history = false
+    s.prefs.desktop_library = true
+    desktop_update(mut s, sample_desktop_data())
+    assert s.prefs.history.len() == 0
+    assert !sync_due(mut s, 10)
+    assert sync_due(mut s, 260000000)
+    s.page = .Settings
+    s.settings.advanced = true
+    check_layout(s, 920.0, 640.0)
+}
+
+test "only the playback selection imports global track defaults" {
+    let settings = ElectronSettings {
+        audio_preference: .Some(PlaybackPreference { enabled: true, language: "fr" }),
+        subtitle_preference: .Some(PlaybackPreference { enabled: false })
+    }
+    let p = sample_preferences()
+    merge_electron_settings(mut p, settings, true, false)
+    assert p.audio_preference is .None && p.subtitle_preference is .None
+    merge_electron_settings(mut p, settings, false, true)
+    let audio = p.audio_preference ?? PlaybackPreference { enabled: false }
+    let sub = p.subtitle_preference ?? PlaybackPreference { enabled: true }
+    assert audio.language == "fr" && !sub.enabled
+    assert electron_playback(settings).contains("Subtitles off")
+}
+
+test "a restored profile cannot activate the local desktop database" {
+    provide { std.sys.MemFs } {
+        let p = sample_preferences()
+        p.desktop_library = true
+        p.others.push(LocalProfile { profile: "Other", desktop_library: true })
+        std.sys.write_text("restore.json", std.json.encode(p))?
+        let restored = read_backup("restore.json") ?? sample_preferences()
+        assert !restored.desktop_library && restored.others.len() == 1
+        assert !restored.others[0].desktop_library
+    }
+}

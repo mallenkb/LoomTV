@@ -1,0 +1,66 @@
+namespace loom
+
+// Mirror the desktop's title-bar and fullscreen safe areas. The standalone
+// transport lives below the library and has no traffic lights above it.
+fn player_header_top(s: State) -> f32 {
+    if !s.player.embedded { return 10.0 }
+    if !(std.os.target() is .MacOs) { return 24.0 }
+    if s.player.fullscreen { 44.0 } else { 40.0 }
+}
+
+fn player_header_height(s: State) -> f32 {
+    if !s.player.embedded { return 60.0 }
+    player_header_top(s) + 40.0 + 58.0
+}
+
+fn player_header_button(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
+    control_style(mut v, key, ui.Style {
+        radius: 20.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)),
+        hover_bg: .Some(ui.Color.from_rgb(0, 0.65)), pressed_bg: .Some(ui.Color.from_rgb(0, 0.80))
+    })
+}
+
+fn player_header_label(s: State) -> str {
+    if s.playing == "" || s.playing == "stream" { return s.playing_title.clone() }
+    let .Some(i) = find_item(s, s.playing) else { return s.playing_title.clone() }
+    let item = s.items[i]
+    if item.kind != "Series" || item.episode == "" { return s.playing_title.clone() }
+    let order = if item.episode_order != 0 { item.episode_order } else { episode_number(item.episode) }
+    let number = order % 1000
+    let code = "S${two_digits(order / 1000)}E${two_digits(number)}"
+    let name = item.episode_title.trim().clone()
+    if title_for_item(s, i) is .Some(t) {
+        for ep in s.titles.titles[t].episodes {
+            if ep.order == order && ep.title.trim() != "" { name = ep.title.trim().clone(); break }
+        }
+    }
+    if name == "" || name == "Episode $number" || name == code { return move code }
+    "$code – $name"
+}
+
+priv fn player_header_live(mut v: ui.View<Msg>) {
+    let red = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0xdc2626, 1.0)) })
+    let white = v.style(ui.Style { radius: 3.0, bg: .Some(ink()) })
+    let bold = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(10.0, ui.FACE_BOLD) })
+    v.row("live", ui.Box { style: red, w: .Hug, h: .Fixed(20.0), pad: ui.Insets.xy(8.0, 0.0), gap: 4.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: white })
+        v.text("label", "LIVE", bold)
+    }
+}
+
+fn player_header_title(s: State, mut v: ui.View<Msg>) {
+    let label = player_header_label(s)
+    let live = live_playback(s)
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let max_width = (v.width() - 48.0) * 0.60
+    let extra = if live { 56.0 + v.measure_text("LIVE", ui.Font.sized(10.0, ui.FACE_BOLD)) } else { 32.0 }
+    let width = std.num.min<f32>(max_width, extra + v.measure_text(label, font))
+    let pill = v.style(ui.Style { radius: 14.0, frost: 1.0, clip_children: true, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
+    let text = v.style(ui.Style { font, color: .Some(ink()), text_align: .Some(.Center), clip_children: true })
+    let pad = ui.Insets { left: if live { 6.0 } else { 16.0 }, right: 16.0 }
+    v.row("title", ui.Box { style: pill, w: .Fixed(width), h: .Fixed(28.0), pad, align: .Center, gap: 8.0 }) { mut v =>
+        if live { player_header_live(mut v) }
+        // A fixed single-line box lets the Metal text renderer ellipsize.
+        v.text_box("label", label, .Fill, .Fixed(16.0), text)
+    }
+}

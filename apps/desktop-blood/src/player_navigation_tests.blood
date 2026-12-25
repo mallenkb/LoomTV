@@ -1,0 +1,88 @@
+namespace loom
+
+priv fn player_list_fixture() -> State {
+    let s = addon_fixture()
+    s.player.section = 8
+    s.playing = "/sample/7.mkv"
+    for i in 1u64..10u64 {
+        s.items.push(Media { title: "Sample", year: "2024", path: "/sample/$i.mkv",
+            kind: "Series", episode: "S01E0$i", episode_order: 1000 + i })
+    }
+    move s
+}
+
+test "episode tray follows playback, bounds the requested page and only loads approved rows" {
+    let s = player_list_fixture()
+    let list = player_list(s)
+    assert list.page == 2 && list.pages == 2 && list.current == .Some(6)
+    assert list.rows == [6u64, 7, 8]
+    s.player.nav_page = 1
+    assert player_list(s).rows == [0u64, 1, 2, 3, 4, 5]
+    s.player.nav_page = 999
+    assert player_list(s).page == 2
+    s.prefs.child = true
+    s.prefs.allowed_paths = ["/sample/7.mkv", "/sample/2.mkv"]
+    assert player_list(s).rows == [1u64, 6]
+    s.prefs.allowed_paths.truncate(1)
+    assert player_list(s).rows == [6u64]
+    s.prefs.allowed_paths.clear()
+    assert player_list(s).rows.len() == 0
+}
+
+priv fn navigation_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !profile_permits(s, msg) { return move cmds }
+    match move msg {
+        .Play(i) => s.status = "episode $i"
+        .MediaOp(.Channel(i)) => s.status = "channel $i"
+        .Transport(.Section(_)) => s.status = "close"
+        _ => s.status = "unexpected"
+    }
+    move cmds
+}
+
+test "episode, live and guide trays send the selected item without starting playback" {
+    let s = player_list_fixture()
+    let host = ui.FakeShell {}
+    let tray = ui.key("navigation").child("tray")
+    for section in [8u64, 9, 10] {
+        s.player.section = section
+        s.status = ""
+        if section != 8 {
+            s.page = .Live
+            s.playing = "stream"
+            s.playing_title = "News"
+            s.hub.channels = [HubEntry { name: "News", id: "news" }, HubEntry { name: "Cinema", id: "film" }]
+            s.hub.guide = Guide { lineup: [1, 0], position: 1, player_generation: s.generation, now: 1700,
+                schedule: .Some(Schedule {
+                    programs: [Programme { channel: "film", start: 1600, stop: 2000, title: "Film" },
+                               Programme { channel: "film", start: 2000, stop: 2100, title: "Next film" }],
+                    aliases: Map.new<str, str>()
+                })
+            }
+            assert player_list(s).rows == [1u64, 0]
+            assert player_list(s).current == .Some(0)
+        }
+        let scene = ui.Scene.open<Msg>(1024, 360.0, 640.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_navigation)
+        let row = if section == 8 { tray.child("list-8-2").child("episode-7") }
+                  else { tray.child("list-$section-1").child("channel-1") }
+        let .Some(box) = scene.rect_of(row) else { assert false; return }
+        assert box.w == 359.0 && box.x == 1.0 && box.y >= 61.0
+        if section == 10 {
+            assert scene.rect_of(row.child("copy").child("next")) is .Some(_)
+            assert scene.rect_of(row.child("copy").child("progress")) is .Some(_)
+        }
+        let y = box.y + box.h * 0.5
+        scene.input_with(mut s, .Down { x: 180.0, y }, player_navigation, navigation_probe)
+        scene.input_with(mut s, .Up { x: 180.0, y }, player_navigation, navigation_probe)
+        assert s.status == (if section == 8 { "episode 7" } else { "channel 1" })
+        scene.input_with(mut s, .Down { x: 326.0, y: 30.0 }, player_navigation, navigation_probe)
+        scene.input_with(mut s, .Up { x: 326.0, y: 30.0 }, player_navigation, navigation_probe)
+        assert s.status == "close"
+    }
+    s.prefs.child = true
+    assert player_list(s).rows.len() == 0
+    s.player.section = 9
+    assert player_list(s).rows.len() == 0
+}

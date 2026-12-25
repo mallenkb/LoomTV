@@ -29,6 +29,7 @@ struct HubEntry {
 }
 
 struct MediaHub {
+    playlist_request: str = ""
     discover_kind: str = "movie"
     discover_search: bool = false
     discover_query: str = ""
@@ -104,40 +105,68 @@ fn scan_photos(mut s: State) needs { std.sys.Fs } {
     s.hub.photos.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
 }
 
+// Only the first comma outside a quoted attribute separates the display title.
+fn m3u_title_start(line: str) -> u64 {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 { quote = c }
+        else if c == ',' { return i + 1 }
+    }
+    line.len()
+}
+
 fn import_channels(mut s: State, text: str) {
+    import_channel_list(mut s, text, "")
+}
+
+fn import_channel_list(mut s: State, text: str, source: str) {
     let channels = Vec.new<HubEntry>()
-    let name = ""
-    let group = ""
-    let channel_id = ""
-    let blocked = false
+    let current_group = ""
+    let seen = Map.new<str, bool>()
+    let entry = HubEntry { name: "" }
     for row in std.text.lines(text) {
         let line = row.trim()
-        if line.starts_with("#EXTINF:") {
-            name = ""
-            group = ""
-            channel_id = guide_attribute(line, "tvg-id")
-            let at = std.text.rfind(line, ",") ?? line.len()
-            if at < line.len() { name = line[at+1..].trim().clone() }
-            if name == "" { name = guide_attribute(line, "tvg-name") }
-            blocked = channel_blocked(line, name)
-            let groups = std.text.split(line, "group-title=\"")
-            if groups.len() > 1 {
-                let end = groups[1].find("\"") ?? 0
-                group = groups[1][..end].clone()
+        if line == "" { continue }
+        // An HLS playlist represents one stream. Keep individual renditions,
+        // segment locations and encryption directives out of the channel list.
+        if line.starts_with("#EXT-X-TARGETDURATION:") || line.starts_with("#EXT-X-STREAM-INF:") ||
+           line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            if !media_https(source) {
+                s.status = "Open the original HTTPS stream to play this HLS playlist."
+                return
             }
+            channels.clear()
+            channels.push(HubEntry { name: "Live TV", url: source.clone() })
+            break
+        }
+        if line.starts_with("#EXTINF:") {
+            let start = m3u_title_start(line)
+            let header = line[..start]
+            let id = guide_attribute(header, "tvg-id")
+            let name = line[start..].trim().clone()
+            if name == "" { name = guide_attribute(header, "tvg-name") }
+            if name == "" { name = id.clone() }
+            entry = HubEntry { geo_blocked: channel_blocked(header, name), info: guide_attribute(header, "group-title"), name, id }
         } else if line.starts_with("#EXTGRP:") {
-            group = line[8..].trim().clone()
-        } else if media_https(line) {
-            if name == "" { name = "Channel ${channels.len()+1}" }
-            channels.push(HubEntry { geo_blocked: blocked, name: name.clone(), info: group.clone(), url: line.clone(), id: channel_id.clone() })
-            channel_id = ""
-            blocked = false
-            name = ""
-            group = ""
-        } else if line != "" && !line.starts_with("#") { name = ""; group = ""; channel_id = ""; blocked = false }
+            current_group = line[8..].trim().clone()
+        } else if !line.starts_with("#") {
+            if media_https(line) && !seen.contains(line) {
+                if channels.len() >= 20000 { break }
+                seen.insert(line.clone(), true)
+                if entry.name == "" { entry.name = "Channel ${channels.len()+1}" }
+                if entry.info == "" { entry.info = current_group.clone() }
+                entry.url = line.clone()
+                channels.push(move entry)
+            }
+            entry = HubEntry { name: "" }
+        }
     }
     if channels.len() == 0 { s.status = "No HTTPS channels found in the playlist."; return }
-    s.hub.guide = Guide {}
+    s.status = ""
+    s.hub.guide = Guide { remote: source != "" }
     s.hub.channels = move channels
     index_channels(mut s.hub)
     s.hub.filter = ""
@@ -166,6 +195,7 @@ fn request_feed(mut s: State, url: str, purpose: u64) needs { MediaHost } {
         clear_catalog_covers(mut s)
         if purpose == 2 || s.hub.provider.catalog_offset == 0 { reset_discover_filters(mut s) }
     }
+    s.hub.playlist_request = if purpose == 1 { url.clone() } else { "" }
     s.hub.pending = purpose
     s.status = ""
 }
@@ -269,6 +299,7 @@ fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs }
         let code = MediaHost.poll(0)
         if code == 1 || code < 0 {
             let purpose = s.hub.pending
+            let source = std.mem.replace(mut s.hub.playlist_request, "")
             s.hub.pending = 0
             changed = true
             if code < 0 {
@@ -277,8 +308,7 @@ fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs }
             } else {
                 let text = media_text(0, "")
                 if purpose == 1 {
-                    import_channels(mut s, text)
-                    if s.status == "" { s.hub.guide.remote = true }
+                    import_channel_list(mut s, text, source)
                 }
                 else if purpose == 6 { import_schedule(mut s, text) }
                 else if purpose == 7 || purpose == 8 { archive_response(mut s, text, purpose) }
@@ -315,7 +345,7 @@ fn launch_stream(mut s: State, url: str, label: str, mut cmds: ui.Cmds<Msg>)
     needs { Player, std.sys.Fs, std.sys.Env } {
     if !media_https(url) { s.status = "Choose a direct HTTPS stream."; return }
     finish(mut s)
-    s.status = player_stream(mut s.player, url)
+    s.status = player_stream(mut s.player, url, s.prefs)
     if s.status != "" { return }
     s.playing = "stream"
     s.playing_title = label.clone()
@@ -358,7 +388,7 @@ fn reset_discover_source(mut s: State) needs { MediaHost } {
 }
 
 fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
-    needs { Player, Platform, MediaHost, std.sys.Fs, std.sys.Env } {
+    needs { Player, Platform, MediaHost, SettingsHost, std.sys.Fs, std.sys.Env } {
     if s.prefs.child || s.locked { return }
     s.status = ""
     if !(op is .DiscoverMenu(_)) { s.hub.discover_menu = 0 }
@@ -377,12 +407,31 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .DiscoverSearch => {
             reset_discover_source(mut s)
             s.hub.discover_search = !s.hub.discover_search
+            if s.hub.discover_search { cmds.focus(page_frame_id(s).child("search-box").child("query")) }
+            else { cmds.focus(ui.Id.none()) }
         }
-        .DiscoverQuery(q) => { s.hub.discover_query = move q; s.hub.discover_page = 0 }
+        .DiscoverQuery(q) => {
+            s.hub.discover_query = move q
+            s.hub.discover_page = 0
+            if s.hub.discover_query == "" { cmds.focus(page_frame_id(s).child("search-box").child("query")) }
+        }
         .DiscoverPage(page) => s.hub.discover_page = page
-        .Archive(a) => archive_action(mut s, move a, mut cmds)
+        .Archive(a) => {
+            let opening = a is .Open
+            let closing = a is .Back
+            archive_action(mut s, move a, mut cmds)
+            if opening && s.hub.archive.open { cmds.focus(page_frame_id(s).child("archive-search").child("title")) }
+            if closing { cmds.focus(ui.Id.none()) }
+        }
         .Addon(a) => provider_action(mut s, move a)
-        .Guide(a) => guide_action(mut s, move a)
+        .Guide(a) => {
+            let changing = a is .Menu(_) | .Select(_)
+            guide_action(mut s, move a)
+            if changing {
+                if s.hub.guide.menu is .Group | .Subcategory { cmds.focus(page_frame_id(s).child("menu").child("find")) }
+                else { cmds.focus(ui.Id.none()) }
+            }
+        }
         .StreamPage(n) => s.hub.stream_page = n
         .CatalogPage(n) => s.hub.manifest_page = n
         .DownloadPage(n) => s.hub.download_page = n
@@ -399,7 +448,7 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .Local => {
             let path = media_input(0)
             if path == "" { return }
-            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0 }
+            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
             let text = media_text(2, path)
             import_channels(mut s, text)
             if s.status == "" { remember_playlist(mut s, path); persist(mut s) }
@@ -431,7 +480,16 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .Channels(n) => s.hub.channel_page = n
         .Catalog(kind) => cinemeta(mut s, kind, "")
         .Search(kind) => {
-            let text = media_input(5)
+            let text = ""
+            if s.hub.discover_search && s.hub.discover_query.trim() != "" {
+                let query = s.hub.discover_query.trim()
+                if query.len() > 256 { s.status = "Try a shorter title."; return }
+                if SettingsHost.confirm("Search Cinemeta?", "Send your search text and media type to Cinemeta to look for matching titles?") != 1 {
+                    cmds.focus(page_frame_id(s).child("search-box").child("query"))
+                    return
+                }
+                std.url.encode_component(mut text, query)
+            } else { text = media_input(5) }
             if text != "" { cinemeta(mut s, kind, text) }
         }
         .Manifest => {
@@ -455,7 +513,10 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
         .Stream(i) => if i < s.hub.streams.len() {
             let url = s.hub.streams[i].url.clone()
             let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
+            let video = s.hub.provider.video.clone()
+            let before = s.generation
             launch_stream(mut s, url, label, mut cmds)
+            if s.generation != before && valid_subtitle_target(video) { s.player.subtitle_video = move video }
         }
         .Download => {
             let url = media_input(3)
@@ -466,7 +527,7 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             start_transfer(mut s, url)
         }
         .Cancel => { MediaHost.cancel(1); s.hub.downloading = false }
-        .CancelFeed => { MediaHost.cancel(0); s.hub.pending = 0 }
+        .CancelFeed => { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
         .File(i) => if i < s.prefs.downloads.len() {
             let path = s.prefs.downloads[i].clone()
             let item = media_for_file(path)

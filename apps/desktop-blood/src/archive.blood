@@ -183,9 +183,14 @@ fn archive_action(mut s: State, move op: ArchiveAction, mut cmds: ui.Cmds<Msg>)
     let year = std.num.parse_u64(s.hub.archive.year) ?? 0
     if s.hub.archive.year != "" && (s.hub.archive.year.len() != 4 || year < 1800 || year > 2099) {
         s.status = "Enter a four-digit year or leave the year blank."
+        cmds.focus(page_frame_id(s).child("archive-search").child("year"))
         return
     }
-    if s.hub.archive.query.len() > 512 { s.status = "Try a shorter title."; return }
+    if s.hub.archive.query.len() > 512 {
+        s.status = "Try a shorter title."
+        cmds.focus(page_frame_id(s).child("archive-search").child("title"))
+        return
+    }
     let url = archive_url(s.hub.archive)
     s.hub.archive.films.clear()
     s.hub.archive.more = false
@@ -194,13 +199,16 @@ fn archive_action(mut s: State, move op: ArchiveAction, mut cmds: ui.Cmds<Msg>)
 
 fn archive_panel(s: State, mut v: ui.View<Msg>) {
     let a = s.hub.archive
-    let field = v.style(ui.Style { bg: .Some(panel()), color: .Some(ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
     let text = type_style(mut v, 13.0, muted(), false)
     media_header(mut v, "archive-header", "Archive.org", "Feature films marked as public domain. Searches go to Archive.org.")
     v.row("archive-search", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         action(s, mut v, "back", "Back", false, .MediaOp(.Archive(.Back)))
-        v.field("title", "Film title", a.query, ui.FieldSpec { style: field, w: .Fill }, |move q| .MediaOp(.Archive(.Title(move q))))
-        v.field("year", "Year", a.year, ui.FieldSpec { style: field, w: .Fixed(88.0) }, |move y| .MediaOp(.Archive(.Year(move y))))
+        text_input(mut v, "title", "Film title", a.query, .Fill, 40.0, .Search, |move q| .MediaOp(.Archive(.Title(move q))))
+        v.on_key(.Enter, ui.Mods {}, .MediaOp(.Archive(.Search)))
+        v.on_key(.Escape, ui.Mods {}, .MediaOp(.Archive(.Back)))
+        text_input(mut v, "year", "Year", a.year, .Fixed(88.0), 40.0, .Form, |move y| .MediaOp(.Archive(.Year(move y))))
+        v.on_key(.Enter, ui.Mods {}, .MediaOp(.Archive(.Search)))
+        v.on_key(.Escape, ui.Mods {}, .MediaOp(.Archive(.Back)))
         action(s, mut v, "find", "Search", true, .MediaOp(.Archive(.Search)))
         action(s, mut v, "sort", if a.recent { "Recently added" } else { "Popular" }, false, .MediaOp(.Archive(.Order)))
     }

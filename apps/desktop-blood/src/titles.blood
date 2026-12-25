@@ -22,7 +22,9 @@ struct EpisodeInfo {
 
 @derive(std.Json)
 struct TitleInfo {
-    key: str                   // from title_key
+    from_desktop: bool = false
+    metadata_source: str = ""  // identifies the chosen source even when IMDb IDs overlap
+    key: str = ""              // computed locally after an import
     title: str = ""
     year: str = ""
     kind: str = "Movie"        // "Movie" or "Series"
@@ -146,7 +148,11 @@ fn save_titles(book: TitleBook) -> bool needs { std.sys.Fs, std.sys.Env } {
             std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
             std.sys.Fs.create_dir_mode(dir, 448)?
         }
-        std.sys.write_text(file, std.json.encode(TitleFile { version: 1, titles: book.titles.clone() }))?
+        let local = Vec.new<TitleInfo>()
+        for info in book.titles {
+            if !info.from_desktop { local.push(info.clone()) }
+        }
+        std.sys.write_text(file, std.json.encode(TitleFile { version: 1, titles: move local }))?
         true
     } catch { _ => false }
 }

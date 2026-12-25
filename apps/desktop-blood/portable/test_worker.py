@@ -74,7 +74,7 @@ class WorkerTests(unittest.TestCase):
         executable.parent.mkdir()
         # Compile a command-line harness. Only the worker is linked, never the GUI.
         subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-framework', 'AppKit',
-                        '-framework', 'Foundation', '-I', str(app / 'native'),
+                        '-framework', 'Foundation', '-framework', 'Security', '-I', str(app / 'native'),
                         '-x', 'objective-c', '-', '-o', str(executable)], check=True,
                        input=b"""
 #import "worker.m"

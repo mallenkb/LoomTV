@@ -19,6 +19,7 @@
 static HANDLE to_host, from_host, child;
 #else
 #include <unistd.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -242,6 +243,7 @@ uint64_t loom_artwork(uint64_t mode, LOOM_INPUT, LOOM_OUT) {
     if (mode == 2 || mode == 4) loom_shade_backdrop(dst, mode == 4);
     return 1;
 }
+uint64_t loom_settings_key(uint64_t mode,LOOM_INPUT){return safe(rpc(39,(uint32_t)mode,a,n,NULL,0,NULL,0));}
 uint64_t loom_settings_prompt(uint64_t mode,LOOM_INPUT,LOOM_OUT){return safe(rpc(3,mode,a,n,NULL,0,dst,cap));}
 uint64_t loom_settings_confirm(LOOM_INPUT,const uint8_t *b,size_t m){return rpc(4,0,a,n,b,m,NULL,0)==1;}
 uint64_t loom_settings_pin(uint64_t mode){return SIMPLE(5,mode)==1;}
@@ -311,10 +313,54 @@ uint64_t loom_monotonic_ms(void) {
 #endif
 }
 
-uint64_t loom_hero_time(void) {
+#ifndef _WIN32
+// Blood can run without GNOME or GTK. Resolve GSettings only if present,
+// and check the schema before reading it (absence is fatal to g_settings_new).
+static void *motion_settings;
+static int (*animations_enabled)(void *, const char *);
+static void (*motion_unref)(void *);
+
+static void release_motion_settings(void) {
+    if (motion_settings) motion_unref(motion_settings);
+    motion_settings = NULL;
+}
+
+static void init_motion_settings(void) {
+    void *gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!gio) return;
+    void *(*defaults)(void) = dlsym(gio, "g_settings_schema_source_get_default");
+    void *(*lookup)(void *, const char *, int) = dlsym(gio, "g_settings_schema_source_lookup");
+    int (*has_key)(void *, const char *) = dlsym(gio, "g_settings_schema_has_key");
+    void (*release)(void *) = dlsym(gio, "g_settings_schema_unref");
+    void *(*create)(void *, void *, const char *) = dlsym(gio, "g_settings_new_full");
+    animations_enabled = dlsym(gio, "g_settings_get_boolean");
+    motion_unref = dlsym(gio, "g_object_unref");
+    if (!defaults || !lookup || !has_key || !release || !create || !animations_enabled || !motion_unref) return;
+    void *source = defaults();
+    if (!source) return;
+    void *schema = lookup(source, "org.gnome.desktop.interface", 1);
+    if (!schema) return;
+    if (has_key(schema, "enable-animations")) {
+        motion_settings = create(schema, NULL, NULL);
+        if (motion_settings) atexit(release_motion_settings);
+    }
+    release(schema);
+}
+#endif
+
+uint64_t loom_settings_reduced_motion(void) {
 #ifdef _WIN32
     BOOL motion = FALSE;
-    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0) || !motion) return 0;
+    return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0) || !motion;
+#else
+    const char *pref = getenv("GTK_ANIMATIONS");
+    if (pref && (!strcmp(pref, "0") || !strcmp(pref, "false"))) return 1;
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        init_motion_settings();
+    }
+    return motion_settings && !animations_enabled(motion_settings, "enable-animations");
 #endif
-    return loom_monotonic_ms();
 }
+uint64_t loom_hero_time(void) { return loom_monotonic_ms(); }

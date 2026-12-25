@@ -1,0 +1,91 @@
+namespace loom
+
+// Keep the preview centered on the selected time, with the entire frame
+// inside the timeline. The controls start 78 points from the bottom.
+fn player_preview_bounds(width: f32, height: f32, seconds: u64, duration: u64) -> ui.Rect {
+    let track = std.num.max<f32>(0.0, width - 24.0)
+    let w = std.num.min<f32>(168.0, track)
+    let h = w * 9.0 / 16.0
+    let ratio = if duration > 0 { std.num.min<u64>(duration, seconds).to_f32() / duration.to_f32() } else { 0.0 }
+    let x = 12.0 + std.num.clamp<f32>(track * ratio - w * 0.5, 0.0, track - w)
+    ui.Rect { x, y: height - 78.0 - 12.0 - 24.0 - 8.0 - h, w, h }
+}
+
+fn player_skip_label(kind: str) -> str {
+    match kind {
+        "intro" => "Skip Intro"
+        "recap" => "Skip Recap"
+        "credits" => "Skip Credits"
+        _ => "Skip"
+    }
+}
+
+priv fn player_skip_prompt(mut v: ui.View<Msg>, offer: SkipOffer, bottom: f32) {
+    v.col("skip-position", ui.Box {
+        h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom }
+    }) { mut v =>
+        let active = v.hover_within(v.scope_id().child("skip"))
+        let button = v.style(control_motion(ui.Style {
+            radius: 6.0, border_w: 1.0, border: .Some(white_overlay(0.25)),
+            pad: ui.Insets.xy(20.0, 0.0), frost: 1.0,
+            color: .Some(if active { black() } else { ink() }),
+            bg: .Some(if active { ink() } else { ui.Color.from_rgb(0, 0.75) }),
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), fade_enter: true
+        }))
+        v.button_box("skip", player_skip_label(offer.kind), .Hug, .Fixed(42.0), button, .SeekTo(offer.until))
+    }
+}
+
+priv fn player_preview_frame(s: State, mut v: ui.View<Msg>, bounds: ui.Rect, target: u64) {
+    let frame = v.style(ui.Style {
+        radius: 8.0, clip_children: true, border_w: 2.0, border: .Some(white_overlay(0.8)),
+        bg: .Some(ui.Color.from_rgb(0, 0.8))
+    })
+    let pill = v.style(ui.Style { radius: 12.0, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.55)) })
+    let time = type_style(mut v, 12.0, ink(), true)
+    v.col("preview-position", ui.Box { h: .Fill, pad: ui.Insets { left: bounds.x, top: bounds.y } }) { mut v =>
+        v.col("preview", ui.Box { w: .Fixed(bounds.w), align: .Center, gap: 8.0 }) { mut v =>
+            v.row("frame", ui.Box {
+                h: .Fixed(bounds.h), style: frame, pad: ui.Insets.all(2.0), align: .Center, justify: .Center
+            }) { mut v =>
+                if s.posters.preview is .Some(image) && !s.previews.running && !s.previews.failed && s.previews.requested == target {
+                    v.image("image", ui.Size { w: bounds.w - 4.0, h: bounds.h - 4.0 }, image)
+                } else if s.previews.failed {
+                    v.text("error", "Preview unavailable", time)
+                }
+            }
+            v.row("timestamp", ui.Box { w: .Hug, h: .Fixed(24.0), style: pill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("time", clock_text(target), time)
+            }
+        }
+    }
+    if explicit_preview(s) {
+        let width: f32 = if s.previews.failed { 252.0 } else { 178.0 }
+        let left = std.num.clamp<f32>(bounds.x + (bounds.w - width) * 0.5, 12.0, v.width() - 12.0 - width)
+        v.col("actions-position", ui.Box { h: .Fill, pad: ui.Insets { left, top: bounds.y - 46.0 } }) { mut v =>
+            v.row("actions", ui.Box { w: .Fixed(width), h: .Fixed(38.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                action(s, mut v, "jump", "Jump here", true, .Previews(.Jump))
+                action(s, mut v, "cancel", "Back", false, .Previews(.Cancel))
+                if s.previews.failed { action(s, mut v, "retry", "Retry", false, .Previews(.Retry)) }
+            }
+        }
+    }
+}
+
+fn player_overlays(s: State, mut v: ui.View<Msg>) {
+    if s.locked || !s.player.running || !s.player.embedded || s.player.controls_hidden { return }
+    let preview = preview_open(s)
+    let skip = current_skip(s)
+    if !preview && skip is .None { return }
+    let target = if dragging(s.player, false) { preview_time(s.player.scrub.value, s.player.duration) } else { s.previews.selected }
+    let bounds = player_preview_bounds(v.width(), v.height(), target, s.player.duration)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("player-overlays", ui.Box { h: .Fill, style: layer }) { mut v =>
+        if preview { player_preview_frame(s, mut v, bounds, target) }
+        if skip is .Some(offer) && s.player.section == PLAYER_BAR {
+            let overlap = preview && bounds.x + bounds.w > v.width() - 180.0
+            let bottom: f32 = if overlap { v.height() - bounds.y + (if explicit_preview(s) { 58.0 } else { 12.0 }) } else { 128.0 }
+            player_skip_prompt(mut v, offer, bottom)
+        }
+    }
+}

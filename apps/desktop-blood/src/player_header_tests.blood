@@ -1,0 +1,79 @@
+namespace loom
+
+test "player title uses the current episode, preferring matched metadata without repeating placeholder names" {
+    let s = sample_state()
+    s.items[0] = describe_video("/fixture/season.mkv", "Sample.S02E04.The.Crossing.mkv", "")
+    s.playing = s.items[0].path.clone()
+    s.playing_title = "Sample"
+    assert player_header_label(s) == "S02E04 – The Crossing"
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[0]), title: "Sample", kind: "Series",
+        episodes: [EpisodeInfo { order: 2004, title: "Across the Bay" }]
+    })
+    index_titles(mut s.titles)
+    assert player_header_label(s) == "S02E04 – Across the Bay"
+    s.items[1] = describe_video("/fixture/other.mkv", "Other.S1E8.Episode.8.mkv", "")
+    s.playing = s.items[1].path.clone()
+    assert player_header_label(s) == "S01E08"
+    s.playing = "stream"
+    s.playing_title = "City"
+    assert player_header_label(s) == "City"
+}
+
+test "player header respects the window safe area and centers a bounded title independently of its controls" {
+    let s = sample_state()
+    s.player.embedded = true
+    s.playing = "stream"
+    s.playing_title = "Short"
+    s.player.duration = 200
+    for width in [920.0f32, 1280.0, 1920.0] {
+        for n in 0u64..3u64 {
+            s.player.fullscreen = n == 1
+            s.page = if n == 2 { .Live } else { .Home }
+            s.player.duration = if n == 2 { 0u64 } else { 200u64 }
+            s.playing_title = "Short"
+            if n != 0 {
+                for i in 0..24 { s.playing_title.push(" Long title") }
+            }
+            let v = ui.View.new<Msg>(256, width, 640.0)
+            v.col("movie", ui.Box { w: .Fill, h: .Fill }) { mut v => player_header(s, mut v) }
+            let laid = ui.engine.Laid.new(256)
+            ui.engine.place(v.decl, width, 640.0, ui.TestText.default_fractional(), mut laid)
+            let header = ui.key("movie").child("player-header")
+            let controls = header.child("controls")
+            let pill = header.child("center").child("title")
+            let top: f32 = if !(std.os.target() is .MacOs) { 24.0 } else if n == 1 { 44.0 } else { 40.0 }
+            let found = 0u64
+            for i in 0..v.decl.len() {
+                let box = laid.target[i]
+                let id = v.decl.id[i]
+                if id == header {
+                    assert box.h == top + 98.0
+                    found += 1
+                }
+                if id == controls.child("back") {
+                    assert box.y == top && box.x == 24.0 && box.h == 40.0
+                    found += 1
+                }
+                if id == controls.child("close") {
+                    assert box.y == top && box.x == width - 64.0 && box.w == 40.0 && box.h == 40.0
+                    found += 1
+                }
+                if id == pill {
+                    assert box.y == top + 6.0 && box.h == 28.0
+                    assert (box.x*2.0 + box.w - width).abs() < 0.1
+                    if n == 0 { assert box.w < 100.0 }
+                    else { assert (box.w - (width - 48.0)*0.60).abs() < 0.1 }
+                    found += 1
+                }
+                if id == pill.child("live").child("dot") {
+                    assert n == 2 && box.w == 6.0 && box.h == 6.0
+                    found += 1
+                }
+            }
+            assert found == (if n == 2 { 5u64 } else { 4u64 })
+        }
+    }
+    s.player.embedded = false
+    assert player_header_height(s) == 60.0
+}

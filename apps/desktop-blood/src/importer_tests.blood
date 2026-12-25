@@ -90,3 +90,20 @@ test "Electron roots retain selected library kinds without overwriting existing 
     assert p.roots.len() == 2 && configured_folder_kind(p, root) == "movies"
     assert configured_folder_kind(p, extra) == "tvShows"
 }
+
+test "Electron metadata enriches older imports without overwriting local edits or locked records" {
+    let book = TitleBook {}
+    let first = std.json.decode<ElectronData>(r#"{"titles":[{"kind":"Series","title":"Sample","year":"2024","summary":"My summary"}]}"#)?
+    merge_electron_titles(mut book, first.titles)
+    let rich = std.json.decode<ElectronData>(r#"{"titles":[{"kind":"Series","title":"Sample","year":"2024","key":"ignore","summary":"External","poster":"/cache/poster.jpg","logo":"/cache/logo.png","backdrop":"/cache/background.webp","genres":["Drama"],"imdb":"tt0000001","cast":[{"name":"Actor","role":"Lead","image":"/cache/portrait.jpg"}],"episodes":[{"order":1002,"title":"Episode Two","still":"/cache/still.jpg"}]}]}"#)?
+    merge_electron_titles(mut book, rich.titles)
+    let item = Media { kind: "Series", title: "Sample", year: "2024", path: "/Sample.S01E02.mkv" }
+    let .Some(t) = find_title(book, item) else { assert false; return }
+    assert book.titles.len() == 1 && book.titles[t].summary == "My summary"
+    assert book.titles[t].cast[0].role == "Lead" && book.titles[t].episodes[0].order == 1002
+    assert book.titles[t].logo == "/cache/logo.png" && book.titles[t].poster == "/cache/poster.jpg"
+    book.titles[t].locked = true
+    book.titles[t].poster = ""
+    merge_electron_titles(mut book, rich.titles)
+    assert book.titles[t].poster == ""
+}

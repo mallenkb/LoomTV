@@ -1,0 +1,140 @@
+namespace loom
+
+// Drive only Blood's field editor and capture actions. Never invoke playback,
+// credentials, the clipboard, or a catalog provider from a keyboard test.
+priv fn field_probe(mut s: State, move event: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let msg = if event is .Input(a) { input_target(s, a) ?? Msg.Dismiss } else { move event }
+    match move msg {
+        .MediaOp(.Filter(query)) => s.hub.filter = move query
+        .MediaOp(.Channel(i)) => s.status = "channel $i"
+        .MediaOp(.Guide(.Search(query))) => s.hub.guide.group_search = move query
+        .MediaOp(.Guide(.Select(i))) => s.status = "group $i"
+        .MediaOp(.DiscoverQuery(query)) => s.hub.discover_query = move query
+        .MediaOp(.DiscoverSearch) => s.status = "close"
+        .MediaOp(.Archive(.Title(query))) => s.hub.archive.query = move query
+        .MediaOp(.Archive(.Year(year))) => s.hub.archive.year = move year
+        .MediaOp(.Archive(.Search)) => s.status = "archive"
+        .Detail(i) => s.status = "title $i"
+        .Settings(.Search(query)) => s.settings.query = move query
+        .Settings(.Highlight(i)) => s.settings.highlighted = i
+        .Settings(.Tab(i)) => s.status = "tab $i"
+        .Settings(.CloseSearch) => s.status = "close"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "channel search preserves editing, selection and scoped Enter and Escape" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.hub.channels.push(HubEntry { name: "News" })
+    s.hub.channels.push(HubEntry { name: "Alpha" })
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let id = page_frame_id(s).child("header").child("channel-header").child("search").child("query")
+    scene.input_with(mut s, .Focus { id }, draw, field_probe)
+    assert scene.eph.focus == id
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, field_probe)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'b' } }, draw, field_probe)
+    assert s.hub.filter == "ab"
+    scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods {shift: true} }, draw, field_probe)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'l' } }, draw, field_probe)
+    assert s.hub.filter == "al"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, field_probe)
+    assert s.status == "channel 1"
+    scene.input_with(mut s, .Key { key: .Escape }, draw, field_probe)
+    assert s.hub.filter == ""
+}
+
+test "local Discover and archive fields target separate editors and submit only on Return" {
+    let s = addon_fixture()
+    s.page = .Discover
+    s.hub.discover_search = true
+    s.items.push(describe_video("/Sample.mkv", "Sample.2026.mkv", ""))
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let local = page_frame_id(s).child("search-box").child("query")
+    scene.input_with(mut s, .Focus { id: local }, draw, field_probe)
+    assert scene.eph.focus == local
+    scene.input_with(mut s, .Key { key: .Char { ch: 's' } }, draw, field_probe)
+    assert s.hub.discover_query == "s" && s.status == ""
+    scene.input_with(mut s, .Key { key: .Enter }, draw, field_probe)
+    assert s.status == "title 0"
+    scene.input_with(mut s, .Key { key: .Escape }, draw, field_probe)
+    assert s.status == "close"
+    s.hub.archive.open = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let title = page_frame_id(s).child("archive-search").child("title")
+    scene.input_with(mut s, .Focus { id: title }, draw, field_probe)
+    assert scene.eph.focus == title
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' } }, draw, field_probe)
+    scene.input_with(mut s, .Key { key: .Tab }, draw, field_probe)
+    scene.input_with(mut s, .Key { key: .Char { ch: '2' } }, draw, field_probe)
+    assert s.hub.archive.query == "f" && s.hub.archive.year == "2" && s.status == "close"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, field_probe)
+    assert s.status == "archive"
+}
+
+test "settings search uses the visible result selection and Escape" {
+    let s = addon_fixture()
+    s.page = .Settings
+    s.settings.searching = true
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let id = ui.key("loom").child("stage").child("desktop").child("body").child("settings").child("tabs").child("query")
+    scene.input_with(mut s, .Focus { id }, draw, field_probe)
+    assert scene.eph.focus == id
+    scene.input_with(mut s, .Key { key: .Down }, draw, field_probe)
+    assert s.settings.highlighted == 1
+    scene.input_with(mut s, .Key { key: .Enter }, draw, field_probe)
+    assert s.status == "tab 1"
+    scene.input_with(mut s, .Key { key: .Escape }, draw, field_probe)
+    assert s.status == "close"
+}
+
+test "group filter accepts a Unicode paste and Return without a redraw" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.hub.channels.push(HubEntry {name: "City", info: "Música"})
+    index_channels(mut s.hub)
+    s.hub.guide.menu = .Group
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let id = page_frame_id(s).child("menu").child("find")
+    let paste = ui.FieldChange { operation: .Paste, text: "Mú", selection: ui.FieldSelection {anchor: 0, caret: 0} }
+    assert !scene.edit_field_with(mut s, id, paste, draw, field_probe)
+    scene.input_with(mut s, .Focus { id }, draw, field_probe)
+    assert scene.eph.focus == id
+    assert scene.edit_field_with(mut s, id, paste, draw, field_probe)
+    assert s.hub.guide.group_search == "Mú"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, field_probe)
+    assert s.status == "group 1"
+}
+
+test "server search cannot open stale, unavailable or private results" {
+    let s = addon_fixture()
+    s.page = .Server
+    s.server_catalog.library.scope = "fixture"
+    s.server_catalog.library.rows.push(ServerTitle {
+        id: "one", title: "North", info: "", available: true, favorite: false, listed: false,
+        completed: false, position: 0, duration: 0
+    })
+    assert input_target(s, .Server) is .None
+    s.server_catalog.query = "south"
+    assert input_target(s, .Server) is .None
+    s.server_catalog.query = "North"
+    assert input_target(s, .Server) is .Some(.Server(.Catalog(.Play(0))))
+    s.server_catalog.loading = true
+    assert input_target(s, .Server) is .None
+    s.server_catalog.loading = false
+    s.server_catalog.library.rows[0].available = false
+    assert input_target(s, .Server) is .None
+    s.server_catalog.library.rows[0].available = true
+    s.prefs.child = true
+    assert input_target(s, .Server) is .None
+}

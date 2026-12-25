@@ -106,6 +106,7 @@ fn folder_health(s: State, mut v: ui.View<Msg>) {
         if item.year == "" { missing_year += 1 }
     }
     let watch = if !s.metadata.monitor_ok { "Automatic scans unavailable. Use Refresh to scan again." }
+        else if desktop_allowed(s) && s.prefs.roots.len() == 0 { "Refresh to read changes from the desktop library." }
         else if s.prefs.roots.len() == 0 { "Choose a folder to enable automatic scans." }
         else if s.playing != "" { "Automatic scans resume after playback." }
         else { "Watching for changes in library folders." }

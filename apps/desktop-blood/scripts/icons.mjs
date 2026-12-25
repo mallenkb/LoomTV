@@ -26,7 +26,7 @@ const names = [...Object.keys(vectors),
   'bookmark-fill-black', 'funnel', 'folders', 'clapperboard', 'clapperboard-black', 'play', 'play-black',
   'eye', 'eye-fill', 'circle-help', 'star', 'tv', 'photos', 'folder', 'refresh-cw', 'grip-vertical',
   'check', 'film', 'history', 'list', 'download', 'server', 'radio', 'user-round', 'smile', 'television-placeholder', 'folder-plus-black', 'radio-fill',
-  'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward',
+  'pause', 'volume-2', 'volume-x', 'captions', 'maximize', 'rotate-ccw', 'rotate-cw', 'skip-back', 'skip-forward', 'minimize', 'list-ordered', 'layout-grid', 'chevron-up', 'subtitles',
 ];
 
 function svg(name) {

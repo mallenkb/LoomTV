@@ -1,0 +1,51 @@
+namespace loom
+
+test "audio effect changes compose and remove the desktop mpv filters" {
+    let off = audio_filter_command(false, false)
+    assert off == "{\"command\":[\"set_property\",\"af\",\"\"]}\n"
+    let voice = audio_filter_command(true, false)
+    let normalize = audio_filter_command(false, true)
+    assert voice.contains("equalizer=f=2400:t=q:w=1:g=4") && !voice.contains("dynaudnorm")
+    assert !normalize.contains("equalizer") && normalize.contains("dynaudnorm=f=150:g=5:p=0.9")
+    assert audio_filter_command(true, true).contains("g=4],lavfi=[dynaudnorm=")
+    assert sync_offset_text(0) == "In sync"
+    assert sync_offset_text(-50) == "0.05s earlier"
+    assert sync_offset_text(2500) == "2.50s later"
+    assert audio_sync_target(0.0) == -5000 && audio_sync_target(1.0) == 5000
+    assert audio_sync_target(0.5) == 0 && audio_sync_target(0.504) == 50
+}
+
+priv fn audio_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Transport(.Sound(.Dialogue)) => s.prefs.dialogue_emphasis = !s.prefs.dialogue_emphasis
+        .Transport(.Sound(.Normalize)) => s.prefs.normalize_volume = !s.prefs.normalize_volume
+        .Transport(.AudioDelay(ms)) => s.player.audio_delay = ms
+        _ => {}
+    }
+    cmds
+}
+
+test "audio tray matches desktop hit targets and supports keyboard sync" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.section = 1
+    s.playing = "stream"
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    for y in [149.0f32, 177.0f32] {
+        scene.input_with(mut s, .Down { x: 960.0, y }, player_controls, audio_test_on)
+        scene.input_with(mut s, .Up { x: 960.0, y }, player_controls, audio_test_on)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    }
+    assert s.prefs.dialogue_emphasis && s.prefs.normalize_volume
+    scene.input_with(mut s, .Down { x: 1100.0, y: 401.0 }, player_controls, audio_test_on)
+    scene.input_with(mut s, .Up { x: 1258.0, y: 401.0 }, player_controls, audio_test_on)
+    assert s.player.audio_delay == 5000
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    scene.input_with(mut s, .Key { key: .Left }, player_controls, audio_test_on)
+    assert s.player.audio_delay == 4950
+}

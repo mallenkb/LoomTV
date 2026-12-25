@@ -56,3 +56,84 @@ test "preview controls lay out headlessly for embedded and external playback" {
     s.previews.failed = true
     check_layout(s, 920.0, 640.0)
 }
+
+priv fn preview_probe(s: State, mut v: ui.View<Msg>) {
+    v.stack("movie", ui.Box { h: .Fill }) { mut v =>
+        v.button_box("surface", "Pause", .Fill, .Fill, ui.StyleId.none(), .Pause)
+        player_overlays(s, mut v)
+    }
+}
+
+priv fn preview_probe_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.status = match msg {
+        .Pause => "surface"
+        .SeekTo(until) => "skip $until"
+        .Previews(.Jump) => "jump"
+        .Previews(.Retry) => "retry"
+        .Previews(.Cancel) => "cancel"
+        _ => "unexpected"
+    }
+    move cmds
+}
+
+test "preview follows the timeline without covering its edges or the skip prompt" {
+    for width in [920.0f32, 1280.0f32, 1920.0f32] {
+        let height: f32 = if width == 920.0 { 640.0 } else { 900.0 }
+        let first = player_preview_bounds(width, height, 0, 200)
+        let middle = player_preview_bounds(width, height, 100, 200)
+        let last = player_preview_bounds(width, height, 200, 200)
+        assert first.x == 12.0 && middle.x + middle.w * 0.5 == width * 0.5
+        assert last.x + last.w == width - 12.0
+        assert middle.w == 168.0 && middle.h * 16.0 == middle.w * 9.0
+        assert middle.y + middle.h + 8.0 + 24.0 + 12.0 == height - 78.0
+        let s = State {
+            prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+            items: [], results: [], playing: "/fixture/episode.mkv"
+        }
+        if std.path.host_flavor() is .Windows { s.playing = "C:\\fixture\\episode.mkv" }
+        s.player.running = true
+        s.player.embedded = true
+        s.player.section = PLAYER_BAR
+        s.player.duration = 200
+        s.player.seconds = 12
+        s.markers.ranges = [SkipRange { path: s.playing.clone(), kind: "intro", begin: 10, until: 46 }]
+        let scene = ui.Scene.open<Msg>(256, width, height)
+        scene.prefer(.Instant)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
+        let root = ui.key("movie").child("player-overlays")
+        let button = root.child("skip-position").child("skip")
+        let .Some(skip) = scene.rect_of(button) else { assert false; return }
+        assert skip.x + skip.w == width - 32.0 && skip.y + skip.h == height - 128.0
+        scene.input_with(mut s, .Activate { id: button }, preview_probe, preview_probe_action)
+        assert s.status == "skip 46"
+        s.previews = Previews { active: true, hover: true, generation: s.generation, selected: 199, running: true }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
+        let card = root.child("preview-position").child("preview")
+        let .Some(frame) = scene.rect_of(card.child("frame")) else { assert false; return }
+        let .Some(at) = scene.rect_of(card.child("timestamp")) else { assert false; return }
+        let .Some(raised) = scene.rect_of(button) else { assert false; return }
+        assert frame.x + frame.w == width - 12.0 && raised.y + raised.h < frame.y
+        assert at.y + at.h == height - 90.0
+        scene.input_with(mut s, .Down { x: 320.0, y: 280.0 }, preview_probe, preview_probe_action)
+        scene.input_with(mut s, .Up { x: 320.0, y: 280.0 }, preview_probe, preview_probe_action)
+        assert s.status == "surface"
+        s.previews.hover = false
+        s.previews.failed = true
+        s.previews.running = false
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
+        let actions = root.child("actions-position").child("actions")
+        for key in ["jump", "retry", "cancel"] {
+            let .Some(area) = scene.rect_of(actions.child(key)) else { assert false; return }
+            assert area.x >= 12.0 && area.x + area.w <= width - 12.0
+            scene.input_with(mut s, .Activate { id: actions.child(key) }, preview_probe, preview_probe_action)
+            assert s.status == key
+        }
+        s.prefs.child = true
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, preview_probe)
+        assert scene.rect_of(button) is .None && scene.rect_of(card) is .None
+    }
+}

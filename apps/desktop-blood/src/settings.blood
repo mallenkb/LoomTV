@@ -1,6 +1,7 @@
 namespace loom
 
 pub extern service SettingsHost {
+    fn key(mode: u64, provider: [u8]) -> u64 = "loom_settings_key"
     fn updates() = "loom_settings_updates"
     fn pin(mode: u64) -> u64 = "loom_settings_pin"
     fn prompt(kind: u64, seed: [u8], mut output: [u8]) -> u64 = "loom_settings_prompt"
@@ -8,20 +9,34 @@ pub extern service SettingsHost {
 }
 
 struct SettingsView {
+    ready_providers: Vec<str> = []
+    key_notice: str = ""
+    limit_edit: LimitDraft = LimitDraft {}
+    interval: u64 = 0
     tab: u64 = 0
     expanded: u64 = 0
+    language_edit: u64 = 0
+    language_input: str = ""
+    exclusion_input: str = ""
+    exclusion_error: str = ""
     folder_edit: str = ""
     review_offset: u64 = 0
     binding: u64 = 0
     hide_empty: bool = false
     advanced: bool = false
     searching: bool = false
+    highlighted: u64 = 0
     query: str = ""
 }
 
 enum SettingsAction {
+    ProviderKey(str, bool)
+    Skipping(SkipSetting), SkipEdit(SkipEdit)
+    Exclusion(ExclusionAction)
+    FitVideo, DisplayAwake(u64), Interval(u64)
+    Language(LanguageAction)
     Layout(LayoutAction), TogglePin(u64)
-    Tab(u64), OpenSearch, CloseSearch, Search(str), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
+    Tab(u64), OpenSearch, CloseSearch, Search(str), Highlight(u64), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
     EditFolder(str), LibraryKind(str, u64)
     QuickSync, SyncInterval(u64), CheckUpdates, SkipBack(u64), SkipForward(u64), ResumeRewind(u64)
     LockNow, Unlock, ToggleLock, ChangePin, RecoverPin, CreateChild, Approve(u64, u64), ClearApproved(u64)
@@ -50,15 +65,19 @@ fn profile_permits(s: State, msg: Msg) -> bool {
     match msg {
         .Go(page) => page is .Home | .Pinned | .Movies | .Series | .Favorites | .History | .Settings
         .ProfileMenu | .Settings(.SwitchProfile(_)) => true
+        .LocalSearch(_) => s.searching
         .Settings(.TogglePin(i)) => child_item(s, i)
         .Hero(i) => child_item(s, i)
-        .Rail(_, _) | .ToggleFilters | .WatchMode(_) | .OrderBy(_) | .Commands(.Find) => true
+        .Rail(_, _) | .ToggleFilters | .WatchMode(_) | .OrderBy(_) | .Commands(.Find) | .Commands(.FindHeader) => true
         .Play(i) => child_item(s, i)
         .Restart(i) => child_item(s, i)
         .Detail(i) => child_item(s, i)
+        .SeriesOp(op) => {
+            if s.detail is .Some(i) && child_item(s, i) { op is .Season(_) | .Page(_) | .Menu(_) } else { false }
+        }
         .Favorite(i) | .Bookmark(i) => child_item(s, i)
         .Watched(i) => child_item(s, i)
-        .Transport(op) => op is .TimeDisplay | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
+        .Transport(op) => op is .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Minute(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
         .Query(_) | .Clear | .Next | .Previous | .Back | .Sort | .Filter | .Dismiss => true
         .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
         _ => false
@@ -156,31 +175,48 @@ fn import_backup(mut s: State) needs { std.sys.Fs, std.sys.Env, Player, Settings
 fn settings_action(mut s: State, move choice: SettingsAction)
     needs { std.sys.Fs, std.sys.Env, Platform, Player, SettingsHost } {
     s.status = ""
+    if !(choice is .SkipEdit(_)) { s.settings.limit_edit = LimitDraft {} }
+    if !(choice is .Interval(_)) { s.settings.interval = 0 }
     if !(choice is .Layout(_)) { s.settings.binding = 0 }
+    if !(choice is .Language(_)) { s.settings.language_edit = 0; s.settings.language_input = "" }
     match move choice {
+        .Exclusion(action) => {
+            if change_exclusion(mut s, move action) { persist(mut s) }
+            return
+        }
+        .SkipEdit(edit) => {
+            if change_limit(mut s, move edit) { persist(mut s) }
+            return
+        }
+        .Skipping(option) => {
+            if s.locked || s.prefs.child || !s.prefs.detect_skips { return }
+            toggle_skipping(mut s.prefs.skipping, move option)
+            persist(mut s)
+            return
+        }
+        .Language(edit) => {
+            if change_playback_language(mut s, move edit) { persist(mut s) }
+            return
+        }
         .TogglePin(i) => if !toggle_pin(mut s, i) { return }
         .Layout(change) => {
             if edit_layout(mut s, move change) { persist(mut s) }
             return
         }
+        .ProviderKey(provider, remove) => { change_provider_key(mut s, provider, remove); return }
         .Tab(i) => {
+            s.settings.key_notice = ""
+            if i == 2 && !s.locked && !s.prefs.child { refresh_keys(mut s.settings) }
             if i < 9 { s.settings.tab = i }
-            if i == 0 && s.settings.searching && s.settings.query.trim() != "" {
-                let term = std.text.lower(s.settings.query.trim())
-                if term.contains("home") || term.contains("layout") || term.contains("shortcut") ||
-                    term.contains("poster") || term.contains("spacing") || term.contains("rows") || term.contains("pinned") {
-                    s.settings.expanded = HOME_SHORTCUTS
-                }
-                if "backups electron import restore".contains(term) || term.contains("backup") ||
-                        term.contains("import") || term.contains("electron") { s.settings.advanced = true }
-            }
+            reveal_setting(mut s.settings, i)
             s.settings.searching = false
             s.settings.query = ""
             return
         }
-        .OpenSearch => { s.settings.searching = true; return }
+        .OpenSearch => { s.settings.searching = true; s.settings.highlighted = 0; return }
         .CloseSearch => { s.settings.searching = false; s.settings.query = ""; return }
-        .Search(text) => { s.settings.query = move text; return }
+        .Search(text) => { s.settings.query = move text; s.settings.highlighted = 0; return }
+        .Highlight(i) => { s.settings.highlighted = i; return }
         .EditFolder(path) => {
             if !s.prefs.roots.contains(path) { return }
             s.settings.folder_edit = if s.settings.folder_edit == path { "" } else { move path }
@@ -220,6 +256,7 @@ fn settings_action(mut s: State, move choice: SettingsAction)
             }
             s.metadata.saved = move metadata.saved
             s.titles = move titles
+            s.desktop.pending = desktop_allowed(s)
             reload(mut s)
             return
         }
@@ -324,6 +361,12 @@ fn settings_action(mut s: State, move choice: SettingsAction)
             if SettingsHost.confirm("Remove ${s.prefs.others[i].profile}?", "This deletes the profile's preferences, lists and history. Media files stay on disk.") == 0 { return }
             let _ = s.prefs.others.try_remove(i)
         }
+        .Interval(n) => {
+            if n <= 4 { s.settings.interval = n }
+            return
+        }
+        .FitVideo => s.prefs.fit_video = !s.prefs.fit_video
+        .DisplayAwake(minutes) => if minutes <= 480 { s.prefs.display_awake_minutes = minutes }
         .SkipBack(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_back_seconds = seconds }
         .SkipForward(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_forward_seconds = seconds }
         .ResumeRewind(seconds) => if seconds <= 30 { s.prefs.rewind_seconds = seconds }
@@ -387,27 +430,6 @@ fn settings_action(mut s: State, move choice: SettingsAction)
     }
     filter_items(mut s)
     persist(mut s)
-}
-
-enum PlaybackInterval { Back, Forward, Rewind }
-
-priv fn interval_row(s: State, mut v: ui.View<Msg>, kind: PlaybackInterval) {
-    let name = match kind { .Back => "Skip back", .Forward => "Skip forward", .Rewind => "Rewind on resume" }
-    let current = if kind is .Rewind { rewind_interval(s.prefs) } else { skip_interval(s.prefs, kind is .Forward) }
-    let skip: Vec<u64> = [5, 10, 15, 20, 30, 45, 60]
-    let rewind: Vec<u64> = [0, 1, 2, 3, 5, 10, 15, 20, 30]
-    let choices = if kind is .Rewind { move rewind } else { move skip }
-    let label = type_style(mut v, 14.0, ink(), false)
-    v.row(name, ui.Box { gap: 5.0, align: .Center }) { mut v =>
-        let caption = if choices.contains(current) { name.clone() } else { "$name ($current s)" }
-        v.text_box("label", caption, .Fill, .Fixed(24.0), label)
-        for n in choices {
-            let msg = if kind is .Back { SettingsAction.SkipBack(n) }
-                else if kind is .Forward { SettingsAction.SkipForward(n) }
-                else { SettingsAction.ResumeRewind(n) }
-            action(s, mut v, "$n", if n == 0 { "Off" } else { "$n s" }, n == current, .Settings(move msg))
-        }
-    }
 }
 
 fn accent_choice(mut v: ui.View<Msg>, name: str, rgb: u32, selected: u32) {
@@ -521,6 +543,7 @@ fn settings_appearance(s: State, mut v: ui.View<Msg>) {
 }
 
 fn settings_playback(s: State, mut v: ui.View<Msg>) {
+    playback_options(s, mut v)
     let heading = type_style(mut v, 17.0, ink(), true)
     let label = type_style(mut v, 14.0, ink(), true)
     let soft = type_style(mut v, 13.0, muted(), false)
@@ -538,16 +561,9 @@ fn settings_playback(s: State, mut v: ui.View<Msg>) {
             v.text_box("label", "Resume from saved positions", .Fill, .Fixed(24.0), label)
             action(s, mut v, "toggle", if s.prefs.resume { "On" } else { "Off" }, s.prefs.resume, .Settings(.ToggleResume))
         }
-        interval_row(s, mut v, .Back)
-        interval_row(s, mut v, .Forward)
-        interval_row(s, mut v, .Rewind)
         v.row("autoplay", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text_box("label", "Play the next episode automatically", .Fill, .Fixed(24.0), label)
             action(s, mut v, "toggle", if s.prefs.autoplay { "On" } else { "Off" }, s.prefs.autoplay, .Settings(.ToggleAutoplay))
-        }
-        v.row("detection", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text_box("label", "Detect intros and credits in local videos", .Fill, .Fixed(24.0), label)
-            action(s, mut v, "toggle", if s.prefs.detect_skips { "On" } else { "Off" }, s.prefs.detect_skips, .Transport(.Detection))
         }
         v.row("speed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             let speed = s.prefs.playback_speed
@@ -570,7 +586,9 @@ fn settings_playback(s: State, mut v: ui.View<Msg>) {
                 action(s, mut v, "larger", "Larger", false, .Transport(.CaptionSize(if scale > 240 { 250u64 } else { scale + 10 })))
             }
         }
-        v.text("remember", "This profile remembers speed and subtitle size changes made in the player.", soft)
+        playback_language_row(s, false, mut v)
+        playback_language_row(s, true, mut v)
+        v.text_box("remember", "This profile remembers playback speed, subtitle size and track choices for future videos.", .Fill, .Hug, soft)
         v.row("history", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text_box("label", "Save playback history", .Fill, .Fixed(24.0), label)
             action(s, mut v, "toggle", if s.prefs.track_history { "On" } else { "Off" }, s.prefs.track_history, .Settings(.ToggleTracking))

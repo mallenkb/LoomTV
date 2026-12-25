@@ -1,14 +1,19 @@
 // Evaluated in WebKit's isolated client world. The viewer retains the cookies
 // and CSRF token. Return only display data and a per-selection opaque handle.
 export async function syncProfile(origin, op, request) {
-  if (location.origin !== origin || !/^\/app\/?$/.test(location.pathname)) return { issue: 1 };
+  // Compare browser-serialized origins, including normalized hostname and :443.
+  const server = new URL(origin);
+  if (server.protocol !== 'https:' || server.origin !== location.origin || !/^\/app\/?$/.test(location.pathname)) return { issue: 1 };
   const visible = () => document.getElementById('appView')?.classList.contains('hidden') === false;
   if (!visible()) return { issue: 1 };
+  // Numeric codes are shared with portable/server.py and src/sync.blood.
+  // Never send a server error body, cookie or private server path to the UI.
+  const fail = issue => { throw Object.assign(new Error('sync'), { issue }); };
   const call = async (route, method = 'GET', body = {}) => {
     const headers = { Accept: 'application/json' };
     if (method !== 'GET') {
       const proof = document.cookie.split(';').map(v => v.trim()).find(v => v.startsWith('__Host-loomtv_csrf='));
-      if (!proof) throw new Error('session');
+      if (!proof) fail(1);
       headers['X-Loom-CSRF'] = proof.slice(proof.indexOf('=') + 1);
       headers['Content-Type'] = 'application/json';
     }
@@ -17,19 +22,28 @@ export async function syncProfile(origin, op, request) {
       cache: 'no-store', signal: AbortSignal.timeout(12000),
       ...(method === 'GET' || method === 'DELETE' ? {} : { body: JSON.stringify(body) }),
     });
-    if (reply.status === 401 || reply.status === 403) throw new Error('session');
-    if (!reply.ok) throw new Error('server');
+    if (reply.status === 401) fail(1);
+    if (reply.status === 403) fail(4);
+    if (reply.status === 404) fail(route.startsWith('profiles/') && method !== 'GET' ? 3 : 12);
+    if (reply.status === 409) fail(5);
+    if (reply.status === 429) fail(10);
+    if (reply.status === 426) fail(8);
+    if (!reply.ok) fail(2);
     const envelope = await reply.json();
-    if (!envelope.ok) throw new Error('server');
+    if (!envelope.ok || !envelope.data) fail(12);
     return envelope.data;
   };
   const selection = async () => {
-    const [me, current] = await Promise.all([call('auth/me'), call('profiles/selection')]);
-    const selected = current.selection;
-    if (!me.user?.id || me.invitation || !selected?.profileId || selected.locked || !visible()) throw new Error('session');
-    const identity = JSON.stringify([me.user.id, selected.profileId, selected.revision]);
+    const me = await call('auth/me');
+    const shared = Boolean(me.invitation);
+    // Invitation sessions are bound to one profile and cannot list profiles,
+    // progress or favorites. The server filters /library for these sessions.
+    const selected = shared ? me.invitation : (await call('profiles/selection')).selection;
+    if (!me.user?.id || !selected?.profileId || selected.locked || !visible()) fail(1);
+    const revision = selected.selectionRevision ?? selected.revision;
+    const identity = JSON.stringify([me.user.id, selected.profileId, revision, shared]);
     if (window.loomScope?.identity !== identity) window.loomScope = { identity, key: crypto.randomUUID() };
-    return { profile: selected.profileId, scope: window.loomScope.key };
+    return { profile: selected.profileId, scope: window.loomScope.key, shared };
   };
   const encode = value => {
     if (typeof value !== 'string' || !value || value === '.' || value === '..') throw new Error('invalid');
@@ -37,11 +51,12 @@ export async function syncProfile(origin, op, request) {
   };
   const seconds = value => Number.isFinite(value) ? Math.max(0, Math.min(1e9, Math.floor(value))) : 0;
   try {
-    const { profile, scope } = await selection();
+    const { profile, scope, shared } = await selection();
     const prefix = 'profiles/' + encode(profile);
-    if (op && request.scope !== scope) return { issue: 1 };
+    if (op && request.scope !== scope) fail(5);
+    if (shared && op && op !== 4) fail(4);
     const check = async () => {
-      if ((await selection()).scope !== scope) throw new Error('session');
+      if ((await selection()).scope !== scope) fail(5);
     };
     if (op) {
       const id = encode(request.id);
@@ -64,15 +79,17 @@ export async function syncProfile(origin, op, request) {
         }
         await check();
         const play = button();
-        if (!play || play.disabled) throw new Error('unavailable');
+        if (!play || play.disabled) fail(3);
         play.click();
       }
     }
-    const [catalog, lists, history, profiles] = await Promise.all([
+    const [catalog, lists, history, profiles] = shared ? [
+      await call('library'), { entries: [] }, { progress: {} }, null,
+    ] : await Promise.all([
       call('library'), call(prefix + '/lists'), call(prefix + '/progress'), call('profiles'),
     ]);
     await check();
-    const label = profiles.profiles.find(p => p.id === profile)?.name;
+    const label = shared ? 'Shared library' : profiles.profiles.find(p => p.id === profile)?.name;
     if (!label) return { issue: 1 };
     const entries = new Set(lists.entries.map(entry => entry.kind + '/' + entry.mediaId));
     const rows = catalog.items.map(item => {
@@ -85,8 +102,9 @@ export async function syncProfile(origin, op, request) {
         position: seconds(progress?.position), duration: seconds(progress?.duration),
       };
     });
-    return { label, scope, rows };
+    return { label, scope, rows, shared };
   } catch (error) {
-    return { issue: error.message === 'session' ? 1 : 2 };
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') return { issue: 6 };
+    return { issue: error.issue ?? 2 };
   }
 }

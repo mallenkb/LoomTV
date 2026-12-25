@@ -23,6 +23,8 @@ pub struct LocalProfile {
     history: Vec<Watch> = [],
     volume: u64 = 80,
     sync_hours: u64 = 72,
+    desktop_library: bool = false,
+    desktop_seeded: bool = false,
     lists: Vec<MediaList> = [],
     selected_list: u64 = 0,
     resume: bool = true,
@@ -31,9 +33,17 @@ pub struct LocalProfile {
     skip_back_seconds: u64 = 10,
     skip_forward_seconds: u64 = 15,
     rewind_seconds: u64 = 3,
+    display_awake_minutes: u64 = 0,
+    fit_video: bool = false,
     detect_skips: bool = true,
+    skipping: SkipOptions = SkipOptions {},
+    analyze_new_media: bool = false,
+    dialogue_emphasis: bool = false,
+    normalize_volume: bool = false,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
+    audio_preference: Option<PlaybackPreference> = .None,
+    subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
     featured_mode: bool = false,
     bookmarks: Vec<str> = [],
@@ -62,6 +72,8 @@ pub struct Preferences {
     history: Vec<Watch>,
     volume: u64,
     sync_hours: u64 = 72,
+    desktop_library: bool = false,
+    desktop_seeded: bool = false,
     profile: str = "Default",
     lists: Vec<MediaList> = [],
     selected_list: u64 = 0,
@@ -71,9 +83,17 @@ pub struct Preferences {
     skip_back_seconds: u64 = 10,
     skip_forward_seconds: u64 = 15,
     rewind_seconds: u64 = 3,
+    display_awake_minutes: u64 = 0,
+    fit_video: bool = false,
     detect_skips: bool = true,
+    skipping: SkipOptions = SkipOptions {},
+    analyze_new_media: bool = false,
+    dialogue_emphasis: bool = false,
+    normalize_volume: bool = false,
     playback_speed: u64 = 100,
     subtitle_scale: u64 = 100,
+    audio_preference: Option<PlaybackPreference> = .None,
+    subtitle_preference: Option<PlaybackPreference> = .None,
     accent_rgb: u32 = 0xfc9c03,
     featured_mode: bool = false,
     bookmarks: Vec<str> = [],
@@ -115,10 +135,12 @@ pub fn load_preferences() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         if !valid_folder_kinds(p.roots, p.folder_kinds) { p.folder_kinds.clear() }
         if !valid_desktop_layout(p.layout) { p.layout = DesktopLayout {} }
         if p.volume > 100 { p.volume = 100 }
+        if p.display_awake_minutes > 480 { p.display_awake_minutes = 0 }
         if !valid_sync_interval(p.sync_hours) { p.sync_hours = 0 }
         for other in mut p.others {
             if !valid_folder_kinds(other.roots, other.folder_kinds) { other.folder_kinds.clear() }
             if !valid_desktop_layout(other.layout) { other.layout = DesktopLayout {} }
+            if other.display_awake_minutes > 480 { other.display_awake_minutes = 0 }
             if !valid_sync_interval(other.sync_hours) { other.sync_hours = 0 }
         }
         if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
@@ -248,19 +270,28 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
         recent_channels: std.mem.replace(mut p.recent_channels, move next.recent_channels),
         playlists: std.mem.replace(mut p.playlists, move next.playlists),
         addons: std.mem.replace(mut p.addons, move next.addons),
+        audio_preference: std.mem.replace(mut p.audio_preference, move next.audio_preference),
+        subtitle_preference: std.mem.replace(mut p.subtitle_preference, move next.subtitle_preference),
         allowed_paths: std.mem.replace(mut p.allowed_paths, move next.allowed_paths),
         child: p.child,
         pin_required: p.pin_required,
         selected_list: p.selected_list,
         volume: p.volume,
         sync_hours: p.sync_hours,
+        desktop_library: p.desktop_library,
+        desktop_seeded: p.desktop_seeded,
         resume: p.resume,
         track_history: p.track_history,
         autoplay: p.autoplay,
         skip_back_seconds: p.skip_back_seconds,
         skip_forward_seconds: p.skip_forward_seconds,
         rewind_seconds: p.rewind_seconds,
+        display_awake_minutes: p.display_awake_minutes,
+        fit_video: p.fit_video,
         detect_skips: p.detect_skips,
+        skipping: std.mem.replace(mut p.skipping, move next.skipping),
+        analyze_new_media: p.analyze_new_media,
+        dialogue_emphasis: p.dialogue_emphasis, normalize_volume: p.normalize_volume,
         playback_speed: p.playback_speed,
         subtitle_scale: p.subtitle_scale,
         accent_rgb: p.accent_rgb,
@@ -271,13 +302,20 @@ fn activate_profile(mut p: Preferences, move next: LocalProfile) {
     p.selected_list = next.selected_list
     p.volume = next.volume
     p.sync_hours = next.sync_hours
+    p.desktop_library = next.desktop_library
+    p.desktop_seeded = next.desktop_seeded
     p.resume = next.resume
     p.track_history = next.track_history
     p.autoplay = next.autoplay
     p.skip_back_seconds = next.skip_back_seconds
     p.skip_forward_seconds = next.skip_forward_seconds
     p.rewind_seconds = next.rewind_seconds
+    p.display_awake_minutes = next.display_awake_minutes
+    p.fit_video = next.fit_video
     p.detect_skips = next.detect_skips
+    p.analyze_new_media = next.analyze_new_media
+    p.dialogue_emphasis = next.dialogue_emphasis
+    p.normalize_volume = next.normalize_volume
     p.playback_speed = next.playback_speed
     p.subtitle_scale = next.subtitle_scale
     if !valid_playback(p.playback_speed, p.subtitle_scale) { p.playback_speed = 100; p.subtitle_scale = 100 }
@@ -441,10 +479,14 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         if info.kind != .File || info.len > 33554432 { return .None }
         let data = std.sys.Fs.read_text(path)?
         let p = std.json.decode<Preferences>(data)?
+        // A backup can carry local choices, but can't authorize connecting
+        // a profile to the computer's existing desktop database.
+        p.desktop_library = false
+        for other in mut p.others { other.desktop_library = false }
         migrate_layout(mut p.layout)
         for other in mut p.others { migrate_layout(mut other.layout) }
         if !valid_folder_kinds(p.roots, p.folder_kinds) { return .None }
-        if !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
+        if p.display_awake_minutes > 480 || !valid_desktop_layout(p.layout) || !valid_sync_interval(p.sync_hours) || !valid_playback(p.playback_speed, p.subtitle_scale) { return .None }
         if p.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(p.addons, p.playlists, p.allowed_paths) { return .None }
         for path in p.bookmarks { if !local_path(path) { return .None } }
         if p.version != 1 || !valid_accent(p.accent_rgb) || !valid_profile(p.profile, p.roots, p.lists, p.favorites, p.history,
@@ -455,7 +497,7 @@ fn read_backup(path: str) -> Option<Preferences> needs { std.sys.Fs } {
         for other in p.others {
             if !other.child { adult_present = true }
             if !valid_folder_kinds(other.roots, other.folder_kinds) { return .None }
-            if !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
+            if other.display_awake_minutes > 480 || !valid_desktop_layout(other.layout) || !valid_sync_interval(other.sync_hours) || !valid_playback(other.playback_speed, other.subtitle_scale) { return .None }
             if other.recent_channels.len() > CHANNEL_HISTORY_LIMIT || !valid_sources(other.addons, other.playlists, other.allowed_paths) { return .None }
             for path in other.bookmarks { if !local_path(path) { return .None } }
             if !valid_accent(other.accent_rgb) || names.contains(other.profile) { return .None }

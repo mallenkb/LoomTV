@@ -1,11 +1,13 @@
-// Only the edited search text, media type and selected provider ID leave the app.
+// Lookups send the edited query or selected ID, media type, requested season numbers and provider credential.
 // The local artwork directory is never used to construct a network request.
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { tvdbRecord, tvdbSearch } from './tvdb.mjs';
+import { ProviderError, providerRecord, providerSearch } from './metadata-provider.mjs';
 
 const cinemeta = 'https://v3-cinemeta.strem.io';
 const tvmaze = 'https://api.tvmaze.com';
-const tvmazeId = /^[1-9]\d{0,9}$/;
+const numericId = /^[1-9]\d{0,9}$/;
 const idPattern = /^tt\d{7,12}$/;
 const list = value => Array.isArray(value) ? value : [];
 const clean = (value, length = 180) => typeof value === 'string'
@@ -61,8 +63,11 @@ function shape(meta, kind, people) {
   };
 }
 
-async function read(url, fetcher, signal, imageLimit = 0) {
-  const res = await fetcher(url, { redirect: 'error', signal });
+async function read(url, fetcher, signal, imageLimit = 0, headers, body) {
+  const res = await fetcher(url, { redirect: 'error', signal, headers, ...(body ? { method: 'POST', body } : {}) });
+  if (body && res.status === 400) throw new ProviderError('credentials');
+  if (!imageLimit && res.status === 429) throw new ProviderError('rate_limit');
+  if (!imageLimit && (res.status === 401 || res.status === 403)) throw new ProviderError('credentials');
   const limit = imageLimit || 4 * 1024 * 1024;
   if (!res.ok || Number(res.headers.get('content-length')) > limit) throw new Error('Unavailable');
   const parts = [];
@@ -78,8 +83,12 @@ async function read(url, fetcher, signal, imageLimit = 0) {
 
 async function artwork(source, folder, fetcher, signal, type, provider) {
   const url = new URL(source);
-  const hosts = provider === 'tvmaze' ? ['static.tvmaze.com']
+  const hosts = provider === 'tmdb' ? ['image.tmdb.org']
+    : provider === 'omdb' ? ['m.media-amazon.com', 'images-na.ssl-images-amazon.com', 'ia.media-imdb.com']
+    : provider === 'tvdb' ? ['artworks.thetvdb.com']
+    : provider === 'tvmaze' ? ['static.tvmaze.com']
     : ['images.metahub.space', 'image.tmdb.org', 'm.media-amazon.com', 'v3-cinemeta.strem.io'];
+  if (provider === 'omdb' && (url.search || url.hash)) throw new Error('Invalid poster');
   if (url.protocol !== 'https:' || url.username || url.password || url.port ||
       !hosts.includes(url.hostname) || !isAbsolute(folder)) throw new Error('Unavailable artwork');
   const data = await read(url, fetcher, signal, (type === 'portrait' ? 2 : 8) * 1024 * 1024);
@@ -106,13 +115,15 @@ function plainText(value) {
     .replace(/&(amp|quot|apos|#39|lt|gt|nbsp);/g, (_, key) => entities[key]);
 }
 
-async function search(provider, kind, query, fetcher, signal) {
+async function search(request, fetcher, signal, apiRead) {
+  const { provider = 'cinemeta', kind, query } = request;
   if (typeof query !== 'string' || !query.trim() || query.length > 256) throw new Error('Invalid search');
   const title = encodeURIComponent(query.trim());
   const maze = provider === 'tvmaze';
   const url = maze ? tvmaze + '/search/shows?q=' + title
     : cinemeta + '/catalog/' + kind + '/top/search=' + title + '.json';
-  const catalog = await read(url, fetcher, signal);
+  const keyedSearch = provider === 'tvdb' ? tvdbSearch : providerSearch;
+  const catalog = apiRead ? { metas: await keyedSearch(request, apiRead) } : await read(url, fetcher, signal);
   const matches = [];
   for (const entry of list(maze ? catalog : catalog.metas)) {
     const item = maze ? entry?.show : entry;
@@ -120,7 +131,7 @@ async function search(provider, kind, query, fetcher, signal) {
     if (maze && !Number.isSafeInteger(item.id)) continue;
     const title = clean(item.name);
     const id = maze ? String(item.id) : imdb(item);
-    if (!title || !(maze ? tvmazeId : idPattern).test(id) || matches.some(m => m.id === id)) continue;
+    if (!title || !(maze || provider === 'tmdb' || provider === 'tvdb' ? numericId : idPattern).test(id) || matches.some(m => m.id === id)) continue;
     matches.push({ title, year: year(maze ? { year: item.premiered } : item), id });
     if (matches.length === 10) break;
   }
@@ -149,7 +160,7 @@ async function tvmazeRecord(id, operation, fetcher, signal) {
     runtime: Number.isInteger(minutes) && minutes > 0 && minutes < 1440 ? minutes + ' min' : '',
     rating: show.rating?.average,
     imdb: typeof show.externals?.imdb === 'string' && idPattern.test(show.externals.imdb) ? show.externals.imdb : '',
-    tvdb: tvmazeId.test(String(show.externals?.thetvdb)) ? String(show.externals.thetvdb) : '',
+    tvdb: numericId.test(String(show.externals?.thetvdb)) ? String(show.externals.thetvdb) : '',
     cast: list(show._embedded?.cast).slice(0, 64).map(entry => ({
       name: entry?.person?.name, character: entry?.character?.name,
       photo: entry?.person?.image?.medium || entry?.person?.image?.original,
@@ -161,18 +172,24 @@ async function tvmazeRecord(id, operation, fetcher, signal) {
   };
 }
 
-export async function details(request, fetcher = fetch) {
-  const { operation, kind, query, id, folder, provider = 'cinemeta' } = request;
+async function lookup(request, fetcher, keyed) {
+  const { operation, kind, id, folder, provider = 'cinemeta' } = request;
   const signal = AbortSignal.timeout(18_000);
   const maze = provider === 'tvmaze';
-  if (maze ? kind !== 'series' : provider !== 'cinemeta' || !['movie', 'series'].includes(kind)) {
+  const tmdb = provider === 'tmdb';
+  const tvdb = provider === 'tvdb';
+  if (maze || tvdb ? kind !== 'series' : (!keyed && provider !== 'cinemeta') || !['movie', 'series'].includes(kind)) {
     throw new Error('Invalid provider or type');
   }
-  if (operation === 'search') return search(provider, kind, query, fetcher, signal);
-  if (!['metadata', 'poster', 'backdrop'].includes(operation) || typeof id !== 'string' ||
-      !(maze ? tvmazeId : idPattern).test(id)) throw new Error('Invalid selection');
+  const apiRead = keyed ? (url, headers, body) => read(url, fetcher, signal, 0, headers, body) : undefined;
+  if (operation === 'search') return search(request, fetcher, signal, apiRead);
+  const art = operation === 'poster' || operation === 'backdrop' || ((tmdb || tvdb) && operation === 'logo');
+  if ((!art && operation !== 'metadata') || typeof id !== 'string' ||
+      !(maze || tmdb || tvdb ? numericId : idPattern).test(id)) throw new Error('Invalid selection');
   let meta;
-  if (maze) {
+  if (keyed) {
+    meta = await (tvdb ? tvdbRecord : providerRecord)(request, apiRead);
+  } else if (maze) {
     meta = await tvmazeRecord(id, operation, fetcher, signal);
   } else {
     ({ meta } = await read(cinemeta + '/meta/' + kind + '/' + id + '.json', fetcher, signal));
@@ -180,14 +197,27 @@ export async function details(request, fetcher = fetch) {
       throw new Error('Unexpected title');
     }
   }
-  if (operation === 'poster' || operation === 'backdrop') {
-    const source = operation === 'backdrop' ? meta.background : meta.poster;
+  if (art) {
+    const source = operation === 'backdrop' ? meta.background : meta[operation];
     if (typeof source !== 'string' || !source.trim()) return { path: '' };
     return artwork(source, folder, fetcher, signal, operation, provider);
   }
   const people = credits(meta);
   const result = shape(meta, kind, people);
-  if (maze) {
+  if (keyed) {
+    result.imdb = meta.imdb;
+    if (tmdb) {
+      result.tmdb = id;
+      result.tvdb = meta.tvdb;
+    } else if (tvdb) {
+      result.tvdb = id;
+      result.tmdb = meta.tmdb;
+      result.tvmaze = meta.tvmaze;
+    }
+    result.studios = names(meta.studios);
+    result.providers = names(meta.providers);
+    result.scores = list(meta.scores);
+  } else if (maze) {
     result.tvmaze = id;
     result.tvdb = meta.tvdb;
     result.imdb = meta.imdb;
@@ -210,6 +240,16 @@ export async function details(request, fetcher = fetch) {
     }
   }
   return result;
+}
+
+export async function details(request, fetcher = fetch) {
+  if (!['tmdb', 'omdb', 'tvdb'].includes(request.provider)) return lookup(request, fetcher, false);
+  try {
+    return await lookup(request, fetcher, true);
+  } catch (error) {
+    // Do not serialize a fetch error, its cause, or any provider-supplied text.
+    return { error: error instanceof ProviderError ? error.message : 'unavailable' };
+  }
 }
 
 if (import.meta.main) {

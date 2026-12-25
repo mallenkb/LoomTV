@@ -39,6 +39,26 @@ fn hero_select(mut s: State, i: u64) {
     }
 }
 
+// The artwork itself is not a control, so hover needs the presented
+// rectangle. Keyboard focus instead follows the actual control ancestry.
+fn hero_engaged(s: State, scene: ui.Scene<Msg>) -> bool {
+    let hero = ui.key("loom").child("stage").child("desktop").child("body")
+        .child("surface").child(page_scroll_key(s)).child("hero")
+    let .Some(area) = scene.rect_of(hero) else { return false }
+    if scene.eph.pointer_x >= 0.0 && scene.eph.pointer_y >= 0.0 &&
+        area.contains(scene.eph.pointer_x, scene.eph.pointer_y) { return true }
+    let focus = scene.focused()
+    if focus.is_none() { return false }
+    let .Some(index) = scene.slab.v.decl.find(focus) else { return false }
+    let node = index.to_u64()
+    while scene.slab.v.decl.id[node] != hero {
+        let parent = scene.slab.v.decl.parent[node].to_u64()
+        if parent >= node { return false }
+        node = parent
+    }
+    true
+}
+
 // A zero clock represents a pause. Returning from a pause starts a full interval.
 fn advance_hero(mut s: State, now: u64) -> bool {
     if now == 0 || s.locked || !is_shelf_view(s) || s.detail is .Some(_) ||
@@ -173,10 +193,11 @@ priv fn hero_pager(s: State, i: u64, mut v: ui.View<Msg>) {
         for n in 0..picks.len() {
             let target = picks[n]
             let active = target == i
+            let weight = v.spring("page$n", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
             let mark = v.style(ui.Style {
-                radius: 3.0, bg: .Some(white_overlay(if active { 1.0 } else { 0.30 }))
+                radius: 3.0, bg: .Some(white_overlay(0.30 + 0.70*weight))
             })
-            let w: f32 = if active { 32.0 } else { 6.0 }
+            let w: f32 = 6.0 + 26.0*weight
             v.row_ix(n, ui.Box { w: .Fixed(w+8.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Hero(target))
                 v.describe(if active { ui.SELECTED } else { 0u8 }, "Show ${s.items[target].title}")
@@ -187,7 +208,7 @@ priv fn hero_pager(s: State, i: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn hero_segment(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg) {
-    let hover = v.style(ui.Style {
+    let hover = control_style(mut v, key, ui.Style {
         radius: 8.0, bg: .Some(ui.Color.from_rgb(0, 0.0)),
         hover_bg: .Some(ui.Color.from_rgb(0, 0.4)), pressed_bg: .Some(ui.Color.from_rgb(0, 0.55))
     })
@@ -224,7 +245,7 @@ priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     let resume = resume_seconds(s.prefs, s.items[i].path)
     let label = if detail && resume > 0 { "Resume" } else { "Play" }
     let bg = if detail { accent(s) } else { ui.Color.from_rgb(0xffffff, 1.0) }
-    let style = v.style(ui.Style { radius: 28.0, clip_children: true, bg: .Some(bg),
+    let style = control_style(mut v, "play", ui.Style { radius: 28.0, clip_children: true, bg: .Some(bg),
         hover_bg: .Some(bg.mix_srgb(ink(), 0.18)), pressed_bg: .Some(bg.mix_srgb(black(), 0.20)) })
     let fg = if detail { accent_label(s.prefs.accent_rgb) } else { black() }
     let strong = hero_text(mut v, 16.0, ui.FACE_BOLD, fg)
@@ -268,7 +289,7 @@ fn current_heading(s: State) -> str {
     title.clone()
 }
 
-priv fn home_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
+priv fn home_copy(s: State, i: u64, inset: f32, reveal: f32, mut v: ui.View<Msg>) {
     let width = v.width() - 80.0 - 2.0 * inset
     let title_size = std.num.clamp<f32>(v.width() * 0.042, 36.0, 60.0)
     let summary_size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 23.2)
@@ -281,7 +302,9 @@ priv fn home_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
     let art = s.posters.heading
     let art_width = title_size * art.width.to_f32() / 120.0
     let max_title = std.num.min<f32>(672.0, width)
-    v.col("copy", ui.Box { h: .Fill, justify: .End, gap: 12.0, pad: ui.Insets { left: inset, right: inset, bottom: 36.0 } }) { mut v =>
+    let text_style = v.style(ui.Style { opacity: reveal })
+    let left = inset - 22.0*(1.0-reveal)
+    v.col("copy", ui.Box { h: .Fill, justify: .End, style: text_style, gap: 12.0, pad: ui.Insets { left, right: inset, bottom: 36.0 } }) { mut v =>
         if !logo.is_none() {
             let w = std.num.min<f32>(336.0, v.width() * 0.34)
             v.image("logo", ui.Size { w, h: w * 216.0 / 672.0 }, logo)
@@ -383,8 +406,28 @@ fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
         gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x19202e, 1.0), to: black(), vertical: true })
     })
     v.stack("hero", ui.Box { w: .Fill, h: .Fixed(height), style: ground }) { mut v =>
-        if !image.is_none() { v.image("backdrop", ui.Size { w: width, h: height }, image) }
+        let motion = s.posters.motion
+        // A manual selection is drawn once before the upload pass. Keep the
+        // current art visible during that frame instead of flashing the fallback.
+        let eligible = !detail && !s.prefs.child && motion.generation == s.profile_generation
+        let pending = eligible && motion.live && motion.current != "" && motion.current != hero_key(s)
+        let previous = if pending { motion.current } else { motion.outgoing }
+        if eligible && previous != "" {
+            let old = poster_id(s.posters, previous)
+            if !old.is_none() { v.image("previous-art", ui.Size { w: width, h: height }, old) }
+        }
+        if !pending && !image.is_none() {
+            let opacity: f32 = if !eligible { 1.0 } else { motion.artwork }
+            let scale = 1.0 + 0.025*(1.0-opacity)
+            let transition = v.style(ui.Style { opacity })
+            v.row("image", ui.Box { h: .Fill, justify: .Center, align: .Center, style: transition }) { mut v =>
+                v.image("backdrop", ui.Size { w: width*scale, h: height*scale }, image)
+            }
+        }
         if detail { detail_copy(s, i, inset, mut v) }
-        else { home_copy(s, i, inset, mut v) }
+        else {
+            let reveal: f32 = if pending { 0.0 } else if eligible { motion.copy } else { 1.0 }
+            home_copy(s, i, inset, reveal, mut v)
+        }
     }
 }

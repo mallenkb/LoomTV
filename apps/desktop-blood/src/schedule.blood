@@ -35,7 +35,7 @@ priv fn sync_busy(s: State) -> bool {
 // every missed interval. Never carry a pending sync across a profile switch.
 fn sync_due(mut s: State, now: u64) -> bool {
     let hours = s.prefs.sync_hours
-    if now == 0 || s.locked || s.prefs.child || s.prefs.roots.len() == 0 ||
+    if now == 0 || s.locked || s.prefs.child || (s.prefs.roots.len() == 0 && !s.prefs.desktop_library) ||
         hours == 0 || !valid_sync_interval(hours) || s.scan.active {
         s.sync_schedule = SyncSchedule {}
         return false
@@ -53,13 +53,17 @@ fn sync_due(mut s: State, now: u64) -> bool {
 fn poll_sync_schedule(mut s: State, now: u64) needs { std.sys.Fs } {
     // Use the folder monitor's bounded local scan. Provider and artwork
     // refreshes remain separate, explicit actions.
-    if sync_due(mut s, now) { reload(mut s) }
+    if sync_due(mut s, now) {
+        s.desktop.pending = desktop_allowed(s)
+        reload(mut s)
+    }
 }
 
 fn quick_sync(mut s: State) needs { std.sys.Fs } {
     if s.locked || s.prefs.child { return }
-    if s.prefs.roots.len() == 0 { s.status = "Add a library folder before syncing."; return }
+    if s.prefs.roots.len() == 0 && !s.prefs.desktop_library { s.status = "Add a library folder before syncing."; return }
     if s.playing != "" { s.status = "Stop playback before syncing."; return }
     if sync_busy(s) { s.status = "Wait for the current library task to finish."; return }
+    s.desktop.pending = desktop_allowed(s)
     reload(mut s)
 }

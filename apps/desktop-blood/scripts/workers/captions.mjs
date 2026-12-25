@@ -1,5 +1,6 @@
 import { lstatSync, opendirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
+import { requestOnlineSubtitles } from './online-subtitles.mjs';
 import { subtitleLanguageFromFileName } from './electron/main/subtitleLanguage.mjs';
 
 const types = new Set(['.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup', '.smi', '.ttml']);
@@ -65,8 +66,9 @@ function discover(video) {
 }
 
 try {
-  const { video } = JSON.parse(readFileSync(0, 'utf8'));
-  process.stdout.write(JSON.stringify(discover(video)));
+  const request = JSON.parse(readFileSync(0, 'utf8'));
+  const result = request.operation ? await requestOnlineSubtitles(request) : discover(request.video);
+  process.stdout.write(JSON.stringify(result));
 } catch {
   process.exitCode = 1;
 }

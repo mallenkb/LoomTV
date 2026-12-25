@@ -1,0 +1,170 @@
+namespace loom
+
+// Track numbers belong to one file. Save semantic metadata so a later episode
+// with a different stream order can still pick the intended language.
+@derive(std.Json)
+pub struct PlaybackPreference {
+    enabled: bool
+    language: str = ""
+    title: str = ""
+    codec: str = ""
+    forced: bool = false
+}
+
+fn language_code(value: str) -> str {
+    let code = std.text.lower(value.trim())
+    let base = code.clone()
+    for i in 0..code.len() {
+        if code.byte(i) == '-' || code.byte(i) == '_' { base = code[..i].clone(); break }
+    }
+    match base {
+        "english" | "en" => "eng"
+        "french" | "fr" | "fre" => "fra"
+        "spanish" | "es" => "spa"
+        "german" | "de" | "ger" => "deu"
+        "japanese" | "ja" => "jpn"
+        "korean" | "ko" => "kor"
+        "chinese" | "zh" | "chi" => "zho"
+        "hindi" | "hi" => "hin"
+        "tamil" | "ta" => "tam"
+        "malayalam" | "ml" => "mal"
+        "telugu" | "te" => "tel"
+        "kannada" | "kn" => "kan"
+        "arabic" | "ar" => "ara"
+        "bengali" | "bn" => "ben"
+        "italian" | "it" => "ita"
+        "portuguese" | "pt" => "por"
+        "polish" | "pl" => "pol"
+        "dutch" | "nl" | "dut" => "nld"
+        "russian" | "ru" => "rus"
+        "turkish" | "tr" => "tur"
+        "greek" | "el" | "gre" => "ell"
+        "swedish" | "sv" => "swe"
+        "danish" | "da" => "dan"
+        "finnish" | "fi" => "fin"
+        "norwegian" | "no" => "nor"
+        "thai" | "th" => "tha"
+        "urdu" | "ur" => "urd"
+        "vietnamese" | "vi" => "vie"
+        "indonesian" | "id" => "ind"
+        "hebrew" | "he" => "heb"
+        "und" | "unknown" => ""
+        _ => move base
+    }
+}
+
+// Prefer full captions over forced-only dialogue, as the Electron client does.
+// Never use a saved index to select an unrelated track in another file.
+fn preferred_track(tracks: Vec<PlaybackTrack>, subtitle: bool, preference: Option<PlaybackPreference>) -> Option<u64> {
+    let .Some(pref) = preference else { return .None }
+    if !pref.enabled { return if subtitle { .Some(0) } else { .None } }
+    let lang = language_code(pref.language)
+    let title = std.text.lower(pref.title.trim())
+    let codec = std.text.lower(pref.codec.trim())
+    let regular = false
+    if subtitle { for track in tracks { if !track.forced { regular = true; break } } }
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    for track in tracks {
+        if regular && track.forced { continue }
+        let same_title = title != "" && title == std.text.lower(track.title.trim())
+        let same_language = lang != "" && lang == language_code(track.language)
+        if !same_language && !same_title { continue }
+        let rank = if same_language { 8u64 } else { 0u64 }
+        if same_title { rank += 4 }
+        if same_language && std.text.lower(pref.language) == std.text.lower(track.language) { rank += 2 }
+        if codec != "" && codec == std.text.lower(track.codec.trim()) { rank += 1 }
+        if rank > score { score = rank; best = .Some(track.id) }
+    }
+    best
+}
+
+fn preference_field(value: str) -> str {
+    if value.len() > 128 || value.contains("/") || value.contains("\\") { return "" }
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) == 127 { return "" } }
+    value.trim().clone()
+}
+
+fn remember_track(mut p: Preferences, tracks: Vec<PlaybackTrack>, subtitle: bool, id: u64) -> bool {
+    if p.child || p.version == 0 { return false }
+    if subtitle && id == 0 {
+        p.subtitle_preference = .Some(PlaybackPreference { enabled: false })
+        return true
+    }
+    for track in tracks {
+        if track.id != id { continue }
+        let language = preference_field(track.language)
+        let title = preference_field(track.title)
+        if language_code(language) == "" && title == "" { return false }
+        let saved = PlaybackPreference {
+            enabled: true, language: move language, title: move title,
+            codec: preference_field(track.codec), forced: track.forced
+        }
+        if subtitle { p.subtitle_preference = .Some(move saved) }
+        else { p.audio_preference = .Some(move saved) }
+        return true
+    }
+    false
+}
+
+fn default_track_command(p: PlayerState, prefs: Preferences, subtitle: bool) -> str {
+    let selected = if subtitle { preferred_track(p.subtitles, true, prefs.subtitle_preference) }
+        else { preferred_track(p.audio, false, prefs.audio_preference) }
+    let .Some(id) = selected else { return "" }
+    if subtitle {
+        for track in p.subtitles { if track.selected && track.id == id { return "" } }
+    } else {
+        for track in p.audio { if track.selected && track.id == id { return "" } }
+    }
+    track_command(p, subtitle, id)
+}
+
+// Apply each preference once when its track list arrives. Player choices and
+// manual subtitle files take precedence over a late property update.
+fn apply_track_defaults(mut s: State) needs { Player } {
+    if !s.player.loaded || !s.player.running || s.locked { return }
+    if !s.player.audio_applied && s.player.audio.len() > 0 {
+        s.player.audio_applied = true
+        let command = default_track_command(s.player, s.prefs, false)
+        if command != "" { let _ = Player.write(command) }
+    }
+    if !s.player.captions_applied && s.player.subtitles.len() > 0 {
+        s.player.captions_applied = true
+        let command = default_track_command(s.player, s.prefs, true)
+        if command != "" { let _ = Player.write(command) }
+    }
+}
+
+fn cycle_choice(tracks: Vec<PlaybackTrack>, subtitle: bool) -> u64 {
+    if tracks.len() == 0 { return 0 }
+    for i in 0..tracks.len() {
+        if !tracks[i].selected { continue }
+        if i + 1 < tracks.len() { return tracks[i+1].id }
+        if subtitle { return 0 }
+        break
+    }
+    tracks[0].id
+}
+
+fn cycle_preferred_track(mut s: State, subtitle: bool) needs { Player, std.sys.Env, std.sys.Fs } {
+    if !s.player.running || s.locked { return }
+    if subtitle && s.player.subtitles.len() == 0 { s.player.captions_applied = true; player_subtitles(); return }
+    if !subtitle && s.player.audio.len() == 0 { s.player.audio_applied = true; player_audio(); return }
+    let id = if subtitle { cycle_choice(s.player.subtitles, true) } else { cycle_choice(s.player.audio, false) }
+    choose_player_track(mut s, subtitle, id)
+}
+
+// Send only language codes to mpv, never untrusted title or codec strings.
+// The track-list pass later resolves ties and handles engines without alang/slang.
+fn startup_language_command(pref: Option<PlaybackPreference>, subtitle: bool) -> str {
+    let .Some(value) = pref else { return "" }
+    if !value.enabled {
+        if subtitle { return "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n" }
+        return ""
+    }
+    let code = language_code(value.language)
+    if code.len() < 2 || code.len() > 3 { return "" }
+    for i in 0..code.len() { if code.byte(i) < 'a' || code.byte(i) > 'z' { return "" } }
+    let property = if subtitle { "slang" } else { "alang" }
+    "{\"command\":[\"set_property\",\"$property\",\"$code\"]}\n"
+}

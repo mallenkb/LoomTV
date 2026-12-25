@@ -1,0 +1,102 @@
+namespace loom
+
+@derive(std.Json)
+struct SubtitleRequest { operation: str, target: str }
+
+// Stremio identifies a movie with its IMDb ID, and an episode with
+// tt…:season:episode. Never pass a stream URL, filename or search text.
+fn valid_subtitle_target(id: str) -> bool {
+    if !id.starts_with("tt") { return false }
+    let imdb = digit_end(id, 2)
+    if imdb < 7 || imdb > 14 { return false }
+    if imdb == id.len() { return true }
+    if id.byte(imdb) != ':' { return false }
+    let season = digit_end(id, imdb + 1)
+    if season < imdb + 2 || season > imdb + 5 || season + 1 >= id.len() || id.byte(season) != ':' { return false }
+    id.byte(season + 1) != '0' && id.len() <= season + 6 && digit_end(id, season + 1) == id.len()
+}
+
+fn can_search_subtitles(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.player.running && s.player.section == 2 &&
+        (is_local_media_path(s.playing) || valid_subtitle_target(s.player.subtitle_video))
+}
+
+fn subtitle_target(s: State) -> str {
+    if !can_search_subtitles(s) { return "" }
+    if !is_local_media_path(s.playing) { return s.player.subtitle_video.clone() }
+    let .Some(i) = find_item(s, s.playing) else { return "" }
+    let .Some(t) = title_for_item(s, i) else { return "" }
+    let id = s.titles.titles[t].imdb
+    if !valid_subtitle_target(id) || id.contains(":") { return "" }
+    if s.items[i].kind != "Series" { return id.clone() }
+    let code = episode_number(s.items[i].episode)
+    if code % 1000 == 0 { return "" }
+    "$id:${code / 1000}:${code % 1000}"
+}
+
+fn begin_subtitle_request(mut c: Captions, operation: str, move target: str) needs { WorkerHost } {
+    let request = SubtitleRequest { operation: operation.clone(), target: move target }
+    c.downloading = operation == "download"
+    c.running = WorkerHost.start(SLOT_SUBTITLES, "captions", std.json.encode(request)) == 1i32
+    c.notice = if c.running { "" } else { "Could not start OpenSubtitles." }
+}
+
+fn subtitle_matches(c: Captions) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let filter = std.text.lower(c.filter.trim())
+    for i in 0..c.matches.files.len() {
+        let file = c.matches.files[i]
+        if filter == "" || std.text.lower(file.language).contains(filter) || std.text.lower(file.label).contains(filter) {
+            indices.push(i)
+        }
+    }
+    move indices
+}
+
+fn online_subtitle_panel(s: State, mut v: ui.View<Msg>) {
+    let c = s.captions
+    let note = type_style(mut v, 12.0, white_overlay(0.72), false)
+    v.col("online", ui.Box { gap: 10.0 }) { mut v =>
+        tray_heading(mut v, "OpenSubtitles v3")
+        if c.running {
+            v.text("busy", if c.downloading { "Downloading subtitles…" } else { "Searching for subtitles…" }, note)
+            tray_action(mut v, "cancel", "Cancel", .Captions(.Cancel))
+        } else {
+            v.col("privacy", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("data", "Search sends the IMDb ID and episode numbers", note)
+                v.text("service", "to OpenSubtitles v3 through Stremio.", note)
+            }
+            text_input(mut v, "id", "IMDb ID or tt1234567:1:2", c.target, .Fill, 36.0, .Form,
+                |move value| .Captions(.Target(move value)))
+            v.on_key(.Enter, ui.Mods {}, .Captions(.Search))
+            tray_action(mut v, "search", "Search OpenSubtitles", .Captions(.Search))
+            if c.notice != "" { v.text_box("notice", c.notice, .Fill, .Fixed(40.0), note) }
+            if c.matches.files.len() > 0 {
+                text_input(mut v, "filter", "Filter by language or release", c.filter, .Fill, 36.0, .Form,
+                    |move query| .Captions(.Filter(move query)))
+                let indices = subtitle_matches(c)
+                let start = if c.index < indices.len() { c.index } else { 0u64 }
+                let end = media_end(start, indices.len(), 24)
+                if indices.len() == 0 { v.text("none", "No matching subtitles.", note) }
+                else {
+                    v.text("prompt", "Choose a subtitle to download and use.", note)
+                    if indices.len() > 24 {
+                        v.row("pages", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            if start >= 24 { tray_action(mut v, "previous", "Previous", .Captions(.Page(start - 24))) }
+                            v.text("count", "${start + 1}–$end of ${indices.len()}", note)
+                            if end < indices.len() { tray_action(mut v, "next", "Next", .Captions(.Page(end))) }
+                        }
+                    }
+                    let card = tray_card(mut v)
+                    v.col("results", ui.Box { style: card }) { mut v =>
+                        for n in start..end {
+                            let i = indices[n]
+                            let file = c.matches.files[i]
+                            tray_choice(s, mut v, "match-$i", file.language, file.label, false, .Captions(.Load(c.generation, i)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

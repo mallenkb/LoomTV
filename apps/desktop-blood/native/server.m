@@ -1,4 +1,4 @@
-#import <AppKit/AppKit.h>
+#import "form_input.h"
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
@@ -20,6 +20,9 @@ static NSURL *serverOrigin(NSString *text) {
         parts.user || parts.password || parts.query || parts.fragment ||
         (parts.port && (parts.port.integerValue < 1 || parts.port.integerValue > 65535)) ||
         (parts.path.length && ![parts.path isEqualToString:@"/"])) return nil;
+    parts.scheme = @"https";
+    parts.host = parts.host.lowercaseString;
+    if (parts.port.integerValue == 443) parts.port = nil;
     parts.path = @"";
     return parts.URL;
 }
@@ -219,7 +222,8 @@ static void observeProfile(WKWebViewConfiguration *config) {
 
 - (void)webView:(WKWebView *)web runJavaScriptConfirmPanelWithMessage:(NSString *)message
     initiatedByFrame:(WKFrameInfo *)frameInfo completionHandler:(void (^)(BOOL))finish {
-    if (![self matches:frameInfo.request.URL] || self.window.attachedSheet) { finish(NO); return; }
+    if (!LoomCanPresentForm() || !self.window.isKeyWindow || ![self matches:frameInfo.request.URL] ||
+        self.window.attachedSheet) { finish(NO); return; }
     NSAlert *alert = [NSAlert new];
     alert.messageText = self.window.title;
     alert.informativeText = message;
@@ -232,6 +236,10 @@ static void observeProfile(WKWebViewConfiguration *config) {
 
 - (void)showError:(NSError *)error {
     if (error.code == NSURLErrorCancelled || self.window.attachedSheet) return;
+    if (!LoomCanPresentForm() || !self.window.isKeyWindow) {
+        self.window.title = @"Could not load the server";
+        return;
+    }
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Could not load the server";
     alert.informativeText = error.localizedDescription;
@@ -253,7 +261,7 @@ static void observeProfile(WKWebViewConfiguration *config) {
 
 int32_t loom_server_prompt(uint8_t *address, size_t capacity, uint64_t *length) {
     *length = 0;
-    if (!NSThread.isMainThread) return -1;
+    if (!LoomCanPresentForm()) return 0;
     if (viewer) {
         [viewer.window makeKeyAndOrderFront:nil];
         return 0;
@@ -261,22 +269,30 @@ int32_t loom_server_prompt(uint8_t *address, size_t capacity, uint64_t *length) 
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Connect to LoomTV";
     alert.informativeText = @"Enter a server address or open the library running in LoomTV Electron.";
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 24)];
+    NSTextField *field = [[LoomFormField alloc] initWithFrame:NSMakeRect(0, 0, 350, 24)];
     field.placeholderString = @"https://media.example.com";
+    field.accessibilityLabel = @"Server address";
     field.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:savedOrigin] ?: @"";
     alert.accessoryView = field;
     [alert addButtonWithTitle:@"Connect to address"];
     [alert addButtonWithTitle:@"Use Electron"];
     [alert addButtonWithTitle:@"Cancel"];
     alert.window.initialFirstResponder = field;
-    NSModalResponse action = [alert runModal];
-    if (action == NSAlertSecondButtonReturn) return 1;
-    if (action != NSAlertFirstButtonReturn) return 0;
-    NSString *text = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
-    *length = data.length;
-    if (data.length && data.length <= capacity) [data getBytes:address length:data.length];
-    return 2;
+    while (NSApp.isActive) {
+        NSModalResponse action = [alert runModal];
+        if (action == NSAlertSecondButtonReturn) return 1;
+        if (action != NSAlertFirstButtonReturn) break;
+        NSString *text = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSURL *origin = serverOrigin(text);
+        NSData *data = [origin.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+        if (data.length && data.length <= capacity) {
+            *length = data.length;
+            [data getBytes:address length:data.length];
+            return 2;
+        }
+        alert.informativeText = @"Use an HTTPS server address and optional port. Leave out paths, credentials and query parameters.";
+    }
+    return 0;
 }
 
 static LoomServerViewer *showViewer(NSURL *origin, NSData *pin, BOOL local) {
@@ -312,7 +328,7 @@ static void loadPage(LoomServerViewer *client, NSString *path) {
 }
 
 int32_t loom_open_server(const uint8_t *address, size_t length) {
-    if (!NSThread.isMainThread || viewer) return -1;
+    if (!LoomCanPresentForm() || viewer) return -1;
     NSURL *origin;
     NSData *pin = nil;
     if (length) {
@@ -493,6 +509,7 @@ int32_t loom_server_poll(void) {
 }
 
 void loom_server_control(int32_t command) {
+    if (command != 1 && command != 2 && !LoomCanPresentForm()) return;
     if (command == 1 || command == 5) { startServer(command == 5); return; }
     if (command == 2) { requestStop(); return; }
     int32_t state = loom_server_poll();
@@ -551,7 +568,7 @@ int32_t loom_server_sync(int32_t op, const uint8_t *payload, size_t length) {
     if (![request isKindOfClass:NSDictionary.class]) return 0;
     const uint64_t generation = catalogEpoch;
     catalogPending = YES;
-    if (op == 4) [client.window makeKeyAndOrderFront:nil];
+    if (op == 4 && LoomCanPresentForm()) [client.window makeKeyAndOrderFront:nil];
     [web callAsyncJavaScript:[script stringByAppendingString:@"\nreturn await syncProfile(originURL, operation, input);"]
                    arguments:@{@"originURL":client.origin.absoluteString, @"operation":@(op), @"input":request}
                      inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
@@ -559,8 +576,8 @@ int32_t loom_server_sync(int32_t op, const uint8_t *payload, size_t length) {
         if (generation != catalogEpoch || client != catalogViewer) return;
         NSData *json = !error && [result isKindOfClass:NSDictionary.class] ?
             [NSJSONSerialization dataWithJSONObject:result options:0 error:nil] : nil;
-        catalogJSON = json.length && json.length <= 16 * 1024 * 1024 ? json :
-            [@"{\"issue\":2}" dataUsingEncoding:NSUTF8StringEncoding];
+        if (json.length > 16 * 1024 * 1024) catalogJSON = [@"{\"issue\":7}" dataUsingEncoding:NSUTF8StringEncoding];
+        else catalogJSON = json.length ? json : [@"{\"issue\":2}" dataUsingEncoding:NSUTF8StringEncoding];
         catalogPending = NO;
         catalogEpoch++;
     }];

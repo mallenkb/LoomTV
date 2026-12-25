@@ -1,6 +1,7 @@
 namespace loom
 
 /// Local items use their absolute path as the playback and history key.
+@derive(std.Json)
 pub struct Media {
     path: str,
     title: str,
