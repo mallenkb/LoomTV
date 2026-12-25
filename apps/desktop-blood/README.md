@@ -58,6 +58,8 @@ In an adult profile, open **Settings → Library → Advanced** and choose **Pre
 
 A database backup can supply folders, favorites, watchlist entries, progress and title information, including cast and episode metadata. Choose which folders to scan, then select **Merge into this profile**. Existing entries take priority. Imported title details are shared by adult profiles. JSON profile exports can supply local progress. Their list IDs cannot be mapped to local videos. Both formats offer optional import of accent color, Home banner mode, autoplay, skip intervals, rewind on resume and default audio and subtitle tracks when present. Existing folder assignments stay intact. Standard exports omit pins, shelf layout and keyboard shortcuts. If history is off, LoomTV skips progress. The import leaves the source file unchanged.
 
+If a database backup contains HTTPS playlists, choose **Import Live TV separately** to save and refresh them. The normal preview shows a count. Importing the library alone leaves playlist addresses untouched.
+
 ## Playback and discovery
 
 Choose **Pill** or **Classic** in **Settings → Appearance**. Each profile remembers its control style. The embedded macOS player supports HTTPS HLS playlists with explicit `.m3u8` URLs.

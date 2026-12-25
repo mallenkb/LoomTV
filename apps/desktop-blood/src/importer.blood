@@ -15,6 +15,7 @@ struct ElectronSettings {
 
 @derive(std.Json)
 struct ElectronData {
+    live_count: u64 = 0
     catalog: Vec<Media> = []
     issue: str = ""
     roots: Vec<str> = []
@@ -27,7 +28,15 @@ struct ElectronData {
     skipped: u64 = 0
 }
 
+@derive(std.Json)
+struct SourcePreview { sources: Vec<LiveImport> = [], issue: str = "" }
+
+@derive(std.Json)
+struct ImportSources { path: str, sourcesOnly: bool = true }
+
 struct Importer {
+    path: str = ""
+    sources_only: bool = false
     running: bool = false
     preview: Option<ElectronData> = .None
     selected: Vec<str> = []
@@ -37,7 +46,7 @@ struct Importer {
     notice: str = ""
 }
 
-enum ImportAction { Choose, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
+enum ImportAction { Choose, Sources, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
 
 // Only import documented profile fields. Omitted settings keep their local value.
 priv fn electron_accent(value: str) -> u32 {
@@ -232,9 +241,20 @@ fn import_action(mut s: State, move msg: ImportAction)
             if s.importer.running || s.prefs.version != 1 { return }
             let path = prompt_setting(4, "")
             if path == "" { return }
-            s.importer = Importer {}
+            s.importer = Importer { path: path.clone() }
             s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(path)) == 1i32
             if !s.importer.running { s.importer.notice = "Could not start the import preview." }
+        }
+        .Sources => {
+            if s.importer.running || s.importer.path == "" || s.prefs.version != 1 { return }
+            let .Some(data) = s.importer.preview else { return }
+            if data.live_count == 0 { return }
+            if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+            if SettingsHost.confirm("Import Live TV sources?", "Save the HTTPS playlist and guide links in the system credential store and refresh them now? The library import is separate.") != 1 { return }
+            let request = ImportSources { path: s.importer.path.clone() }
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(request)) == 1i32
+            s.importer.sources_only = s.importer.running
+            if !s.importer.running { s.importer.notice = "Could not start the Live TV import." }
         }
         .Apply => apply_import(mut s)
         .Appearance => if s.importer.preview is .Some(data) && electron_appearance(data.settings) != "" {
@@ -260,12 +280,24 @@ fn import_action(mut s: State, move msg: ImportAction)
     }
 }
 
-fn import_poll(mut s: State) -> bool needs { WorkerHost } {
+fn import_poll(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
     if !s.importer.running { return false }
     match worker_poll(SLOT_IMPORT) {
         .Running => return false
         .Failed => s.importer.notice = "Could not read this Electron backup."
         .Done(text) => {
+            if s.importer.sources_only {
+                s.importer.running = false
+                s.importer.sources_only = false
+                let data = try { std.json.decode<SourcePreview>(text)? } catch { _ => SourcePreview { issue: "format" } }
+                if data.issue != "" { s.importer.notice = "Could not read Live TV sources from this backup."; return true }
+                s.status = ""
+                let count = add_live_sources(mut s, data.sources)
+                s.importer.notice = if count > 0 { "Added ${count_label(count, "Live TV source", "Live TV sources")}." }
+                    else if s.status != "" { s.status.clone() }
+                    else { "No new sources added. Check for duplicates, unsupported links or a full source list." }
+                return true
+            }
             let data = try { std.json.decode<ElectronData>(text)? } catch { _ => ElectronData { issue: "format" } }
             s.importer.notice = match data.issue {
                 "live" => "Choose an exported backup. The database has active sidecar files."
@@ -311,6 +343,12 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
                     v.text_box("values", playback, .Fill, .Fixed(22.0), label)
                     action(s, mut v, "include", if s.importer.playback { "Playback included" } else { "Include playback" },
                         s.importer.playback, .Import(.Playback))
+                }
+            }
+            if data.live_count > 0 {
+                v.row("live", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("label", "HTTPS playlists in backup   ${data.live_count}", .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "sources", "Import Live TV separately", false, .Import(.Sources))
                 }
             }
             let i = s.importer.index

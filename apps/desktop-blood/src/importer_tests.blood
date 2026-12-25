@@ -107,3 +107,14 @@ test "Electron metadata enriches older imports without overwriting local edits o
     merge_electron_titles(mut book, rich.titles)
     assert book.titles[t].poster == ""
 }
+
+test "Live TV backup import is separate and never serializes addresses into preferences" {
+    let request = std.json.encode(ImportSources { path: "fixture.db" })
+    assert request.contains("\"sourcesOnly\":true")
+    let response = std.json.decode<SourcePreview>(r#"{"sources":[{"name":"Demo","playlist":"https://sample.invalid/list","guide":"","icon":"news"}]}"#)?
+    assert response.sources.len() == 1 && response.sources[0].name == "Demo"
+    let s = addon_fixture()
+    s.importer.preview = .Some(ElectronData { live_count: 1 })
+    assert !s.importer.sources_only && s.prefs.live_sources.len() == 0
+    assert !std.json.encode(s.prefs).contains("sample.invalid")
+}

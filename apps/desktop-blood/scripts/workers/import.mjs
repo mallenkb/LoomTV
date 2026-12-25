@@ -286,15 +286,56 @@ function readCatalog(db, sourceRows, result, live, files) {
   }
 }
 
-function database(path) {
+// Regular previews return a count. A separate confirmed request may read the
+// URLs from an immutable backup. The connected library never requests them.
+function liveSources(db, include) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='iptv_sources'").get()) return {};
+  const fields = new Set(db.prepare("SELECT name FROM pragma_table_info('iptv_sources')").all().map(row => row.name));
+  if (!fields.has('playlist_url')) return {};
+  const count = db.prepare("SELECT count(*) AS n FROM (SELECT 1 FROM iptv_sources WHERE playlist_url LIKE 'https://%' LIMIT 24)").get().n;
+  if (!include) return { live_count: count };
+  const expr = name => fields.has(name) ? name : "''";
+  const sort = fields.has('sort_order') ? 'ORDER BY sort_order' : '';
+  const rows = db.prepare(`SELECT substr(${expr('name')},1,60) AS name, substr(${expr('icon_id')},1,32) AS icon,
+    playlist_url AS playlist, CASE WHEN length(${expr('epg_url')}) <= 4096 THEN ${expr('epg_url')} END AS guide
+    FROM iptv_sources WHERE playlist_url LIKE 'https://%' AND length(playlist_url) <= 4096 ${sort} LIMIT 24`).all();
+  const secure = text => {
+    if (typeof text !== 'string' || !URL.canParse(text)) return '';
+    const url = new URL(text);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
+  };
+  const sources = [];
+  for (const row of rows) {
+    const playlist = secure(row.playlist);
+    if (!playlist || sources.some(item => item.playlist === playlist)) continue;
+    // An address used as a label must never escape into preferences.
+    const name = typeof row.name === 'string' && !/[/:@?=&#]/.test(row.name) ? row.name.trim() : '';
+    const icon = ['entertainment', 'movies', 'series', 'kids', 'news', 'sports'].includes(row.icon) ? row.icon : 'general';
+    sources.push({ name: name || 'Live TV', icon, playlist, guide: secure(row.guide) });
+  }
+  return { sources };
+}
+
+function database(path, sourcesOnly = false) {
   if (['-wal', '-journal', '-shm'].some(suffix => existsSync(path + suffix))) return { issue: 'live' };
   // immutable=1 also suppresses SQLite's normal WAL and shared-memory files.
   const db = new DatabaseSync(pathToFileURL(path).href + '?mode=ro&immutable=1', { readOnly: true });
   try {
+    if (sourcesOnly) {
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY');
+      if (!unlockedOwner(db)) return { issue: 'owner' };
+      return liveSources(db, true);
+    }
     return readSnapshot(db);
   } finally {
     db.close();
   }
+}
+
+function unlockedOwner(db) {
+  const owner = db.prepare(`SELECT id, has_pin FROM profiles WHERE kind='adult' AND
+    id=(SELECT value FROM meta WHERE key='native_owner_profile')`).get();
+  return owner?.has_pin === 0 ? owner : null;
 }
 
 // The desktop connection supplies a read-only transaction. An exported
@@ -306,10 +347,10 @@ export function readSnapshot(db, live = false) {
     if (data.length > maxRows) throw new RangeError();
     return data;
   };
-  const owner = db.prepare(`SELECT id, has_pin FROM profiles WHERE kind='adult' AND
-    id=(SELECT value FROM meta WHERE key='native_owner_profile')`).get();
-  if (!owner || owner.has_pin !== 0) return { issue: 'owner' };
+  const owner = unlockedOwner(db);
+  if (!owner) return { issue: 'owner' };
   const result = snapshot();
+  if (!live) Object.assign(result, liveSources(db, false));
   // Electron exposes preferences_json through a temporary view. The
   // canonical file itself uses two payload_json tables. Apply shared
   // preferences last to match the desktop's native profile projection.
@@ -389,17 +430,17 @@ export function readSnapshot(db, live = false) {
   return result;
 }
 
-export function preview(path) {
+export function preview(path, sourcesOnly = false) {
   try {
     if (typeof path !== 'string' || !isAbsolute(path) || /^[\\/]{2}/.test(path)) return { issue: 'format' };
     const info = lstatSync(path);
     if (!info.isFile()) return { issue: 'format' };
     const ext = extname(path).toLowerCase();
-    if (ext === '.json') {
+    if (ext === '.json' && !sourcesOnly) {
       if (info.size > 25 * 1024 * 1024) return { issue: 'size' };
       return profile(JSON.parse(readFileSync(path, 'utf8')));
     }
-    if (ext === '.db' || ext === '.sqlite' || ext === '.sqlite3') return database(path);
+    if (ext === '.db' || ext === '.sqlite' || ext === '.sqlite3') return database(path, sourcesOnly === true);
     return { issue: 'format' };
   } catch (error) {
     return { issue: error instanceof RangeError ? 'size' : 'format' };
@@ -407,6 +448,7 @@ export function preview(path) {
 }
 
 if (import.meta.main) {
-  const result = JSON.stringify(preview(JSON.parse(readFileSync(0, 'utf8'))));
+  const request = JSON.parse(readFileSync(0, 'utf8'));
+  const result = JSON.stringify(request?.sourcesOnly === true ? preview(request.path, true) : preview(request));
   process.stdout.write(Buffer.byteLength(result) <= maxBytes ? result : '{"issue":"size"}');
 }

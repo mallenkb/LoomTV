@@ -20,6 +20,7 @@ pub struct LiveSource {
 }
 
 // The import step fills one of these per source it finds.
+@derive(std.Json)
 struct LiveImport { name: str = "", playlist: str = "", guide: str = "", icon: str = "general" }
 
 struct LiveEditor {
@@ -221,13 +222,17 @@ fn add_live_sources(mut s: State, items: Vec<LiveImport>) -> u64 needs { MediaHo
         s.status = VAULT_UNSAVED
         return 0
     }
-    let count = added.len()
-    for source in added {
-        s.hub.live.queue.push(source.id.clone())
-        s.prefs.live_sources.push(source.clone())
+    let next = s.prefs.clone()
+    for source in added { next.live_sources.push(source.clone()) }
+    if !save_preferences(next) {
+        for source in added { put_source(mut s.hub.live.vault, SecretSource { id: source.id.clone() }) }
+        let _ = save_vault(mut s.hub.live.vault)
+        s.status = "Could not save the imported sources. Check access to the preferences folder."
+        return 0
     }
-    persist(mut s)
-    count
+    s.prefs = move next
+    for source in added { s.hub.live.queue.push(source.id.clone()) }
+    added.len()
 }
 
 fn clip_name(name: str) -> str {

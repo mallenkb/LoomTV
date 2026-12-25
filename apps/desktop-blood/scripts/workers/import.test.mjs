@@ -230,3 +230,29 @@ test('untrusted cache paths, remote links and unapproved local files never becom
     assert.deepEqual(item.cast, [{ name: 'Name' }]);
   } finally { db.close(); }
 });
+
+test('Live TV addresses require a separate backup import and an unlocked owner', () => {
+  const path = join(dir, 'playlists.db');
+  backup(path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE iptv_sources(name TEXT, icon_id TEXT, playlist_url TEXT, epg_url TEXT, sort_order INTEGER);
+      INSERT INTO iptv_sources VALUES
+        ('News', 'news', 'https://sample.invalid/list?demo=one', 'https://sample.invalid/guide', 2),
+        ('https://sample.invalid/hidden', 'unknown', 'https://sample.invalid/second', 'file:///fixture', 1),
+        ('Plain', 'sports', 'http://sample.invalid/list', '', 3);
+    `);
+  } finally { db.close(); }
+  const overview = preview(path);
+  assert.equal(overview.live_count, 2);
+  assert.ok(!JSON.stringify(overview).includes('sample.invalid'));
+  const result = preview(path, true);
+  assert.deepEqual(result.sources, [
+    { name: 'Live TV', icon: 'general', playlist: 'https://sample.invalid/second', guide: '' },
+    { name: 'News', icon: 'news', playlist: 'https://sample.invalid/list?demo=one', guide: 'https://sample.invalid/guide' },
+  ]);
+  const locked = new DatabaseSync(path);
+  try { locked.exec('UPDATE profiles SET has_pin=1'); } finally { locked.close(); }
+  assert.deepEqual(preview(path, true), { issue: 'owner' });
+});
