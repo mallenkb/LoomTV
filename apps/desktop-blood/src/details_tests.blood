@@ -1,0 +1,399 @@
+namespace loom
+
+priv fn detail_fixture() -> State {
+    State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video("/a.mkv", "Sample.S01E01.mkv", ""),
+                describe_video("/b.mkv", "Other.S01E01.mkv", "")],
+        results: [], detail: .Some(0)
+    }
+}
+
+test "details only accept a result for the current adult title" {
+    let s = detail_fixture()
+    s.details.key = title_key(s.items[0])
+    assert current_details(s) is .Some(_)
+    s.detail = .Some(1)
+    assert current_details(s) is .None
+    s.detail = .Some(0)
+    s.locked = true
+    assert current_details(s) is .None
+    s.locked = false
+    s.prefs.child = true
+    assert current_details(s) is .None
+}
+
+test "saved trailer actions only allow canonical YouTube watch links" {
+    assert details_trailer("https://www.youtube.com/watch?v=aBCdEfGh-12")
+    assert !details_trailer("https://www.youtube.com/watch?v=bad&next=1!")
+    assert !details_trailer("https://example.invalid/watch?v=aBCdEfGh-12")
+}
+
+test "cinemeta records and episode panels accept missing optional fields" {
+    let s = detail_fixture()
+    let info = std.json.decode<TitleInfo>(r#"{"key":"","title":"Sample","kind":"Series","imdb":"tt0000001","rating":85,"cast":[{"name":"One"}],"episodes":[{"order":1001,"title":"Part one","air_date":"2024-02-01"}]}"#)?
+    info.key = title_key(s.items[0])
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    assert title_for_item(s, 0) is .Some(_)
+    let panel = ui.View.new<Msg>(512, 920.0, 640.0)
+    details_panel(s, mut panel)
+    assert panel.decl.len() > 5
+    s.prefs.child = true
+    let restricted = ui.View.new<Msg>(512, 920.0, 640.0)
+    details_panel(s, mut restricted)
+    assert restricted.decl.len() == 0
+}
+
+test "cast artwork only queues local photos from the open adult title" {
+    let s = detail_fixture()
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\actor.jpg" } else { "/fixture/actor.jpg" }
+    let info = TitleInfo {
+        key: title_key(s.items[0]), kind: "Series", title: "Sample", cast: [
+            Person { name: "One", image: path.clone() },
+            Person { name: "Two", image: "https://example.invalid/photo.jpg" },
+            Person { name: "Three", image: "//example.invalid/photo.jpg" },
+            Person { name: "Four" }
+        ]
+    }
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    let paths = Vec.new<str>()
+    visible_cast_posters(s, mut paths)
+    assert paths.len() == 1 && paths[0] == "cast|${path}"
+    s.locked = true
+    visible_cast_posters(s, mut paths)
+    s.locked = false
+    s.prefs.child = true
+    visible_cast_posters(s, mut paths)
+    s.prefs.child = false
+    s.detail = .None
+    visible_cast_posters(s, mut paths)
+    assert paths.len() == 1
+}
+
+test "movie tab, summary and cast align with the Modern desktop below the hero" {
+    let s = detail_fixture()
+    s.items[0] = Media { path: "/fixture.mkv", title: "Sample" }
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[0]), title: "Sample", summary: "A short summary.",
+        cast: [Person { name: "One" }, Person { name: "Two" }], genres: ["One", "Two", "Three"],
+        status: "Released", tagline: "A fictional title."
+    })
+    index_titles(mut s.titles)
+    let v = ui.View.new<Msg>(512, 1280.0, 900.0)
+    let inset = frame_inset(s, mut v)
+    v.col("below", ui.Box { gap: 20.0, pad: ui.Insets { top: 628.0, left: 80.0 + inset, right: inset } }) { mut v =>
+        details_panel(s, mut v)
+    }
+    let laid = ui.engine.Laid.new(512)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let tab = false
+    let summary = false
+    let portraits: u64 = 0
+    for box in laid.target {
+        if box.w == 73.0 && box.h == 2.0 { tab = box.x > 146.0 && box.x < 148.0 && box.y == 668.0 }
+        if box.h == 26.0 && box.y == 734.0 { summary = true }
+        if box.w == 64.0 && box.h == 64.0 {
+            let left = 154.56 + 96.0 * portraits.to_f32()
+            assert box.x > left - 1.0 && box.x < left + 1.0 && box.y == 832.0
+            portraits += 1
+        }
+    }
+    assert tab && summary && portraits == 2
+}
+
+// Capture intent without invoking the metadata service or opening a window.
+priv fn metadata_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("loom", ui.Box { h: .Fill }) { mut v =>
+        v.stack("stage", ui.Box { h: .Fill }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Back)
+            v.button("behind", "Behind", .Back)
+            details_modal(s, mut v)
+        }
+    }
+}
+
+priv fn metadata_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Details(.Provider(source)) => change_provider(mut s.details, s.items[0].kind == "Series", source)
+        .Details(.Search) => s.status = "search"
+        .Details(.Cancel) => s.status = "cancel"
+        .Details(.Select(n, photos)) => s.status = if photos { "photos $n" } else { "details $n" }
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "metadata overlay traps input, routes Search and dismisses without navigating back" {
+    let s = detail_fixture()
+    s.details = Details { key: title_key(s.items[0]), query: "Sample" }
+    let w = ui.Scene.open<Msg>(512, 920.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
+    w.input_with(mut s, .Activate { id: ui.key("loom").child("stage").child("behind") }, metadata_test_draw, metadata_test_on)
+    assert s.status == ""
+    let source = ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog").child("provider")
+    w.input_with(mut s, .Activate { id: source.child("tvmaze") }, metadata_test_draw, metadata_test_on)
+    assert s.details.provider == "tvmaze" && s.details.query == "Sample" && s.status == ""
+    w.input_with(mut s, .Focus { id: details_query_id() }, metadata_test_draw, metadata_test_on)
+    assert w.eph.focus == details_query_id()
+    w.input_with(mut s, .Key { key: .Enter }, metadata_test_draw, metadata_test_on)
+    assert s.status == "search"
+    w.input_with(mut s, .Key { key: .Escape }, metadata_test_draw, metadata_test_on)
+    assert s.status == "cancel"
+    s.status = ""
+    w.input_with(mut s, .Down { x: 2.0, y: 2.0 }, metadata_test_draw, metadata_test_on)
+    w.input_with(mut s, .Up { x: 2.0, y: 2.0 }, metadata_test_draw, metadata_test_on)
+    assert s.status == "cancel"
+}
+
+test "metadata search restricts locked titles and keeps long results inside the dialog" {
+    let s = detail_fixture()
+    s.details = Details { key: title_key(s.items[0]), query: "Sample" }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Sample", locked: true })
+    index_titles(mut s.titles)
+    assert !details_modal_open(s)
+    s.titles.titles[0].locked = false
+    assert details_modal_open(s)
+    for n in 0..10 {
+        s.details.matches.push(DetailsMatch { title: "Sample $n", year: "2024", id: "tt000000$n" })
+    }
+    let w = ui.Scene.open<Msg>(512, 920.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, metadata_test_draw)
+    let dialog = ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog")
+    w.input_with(mut s, .Wheel { x: 460.0, y: 420.0, dy: 40.0 }, metadata_test_draw, metadata_test_on)
+    assert w.eph.scroll_of(dialog.child("matches")) == 40.0
+    let row = dialog.child("matches").index(2).child("result")
+    w.input_with(mut s, .Activate { id: row.child("select") }, metadata_test_draw, metadata_test_on)
+    assert s.status == "details 2"
+    w.input_with(mut s, .Activate { id: row.child("photos") }, metadata_test_draw, metadata_test_on)
+    assert s.status == "photos 2"
+    s.details.operation = "poster"
+    assert !details_modal_open(s)
+}
+
+test "backdrop download is independent of poster and respects new sidecars and title changes" {
+    let s = detail_fixture()
+    let key = title_key(s.items[0])
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\artwork" } else { "/fixture/artwork" }
+    let dir = std.path.join(folder, "cinemeta-abc")
+    let file = std.path.join(dir, "backdrop.jpg")
+    let info = TitleInfo { key: key.clone(), kind: "Series", imdb: "tt0000001", poster: "cover.jpg", locked: true }
+    let job = Details { key: key.clone(), operation: "backdrop", id: info.imdb.clone() }
+    assert details_slot(job.operation) == SLOT_DETAILS_ART
+    assert !missing_artwork(info, s.items[0], "poster")
+    assert missing_artwork(info, s.items[0], "backdrop")
+    s.items[0].backdrop = "sidecar.jpg"
+    assert !attach_artwork(mut info, s.items[0], job, folder, file)
+    s.items[0].backdrop = ""
+    info.imdb = "tt0000002"
+    assert !attach_artwork(mut info, s.items[0], job, folder, file)
+    info.imdb = "tt0000001"
+    assert !attach_artwork(mut info, s.items[0], job, folder, std.path.join(dir, "poster.jpg"))
+    assert !attach_artwork(mut info, s.items[0], job, folder, std.path.join(folder, "backdrop.jpg"))
+    assert attach_artwork(mut info, s.items[0], job, folder, file)
+    assert info.poster == "cover.jpg" && info.backdrop == file
+    assert !missing_artwork(info, s.items[0], "backdrop")
+    put_title(mut s.titles, move info)
+    index_titles(mut s.titles)
+    assert backdrop_path(s, 0) == file
+    s.items[0].backdrop = "sidecar.jpg"
+    assert backdrop_path(s, 0) == "sidecar.jpg"
+}
+
+test "switching metadata sources requires a new search and keeps the edited query" {
+    let d = Details { key: "series|fixture|", query: "Edited", operation: "search",
+        matches: [DetailsMatch { title: "Original", year: "2024", id: "tt1234567" }] }
+    change_provider(mut d, false, "tvmaze")
+    change_provider(mut d, true, "untrusted")
+    assert d.provider == "cinemeta" && d.matches.len() == 1
+    change_provider(mut d, true, "tvmaze")
+    assert d.provider == "tvmaze" && d.key == "series|fixture|" && d.query == "Edited"
+    assert !d.running && d.matches.len() == 0 && d.operation == "" && d.id == ""
+    d.running = true
+    change_provider(mut d, true, "cinemeta")
+    assert d.provider == "tvmaze"
+}
+
+test "TVmaze series without an IMDb ID stay distinct and accept only their own artwork" {
+    let item = Media { title: "Fixture", path: "/fixture.mkv", kind: "Series" }
+    let info = TitleInfo { key: title_key(item), kind: "Series", tvmaze: "41" }
+    let other = TitleInfo { key: title_key(item), kind: "Series", tvmaze: "42" }
+    let job = Details { provider: "tvmaze", id: "41", operation: "poster" }
+    assert details_match_id(info, job) && !details_match_id(other, job)
+    assert !same_title_match(info, other) && same_title_match(info, info)
+    assert !valid_tvmaze("0") && !valid_tvmaze("41/../../") && !valid_tvmaze("tt0000001")
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\artwork" } else { "/fixture/artwork" }
+    let wrong = std.path.join(std.path.join(folder, "cinemeta-abc"), "poster.jpg")
+    let file = std.path.join(std.path.join(folder, "tvmaze-abc"), "poster.jpg")
+    assert !attach_artwork(mut info, item, job, folder, wrong)
+    assert attach_artwork(mut info, item, job, folder, file)
+    let saved = std.json.decode<TitleInfo>(std.json.encode(info))?
+    assert saved.tvmaze == "41" && saved.imdb == "" && saved.poster == file
+}
+
+test "movie metadata sources require configured keys and keep the user query" {
+    let d = Details { query: "Title", matches: [DetailsMatch { title: "Title", year: "2024", id: "tt1234567" }] }
+    change_provider(mut d, false, "tmdb")
+    change_provider(mut d, false, "omdb")
+    assert d.provider == "cinemeta" && d.matches.len() == 1
+    d.tmdb_ready = true
+    d.omdb_ready = true
+    change_provider(mut d, false, "tmdb")
+    assert d.provider == "tmdb" && d.query == "Title" && d.matches.len() == 0
+    change_provider(mut d, false, "omdb")
+    assert d.provider == "omdb" && d.tmdb_ready && d.omdb_ready
+    assert details_error("omdb", "credentials").contains("Settings")
+    assert details_error("tmdb", "rate_limit").contains("limit")
+}
+
+test "saved provider IDs stay distinct and TMDB artwork respects local files" {
+    let item = Media { title: "Film", path: "/film.mkv", kind: "Movie" }
+    let info = TitleInfo { metadata_source: "tmdb", tmdb: "401", imdb: "tt0101010" }
+    let job = Details { provider: "tmdb", id: "401", operation: "logo" }
+    assert details_match_id(info, job)
+    assert !details_match_id(info, Details { provider: "omdb", id: "tt0101010" })
+    assert details_slot("logo") == SLOT_DETAILS_ART
+    let folder = if std.path.host_flavor() is .Windows { "C:\\fixture\\art" } else { "/fixture/art" }
+    let path = std.path.join(std.path.join(folder, "tmdb-123"), "logo.png")
+    item.logo = "sidecar.png"
+    assert !attach_artwork(mut info, item, job, folder, path)
+    item.logo = ""
+    assert attach_artwork(mut info, item, job, folder, path)
+    assert info.logo == path
+    let saved = std.json.decode<TitleInfo>(std.json.encode(info))?
+    assert details_match_id(saved, job)
+    let omdb = TitleInfo { metadata_source: "omdb", imdb: "tt0101010", tmdb: "401" }
+    assert details_match_id(omdb, Details { provider: "omdb", id: "tt0101010" })
+    assert missing_artwork(omdb, item, "poster")
+    assert !missing_artwork(omdb, item, "backdrop") && !missing_artwork(omdb, item, "logo")
+}
+
+test "provider updates keep fresh scores and fill only missing details from a prior match" {
+    let old = TitleInfo {
+        imdb: "tt1000000", added: 500, logo: "local.png", studios: ["Old"], providers: ["Old"],
+        scores: [Score { source: "IMDb", value: "6" }]
+    }
+    let info = TitleInfo {
+        metadata_source: "tmdb", imdb: "tt1000000", tmdb: "42", studios: ["New"], providers: ["New"],
+        scores: [Score { source: "TMDB", value: "7" }]
+    }
+    merge_title_metadata(mut info, old)
+    assert info.added == 500 && info.logo == "local.png" && info.tmdb == "42"
+    assert info.scores[0].value == "7" && info.studios[0] == "New" && info.providers[0] == "New"
+    let wrong = TitleInfo { tmdb: "43", imdb: "tt1000000" }
+    merge_title_metadata(mut wrong, info)
+    assert wrong.logo == "" && wrong.studios.len() == 0
+}
+
+test "series requests include only local season numbers for the selected title" {
+    let s = detail_fixture()
+    s.items.push(describe_video("/c.mkv", "Sample.S03E01.mkv", ""))
+    s.items.push(describe_video("/d.mkv", "Sample.S01E02.mkv", ""))
+    s.items.push(describe_video("/e.mkv", "Other.S02E01.mkv", ""))
+    let seasons = details_seasons(s, 0, "tmdb")
+    assert seasons.len() == 2 && seasons[0] == 1 && seasons[1] == 3
+    assert details_seasons(s, 0, "cinemeta").len() == 0
+    let request = DetailsRequest { operation: "metadata", kind: "series", id: "42", provider: "tmdb", seasons }
+    let encoded = std.json.encode(request)
+    assert !encoded.contains("api_key") && !encoded.contains("mkv")
+}
+
+test "TheTVDB remains series-only even with credentials and several provider IDs" {
+    let d = Details { query: "Sample" }
+    change_provider(mut d, true, "tvdb")
+    assert d.provider == "cinemeta"
+    d.tvdb_ready = true
+    change_provider(mut d, false, "tvdb")
+    assert d.provider == "cinemeta"
+    change_provider(mut d, true, "tvdb")
+    assert d.provider == "tvdb" && d.tvdb_ready && d.query == "Sample"
+    let s = detail_fixture()
+    assert details_seasons(s, 0, "tvdb").len() == 1
+    let info = TitleInfo { kind: "Series", metadata_source: "tvdb", tvdb: "54", tvmaze: "19", tmdb: "21", imdb: "tt1234567" }
+    assert details_match_id(info, Details { provider: "tvdb", id: "54" })
+    assert !details_match_id(info, Details { provider: "tvdb", id: "19" })
+    assert !details_match_id(info, Details { provider: "tmdb", id: "21" })
+    assert missing_artwork(info, s.items[0], "logo")
+    assert same_title_match(info, TitleInfo { kind: "Series", tvdb: "54" })
+    assert !same_title_match(info, TitleInfo { kind: "Series", tvdb: "55", imdb: "tt1234567" })
+}
+
+test "automatic lookups require opt-in and respect protected titles" {
+    let s = detail_fixture()
+    assert !s.prefs.auto_details
+    assert lookup_allowed(s)
+    s.prefs.child = true
+    assert !lookup_allowed(s)
+    s.prefs.child = false
+    let key = title_key(s.items[0])
+    let saved = TitleInfo { key: key.clone(), title: "Chosen", kind: "Series", locked: true }
+    assert !lookup_due(saved, 10000, true)
+    put_title(mut s.titles, move saved)
+    assert !apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series" })
+    s.titles.titles[0].locked = false
+    s.titles.titles[0].from_desktop = true
+    assert !apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series" })
+    assert s.titles.titles[0].title == "Chosen"
+}
+
+test "provider updates retain matching details and never erase a known match" {
+    let s = detail_fixture()
+    let key = title_key(s.items[0])
+    put_title(mut s.titles, TitleInfo { key: key.clone(), title: "Chosen", kind: "Series", mal: "24", summary: "Current", poster: "/cover.jpg", rating: 82 })
+    assert apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "New", kind: "Series", mal: "24", updated: 99 })
+    assert s.titles.titles[0].summary == "Current"
+    assert s.titles.titles[0].poster == "/cover.jpg"
+    assert s.titles.titles[0].rating == 82
+    assert display_title(s, 0) == "New"
+    assert apply_lookup(mut s.titles, TitleInfo { key: key.clone(), title: "Missing", kind: "Series", updated: 101 })
+    assert s.titles.titles[0].title == "New" && s.titles.titles[0].updated == 101
+}
+
+test "episode thumbnails deduplicate work and use a provider still first" {
+    let s = detail_fixture()
+    let base = if std.path.host_flavor() is .Windows { "C:/fixture" } else { "/fixture" }
+    let path = "$base/a.mkv"
+    s.items[0].path = path.clone()
+    let ep = episode_info(s, 0)
+    let key = episode_image(s, 0, ep)
+    assert key == "wide|frame|$path"
+    let wanted = Vec.new<str>()
+    let ready = split_frames([key.clone(), cover_path(s, 0), "/other.jpg"], mut wanted)
+    assert wanted.len() == 1 && wanted[0] == path
+    assert ready.len() == 1 && ready[0] == "/other.jpg"
+    s.frames.images.insert(path.clone(), "$base/thumbnail.jpg")
+    assert episode_image(s, 0, ep) == "wide|$base/thumbnail.jpg"
+    ep.still = "$base/still.jpg"
+    assert episode_image(s, 0, ep) == "wide|$base/still.jpg"
+    s.prefs.child = true
+    assert frame_path(s, path) == ""
+}
+
+test "Anime cast layouts retain both local portraits and the voice credit" {
+    let s = detail_fixture()
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture\\" } else { "/fixture/" }
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[0]), kind: "Series", title: "Sample", anime: true,
+        cast: [Person { name: "Character", actor: "Performer", image: "${root}hero.jpg", actor_image: "${root}voice.jpg" }]
+    })
+    index_titles(mut s.titles)
+    let paths = Vec.new<str>()
+    visible_cast_posters(s, mut paths)
+    assert paths == ["cast|${root}hero.jpg", "cast|${root}voice.jpg"]
+    for compact in [true, false] {
+        s.prefs.layout.compact_cast = compact
+        let v = ui.View.new<Msg>(512, 920.0, 640.0)
+        details_panel(s, mut v)
+        let card = ui.key("cinemeta-details").child("people").index(0).index(0)
+        assert v.decl.find(card.child("credit").child("character")) is .Some(_)
+        if compact {
+            assert v.decl.find(card.child("credit").child("labels").child("actor")) is .Some(_)
+            assert v.decl.find(card.child("performer")) is .None
+        } else {
+            assert v.decl.find(card.child("performer").child("voice")) is .Some(_)
+        }
+    }
+}

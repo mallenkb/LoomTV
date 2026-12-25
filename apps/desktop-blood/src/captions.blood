@@ -1,0 +1,228 @@
+namespace loom
+
+@derive(std.Json)
+struct CaptionSearch { video: str }
+
+@derive(std.Json)
+struct CaptionFile { path: str, label: str, language: str = "", delivery: str = "" }
+
+@derive(std.Json)
+struct CaptionMatches { files: Vec<CaptionFile> = [], truncated: bool = false, downloaded: str = "" }
+
+struct Captions {
+    running: bool = false
+    loading: bool = false
+    open: bool = false
+    online: bool = false
+    downloading: bool = false
+    target: str = ""
+    filter: str = ""
+    generation: u64 = 0
+    index: u64 = 0
+    matches: CaptionMatches = CaptionMatches {}
+    notice: str = ""
+}
+
+enum CaptionAction { Align, Find, Cancel, Previous, Next, Load(u64, u64), Online, Target(str), Search, Filter(str), Page(u64) }
+
+fn can_find_captions(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.player.running && is_local_media_path(s.playing)
+}
+
+fn caption_browser_open(s: State) -> bool {
+    s.captions.open && s.captions.generation == s.generation &&
+        (if s.captions.online { can_search_subtitles(s) } else { can_find_captions(s) })
+}
+
+fn caption_extension(path: str) -> bool {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "sup" | "smi" | "ttml" => true
+        _ => false
+    }
+}
+
+// A file can disappear or become a symlink between discovery and selection.
+priv fn caption_readable(path: str) -> bool needs { std.sys.Fs } {
+    if !is_local_media_path(path) || path.contains("\0") || !caption_extension(path) { return false }
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind == .File && info.len > 0 && info.len <= 67108864 && std.sys.Fs.resolve(path)? == path
+    } catch { _ => false }
+}
+
+// sub-add is asynchronous in both mpv hosts. Keep the current results
+// available for retry until the decoder confirms the selected file.
+fn submit_caption(mut s: State, path: str, label: str) needs { Player, WorkerHost } {
+    if s.locked || s.prefs.child || !s.player.running { return }
+    let id = s.player.caption_request + 1
+    let frame = subtitle_add_command(path, label, id)
+    if frame == "" || Player.write(frame) != 1 {
+        if s.captions.open { s.captions.notice = "Could not load these subtitles." }
+        else { s.status = "Could not load these subtitles." }
+        return
+    }
+    cancel_caption_alignment(mut s.player)
+    s.player.captions_applied = true
+    s.player.caption_request = id
+    s.player.caption_result = .None
+    s.captions.loading = true
+    s.captions.notice = ""
+}
+
+fn caption_load_poll(mut s: State) -> bool {
+    if !s.captions.loading { return false }
+    if !s.player.running || s.captions.generation != s.generation || s.locked || s.prefs.child {
+        s.captions = Captions {}
+        return true
+    }
+    let .Some(loaded) = s.player.caption_result else { return false }
+    s.player.caption_result = .None
+    s.captions.loading = false
+    if loaded { s.captions = Captions {} }
+    else if s.captions.open {
+        s.captions.notice = if s.captions.online { "Could not load these subtitles. Try another release." }
+            else { "Could not load these subtitles. Choose another file." }
+    } else { s.status = "Could not load these subtitles." }
+    true
+}
+
+fn captions_action(mut s: State, move msg: CaptionAction) needs { WorkerHost, Player, std.sys.Fs } {
+    if msg is .Align { start_caption_alignment(mut s); return }
+    if msg is .Online {
+        if !can_search_subtitles(s) || (caption_browser_open(s) && s.captions.online) { return }
+        if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+        s.captions = Captions { online: true, open: true, generation: s.generation, target: subtitle_target(s) }
+        return
+    }
+    if msg is .Find {
+        if !can_find_captions(s) { return }
+        let request = CaptionSearch { video: s.playing.clone() }
+        s.captions = Captions { open: true, generation: s.generation }
+        s.captions.running = WorkerHost.start(SLOT_SUBTITLES, "captions", std.json.encode(request)) == 1i32
+        if !s.captions.running { s.captions.notice = "Could not start the subtitle search." }
+        return
+    }
+    if !caption_browser_open(s) || (s.captions.loading && !(msg is .Cancel)) { return }
+    let count = s.captions.matches.files.len()
+    match move msg {
+        .Align | .Find | .Online => {}
+        .Target(input) => if s.captions.online && !s.captions.running {
+            s.captions.target = move input
+            s.captions.matches = CaptionMatches {}
+            s.captions.notice = ""
+        }
+        .Filter(query) => if s.captions.online { s.captions.filter = move query; s.captions.index = 0 }
+        .Page(start) => if s.captions.online && start < count { s.captions.index = start }
+        .Search => if s.captions.online && !s.captions.running {
+            let target = s.captions.target.trim().clone()
+            if !valid_subtitle_target(target) {
+                s.captions.notice = "Enter an IMDb ID, with season and episode for a series."
+                return
+            }
+            s.captions.matches = CaptionMatches {}
+            s.captions.filter = ""
+            s.captions.index = 0
+            begin_subtitle_request(mut s.captions, "search", move target)
+        }
+        .Cancel => {
+            if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+            s.captions = Captions {}
+        }
+        .Previous => if s.captions.index > 0 { s.captions.index -= 1 }
+        .Next => if s.captions.index + 1 < count { s.captions.index += 1 }
+        .Load(generation, index) => {
+            if generation != s.generation || index >= count { return }
+            if s.captions.running { return }
+            if s.captions.online {
+                let delivery = s.captions.matches.files[index].delivery.clone()
+                if delivery != "" {
+                    s.captions.index = index
+                    begin_subtitle_request(mut s.captions, "download", move delivery)
+                }
+                return
+            }
+            let path = s.captions.matches.files[index].path.clone()
+            if !caption_readable(path) {
+                s.captions.notice = "This file changed or is unavailable. Search again."
+                s.captions.matches = CaptionMatches {}
+                return
+            }
+            submit_caption(mut s, path, "")
+        }
+    }
+}
+
+fn captions_poll(mut s: State) -> bool needs { WorkerHost, Player, std.sys.Fs } {
+    if s.captions.loading { return caption_load_poll(mut s) }
+    if !s.captions.open { return false }
+    if !caption_browser_open(s) || (s.captions.online && s.player.section != 2) {
+        if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+        s.captions = Captions {}
+        return true
+    }
+    if !s.captions.running { return false }
+    match worker_poll(SLOT_SUBTITLES) {
+        .Running => return false
+        .Failed => s.captions.notice = if s.captions.online {
+            if s.captions.downloading { "Could not download these subtitles. Try another release." }
+            else { "OpenSubtitles could not complete the search. Try again later." }
+        } else { "Could not read the video folder." }
+        .Done(text) => {
+            try {
+                let matches = std.json.decode<CaptionMatches>(text)?
+                if s.captions.online && s.captions.downloading {
+                    let i = s.captions.index
+                    if i < s.captions.matches.files.len() && caption_readable(matches.downloaded) {
+                        let file = s.captions.matches.files[i]
+                        let label = "${file.language} · ${file.label}"
+                        submit_caption(mut s, matches.downloaded, label)
+                    } else { s.captions.notice = "The downloaded subtitle file is unavailable." }
+                    s.captions.running = false
+                    return true
+                }
+                if s.captions.online && matches.files.len() == 0 {
+                    s.captions.notice = "No subtitles found for this title."
+                } else if matches.files.len() == 0 {
+                    s.captions.notice = if matches.truncated { "Search limit reached. Use Add file." }
+                        else { "No matching subtitles beside this video or in subtitle folders." }
+                }
+                s.captions.matches = move matches
+            } catch { _ => s.captions.notice = "Could not read the subtitle results." }
+        }
+    }
+    s.captions.running = false
+    true
+}
+
+fn captions_panel(s: State, mut v: ui.View<Msg>) {
+    if !caption_browser_open(s) { return }
+    if s.captions.online { online_subtitle_panel(s, mut v); return }
+    let c = s.captions
+    let count = c.matches.files.len()
+    let text = type_style(mut v, 12.0, white_overlay(0.72), false)
+    v.col("files", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Local subtitle files")
+        if c.loading {
+            v.text("loading", "Loading subtitles…", text)
+        } else if c.running {
+            v.text("finding", "Looking for local subtitles…", text)
+            tray_action(mut v, "cancel", "Cancel", .Captions(.Cancel))
+        } else {
+            if count > 0 {
+                if c.notice != "" { v.text_box("notice", c.notice, .Fill, .Hug, text) }
+                let card = tray_card(mut v)
+                v.col("matches", ui.Box { style: card }) { mut v =>
+                    for i in 0..count {
+                        let file = c.matches.files[i]
+                        tray_choice(s, mut v, "file-$i", file.label, "", false, .Captions(.Load(c.generation, i)))
+                    }
+                }
+                if c.matches.truncated { v.text("limit", "Use Add subtitle file for more results.", text) }
+            } else {
+                v.text_box("notice", c.notice, .Fill, .Fixed(40.0), text)
+            }
+            tray_action(mut v, "retry", "Search again", .Captions(.Find))
+            tray_action(mut v, "add", "Add subtitle file", .AddSubtitle)
+        }
+    }
+}

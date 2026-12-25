@@ -1,0 +1,163 @@
+namespace loom
+
+@derive(Copy)
+enum SubtitleRange {
+    Height, Opacity, Timing
+    Channel(bool, u32, u32)
+}
+
+fn subtitle_channel(rgb: u32, factor: u32, next: u32) -> u32 {
+    rgb - (rgb / factor % 256) * factor + next * factor
+}
+
+fn subtitle_range_action(range: SubtitleRange, value: u64) -> Msg {
+    match range {
+        .Height => .Transport(.Appearance(.Position(100 - value)))
+        .Opacity => .Transport(.Appearance(.Opacity(30 + value * 5)))
+        .Timing => .Transport(.CaptionDelay(value.to_i64() * sync_step(true) - sync_limit(true)))
+        .Channel(boxed, rgb, factor) => .Transport(.Appearance(.Color(boxed, subtitle_channel(rgb, factor, value.to_u32()))))
+    }
+}
+
+fn subtitle_range_target(fraction: f32, limit: u64) -> u64 {
+    std.f32.round(ui.clamp01(fraction) * limit.to_f32()).to_u64()
+}
+
+// The fixed 360pt tray has a divider, two 20pt margins and two nested
+// 12pt insets. Lay the handle and position marks out on that same axis.
+priv fn subtitle_ruler(s: State, mut v: ui.View<Msg>, title: str, range: SubtitleRange,
+    amount: str, value: u64, limit: u64, default_value: u64) {
+    let name = type_style(mut v, 14.0, white_overlay(0.80), false)
+    let changed = if range is .Timing { s.player.sub_delay != 0 } else { value != default_value }
+    let text = type_style(mut v, 14.0, if changed { accent(s) } else { ink() }, false)
+    let fraction = if range is .Timing {
+        ui.clamp01((s.player.sub_delay.to_f32() + 10000.0) / 20000.0)
+    } else { value.to_f32() / limit.to_f32() }
+    let current = s.player.subtitle_style
+    let center = 5.0 + 261.0 * fraction
+    v.col(title, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("header", ui.Box { align: .Center, h: .Fixed(24.0), gap: 8.0 }) { mut v =>
+            v.text("title", title, name)
+            v.space()
+            v.text("value", amount, text)
+            if changed {
+                let reset = control_style(mut v, "reset", ui.Style { bg: .Some(white_overlay(0.08)), hover_bg: .Some(white_overlay(0.15)), radius: 6.0 })
+                v.row("reset", ui.Box { style: reset, w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                    glyph(s, mut v, "undo", "rotate-ccw", 14.0)
+                }
+                v.on_click(subtitle_range_action(range, default_value))
+                v.describe(0u8, "Reset $title")
+            }
+        }
+        v.stack("slider", ui.Box { w: .Fill, h: .Fixed(24.0) }) { mut v =>
+            let owner = v.scope_id().child("action")
+            let target = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.button_box("action", title, .Fill, .Fill, target, subtitle_range_action(range, default_value))
+            v.describe(0u8, "$title $amount")
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel {
+                    if range is .Timing { return .None }
+                    return .Some(.Transport(.Appearance(.CancelDrag)))
+                }
+                let next = subtitle_range_target(ev.ratio_x(), limit)
+                if ev.kind is .Move && next == value { return .None }
+                let message = subtitle_range_action(range, next)
+                // Apply each drag sample to the player, saving the profile
+                // only once the user releases the handle.
+                if !(ev.kind is .End) && message is .Transport(.Appearance(edit)) {
+                    return .Some(.Transport(.Appearance(.Preview(edited_subtitle_style(current, edit)))))
+                }
+                .Some(move message)
+            })
+            let before = scrub_step(value, limit, 1, false)
+            let after = scrub_step(value, limit, 1, true)
+            v.on_key(.Left, ui.Mods {}, subtitle_range_action(range, before))
+            v.on_key(.Down, ui.Mods {}, subtitle_range_action(range, before))
+            v.on_key(.Right, ui.Mods {}, subtitle_range_action(range, after))
+            v.on_key(.Up, ui.Mods {}, subtitle_range_action(range, after))
+            v.on_key(.Home, ui.Mods {}, subtitle_range_action(range, 0))
+            v.on_key(.End, ui.Mods {}, subtitle_range_action(range, limit))
+            v.stack("visual", ui.Box.fill()) { mut v =>
+                v.decorative()
+                let rail = v.style(ui.Style { bg: .Some(white_overlay(0.14)), corners: .Capsule })
+                let fill = v.style(ui.Style { bg: .Some(accent(s)), corners: .Capsule })
+                let mark = v.style(ui.Style { bg: .Some(white_overlay(0.65)), radius: 1.0 })
+                let thumb = v.style(ui.Style { bg: .Some(ink()), corners: .Capsule, focus_for: owner,
+                    shadow_alpha: 0.4, shadow_blur: 3.0, shadow_dy: 1.0 })
+                v.row("track", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
+                    v.rect("rail", ui.Box { h: .Fixed(10.0), w: .Fill, style: rail })
+                }
+                let origin = 5.0 + 261.0 * default_value.to_f32() / limit.to_f32()
+                let left = std.num.min<f32>(origin, center)
+                let width = std.num.max<f32>(origin, center) - left
+                if width > 0.0 {
+                    v.row("offset", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left } }) { mut v =>
+                        v.rect("fill", ui.Box { h: .Fixed(10.0), w: .Fixed(width), style: fill })
+                    }
+                }
+                if range is .Height {
+                    let marks = [4.0f32, 8.0f32, 14.0f32]
+                    for i in 0..marks.len() {
+                        let x = 4.0 + 261.0 * marks[i] / 40.0
+                        v.row("mark-$i", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
+                            v.rect("tick", ui.Box { h: .Fixed(6.0), w: .Fixed(2.0), style: mark })
+                        }
+                    }
+                }
+                v.row("thumb", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: center - 5.0 } }) { mut v =>
+                    v.rect("grip", ui.Box { h: .Fixed(16.0), w: .Fixed(10.0), style: thumb })
+                }
+            }
+        }
+    }
+}
+
+priv fn subtitle_swatch(s: State, mut v: ui.View<Msg>, name: str, rgb: u32, id: u64) {
+    let selected = s.player.subtitle_edit == id || s.player.subtitle_edit == id + NATIVE_PICKER
+    let label = type_style(mut v, 14.0, white_overlay(0.90), false)
+    let color = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)), radius: 6.0, border_w: 2.0,
+        border: .Some(if selected { accent(s) } else { white_overlay(0.3) }) })
+    let style = control_style(mut v, name, ui.Style { radius: 6.0, hover_bg: .Some(white_overlay(0.08)) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style }) { mut v =>
+        v.rect("color", ui.Box { style: color, w: .Fixed(32.0), h: .Fixed(32.0) })
+        v.text("label", name, label)
+    }
+    v.on_click(.Transport(.Appearance(.Picker(id))))
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, "$name color")
+}
+
+fn subtitle_fine_controls(s: State, mut v: ui.View<Msg>, style: SubtitleStyle) {
+    let label = type_style(mut v, 14.0, white_overlay(0.90), false)
+    settings_line(mut v, "divider")
+    v.col("controls", ui.Box { pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
+        v.row("colors", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("label", "Colors", .Fill, .Fixed(20.0), label)
+            subtitle_swatch(s, mut v, "Text", style.text_rgb, 1)
+            if style.preset != SUB_OUTLINE { subtitle_swatch(s, mut v, "Box", style.box_rgb, 2) }
+        }
+        if s.player.subtitle_edit == 1 || s.player.subtitle_edit == 2 {
+            let boxed = s.player.subtitle_edit == 2
+            let rgb = if boxed { style.box_rgb } else { style.text_rgb }
+            let hex = subtitle_color(rgb, 100)
+            let name = if boxed { "Box" } else { "Text" }
+            v.text("rgb", "$name #${hex[3u64..]}", label)
+            let factors = [65536u32, 256u32, 1u32]
+            let channels = ["Red", "Green", "Blue"]
+            for i in 0..channels.len() {
+                let value = (rgb / factors[i] % 256).to_u64()
+                subtitle_ruler(s, mut v, channels[i], .Channel(boxed, rgb, factors[i]), "$value", value, 255, if boxed { 0 } else { 255 })
+            }
+        }
+        if !s.prefs.child && external_caption_selected(s) {
+            let ms = std.num.clamp<i64>(s.player.sub_delay, -sync_limit(true), sync_limit(true))
+            let value = ((ms + sync_limit(true) + sync_step(true) / 2) / sync_step(true)).to_u64()
+            subtitle_ruler(s, mut v, "Timing", .Timing, sync_offset_text(ms), value, 80, 40)
+            caption_alignment_controls(s, mut v)
+        }
+        let height = std.num.min<u64>(40, 100 - style.position)
+        subtitle_ruler(s, mut v, "Height", .Height, "$height%", height, 40, 4)
+        if style.preset == SUB_SOFT {
+            subtitle_ruler(s, mut v, "Box opacity", .Opacity, "${style.opacity}%", (style.opacity - 30) / 5, 8, 8)
+        }
+    }
+}

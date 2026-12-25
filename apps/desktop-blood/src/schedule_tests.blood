@@ -1,0 +1,113 @@
+namespace loom
+
+test "quick sync uses the desktop intervals and never runs early" {
+    let s = sample_state()
+    s.prefs.roots = ["/fiction"]
+    for hours in [6u64, 12, 24, 72, 168] {
+        assert sync_interval_label(hours) != ""
+        s.prefs.sync_hours = hours
+        let end = 100 + hours * 3600000
+        assert !sync_due(mut s, 100)
+        assert !sync_due(mut s, end - 1)
+        assert sync_due(mut s, end)
+        assert !sync_due(mut s, end + 1)
+    }
+    for value in [0u64, 1, 999] {
+        s.prefs.sync_hours = value
+        assert !sync_due(mut s, 100)
+        assert !sync_due(mut s, 10000000000)
+    }
+}
+
+test "quick sync defers through playback and jobs and coalesces missed intervals" {
+    let s = sample_state()
+    s.prefs.roots = ["/fiction"]
+    s.prefs.sync_hours = 6
+    assert !sync_due(mut s, 1)
+    s.playing = "/fiction/approved.mp4"
+    assert !sync_due(mut s, 22000000)
+    s.playing = ""
+    s.organize.applying = true
+    assert !sync_due(mut s, 44000000)
+    s.organize.applying = false
+    s.importer.running = true
+    assert !sync_due(mut s, 66000000)
+    s.importer.running = false
+    assert sync_due(mut s, 66000001)
+    assert !sync_due(mut s, 66000002)
+    s.scan.active = true
+    assert !sync_due(mut s, 88000000)
+    s.scan.active = false
+    assert !sync_due(mut s, 88000001)
+}
+
+test "quick sync does not cross access boundaries or follow clock resets" {
+    let s = sample_state()
+    s.prefs.sync_hours = 6
+    assert !sync_due(mut s, 1)
+    s.prefs.roots = ["/fiction"]
+    assert !sync_due(mut s, 22000000)
+    s.locked = true
+    assert !sync_due(mut s, 44000000)
+    assert !profile_permits(s, .Settings(.QuickSync))
+    assert !profile_permits(s, .Settings(.SyncInterval(24)))
+    s.locked = false
+    s.prefs.child = true
+    assert !sync_due(mut s, 66000000)
+    assert !profile_permits(s, .Settings(.QuickSync))
+    assert !profile_permits(s, .Settings(.SyncInterval(24)))
+    s.prefs.child = false
+    assert !sync_due(mut s, 88000000)
+    s.profile_generation += 1
+    assert !sync_due(mut s, 110000000)
+    assert !sync_due(mut s, 1)
+    assert !sync_due(mut s, 0)
+    assert !sync_due(mut s, 22000000)
+}
+
+test "quick sync runs a local folder scan and remains available when the schedule is off" {
+    provide { std.sys.MemFs } {
+        let s = sample_state()
+        std.sys.write_text("Afterlight.mkv", "sample")?
+        s.prefs.roots = ["."]
+        s.prefs.sync_hours = 6
+        poll_sync_schedule(mut s, 10)
+        assert !s.scan.active
+        poll_sync_schedule(mut s, 21600010)
+        assert s.scan.active
+        advance_scan(mut s)
+        assert !s.scan.active && s.items.len() == 1
+        assert s.items[0].title == "Afterlight"
+        s.prefs.sync_hours = 0
+        std.sys.write_text("Drift.mkv", "sample")?
+        poll_sync_schedule(mut s, 50000000)
+        assert !s.scan.active
+        quick_sync(mut s)
+        assert s.scan.active
+        advance_scan(mut s)
+        assert s.items.len() == 2
+    }
+}
+
+test "backup schedules follow their profile and unsupported intervals fail validation" {
+    let p = std.json.decode<Preferences>("{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":80}")?
+    assert p.sync_hours == 72
+    p.sync_hours = 0
+    activate_profile(mut p, LocalProfile { profile: "Second", sync_hours: 12 })
+    let restored = std.json.decode<Preferences>(std.json.encode(p))?
+    assert restored.sync_hours == 12
+    assert restored.others[0].sync_hours == 0
+    provide { std.sys.MemFs } {
+        p.others[0].sync_hours = 8
+        std.sys.write_text("bad-interval.json", std.json.encode(p))?
+        assert read_backup("bad-interval.json") is .None
+    }
+}
+
+test "automatic sync choices fit in library settings" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.expanded = SYNC_OPTIONS
+    check_layout(s, 920.0, 640.0)
+    check_layout(s, 1280.0, 900.0)
+}

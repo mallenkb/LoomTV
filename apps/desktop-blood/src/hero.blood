@@ -1,0 +1,558 @@
+namespace loom
+
+// Home has a responsive height. Title details reserve their own shorter frame.
+fn hero_frame_height(viewport: f32, detail: bool) -> f32 {
+    if detail { return std.num.max<f32>(600.0, viewport * 0.48) }
+    std.num.clamp<f32>(viewport * 0.76, 608.0, 691.2)
+}
+
+// The desktop allows 10% of the 1440px content frame on either side.
+fn hero_art_width(viewport: f32, rail: f32 = 80.0) -> f32 {
+    std.num.min<f32>(1728.0, viewport - rail)
+}
+
+fn hero_height(mut v: ui.View<Msg>) -> f32 { hero_frame_height(v.height(), false) }
+
+// Continue watching takes priority. Otherwise Modern Home chooses up to six
+// titles from the first populated category in anime, series, movie order.
+priv fn hero_items(s: State) -> Vec<u64> {
+    if s.locked || s.prefs.layout.classic_home { return [] }
+    let home = s.browse
+    if !s.prefs.featured_mode && home.continuing.len() > 0 { return [home.continuing[0]] }
+    let candidates = if home.anime.len() > 0 { home.anime }
+        else if home.series.len() > 0 { home.series } else { home.movies }
+    let picks = Vec.new<u64>()
+    for i in candidates {
+        if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { continue }
+        picks.push(i)
+        if picks.len() == 6 { break }
+    }
+    move picks
+}
+
+// The frame loop only reads the six cached indices.
+fn select_heroes(mut s: State) {
+    s.browse.heroes = hero_items(s)
+    s.browse.featured = if s.browse.heroes.len() == 0 { .None } else { .Some(s.browse.heroes[0]) }
+}
+
+fn hero_select(mut s: State, i: u64) {
+    if s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) || i >= s.items.len() { return }
+    if s.prefs.child && !child_item(s, i) { return }
+    for index in s.browse.heroes {
+        if index == i { s.browse.featured = .Some(i); return }
+    }
+}
+
+// The artwork itself is not a control, so hover needs the presented
+// rectangle. Keyboard focus instead follows the actual control ancestry.
+fn hero_engaged(s: State, scene: ui.Scene<Msg>) -> bool {
+    let hero = ui.key("loom").child("stage").child("desktop").child("body")
+        .child("surface").child(page_scroll_key(s)).child("hero")
+    let .Some(area) = scene.rect_of(hero) else { return false }
+    if scene.eph.pointer_x >= 0.0 && scene.eph.pointer_y >= 0.0 &&
+        area.contains(scene.eph.pointer_x, scene.eph.pointer_y) { return true }
+    let focus = scene.focused()
+    if focus.is_none() { return false }
+    let .Some(index) = scene.slab.v.decl.find(focus) else { return false }
+    let node = index.to_u64()
+    while scene.slab.v.decl.id[node] != hero {
+        let parent = scene.slab.v.decl.parent[node].to_u64()
+        if parent >= node { return false }
+        node = parent
+    }
+    true
+}
+
+// A zero clock represents a pause. Returning from a pause starts a full interval.
+fn advance_hero(mut s: State, now: u64) -> bool {
+    if now == 0 || s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) ||
+        s.searching || s.filters || s.profile_menu || s.commands.active || s.playing != "" ||
+        s.scan.active || s.browse.heroes.len() < 2 {
+        s.hero_started_ms = 0
+        return false
+    }
+    if s.hero_started_ms == 0 || now < s.hero_started_ms {
+        s.hero_started_ms = now
+        return false
+    }
+    if now - s.hero_started_ms < 8000 { return false }
+    s.hero_started_ms = now
+    let .Some(current) = s.browse.featured else { return false }
+    for j in 0..s.browse.heroes.len() {
+        if s.browse.heroes[j] != current { continue }
+        let next = s.browse.heroes[(j+1) % s.browse.heroes.len()]
+        hero_select(mut s, next)
+        return s.browse.featured == .Some(next)
+    }
+    false
+}
+
+priv fn hero_label(s: State, i: u64) -> str {
+    let item = s.items[i]
+    let label = if is_anime(s, i) { "Anime" } else if item.kind == "Series" { "TV Show" } else { "Movie" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        for j in 0..info.genres.len() {
+            if j == 2 { break }
+            label.push(" · ")
+            label.push(info.genres[j])
+        }
+    }
+    move label
+}
+
+priv fn hero_summary(s: State, i: u64) -> str {
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.summary != "" { return info.summary.clone() }
+    }
+    let item = s.items[i]
+    if item.episode != "" { return "${item.episode}    ${episode_label(s, i)}" }
+    if item.description != "" && item.description != media_name(item.path) { return item.description.clone() }
+    if s.prefs.child { return "" }
+    "Open details to find a summary, cast and artwork."
+}
+
+priv fn hero_text(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), clip_children: true })
+}
+
+priv fn hero_badge(mut v: ui.View<Msg>, key: str, label: str) {
+    let badge = v.style(ui.Style {
+        radius: 5.0, border_w: 1.0, border: .Some(white_overlay(0.65)),
+        bg: .Some(white_overlay(0.10))
+    })
+    let small = hero_text(mut v, 11.0, ui.FACE_MEDIUM, ink())
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: badge }) { mut v =>
+        v.text("label", label, small)
+    }
+}
+
+// Keep copy on a 1.45em rhythm independently of the host's default
+// multiline leading. Let the text renderer handle unbroken runs and scripts
+// where a word boundary is not marked by a space.
+priv fn hero_break(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> u64 {
+    let last = 0u64
+    for i in 0..std.num.min<u64>(text.len(), 512) {
+        if text.byte(i) != ' ' && text.byte(i) != 10 { continue }
+        if v.measure_text(text[..i], font) > width { return last }
+        if text.byte(i) == 10 { return i }
+        last = i
+    }
+    if text.len() < 512 && v.measure_text(text, font) <= width { return text.len() }
+    last
+}
+
+priv fn hero_line(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, width: f32, height: f32, top: f32) {
+    // The narrow shadow follows the glyphs. The wider one fades across
+    // the line so the copy stays legible over bright artwork.
+    let shade = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0, 0.75)), clip_children: true })
+    let diffuse = v.style(ui.Style { radius: height * 0.3, shadow_blur: 16.0, shadow_dy: 2.0, shadow_alpha: 0.44 })
+    let span = std.num.min<f32>(width, v.measure_text(text, font))
+    let white = v.style(ui.Style { font, color: .Some(ink()), clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        v.row("ambient", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.rect("glow", ui.Box { w: .Fixed(span), h: .Fixed(height * 0.56), style: diffuse })
+        }
+        v.row("shadow", ui.Box { h: .Fill, pad: ui.Insets { top: top + 1.5, bottom: 1.5 } }) { mut v =>
+            v.text_box("ink", text, .Fill, .Fill, shade)
+            v.decorative()
+        }
+        v.row("copy", ui.Box { h: .Fill, pad: ui.Insets { top, bottom: 2.0 } }) { mut v =>
+            v.text_box("label", text, .Fill, .Fill, white)
+        }
+    }
+}
+
+priv fn hero_synopsis(mut v: ui.View<Msg>, summary: str, width: f32, size: f32) {
+    let font = ui.Font.sized(size, ui.FACE_REGULAR)
+    let line = size * 1.45
+    let text = summary.trim()
+    let split = hero_break(mut v, text, width, font)
+    // Start the glyphs halfway into the pixel without changing line breaks.
+    v.col("summary", ui.Box { w: .Fixed(width + 0.5), h: .Fixed(line*2.0), pad: ui.Insets { left: 0.5 } }) { mut v =>
+        if split == 0 { hero_line(mut v, "run", text, font, width, line*2.0, 1.0) }
+        else {
+            hero_line(mut v, "first", text[..split], font, width, line, 0.0)
+            if split < text.len() { hero_line(mut v, "second", text[split..].trim(), font, width, line, 0.0) }
+        }
+    }
+}
+
+priv fn hero_metadata(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 23.2)
+    let font = ui.Font.sized(size + 0.0625, ui.FACE_SEMIBOLD)
+    let genres = hero_label(s, i)
+    let genre_width = std.num.min<f32>(v.measure_text(genres, font) + 0.5, v.width() * 0.45)
+    let mark = v.style(ui.Style {
+        radius: 16.0, border_w: 1.0, border: .Some(white_overlay(0.78)),
+        bg: .Some(ui.Color.from_rgb(0, 0.48))
+    })
+    v.row("metadata", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("provider", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: mark, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "type", if s.items[i].kind == "Series" { "tv" } else { "clapperboard" }, 16.0)
+        }
+        hero_line(mut v, "genres", genres, font, genre_width, size*1.45, 0.0)
+        if !detail { hero_badge(mut v, "format", if s.items[i].kind == "Series" { "TV Show" } else { "Movie" }) }
+        if title_for_item(s, i) is .Some(t) {
+            let rating = s.titles.titles[t].content_rating
+            if rating != "" { hero_badge(mut v, "certification", rating) }
+        }
+    }
+}
+
+fn hero_runtime(minutes: u64) -> str {
+    if minutes == 0 { return "" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes % 60 == 0 { return "${minutes/60}h" }
+    "${minutes/60}h ${minutes%60}m"
+}
+
+priv fn hero_stats(s: State, i: u64, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    let size = std.num.clamp<f32>(v.width() * 0.012, 15.2, 19.2)
+    let text = hero_text(mut v, size, ui.FACE_SEMIBOLD, white_overlay(0.72))
+    let gold = hero_text(mut v, size, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xf5c451, 1.0))
+    let year = item.year.clone()
+    let score: u64 = 0
+    let duration = ""
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if year == "" { year = info.year.clone() }
+        if s.prefs.layout.show_ratings { score = info.rating }
+        if s.detail is .Some(_) {
+            duration = info.runtime.clone()
+            if duration == "" && item.kind == "Movie" { duration = hero_runtime(info.media.duration / 60) }
+        }
+    }
+    if item.kind == "Movie" && s.detail is .Some(_) {
+        for record in s.prefs.history {
+            if record.path != item.path || record.duration_seconds == 0 { continue }
+            duration = hero_runtime(record.duration_seconds / 60)
+            break
+        }
+    }
+    v.row("stats", ui.Box { align: .Center, gap: 8.0, h: .Fixed(22.0), pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+        if score > 0 {
+            v.row("rating", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                glyph(s, mut v, "star", "star", 16.0)
+                v.text("score", rating_text(score), gold)
+            }
+            if year != "" { v.text("separator", "•", text) }
+        }
+        if year != "" { v.text("year", year, text) }
+        if duration != "" {
+            if year != "" || score > 0 { v.text("dot", "•", text) }
+            v.text("runtime", duration, text)
+        }
+        if item.episode != "" { v.text("episode", item.episode, text) }
+    }
+}
+
+priv fn hero_pager(s: State, i: u64, mut v: ui.View<Msg>) {
+    let picks = s.browse.heroes
+    if picks.len() < 2 { return }
+    v.row("pager", ui.Box { w: .Hug, h: .Fixed(56.0), align: .Center }) { mut v =>
+        for n in 0..picks.len() {
+            let target = picks[n]
+            let active = target == i
+            let weight = v.spring("page$n", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+            let hot = v.hover_within(v.scope_id().index(n))
+            let hover = v.spring("hover-$n", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+            let mark = v.style(ui.Style {
+                radius: 3.0, bg: .Some(white_overlay(0.30 + 0.70*std.num.max<f32>(weight, hover)))
+            })
+            let w: f32 = 6.0 + 26.0*weight
+            v.row_ix(n, ui.Box { w: .Fixed(w+8.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Hero(target))
+                v.describe(if active { ui.SELECTED } else { 0u8 }, "Show ${display_title(s, target)}")
+                v.rect("dot", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: mark })
+            }
+        }
+    }
+}
+
+priv fn hero_segment(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg) {
+    let hover = control_style(mut v, key, ui.Style {
+        radius: 8.0, bg: .Some(ui.Color.from_rgb(0, 0.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0, 0.4)), pressed_bg: .Some(ui.Color.from_rgb(0, 0.55))
+    })
+    v.row(key, ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+        glyph(s, mut v, "icon", name, if key == "watched" { 24.0 } else { 20.0 })
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+priv fn hero_actions(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let path = s.items[i].path
+    let saved = saved_in_library(s.prefs, path)
+    let seen = watched(s.prefs, path)
+    // The Home group sits over the dark gradient. Frost there also samples
+    // its white Play sibling, leaving a bright halo on the first segment.
+    let group = v.style(ui.Style {
+        overlay: true, blocks_input: false, frost: if detail { 0.48 } else { 0.0 },
+        radius: 28.0, clip_children: true, bg: .Some(white_overlay(0.10))
+    })
+    let divider = v.style(ui.Style { bg: .Some(white_overlay(0.20)) })
+    v.row("actions", ui.Box { w: .Hug, h: .Fixed(56.0), style: group, align: .Center }) { mut v =>
+        hero_segment(s, mut v, "list", if saved { "bookmark-fill" } else { "bookmark" },
+            if saved { "Remove from My List" } else { "Add to My List" }, .Bookmark(i))
+        v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fixed(28.0), style: divider })
+        hero_segment(s, mut v, "watched", if seen { "eye-fill" } else { "eye" },
+            if seen { "Mark unwatched" } else { "Mark watched" }, .Watched(i))
+        if !detail {
+            v.rect("divider-2", ui.Box { w: .Fixed(1.0), h: .Fixed(28.0), style: divider })
+            hero_segment(s, mut v, "details", "circle-help", "Open details", .Detail(i))
+        }
+    }
+}
+
+priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    let resume = resume_seconds(s.prefs, s.items[i].path)
+    let label = if detail && resume > 0 { "Resume" } else { "Play" }
+    let bg = if detail { accent(s) } else { ui.Color.from_rgb(0xffffff, 1.0) }
+    let style = control_style(mut v, "play", ui.Style { radius: 28.0, clip_children: true, bg: .Some(bg),
+        hover_bg: .Some(if detail { bg.mix_srgb(ink(), 0.18) } else { ui.Color.from_rgb(0xe5e5e5, 1.0) }), pressed_bg: .Some(bg.mix_srgb(black(), 0.20)) })
+    let fg = if detail { accent_label(s.prefs.accent_rgb) } else { black() }
+    let strong = hero_text(mut v, 16.0, ui.FACE_SEMIBOLD, fg)
+    let small = hero_text(mut v, 11.0, ui.FACE_MEDIUM, fg.mix_srgb(bg, 0.26))
+    let compact = detail && compact_detail(mut v)
+    let width: f32 = if compact {
+        v.width() - sidebar_width(s) - 2.0*(frame_inset(s, mut v) + 24.0) - 64.0
+    } else if detail { 200.0 } else { 128.0 }
+    let duration: u64 = 0
+    if detail && resume > 0 {
+        for entry in s.prefs.history {
+            if entry.path == s.items[i].path { duration = entry.duration_seconds; break }
+        }
+    }
+    v.stack("play", ui.Box { w: .Fixed(width), h: .Fixed(56.0), style }) { mut v =>
+        v.on_click(.Play(i))
+        v.describe(0u8, "$label ${display_title(s, i)}")
+        if duration > resume {
+            // The desktop darkens the accent by 20% in sRGB. Convert that
+            // ratio to a linear-light overlay so hover still shows through.
+            let peak = std.num.max<f32>(bg.r, std.num.max<f32>(bg.g, bg.b))
+            let dim = bg.mix_srgb(ui.Color.from_rgb(0, 1.0), 0.20)
+            let target = std.num.max<f32>(dim.r, std.num.max<f32>(dim.g, dim.b))
+            let opacity: f32 = if peak > 0.0 { 1.0 - target / peak } else { 0.20 }
+            let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, opacity)) })
+            let progress = width * resume.to_f32() / duration.to_f32()
+            v.rect("played", ui.Box { w: .Fixed(progress), h: .Fill, style: fill })
+        }
+        v.row("caption", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            glyph(s, mut v, "icon", if fg == ink() { "play" } else if detail { "play-black" } else { "clapperboard-black" }, if detail { 28.0 } else { 20.0 })
+            if !compact {
+                v.col("labels", ui.Box { w: if detail { .Fixed(112.0) } else { .Hug } }) { mut v =>
+                    v.text("label", label, strong)
+                    if duration > resume {
+                        let position = std.num.max<u64>(1, (resume + 30) / 60)
+                        let total = std.num.max<u64>(1, (duration + 30) / 60)
+                        v.text("position", "${position}m of ${total}m", small)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn current_heading(s: State) -> str {
+    if s.locked || s.prefs.layout.classic_home || !is_shelf_view(s) || s.detail is .Some(_) { return "" }
+    let .Some(selected) = s.browse.featured else { return "" }
+    let i = s.posters.motion.previous_item ?? selected
+    if i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
+    let title = display_title(s, i)
+    let split = title.find(":") ?? title.len()
+    if split > 0 && split+1 < title.len() { return title[..split].trim().clone() }
+    title.clone()
+}
+
+priv fn home_copy(s: State, i: u64, inset: f32, reveal: f32, exiting: bool, mut v: ui.View<Msg>) {
+    let width = v.width() - sidebar_width(s) - 2.0 * inset
+    let title_size = std.num.clamp<f32>(v.width() * 0.042, 36.0, 60.0)
+    let summary_size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 24.8)
+    let heading = hero_text(mut v, title_size, ui.FACE_BOLD, accent(s))
+    let title = display_title(s, i)
+    let split = title.find(":") ?? title.len()
+    let label = current_heading(s)
+    let logo = poster_id(s.posters, logo_key(s, i))
+    let art = s.posters.heading
+    let art_width = title_size * art.width.to_f32() / 120.0
+    let max_title = std.num.min<f32>(672.0, width)
+    let text_style = v.style(ui.Style { opacity: reveal })
+    // The slanted heading includes a left gutter for overhanging glyphs.
+    let baked = logo.is_none() && art.image is .Some(_) && art.label == label && art.rgb == s.prefs.accent_rgb && art_width <= max_title
+    let gutter: f32 = if baked { title_size * 0.1 } else { 0.0 }
+    let delta = if exiting { 14.0 } else { -22.0 }
+    let left = inset + delta*(1.0-reveal) - gutter
+    v.col("copy", ui.Box { h: .Fill, justify: .End, style: text_style, gap: 12.0, pad: ui.Insets { left, right: inset, bottom: 36.0 } }) { mut v =>
+        if !logo.is_none() {
+            let w = std.num.min<f32>(336.0, v.width() * 0.34)
+            v.image("logo", ui.Size { w, h: w * 216.0 / 672.0 }, logo)
+            v.describe(0u8, title)
+        } else if baked && art.image is .Some(image) {
+            v.image("title", ui.Size { w: art_width, h: title_size * 1.2 }, image)
+            v.describe(0u8, label)
+        } else { v.text_box("title", label, .Fixed(max_title), .Hug, heading) }
+        v.col("info", ui.Box { gap: 12.0, pad: ui.Insets { left: gutter } }) { mut v =>
+            if logo.is_none() && split > 0 && split+1 < title.len() {
+                let sub = hero_text(mut v, 24.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffc627, 0.95))
+                v.text_box("kicker", title[split+1..].trim(), .Fixed(max_title), .Hug, sub)
+            }
+            hero_metadata(s, i, false, mut v)
+            let frame = std.num.clamp<f32>(v.width() * 0.026, 32.0, 56.0)
+            let summary_width = std.num.min<f32>(width / 2.0, 480.0 - frame)
+            hero_synopsis(mut v, hero_summary(s, i), summary_width, summary_size)
+            hero_stats(s, i, mut v)
+        }
+        v.row("controls", ui.Box { pad: ui.Insets { left: gutter, top: 8.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            hero_play(s, i, false, mut v)
+            hero_actions(s, i, false, mut v)
+            v.space()
+            hero_pager(s, i, mut v)
+        }
+    }
+}
+
+fn compact_detail(mut v: ui.View<Msg>) -> bool { v.width() <= 1100.0 }
+
+priv fn title_action_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) {
+    let style = control_style(mut v, key, ui.Style { hover_bg: .Some(white_overlay(0.09)) })
+    let text = type_style(mut v, 14.0, ink(), false)
+    v.row(key, ui.Box { style, h: .Fixed(40.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        glyph(s, mut v, "icon", icon, 18.0)
+        v.text("label", label, text)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+fn title_actions_menu(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.detail else { return }
+    if !compact_detail(mut v) || s.hero_more || details_modal_open(s) { return }
+    if s.locked || i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return }
+    let left = sidebar_width(s) + frame_inset(s, mut v) + 24.0
+    // The scrolled trigger sits 24 px above the hero bottom. Flip the menu
+    // below the button when the rows would overlap the fixed toolbar.
+    let trigger = hero_frame_height(v.height(), true) - 80.0 - s.detail_offset
+    let top = if trigger >= 168.0 { trigger - 96.0 } else { std.num.max<f32>(72.0, trigger + 64.0) }
+    let path = s.items[i].path
+    let saved = saved_in_library(s.prefs, path)
+    let seen = watched(s.prefs, path)
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: false, frost: 1.0, radius: 12.0, clip_children: true,
+        bg: .Some(ui.Color.from_rgb(0x0c0c0e, 0.88))
+    })
+    v.stack("title-actions", ui.Box { style: overlay, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .TitleActions(false))
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.TitleActions(false))
+        v.col("anchor", ui.Box { pad: ui.Insets { left, top } }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed(216.0), style: card, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                title_action_item(s, mut v, "list", if saved { "bookmark-fill" } else { "bookmark" },
+                    if saved { "Remove from My List" } else { "Add to My List" }, .Bookmark(i))
+                title_action_item(s, mut v, "watched", if seen { "eye-fill" } else { "eye" },
+                    if seen { "Mark unwatched" } else { "Mark watched" }, .Watched(i))
+            }
+        }
+    }
+}
+
+priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
+    // Match the desktop title's 36px face with negative tracking.
+    let heading = hero_text(mut v, 34.75, ui.FACE_BOLD, ink())
+    let compact = compact_detail(mut v)
+    let edge = if compact { inset + 24.0 } else { inset }
+    let pad = ui.Insets { top: if compact { 32.0 } else { 28.0 }, bottom: if compact { 24.0 } else { 40.0 }, left: edge, right: edge }
+    v.col("content", ui.Box { h: .Fill, pad }) { mut v =>
+        v.space()
+        if s.prefs.child && resume_seconds(s.prefs, s.items[i].path) > 0 {
+            action(s, mut v, "restart", "Start over", false, .Restart(i))
+        }
+        v.row("identity", ui.Box { gap: 24.0, align: .End }) { mut v =>
+            artwork(s, i, 112.0, mut v)
+            v.col("title-copy", ui.Box { w: .Fill, gap: 12.5 }) { mut v =>
+                let logo = poster_id(s.posters, logo_key(s, i))
+                if !logo.is_none() && v.width() >= 1100.0 {
+                    v.image("logo", ui.Size { w: 280.0, h: 90.0 }, logo)
+                    v.describe(0u8, display_title(s, i))
+                } else {
+                    v.row("heading", ui.Box { pad: ui.Insets { left: 0.5 } }) { mut v =>
+                        v.text_box("title", display_title(s, i), .Fill, .Hug, heading)
+                    }
+                }
+                hero_metadata(s, i, true, mut v)
+                hero_stats(s, i, mut v)
+            }
+            if !compact {
+                v.row("controls", ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+                    hero_actions(s, i, true, mut v)
+                    hero_play(s, i, true, mut v)
+                }
+            }
+        }
+        if compact {
+            v.spacer("before-controls", .Fill, .Fixed(16.0))
+            v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let group = v.style(ui.Style {
+                    overlay: true, blocks_input: false, frost: 0.48, radius: 28.0,
+                    clip_children: true, bg: .Some(white_overlay(0.10))
+                })
+                v.row("actions", ui.Box { w: .Hug, style: group }) { mut v =>
+                    hero_segment(s, mut v, "more", "ellipsis", "More title actions", .TitleActions(!s.title_actions))
+                }
+                hero_play(s, i, true, mut v)
+            }
+        }
+    }
+}
+
+fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
+    if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return }
+    let width = hero_art_width(v.width(), sidebar_width(s))
+    let height = hero_frame_height(v.height(), detail)
+    let inset = frame_inset(s, mut v)
+    let image = hero_image(s)
+    let ground = v.style(ui.Style {
+        clip_children: true
+        bg: .Some(black())
+        gradient: if image.is_none() { .Some(ui.Gradient { from: ui.Color.from_rgb(0x19202e, 1.0), to: black(), vertical: true }) } else { .None }
+    })
+    v.stack("hero", ui.Box { w: .Fill, h: .Fixed(height), style: ground }) { mut v =>
+        let motion = s.posters.motion
+        // A manual selection is drawn once before the upload pass. Keep the
+        // current art visible during that frame instead of flashing the fallback.
+        let eligible = !detail && !s.prefs.child && motion.generation == s.profile_generation
+        let pending = eligible && motion.live && motion.current != "" && motion.current != hero_key(s)
+        let previous = if pending { motion.current } else { motion.outgoing }
+        if eligible && previous != "" {
+            let old = poster_id(s.posters, previous)
+            if !old.is_none() {
+                let fade = v.style(ui.Style { opacity: if pending { 1.0 } else { 1.0 - motion.artwork } })
+                v.row("outgoing", ui.Box { h: .Fill, justify: .Center, style: fade }) { mut v =>
+                    v.image("previous-art", ui.Size { w: width, h: height }, old)
+                }
+            }
+        }
+        if !pending && !image.is_none() {
+            let opacity: f32 = if !eligible { 1.0 } else { motion.artwork }
+            let scale = 1.0 + 0.025*(1.0-opacity)
+            let transition = v.style(ui.Style { opacity })
+            v.row("image", ui.Box { h: .Fill, justify: .Center, align: .Center, style: transition }) { mut v =>
+                v.image("backdrop", ui.Size { w: width*scale, h: height*scale }, image)
+            }
+        }
+        if detail { detail_copy(s, i, inset, mut v) }
+        else {
+            let prior = if pending { motion.item } else { motion.previous_item }
+            if eligible && prior is .Some(old) && old < s.items.len() {
+                home_copy(s, old, inset, if pending { 1.0 } else { 1.0 - motion.copy }, true, mut v)
+            } else {
+                home_copy(s, i, inset, if eligible { motion.copy } else { 1.0 }, false, mut v)
+            }
+        }
+    }
+}

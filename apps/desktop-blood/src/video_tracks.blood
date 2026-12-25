@@ -1,0 +1,56 @@
+namespace loom
+
+struct VideoSpecs {
+    width: u64 = 0
+    height: u64 = 0
+    codec: str = ""
+    color: str = ""
+    fps: u64 = 0
+    bitrate: u64 = 0
+}
+
+priv fn track_measure(track: std.json.Value, key: str) -> u64 {
+    let .Some(raw) = track.get_view(key) else { return 0 }
+    raw.as_u64() ?? 0u64
+}
+
+fn add_video_track(mut p: PlayerState, track: std.json.Value, id: u64, selected: bool) {
+    if track.get_view("albumart") is .Some(flag) && (flag.as_bool() ?? false) { return }
+    let title = mpv_text(track, "title")
+    let codec = mpv_text(track, "codec")
+    let name = if title != "" { title.clone() } else { "Video ${p.video.len() + 1}" }
+    p.video.push(PlaybackTrack { id, name: move name, selected, title: move title, language: mpv_text(track, "lang"), codec: codec.clone() })
+    if !selected { return }
+    let fps = if track.get_view("demux-fps") is .Some(num) { num.as_f64() ?? 0.0 } else { 0.0 }
+    p.video_specs = VideoSpecs {
+        width: track_measure(track, "demux-w"), height: track_measure(track, "demux-h"),
+        codec: move codec, color: mpv_text(track, "demux-pixelformat"),
+        fps: if fps > 0.0 && fps < 1000.0 { (fps * 1000.0 + 0.5).to_u64() } else { 0u64 },
+        bitrate: track_measure(track, "demux-bitrate") / 1000
+    }
+}
+
+// mpv's video ID can differ from the track list index. A later track-list
+// event confirms the new selection and replaces its decoded format details.
+fn video_track_command(p: PlayerState, id: u64) -> str {
+    if id == 0 || !track_valid(p.video, id) { return "" }
+    "{\"command\":[\"set_property\",\"vid\",$id]}\n"
+}
+
+fn video_fps(value: u64) -> str {
+    let fraction = value % 1000
+    if fraction == 0 { return "${value / 1000} fps" }
+    let decimal = if fraction < 10 { "00$fraction" } else if fraction < 100 { "0$fraction" } else { "$fraction" }
+    "${value / 1000}.$decimal fps"
+}
+
+fn display_sleep_label(p: PlayerState, minutes: u64) -> str {
+    if minutes == 0 { return "OFF" }
+    if p.paused || !p.loaded || !p.running || p.sleep_requested { return "PAUSED" }
+    let seconds = if p.sleep_minutes == minutes { p.sleep_remaining } else { minutes * 60 }
+    let m = seconds / 60
+    let sec = seconds % 60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if sec < 10 { "0$sec" } else { "$sec" }
+    "${mm}:$ss"
+}

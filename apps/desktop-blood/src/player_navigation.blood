@@ -1,0 +1,173 @@
+namespace loom
+
+// Limit both the declaration size and the number of decoded episode stills.
+// Page zero follows playback. Explicit page numbers start at one.
+const PLAYER_LIST_SIZE: u64 = 6
+
+struct PlayerList {
+    current: Option<u64> = .None
+    rows: Vec<u64> = []
+    page: u64 = 0
+    pages: u64 = 0
+}
+
+fn player_list(s: State) -> PlayerList {
+    if s.locked || s.playing == "" { return PlayerList {} }
+    let list = PlayerList {}
+    if s.player.section == 8 {
+        let .Some(index) = find_item(s, s.playing) else { return PlayerList {} }
+        if s.items[index].kind != "Series" || !child_item(s, index) { return PlayerList {} }
+        list.current = .Some(index)
+        for group in series_groups(s, index) {
+            for i in group.files { list.rows.push(i) }
+        }
+    } else if !s.prefs.child && (s.player.section == 9 || s.player.section == 10) {
+        let .Some(current) = current_player_channel(s) else { return PlayerList {} }
+        if current >= s.hub.channels.len() { return PlayerList {} }
+        list.current = .Some(current)
+        list.rows = player_channel_rows(s)
+    }
+    if list.rows.len() == 0 { return PlayerList {} }
+    list.pages = (list.rows.len() - 1) / PLAYER_LIST_SIZE + 1
+    list.page = std.num.min<u64>(list.pages, s.player.nav_page)
+    if list.page == 0 {
+        list.page = 1
+        for pos in 0..list.rows.len() {
+            if list.current == .Some(list.rows[pos]) { list.page = pos / PLAYER_LIST_SIZE + 1; break }
+        }
+    }
+    let start = (list.page - 1) * PLAYER_LIST_SIZE
+    let end = std.num.min<u64>(list.rows.len(), start + PLAYER_LIST_SIZE)
+    let visible = Vec.new<u64>()
+    for n in start..end { visible.push(list.rows[n]) }
+    list.rows = move visible
+    move list
+}
+
+fn visible_player_stills(s: State, mut paths: Vec<str>) {
+    let logo = pause_logo_key(s)
+    if logo != "" { paths.push(move logo) }
+    if s.player.section != 8 || s.player.controls_hidden { return }
+    let list = player_list(s)
+    for i in list.rows {
+        let key = still_key(episode_info(s, i).still)
+        if key != "" { paths.push(move key) }
+    }
+}
+
+priv fn navigation_header(s: State, mut v: ui.View<Msg>) {
+    let title = match s.player.section { 8 => "Episodes", 9 => "Channels", _ => "Guide" }
+    let heading = type_style(mut v, 16.0, ink(), true)
+    v.row("header", ui.Box { h: .Fixed(60.0), pad: ui.Insets.xy(20.0, 0.0), align: .Center }) { mut v =>
+        v.text_box("title", title, .Fill, .Fixed(22.0), heading)
+        let close = control_style(mut v, "close", ui.Style { radius: 14.0, hover_bg: .Some(white_overlay(0.10)) })
+        v.row("close", ui.Box { style: close, w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "x", "x", 16.0)
+        }
+        v.on_click(.Transport(.Section(PLAYER_BAR)))
+        v.describe(0u8, "Close $title")
+    }
+}
+
+priv fn navigation_episode(s: State, i: u64, current: bool, mut v: ui.View<Msg>) {
+    let file = s.items[i]
+    let ep = episode_info(s, i)
+    let name = if ep.title != "" { ep.title.clone() } else if file.episode_title != "" {
+        file.episode_title.clone()
+    } else { "Episode ${file.episode_order % 1000}" }
+    let label = type_style(mut v, 13.0, ink(), current)
+    let caption = type_style(mut v, 11.0, if current { accent(s) } else { muted() }, true)
+    let key = "episode-$i"
+    let style = control_style(mut v, key, ui.Style {
+        bg: .Some(white_overlay(if current { 0.10 } else { 0.0 })), hover_bg: .Some(white_overlay(0.14))
+    })
+    v.row(key, ui.Box { style, h: .Fixed(88.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        episode_still(s, i, ep, watched(s.prefs, file.path), resume_seconds(s.prefs, file.path) > 0, mut v)
+        v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            let code = if current { "Now playing · ${file.episode}" } else { file.episode.clone() }
+            v.text_box("code", code, .Fill, .Fixed(16.0), caption)
+            v.text_box("name", name, .Fill, .Fixed(18.0), label)
+            if ep.runtime != 0 { v.text_box("runtime", "${ep.runtime} min", .Fill, .Fixed(16.0), caption) }
+        }
+    }
+    if current { v.on_click(.Transport(.Section(PLAYER_BAR))) } else { v.on_click(.Play(i)) }
+    v.describe(if current { ui.SELECTED } else { 0u8 }, "${file.episode} $name")
+}
+
+priv fn navigation_channel(s: State, i: u64, current: bool, mut v: ui.View<Msg>) {
+    let channel = s.hub.channels[i]
+    let guide = s.hub.guide
+    let airing = if guide.schedule is .Some(data) { current_airing(data, channel, guide.now) } else { Airing {} }
+    let expanded = s.player.section == 10
+    let key = "channel-$i"
+    let style = control_style(mut v, key, ui.Style {
+        bg: .Some(white_overlay(if current { 0.10 } else { 0.0 })), hover_bg: .Some(white_overlay(0.14))
+    })
+    let label = type_style(mut v, 13.0, if current { accent(s) } else { ink() }, true)
+    let note = type_style(mut v, 12.0, muted(), false)
+    v.row(key, ui.Box { style, pad: ui.Insets.xy(20.0, 12.0), align: .Center, gap: 12.0 }) { mut v =>
+        let logo = channel_logo(s, i)
+        if !logo.is_none() { v.image("logo", ui.Size { w: 20.0, h: 20.0 }, logo) }
+        else { glyph(s, mut v, "icon", if current { "volume-2" } else { "tv" }, 20.0) }
+        v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text_box("name", channel.name, .Fill, .Fixed(18.0), label)
+            if airing.title != "" {
+                v.text_box("now", airing.title, .Fill, .Fixed(16.0), note)
+                if expanded {
+                    let time = "${guide_time(guide, airing.start)} – ${guide_time(guide, airing.stop)}"
+                    v.text_box("time", time, .Fill, .Fixed(16.0), note)
+                    let track = v.style(ui.Style { bg: .Some(white_overlay(0.20)), radius: 2.0 })
+                    let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
+                    v.row("progress", ui.Box { style: track, h: .Fixed(3.0) }) { mut v =>
+                        v.rect("played", ui.Box { style: fill, h: .Fill, w: .Fixed(std.num.max<f32>(0.0, player_panel_width(s.player, v.width()) - 73.0) * channel_progress(airing, guide.now)) })
+                    }
+                }
+            } else if expanded { v.text_box("empty", "No program information", .Fill, .Fixed(16.0), note) }
+            else if channel.info != "" { v.text_box("group", channel_category(channel.info), .Fill, .Fixed(16.0), note) }
+            if expanded && airing.following != "" {
+                v.text_box("next", "Next · ${airing.following}", .Fill, .Fixed(16.0), note)
+            }
+        }
+    }
+    if current { v.on_click(.Transport(.Section(PLAYER_BAR))) } else { v.on_click(.MediaOp(.Channel(i))) }
+    v.describe(if current { ui.SELECTED } else { 0u8 }, channel.name)
+}
+
+fn player_navigation(s: State, mut v: ui.View<Msg>) {
+    let list = player_list(s)
+    let section = s.player.section
+    let phase = player_tray_phase(s)
+    let bg = player_tray_surface(mut v, phase)
+    let border = player_tray_border(mut v, phase)
+    let text = type_style(mut v, 12.0, muted(), false)
+    v.row("navigation", ui.Box { style: bg, w: .Fixed(player_panel_width(s.player, v.width())), h: .Fill }) { mut v =>
+        v.rect("border", ui.Box { style: border, w: .Fixed(1.0), h: .Fill })
+        let content = v.style(ui.Style { opacity: player_fade_luma(phase) })
+        v.col("tray", ui.Box { w: .Fill, h: .Fill, style: content }) { mut v =>
+            navigation_header(s, mut v)
+            v.rect("divider", ui.Box { style: border, h: .Fixed(1.0) })
+            v.scroll("list-$section-${list.page}", ui.Box { h: .Fill }) { mut v =>
+                if list.rows.len() == 0 {
+                    v.row("empty", ui.Box { pad: ui.Insets.all(20.0) }) { mut v =>
+                        v.text("message", if section == 8 { "No available episodes" } else { "No available channels" }, text)
+                    }
+                }
+                for i in list.rows {
+                    let current = list.current == .Some(i)
+                    if section == 8 { navigation_episode(s, i, current, mut v) }
+                    else { navigation_channel(s, i, current, mut v) }
+                }
+            }
+            if list.pages > 1 {
+                v.rect("line", ui.Box { style: border, h: .Fixed(1.0) })
+                v.row("pages", ui.Box { h: .Fixed(58.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                    if list.page > 1 { tray_action(mut v, "prev", "Previous", .Transport(.NavPage(list.page - 1))) }
+                    else { v.space() }
+                    v.text("count", "${list.page} of ${list.pages}", text)
+                    if list.page < list.pages { tray_action(mut v, "next", "Next", .Transport(.NavPage(list.page + 1))) }
+                    else { v.space() }
+                }
+            }
+        }
+    }
+}

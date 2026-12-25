@@ -1,0 +1,37 @@
+namespace loom
+
+test "supplemental providers require stable identities and preserve local edits" {
+    let info = TitleInfo { kind: "Movie", imdb: "tt1234567", tmdb: "52", from_desktop: true,
+        scores: [Score { source: "IMDb", value: "7.1" }, Score { source: "Metacritic", value: "68/100" }] }
+    let data = ProviderRatings { rotten_tomatoes: 85, metacritic: 0 }
+    assert !merge_ratings(mut info, "tt9999999", data)
+    assert info.from_desktop
+    assert merge_ratings(mut info, "tt1234567", data)
+    assert merge_ratings(mut info, "tt1234567", data)
+    assert !info.from_desktop && info.scores.len() == 3 && info.scores[1].value == "68/100"
+    assert !merge_ratings(mut info, "tt1234567", ProviderRatings { rotten_tomatoes: 999, metacritic: 0 })
+    let item = describe_video("/fixture/Sample.mkv", "Sample.mkv", "")
+    assert needs_fanart(info, item, "logo")
+    item.logo = "local.png"
+    assert !needs_fanart(info, item, "logo")
+    info.kind = "Series"
+    assert fanart_id(info) == ""
+    info.tvdb = "87"
+    assert fanart_id(info) == "87"
+}
+
+test "metadata key management is adult-only and excludes tokens from backups" {
+    let s = addon_fixture()
+    s.page = .Settings
+    s.settings.tab = 2
+    for key in ["tmdb", "omdb", "tvdb", "mdblist", "fanart"] {
+        assert settings_matches(2, key)
+        assert provider_label(key) != ""
+        s.settings.ready_providers.push(key.clone())
+    }
+    check_layout(s, 920.0, 640.0)
+    assert !std.json.encode(s.prefs).contains("ready_providers")
+    s.prefs.child = true
+    assert !profile_permits(s, .Settings(.ProviderKey("tmdb", true)))
+    assert !profile_permits(s, .Details(.Enrich("ratings")))
+}

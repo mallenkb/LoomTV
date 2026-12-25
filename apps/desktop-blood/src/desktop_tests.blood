@@ -1,0 +1,63 @@
+namespace loom
+
+test "series search uses the title, release year and episode number" {
+    let item = describe_video("/sample.mkv", "Signal.2024.S01E03.1080p.mkv", "")
+    assert item.title == "Signal"
+    assert item.year == "2024"
+    assert item.kind == "Series"
+    assert media_matches(item, "signal S01E03 2024")
+    assert !media_matches(item, "signal S01E04")
+    let next = describe_video("/next.mkv", "Signal 1x10.mkv", "")
+    assert next.episode_order > item.episode_order
+}
+
+test "autoplay requires the end of a local episode and stays within the series" {
+    let first = if std.path.host_flavor() is .Windows { "C:\\fixture\\a.mkv" } else { "/fixture/a.mkv" }
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video(first, "Signal.S01E01.mkv", ""),
+                describe_video("/b.mkv", "Signal.S01E02.mkv", ""),
+                describe_video("/c.mkv", "Other.S01E03.mkv", "")],
+        results: [], playing: first.clone()
+    }
+    s.prefs.autoplay = true
+    assert next_episode(s) is .None
+    s.player.eof = true
+    assert next_episode(s) is .Some(_)
+    s.prefs.autoplay = false
+    assert next_episode(s) is .None
+    s.prefs.autoplay = true
+    s.items[1].year = "2024"
+    assert next_episode(s) is .None
+    s.items[1].title = "Other"
+    assert next_episode(s) is .None
+    s.playing = "https://media.invalid/test.mkv"
+    assert next_episode(s) is .None
+}
+
+test "resume ignores opening seconds, completed videos and disabled history" {
+    let p = initial_preferences(1)
+    record_watch(mut p, "/sample.mkv", 10, 300)
+    assert resume_seconds(p, "/sample.mkv") == 0
+    record_watch(mut p, "/sample.mkv", 60, 300)
+    assert resume_seconds(p, "/sample.mkv") == 60
+    record_watch(mut p, "/sample.mkv", 280, 300)
+    assert resume_seconds(p, "/sample.mkv") == 0
+    p.track_history = false
+    record_watch(mut p, "/new.mkv", 40, 300)
+    assert resume_seconds(p, "/new.mkv") == 0
+}
+
+test "credit cues stop before post-credit scenes and reject incomplete chapters" {
+    let p = new_player()
+    p.duration = 1800
+    p.chapter_titles = ["Opening", "Episode", "End Credits", "Final scene"]
+    p.chapter_times = [0, 90, 1620, 1700]
+    let credits = chapter_marker(p, "credits", 0)
+    assert credits.0 == 1620 && credits.1 == 1700
+    assert chapter_marker(p, "intro", 91).1 == 0
+    p.chapter_times = [0, 1550, 1620, 1700]
+    assert chapter_marker(p, "intro", 0).1 == 0
+    p.chapter_times = [0, 90]
+    assert chapter_marker(p, "credits", 0).1 == 0
+}

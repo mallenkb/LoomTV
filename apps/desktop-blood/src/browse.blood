@@ -1,0 +1,292 @@
+namespace loom
+
+// Keep the home shelves and watch lookup out of the frame loop. Indices refer
+// to the current scan only, while preferences continue to use full paths.
+struct Browse {
+    has_anime: bool = false
+    has_movies: bool = false
+    has_series: bool = false
+    pinned: Vec<u64> = []
+    movies: Vec<u64> = []
+    series: Vec<u64> = []
+    anime: Vec<u64> = []
+    saved: Vec<u64> = []
+    continuing: Vec<u64> = []
+    season_counts: Map<str, u64> = Map.new<str, u64>()
+    episodes: u64 = 0
+    completed: u64 = 0
+    in_progress: u64 = 0
+    heroes: Vec<u64> = []
+    featured: Option<u64> = .None
+    begun: Map<str, bool> = Map.new<str, bool>()   // titles with something watched
+    order: Vec<u64> = []       // items by the title people see, kept until a scan or lookup changes it
+}
+
+fn has_catalog(page: Page) -> bool {
+    page is .Home | .Pinned | .Movies | .Series | .Anime | .Favorites | .History | .Lists
+}
+
+fn is_shelf_view(s: State) -> bool {
+    s.page == .Home && s.query == "" && s.sort_order == 0
+}
+
+fn watch_label(n: u64) -> str {
+    match n {
+        1 => "Unwatched"
+        2 => "In progress"
+        3 => "Watched"
+        4 => "My List"
+        5 => "Favorites"
+        6 => "Missing Metadata"
+        7 => "Missing Artwork"
+        _ => "All"
+    }
+}
+
+fn order_label(s: State) -> str {
+    match s.sort_order {
+        1 => "Title Z to A"
+        2 => "Newest year"
+        3 => "Oldest year"
+        _ => if s.page == .History { "Recent" } else if is_shelf_view(s) { "Shelves" } else { "Title A to Z" }
+    }
+}
+
+fn sort_results(s: State, mut indices: Vec<u64>) {
+    if s.sort_order == 0 { return }
+    indices.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let left = s.items[a]
+        let right = s.items[b]
+        if s.sort_order == 1 {
+            return right.title.cmp(left.title).then(left.episode_order.cmp(right.episode_order))
+        }
+        if left.year == "" && right.year != "" { return .Greater }
+        if left.year != "" && right.year == "" { return .Less }
+        let years = if s.sort_order == 2 { right.year.cmp(left.year) } else { left.year.cmp(right.year) }
+        years.then(left.title.cmp(right.title)).then(left.episode_order.cmp(right.episode_order))
+    })
+}
+
+fn library_matches(s: State, i: u64, progress: u64, saved: bool, favorite: bool) -> bool {
+    match s.watch_filter {
+        0 => true
+        4 => saved
+        5 => favorite
+        6 => {
+            let .Some(t) = title_for_item(s, i) else { return true }
+            let info = s.titles.titles[t]
+            info.summary.trim() == "" && info.genres.len() == 0 && info.rating == 0 && info.episodes.len() == 0
+        }
+        7 => {
+            if s.items[i].backdrop != "" || poster_path(s, i) != "" { return false }
+            if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].backdrop == "" }
+            true
+        }
+        _ => s.watch_filter == progress
+    }
+}
+
+fn filter_items(mut s: State) {
+    let shelves = Browse {}
+    let phrase = search_fold(s.query)
+    let episodes = SearchEpisodes {}
+    let entries = Vec.new<SearchEntry>()
+    if !s.locked && !s.prefs.child {
+        for folder in s.prefs.folder_kinds {
+            if folder.kind == "movies" { shelves.has_movies = true }
+            if folder.kind == "tvShows" { shelves.has_series = true }
+            if folder.kind == "anime" { shelves.has_anime = true }
+        }
+    }
+    let indices = Vec.new<u64>()
+    let history = Map.new<str, u64>()
+    let favorites = Map.new<str, bool>()
+    let bookmarks = Map.new<str, bool>()
+    for path in s.prefs.bookmarks { bookmarks.insert(path.clone(), true) }
+    for list in s.prefs.lists {
+        if list.name == "Electron watchlist" {
+            for path in list.paths { bookmarks.insert(path.clone(), true) }
+        }
+    }
+    let pinned = Map.new<str, u64>()
+    let pin_order = Vec.new<Option<u64>>()
+    for path in s.prefs.layout.pins {
+        pinned.insert(path.clone(), pin_order.len())
+        pin_order.push(.None)
+    }
+    let timeline = Vec.new<Option<u64>>()
+    let first = Map.new<str, u64>()
+    let seen_seasons = Map.new<str, bool>()
+    for n in 0..s.prefs.history.len() {
+        history.insert(s.prefs.history[n].path.clone(), n)
+        timeline.push(.None)
+    }
+    for path in s.prefs.favorites { favorites.insert(path.clone(), true) }
+    let landing = is_shelf_view(s)
+    let group = (s.page == .Series || s.page == .Anime) && s.query == ""
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if s.prefs.child && !child_item(s, i) { continue }
+        // Keep navigation stable when filtering, changing pages or opening details.
+        let anime_folder = item.folder_kind == "anime"
+        if !shelves.has_anime && is_anime(s, i) { shelves.has_anime = true }
+        if !anime_folder && item.kind == "Series" { shelves.has_series = true }
+        if !anime_folder && item.kind == "Movie" { shelves.has_movies = true }
+        let favorite = favorites.contains(item.path)
+        let progress: u64 = 1
+        if history.get_cloned(item.path) is .Some(n) {
+            let watch = s.prefs.history[n]
+            timeline[n] = .Some(i)
+            if watch.completed {
+                shelves.completed += 1
+                progress = 3
+            } else if watch.position_seconds > 10 &&
+                (watch.duration_seconds == 0 || (watch.duration_seconds > 8 && watch.position_seconds < watch.duration_seconds - 8)) {
+                shelves.in_progress += 1
+                progress = 2
+            }
+        }
+        if item.kind == "Series" {
+            shelves.episodes += 1
+            record_season(mut shelves.season_counts, mut seen_seasons, item)
+        }
+        let saved = favorite || bookmarks.contains(item.path)
+        let include = match s.page {
+            .Home => true
+            .Movies => !anime_folder && item.kind == "Movie"
+            .Series => !anime_folder && item.kind == "Series"
+            .Anime => is_anime(s, i)
+            .Pinned => pinned.contains(item.path)
+            .Favorites => saved
+            .Lists => in_selected_list(s.prefs, item.path)
+            .History => history.contains(item.path)
+            _ => false
+        }
+        let eligible = library_matches(s, i, progress, saved, favorite)
+        let global = s.detail is .Some(_) || !has_catalog(s.page)
+        let categories = s.page is .Home | .Movies | .Series | .Anime
+        if s.searching && !s.locked && (global || (eligible && (include || categories))) {
+            let kind: u64 = if is_anime(s, i) { 3 } else if item.kind == "Series" { 2 } else { 1 }
+            entries.push(SearchEntry { index: i, kind })
+        }
+        let matched = include && eligible && (phrase == "" || search_text(s, i, mut episodes).contains(phrase))
+        if !matched {
+            if s.page == .History || landing {
+                if history.get_cloned(item.path) is .Some(n) { timeline[n] = .None }
+            }
+            continue
+        }
+        if pinned.get_cloned(item.path) is .Some(n) { pin_order[n] = .Some(i) }
+        if landing {
+            if saved && shelves.saved.len() < 24 { shelves.saved.push(i) }
+            if !anime_folder && item.kind == "Movie" && shelves.movies.len() < 24 { shelves.movies.push(i) }
+        }
+        if (landing || group) && item.kind == "Series" {
+            let series = title_key(item)
+            if first.get_cloned(series) is .Some(pos) {
+                // A series opens at the first unfinished episode in scan order.
+                let previous = indices[pos]
+                if progress != 3 {
+                    if history.get_cloned(s.items[previous].path) is .Some(n) {
+                        if s.prefs.history[n].completed { indices[pos] = i }
+                    }
+                }
+                continue
+            }
+            first.insert(move series, indices.len())
+        }
+        if s.page != .History && s.page != .Pinned { indices.push(i) }
+    }
+    for entry in pin_order {
+        if entry is .Some(i) {
+            if landing { shelves.pinned.push(i) }
+            if s.page == .Pinned { indices.push(i) }
+        }
+    }
+    for entry in timeline {
+        if entry is .Some(i) {
+            if s.page == .History { indices.push(i) }
+            if landing && shelves.continuing.len() < 5 && resume_seconds(s.prefs, s.items[i].path) > 0 {
+                shelves.continuing.push(i)
+            }
+        }
+    }
+    if landing {
+        for i in indices {
+            if shelves.anime.len() < 24 && is_anime(s, i) { shelves.anime.push(i) }
+            if s.items[i].folder_kind != "anime" && s.items[i].kind == "Series" && shelves.series.len() < 24 { shelves.series.push(i) }
+        }
+    }
+    sort_results(s, mut indices)
+    s.results = move indices
+    s.browse = move shelves
+    if s.searching { s.search.entries = move entries; s.search.retained = 0; refresh_search(mut s) }
+    if landing { select_heroes(mut s) }
+    if s.offset >= s.results.len() { s.offset = 0 }
+}
+
+fn page_end(s: State) -> u64 {
+    if s.results.len() < s.offset + PAGE_SIZE { s.results.len() } else { s.offset + PAGE_SIZE }
+}
+
+fn add_poster(mut paths: Vec<str>, s: State, i: u64) {
+    let path = cover_path(s, i)
+    if path != "" { paths.push(move path) }
+}
+
+fn visible_posters(s: State) -> Vec<str> {
+    if s.locked { return [] }
+    let paths = page_posters(s)
+    if s.playing != "" { visible_player_stills(s, mut paths) }
+    if s.searching {
+        let last = std.num.min<u64>(s.search.offset + PAGE_SIZE, s.search.results.len())
+        for pos in s.search.offset..last {
+            let i = s.search.results[pos]
+            if child_item(s, i) { add_poster(mut paths, s, i) }
+        }
+    }
+    move paths
+}
+
+priv fn page_posters(s: State) -> Vec<str> {
+    if s.page == .Discover && s.detail is .None { return discover_posters(s) }
+    if s.page == .Photos && s.detail is .None { return photo_paths(s) }
+    let posters = Vec.new<str>()
+    let hero = hero_key(s)
+    if hero != "" { posters.push(move hero) }
+    let target = if s.detail is .Some(_) { s.detail } else { s.browse.featured }
+    if target is .Some(i) {
+        let logo = logo_key(s, i)
+        if logo != "" { posters.push(move logo) }
+    }
+    if s.detail is .Some(i) {
+        add_poster(mut posters, s, i)
+        visible_detail_artwork(s, mut posters)
+    } else if is_shelf_view(s) {
+        for i in visible_landscapes(s) {
+            let path = backdrop_path(s, i)
+            if path != "" { posters.push("wide|$path") }
+        }
+        visible_rail_posters(s, mut posters)
+    } else {
+        for pos in s.offset..page_end(s) { add_poster(mut posters, s, s.results[pos]) }
+    }
+    move posters
+}
+
+fn library_stats(s: State, mut v: ui.View<Msg>) {
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let heading = type_style(mut v, 20.0, ink(), true)
+    let card = v.style(ui.Style { bg: .Some(panel()), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let movies = if s.items.len() >= s.browse.episodes { s.items.len() - s.browse.episodes } else { 0u64 }
+    let counts: [u64; 4] = [movies, s.browse.episodes, s.browse.completed, s.browse.in_progress]
+    let labels: [str; 4] = ["Movies", "Episodes", "Watched", "In progress"]
+    v.row("stats", ui.Box { gap: 10.0 }) { mut v =>
+        for i in 0..4u64 {
+            v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, style: card }) { mut v =>
+                v.text("count", "${counts[i]}", heading)
+                v.text("label", labels[i], soft)
+            }
+        }
+    }
+}

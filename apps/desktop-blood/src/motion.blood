@@ -1,0 +1,228 @@
+namespace loom
+
+// Press/focus states come directly from the host's paint pass. Keep their
+// response immediate, even while a hover transition is still in flight.
+fn control_motion(style: ui.Style) -> ui.Style {
+    ui.Style {
+        pressed_opacity: if style.pressed_opacity is .Some(_) { style.pressed_opacity } else { .Some(0.84) }
+        ..style
+    }
+}
+
+// The built-in hover overrides are paint-only. Interpolate their targets on
+// the view's scoped spring instead, preserving the original keyboard feedback.
+fn control_style(mut v: ui.View<Msg>, key: str, style: ui.Style) -> ui.StyleId {
+    let hot = v.hover_within(v.scope_id().child(key))
+    let amount = v.spring("hover-$key", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let base = control_motion(style)
+    let bg: Option<ui.Color> = if style.hover_bg is .Some(target) {
+        let source = style.bg ?? ui.Color.from_rgb(0, 0.0)
+        .Some(source.mix_srgb(target, amount))
+    } else { style.bg }
+    let opacity = style.opacity + ((style.hover_opacity ?? style.opacity) - style.opacity) * amount
+    v.style(ui.Style {
+        bg, opacity, hover_bg: .None, hover_opacity: .None
+        pressed_bg: if base.pressed_bg is .Some(_) { base.pressed_bg } else { style.hover_bg }
+        ..base
+    })
+}
+
+// A transition only retains the outgoing hero texture. A profile change,
+// lock, rescan or route change discards it before the cache is synchronized.
+struct LibraryMotion {
+    live: bool = false
+    frame_ms: u64 = 0
+    reduced: bool = false
+    generation: u64 = 0
+    current: str = ""
+    outgoing: str = ""
+    since: u64 = 0
+    artwork: f32 = 1.0
+    copy: f32 = 1.0
+    item: Option<u64> = .None
+    previous_item: Option<u64> = .None
+    copy_at: u64 = 0
+    slide: Option<RailSlide> = .None
+}
+
+struct RailSlide {
+    page: Page
+    from: f32
+    to: u64
+    position: f32
+    since: u64 = 0
+}
+
+// ModernHome uses cubic-bezier(.22, 1, .36, 1). Solve x(t) before sampling
+// y(t), so a slow decode or a dropped frame does not extend the animation.
+fn modern_ease(elapsed: u64, duration: u64) -> f32 {
+    if elapsed >= duration { return 1.0 }
+    if elapsed == 0 { return 0.0 }
+    let fraction = elapsed.to_f32() / duration.to_f32()
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..14 {
+        let t = (low + high) * 0.5
+        let inv = 1.0 - t
+        let x = t * (0.66*inv*inv + 1.08*inv*t + t*t)
+        if x < fraction { low = t } else { high = t }
+    }
+    let remaining = 1.0 - (low + high)*0.5
+    1.0 - remaining*remaining*remaining
+}
+
+fn slide_position(motion: LibraryMotion, page: Page, target: u64) -> f32 {
+    if motion.slide is .Some(slide) && slide.page == page && slide.to == target {
+        return slide.position
+    }
+    target.to_f32()
+}
+
+fn animate_shelf(mut motion: LibraryMotion, page: Page, first: u64, next: u64) {
+    if motion.reduced || first == next { return }
+    let from = slide_position(motion, page, first)
+    motion.slide = .Some(RailSlide { page, from, position: from, to: next })
+}
+
+// Runner.invalidate requests immediate work. Schedule the next custom frame
+// on the idle wait instead of redrawing continuously between display frames.
+fn motion_wait_ms(motion: LibraryMotion, now: u64) -> u64 {
+    if motion.outgoing == "" && motion.copy_at == 0 && motion.slide is .None { return 0 }
+    if now < motion.frame_ms || now-motion.frame_ms >= 16 { return 0 }
+    16 - (now-motion.frame_ms)
+}
+
+fn advance_motion(mut motion: LibraryMotion, key: str, generation: u64, now: u64, animate: bool) -> bool {
+    let moving = motion.outgoing != "" || motion.slide is .Some(_)
+    if !animate || motion.reduced || motion.generation != generation || now == 0 {
+        motion.live = false
+        if moving || key != motion.current || generation != motion.generation {
+            motion = LibraryMotion { reduced: motion.reduced, generation, current: key.clone() }
+        }
+        return moving
+    }
+    motion.live = true
+    if motion.current == key && motion_wait_ms(motion, now) > 0 { return false }
+    motion.frame_ms = now
+    if motion.current != key {
+        motion.outgoing = if key == "" { "" } else { motion.current.clone() }
+        motion.current = key.clone()
+        motion.since = now
+        motion.artwork = 1.0
+        motion.copy = 1.0
+    }
+    if motion.outgoing != "" {
+        let elapsed = if now < motion.since { 800u64 } else { now - motion.since }
+        motion.artwork = modern_ease(elapsed, 800)
+        motion.copy = modern_ease(elapsed, 420)
+        if elapsed >= 800 { motion.outgoing = "" }
+    }
+    if motion.slide is .Some(slide) {
+        let start = if slide.since == 0 { now } else { slide.since }
+        if now < start || now-start >= 420 {
+            motion.slide = .None
+        } else {
+            let position = slide.from + (slide.to.to_f32() - slide.from) * modern_ease(now-start, 420)
+            motion.slide = .Some(RailSlide { position, since: start, ..slide })
+        }
+    }
+    moving || motion.outgoing != ""
+}
+
+// The desktop category selection has mass 0.7, stiffness 520 and damping 42.
+// Convert physical parameters to Blood's period and overdamped bounce using
+// omega = sqrt(k / m) and zeta = c / (2 * sqrt(k * m)).
+const CATEGORY_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.23052988, bounce: -0.09148648 }
+
+// Move only the selection capsule. Labels and hit targets remain stationary
+// and keep their own keyboard identities while the active category changes.
+fn selection_capsule(mut v: ui.View<Msg>, tag: str, radius: f32) {
+    let spring = if tag == "library-category" { CATEGORY_SPRING } else { ui.motion.SETTLE.enter }
+    let active = v.style(ui.Style {
+        radius, bg: .Some(ink()), transition: .Curve(spring)
+    })
+    v.rect("selection", ui.Box { w: .Fill, h: .Fill, style: active })
+    v.shared(tag)
+}
+
+// Route changes fade only the incoming body, leaving the sidebar and scroll
+// identities intact. The desktop starts at 82% and reaches full opacity at 140ms.
+struct RouteMotion {
+    ready: bool = false
+    generation: u64 = 0
+    page: Page = .Home
+    detail: Option<u64> = .None
+    offset: u64 = 0
+    started: u64 = 0
+    frame: u64 = 0
+    opacity: f32 = 1.0
+}
+
+priv fn route_changed(s: State) -> bool {
+    let last = s.posters.route
+    last.page != s.page || last.detail != s.detail || last.offset != s.offset
+}
+
+fn route_opacity(s: State) -> f32 {
+    let last = s.posters.route
+    if !last.ready || last.generation != s.profile_generation || s.posters.motion.reduced { return 1.0 }
+    if route_changed(s) { 0.82 } else { last.opacity }
+}
+
+fn route_wait_ms(route: RouteMotion, now: u64) -> u64 {
+    if route.started == 0 || now < route.frame || now-route.frame >= 16 || now-route.started >= 140 { return 0 }
+    std.num.min<u64>(16 - (now-route.frame), 140 - (now-route.started))
+}
+
+fn advance_route(mut s: State, now: u64, focused: bool) -> bool {
+    let last = s.posters.route
+    let enabled = focused && !s.locked && !s.posters.motion.reduced && now != 0 &&
+        s.playing == "" && !s.commands.active
+    if !last.ready || last.generation != s.profile_generation || !enabled || route_changed(s) {
+        let fade = enabled && last.ready && last.generation == s.profile_generation
+        let changed = fade || last.started != 0
+        s.posters.route = RouteMotion {
+            ready: enabled, generation: s.profile_generation, page: s.page, detail: s.detail, offset: s.offset
+            started: if fade { now } else { 0u64 }, frame: now, opacity: if fade { 0.82 } else { 1.0 }
+        }
+        return changed
+    }
+    if last.started == 0 || route_wait_ms(last, now) > 0 { return false }
+    let elapsed = if now < last.started { 140u64 } else { now-last.started }
+    s.posters.route.frame = now
+    s.posters.route.opacity = 0.82 + 0.18*modern_ease(elapsed, 140)
+    if elapsed >= 140 { s.posters.route.started = 0 }
+    true
+}
+
+// ModernHome waits for the departing copy (420ms) before mounting its
+// replacement. Artwork crossfades concurrently for the first 800ms.
+fn advance_home_motion(mut s: State, key: str, now: u64, animate: bool) -> bool {
+    let before = s.posters.motion.item
+    let active = s.browse.featured
+    let previous = s.posters.motion.generation == s.profile_generation && s.posters.motion.live
+    let tick = advance_motion(mut s.posters.motion, key, s.profile_generation, now, animate)
+    s.posters.motion.item = active
+    if !animate || s.posters.motion.reduced || !previous || active is .None {
+        let changed = s.posters.motion.copy_at != 0
+        s.posters.motion.copy_at = 0
+        s.posters.motion.previous_item = .None
+        return tick || changed
+    }
+    if active != before && before is .Some(_) {
+        s.posters.motion.previous_item = before
+        s.posters.motion.copy_at = now
+    }
+    let started = s.posters.motion.copy_at
+    if started == 0 { return tick }
+    if now < started || now - started >= 840 {
+        s.posters.motion.copy_at = 0
+        s.posters.motion.previous_item = .None
+        s.posters.motion.copy = 1.0
+        return true
+    }
+    let elapsed = now - started
+    if elapsed >= 420 { s.posters.motion.previous_item = .None }
+    s.posters.motion.copy = modern_ease(elapsed % 420, 420)
+    tick || s.posters.motion.frame_ms == now
+}

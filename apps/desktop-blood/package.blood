@@ -1,0 +1,30 @@
+Package {
+    name: "loom"
+    entry: "loom.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["loom_choose_path", "loom_artwork", "loom_heading", "loom_hero_time", "loom_monotonic_ms", "loom_player_*", "loom_open_server", "loom_server_*", "loom_metadata_*", "loom_settings_*", "loom_media_*", "loom_detection_*", "loom_worker_*"]
+        linux: Link {
+            c_sources: ["portable/host.c", "portable/player.c"]
+            c_flags: ["-std=c23"]
+            libs: ["pthread", "dl"]
+        }
+        windows: Link {
+            c_sources: ["portable/host.c", "portable/player.c"]
+            c_flags: ["-std=c23"]
+            libs: ["bcrypt", "kernel32", "user32"]
+        }
+        macos: Link {
+            c_sources: ["native/platform.m", "native/server.m", "native/player.m", "native/metadata.m", "native/settings.m", "native/media.m", "native/detection.m", "native/worker.m", "native/vault.m"]
+            include_dirs: ["native/mpv-headers"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "WebKit", "Security", "ImageIO", "CoreGraphics", "CoreImage", "UniformTypeIdentifiers", "CoreServices", "CoreMedia", "AVFoundation", "OpenGL", "Quartz", "MediaPlayer", "IOKit", "LocalAuthentication"]
+        }
+    } }
+}

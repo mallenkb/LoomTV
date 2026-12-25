@@ -1,0 +1,158 @@
+namespace loom
+
+fn skip_disclosure(s: State, mut v: ui.View<Msg>, key: str, title: str, hint: str, open: bool) {
+    settings_line(mut v, "line-open-$key")
+    v.row(key, playback_row()) { mut v =>
+        playback_caption(mut v, title, hint)
+        glyph(s, mut v, "arrow", if open { "chevron-down" } else { "chevron-right" }, 16.0)
+    }
+    v.on_click(.SkipControl(.Open(key.clone())))
+    v.describe(0u8, if open { "Collapse $title" } else { "Expand $title" })
+}
+
+fn skip_group(mut v: ui.View<Msg>, key: str, title: str) {
+    let style = type_style(mut v, 12.0, muted(), true)
+    v.row(key, ui.Box { pad: ui.Insets.xy(16.0, 12.0) }) { mut v => v.text("label", title, style) }
+}
+
+priv fn skip_input(mut v: ui.View<Msg>, key: str, title: str, value: str) {
+    let style = type_style(mut v, 13.0, muted(), false)
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.text("label", title, style)
+        text_input(mut v, "field", title, value, .Fill, 36.0, .Form,
+            |move text| .SkipControl(.Input(key.clone(), move text)))
+    }
+}
+
+fn skip_id_controls(s: State, mut v: ui.View<Msg>) {
+    let panel = s.settings.skip
+    let prefs = s.prefs.skipping
+    v.col("excluded-ids", ui.Box { gap: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        skip_input(mut v, "series", "Excluded series IDs", panel.series ?? std.text.join(prefs.excluded_series, ", "))
+        skip_input(mut v, "movies", "Excluded movie IDs", panel.movies ?? std.text.join(prefs.excluded_movies, ", "))
+        skip_input(mut v, "seasons", "Excluded seasons (mediaId:season)", panel.seasons ?? std.text.join(prefs.excluded_seasons, ", "))
+        v.row("save", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            let style = type_style(mut v, 13.0, muted(), false)
+            v.text_box("hint", "Separate IDs with commas. Find a title's ID under Manual markers.", .Fill, .Fixed(20.0), style)
+            settings_button(s, mut v, "save", "Save", "", true, .SkipControl(.SaveIDs))
+        }
+    }
+}
+
+priv fn skip_command(s: State, mut v: ui.View<Msg>, key: str, name: str, hint: str, label: str, move action: SkipControl) {
+    settings_line(mut v, "line-$key")
+    v.row(key, playback_row()) { mut v =>
+        playback_caption(mut v, name, hint)
+        settings_button(s, mut v, "button", label, "", false, .SkipControl(move action))
+    }
+}
+
+fn skip_maintenance_controls(s: State, mut v: ui.View<Msg>) {
+    let p = s.settings.skip
+    let c = s.coverage
+    if !c.running {
+        skip_command(s, mut v, "rescan", "Rescan entire library", "Analyze every episode again, including ones with markers.", "Rescan", .Scan)
+        v.row("scan-season", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            skip_input(mut v, "media-id", "Media ID", p.media_id)
+            v.col("number", ui.Box { w: .Fixed(86.0) }) { mut v => skip_input(mut v, "season", "Season", p.season) }
+            settings_button(s, mut v, "submit", "Scan season", "", false, .SkipControl(.ScanSeason))
+        }
+        skip_command(s, mut v, "cleanup", "Clear stale cache", "Remove cached results for files that are gone.", "Clear", .Cleanup)
+        skip_command(s, mut v, "rebuild", "Rebuild automatic markers", "Discard detected markers and detect them again. Manual markers stay.", "Rebuild", .Rebuild)
+    } else if c.maintenance == "" {
+        skip_command(s, mut v, "pause", if c.paused { "Resume analysis" } else { "Pause analysis" },
+            "Queued work waits until you resume.", if c.paused { "Resume" } else { "Pause" }, .Pause)
+        skip_command(s, mut v, "cancel", "Cancel queued analysis", "Keep completed results.", "Cancel queued", .Stop)
+    }
+    if c.notice != "" || c.maintenance != "" {
+        let note = type_style(mut v, 13.0, muted(), false)
+        v.row("maintenance-status", ui.Box { pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            v.text("message", if c.maintenance != "" { "Checking cached results…" } else { c.notice.clone() }, note)
+        }
+    }
+}
+
+fn skip_manual_controls(s: State, mut v: ui.View<Msg>) {
+    let p = s.settings.skip
+    let style = type_style(mut v, 13.0, muted(), false)
+    v.col("manual-form", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        skip_input(mut v, "query", "Library title or episode", p.query)
+        let count: u64 = 0
+        for i in 0..s.items.len() {
+            let item = s.items[i]
+            if !media_matches(item, p.query) || coverage_root(s, item.path) == "" { continue }
+            let name = "${item.title} ${item.year} ${item.episode}"
+            v.row("result-$i", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text_box("name", name, .Fill, .Fixed(20.0), style)
+                settings_button(s, mut v, "select", if p.path == item.path { "Selected" } else { "Select" }, "",
+                    p.path == item.path, .SkipControl(.Select(item.path.clone())))
+                v.describe(0u8, "Select $name")
+            }
+            count += 1
+            if count == 5 { break }
+        }
+        if count == 0 { v.text("empty", "No matching videos in your scanned folders.", style) }
+        if find_item(s, p.path) is .Some(i) && coverage_root(s, p.path) != "" {
+            v.text_box("id", "Media ID  ${title_key(s.items[i])}", .Fill, .Fixed(20.0), style)
+            if s.items[i].kind == "Series" { skip_season_controls(s, mut v, i) }
+            v.row("type", ui.Box { gap: 6.0 }) { mut v =>
+                for kind in ["intro", "recap", "outro", "credits", "preview"] {
+                    let label = match kind { "intro" => "Intro", "recap" => "Recap", "outro" => "Outro", "credits" => "Credits", _ => "Preview" }
+                    settings_button(s, mut v, kind, label, "", p.kind == kind, .SkipControl(.Type(kind.clone())))
+                }
+            }
+            v.row("times", ui.Box { gap: 10.0 }) { mut v =>
+                skip_input(mut v, "start", "Start in seconds (e.g. 12.345)", p.start)
+                skip_input(mut v, "end", "End in seconds (optional)", p.end)
+            }
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let saved = stored_marker_ms(s.markers, p.path, p.kind)
+                if saved.0 < MARKER_DAY_MS {
+                    let start = marker_clock_text(saved.0)
+                    let text = if saved.1 == 0 { "Starts at $start" } else { "$start to ${marker_clock_text(saved.1)}" }
+                    v.text_box("saved", text, .Fill, .Fixed(20.0), style)
+                    settings_button(s, mut v, "delete", "Delete", "", false, .SkipControl(.Delete))
+                } else { v.space() }
+                settings_button(s, mut v, "preview", "Preview", "", false, .SkipControl(.Preview))
+                settings_button(s, mut v, "save", "Save marker", "", true, .SkipControl(.Save))
+            }
+            if !s.coverage.running {
+                v.row("review", ui.Box { align: .Center }) { mut v =>
+                    v.text_box("title", "Detected markers", .Fill, .Fixed(20.0), style)
+                    settings_button(s, mut v, "load", "Review", "", false, .SkipControl(.Review))
+                }
+            }
+            if p.candidates.len() > 0 { skip_input(mut v, "filter", "Filter markers by type, source, or state", p.filter) }
+            let reviews: u64 = 0
+            for n in 0..p.candidates.len() {
+                let r = p.candidates[n]
+                if !review_visible(s, r) { continue }
+                let status = candidate_status(s, r)
+                if !candidate_matches(r, status, p.filter) { continue }
+                if status == "review" { reviews += 1 }
+                let source = if r.source == "skipdb" { "SkipDB" } else { "Local" }
+                v.row("candidate-$n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let name = "$source · ${r.kind} · ${marker_clock_text(detected_begin_ms(r))} to ${marker_clock_text(detected_until_ms(r))} · $status"
+                    v.text_box("name", name, .Fill, .Fixed(20.0), style)
+                    if status == "review" {
+                        settings_button(s, mut v, "use", "Edit", "", false, .SkipControl(.Use(n)))
+                        v.describe(0u8, "Edit $name")
+                    }
+                    if status != "saved" {
+                        let command = if status == "review" { "Reject" } else { "Restore" }
+                        settings_button(s, mut v, "reject", command, "", false, .SkipControl(.Reject(n)))
+                        v.describe(0u8, "$command $name")
+                    }
+                }
+            }
+            if reviews > 0 {
+                v.row("approve", ui.Box { align: .Center }) { mut v =>
+                    v.text("count", "$reviews awaiting review", style)
+                    v.space()
+                    settings_button(s, mut v, "approve", "Approve all", "", false, .SkipControl(.ApproveAll))
+                }
+            }
+            if p.notice != "" { v.text_box("message", p.notice, .Fill, .Fixed(20.0), style) }
+        }
+    }
+}

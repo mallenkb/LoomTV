@@ -1,0 +1,359 @@
+namespace loom
+
+struct SettingHit {
+    tab: u64
+    title: str
+    path: str = ""
+    score: u64 = 0
+}
+
+fn settings_search_open(s: State) -> bool {
+    s.page == .Settings && s.detail is .None && s.settings.searching && !s.prefs.child && !s.locked
+}
+
+fn settings_root_id() -> ui.Id {
+    ui.key("loom").child("stage").child("desktop").child("body").child("settings")
+}
+
+fn settings_search_id() -> ui.Id {
+    ui.key("loom").child("stage").child("settings-search").child("position").child("dialog")
+}
+
+fn settings_input_id() -> ui.Id { settings_search_id().child("input").child("query") }
+
+// A path follows the same named containers used by the settings view. A page
+// without an individual match can still be opened by its title or keywords.
+priv fn setting_rows(tab: u64) -> Vec<(str, str, str)> {
+    match tab {
+        0 => [
+            ("New library", "libraries/heading", "folders add movies tv shows anime"),
+            ("Home layout and shortcuts", "libraries/tools", "keyboard pinned rows poster size grid"),
+            ("Review files and background tasks", "libraries/tools", "folders missing"),
+            ("Compare editions", "libraries/tools", "different versions"),
+            ("Not matched", "libraries/health-heading", "unmatched fix match library health"),
+            ("Not added yet", "libraries/health-heading", "missing episodes"),
+            ("Shows in more than one folder", "libraries/health-heading", "split series"),
+            ("No subtitles", "libraries/health-heading", "missing captions"),
+            ("Left out of renaming", "libraries/health-heading", "ignored files"),
+            ("Quick sync", "sync/heading", "refresh files"),
+            ("Full scan", "sync/heading", "rescan"),
+            ("Automatic sync", "sync/sync/automatic", "schedule quick interval hours"),
+            ("Refresh metadata", "sync/sync/metadata", "reload matches artwork details"),
+            ("Rename files after sync", "sync/sync/rename/mode", "organise organize undo history"),
+            ("Clean up library folders", "sync/sync/cleanup/mode", "archive cleanup restore history"),
+            ("Backups and restore", "advanced", "advanced desktop electron import")
+        ]
+        1 => [
+            ("Fit window to video", "controls/body/fit", "resize"),
+            ("Skip back", "controls/body/Skip back", "seconds rewind left arrow"),
+            ("Skip forward", "controls/body/Skip forward", "seconds right arrow"),
+            ("Rewind on resume", "controls/body/Rewind on resume", "replay pause seconds"),
+            ("Keep display awake", "controls/body/Keep display awake", "sleep timer timeout"),
+            ("Detect intros and outros", "skipping/body/detect", "skip credits recap"),
+            ("Library coverage", "skipping/body/coverage", "scan now analysis"),
+            ("Scan new media automatically", "skipping/body/automatic", "analysis episodes"),
+            ("Analyze Season 0 specials", "advanced-skipping/Analyze Season 0 specials", "episodes detection"),
+            ("Use SkipDB", "advanced-skipping/Use SkipDB", "community intro markers skipdb experimental provider"),
+            ("Section types", "advanced-skipping/sections", "intro recap outro credits preview min max seconds detect length limits buttons prompt"),
+            ("Maintenance", "advanced-skipping/maintenance", "rebuild markers cache fingerprints pause cancel season scan"),
+            ("Manual markers", "advanced-skipping/manual", "timestamps set intro outro times"),
+            ("Intro", "advanced-skipping/intro", "detect length limits buttons"),
+            ("Recap", "advanced-skipping/recap", "detect length limits buttons"),
+            ("Credits", "advanced-skipping/credits", "detect length limits buttons"),
+            ("Outro", "advanced-skipping/outro", "detect length limits buttons prompt"),
+            ("Preview", "advanced-skipping/preview", "detect length limits buttons prompt"),
+            ("Exclusions", "advanced-skipping/exclusions", "skip analysis paths folders files"),
+            ("Volume", "playback/volume", "audio sound"),
+            ("Resume from saved positions", "playback/resume", "continue progress"),
+            ("Play the next episode automatically", "playback/autoplay", "autoplay"),
+            ("Playback speed", "playback/speed", "rate"),
+            ("Subtitle size", "playback/subtitles", "scale captions"),
+            ("Save playback history", "playback/history", "clear recent files"),
+            ("Audio language", "playback/audio-default", "track default"),
+            ("Subtitle language", "playback/caption-default", "captions default")
+        ]
+        2 => [
+            ("Get details automatically", "lookup/automatic", "metadata posters artwork after sync"),
+            ("TMDB API Key", "keys/tmdb", "the movie database read token"),
+            ("TheTVDB API Key", "keys/tvdb", "series episodes"),
+            ("Fanart.tv API Key", "keys/fanart", "posters backdrops logos"),
+            ("MDBList API Key", "keys/mdblist", "ratings rotten tomatoes metacritic"),
+            ("OMDb API Key", "keys/omdb", "ratings"),
+            ("Edit metadata and locks", "metadata", "cinemeta tvmaze artwork match")
+        ]
+        3 => [("Installed add-ons", "manifest", "stremio addon plugin catalog install manifest")],
+        4 => [("Live TV sources", "live-sources/heading", "m3u playlist xmltv guide add source")],
+        5 => [("This profile", "profiles/current", "rename current switch new add everyone"),
+              ("Profile PIN", "profiles/guard", "lock password code guardian child")],
+        6 => [("Local network sharing", "server/this-mac", "lan share network server connect devices")],
+        7 => [("Appearance", "theme/body/mode", "theme dark light mode"),
+              ("Accent color", "theme/body/accent", "theme palette color sunbeam ember cobalt tide aurora"),
+              ("Loading animation", "theme/body/loader", "loader spinner"),
+              ("Player control style", "controls/body/style", "pill classic preview"),
+              ("Home layout", "hero/body/layout", "home modern classic layout hero"),
+              ("Show the last watched title at the top", "hero/body/last", "home banner featured continue watching"),
+              ("Show ratings", "hero/body/ratings", "badges imdb scores posters"),
+              ("Cast card style", "anime/cast", "anime character voice actor compact standard")],
+        8 => [("Check for updates", "updates", "version")]
+        _ => []
+    }
+}
+
+priv fn setting_words(text: str) -> Vec<str> {
+    let plain = ""
+    for c in search_fold(text).chars() {
+        std.text.push_scalar(mut plain, if c > 127 || std.text.is_ascii_alnum(c.to_u8()) { c } else { 32 })
+    }
+    std.text.split_whitespace(plain)
+}
+
+priv fn setting_prefix(words: Vec<str>, prefix: str) -> bool {
+    for word in words { if word.starts_with(prefix) { return true } }
+    false
+}
+
+// Match complete word prefixes. Preserve the page and row order for ties.
+fn settings_hits(s: State) -> Vec<SettingHit> {
+    let hits = Vec.new<SettingHit>()
+    if s.locked || s.prefs.child { return move hits }
+    let words = setting_words(s.settings.query)
+    if words.len() == 0 && s.settings.query.trim() != "" { return move hits }
+    for tab in 0..9 {
+        let title = settings_title(tab, false)
+        if words.len() == 0 { hits.push(SettingHit { tab, title }); continue }
+        for (name, path, extra) in setting_rows(tab) {
+            if std.os.target() != .MacOs && (name == "Fit window to video" || name == "Keep display awake") { continue }
+            if !s.prefs.detect_skips && (path.starts_with("advanced-skipping/") ||
+                path == "skipping/body/coverage" || path == "skipping/body/automatic") { continue }
+            if s.prefs.layout.classic_home && path == "hero/body/last" { continue }
+            let names = setting_words(name)
+            let fields = setting_words("$extra $title")
+            let score: u64 = 0
+            let ok = true
+            for word in words {
+                if setting_prefix(names, word) { score += 1 }
+                else if !setting_prefix(fields, word) { ok = false; break }
+            }
+            if !ok { continue }
+            let pos: u64 = 0
+            while pos < hits.len() && hits[pos].score >= score { pos += 1 }
+            if pos >= 12 { continue }
+            hits.insert(pos, SettingHit { tab, title: name.clone(), path: path.clone(), score }) ?? ()
+            if hits.len() > 12 { hits.truncate(12) }
+        }
+    }
+    if hits.len() == 0 {
+        for tab in 0..9 {
+            if settings_matches(tab, s.settings.query) { hits.push(SettingHit { tab, title: settings_title(tab, false) }) }
+        }
+    }
+    if words.len() == 0 { return move hits }
+    // A page appears once, where its first ranked match occurred.
+    let grouped = Vec.new<SettingHit>()
+    let pages = Vec.new<u64>()
+    for hit in hits {
+        if pages.contains(hit.tab) { continue }
+        pages.push(hit.tab)
+        for row in hits { if row.tab == hit.tab { grouped.push(row.clone()) } }
+    }
+    move grouped
+}
+
+fn pick_setting(s: State, index: u64) -> Msg {
+    if s.settings.query.trim() == "" { .Settings(.Tab(index)) } else { .Settings(.ChooseSetting(index)) }
+}
+
+fn select_settings_tab(mut s: State, tab: u64) needs { SettingsHost } {
+    if s.prefs.child || s.locked || tab >= 9 { return }
+    s.settings.key_notice = ""
+    if tab == 2 { refresh_keys(mut s.settings) }
+    if tab == 7 { s.settings.sample_item = preview_item(s) }
+    else { s.settings.sample = ControlSample {}; s.settings.sample_item = .None }
+    s.settings.tab = tab
+    reveal_setting(mut s.settings, tab)
+    s.settings.searching = false
+    s.settings.query = ""
+}
+
+fn open_setting_hit(mut s: State, hit: SettingHit) {
+    s.settings.locate = hit.path.clone()
+    if hit.path == "" { return }
+    s.settings.query = hit.title.clone()
+    if hit.path == "libraries/health-heading" {
+        s.settings.query = ""
+        s.settings.review_offset = 0
+        s.settings.expanded = match hit.title {
+            "Not added yet" => HEALTH_MISSING
+            "Shows in more than one folder" => HEALTH_SPLIT
+            "No subtitles" => HEALTH_NO_CAPTIONS
+            "Left out of renaming" => HEALTH_SKIPPED
+            _ => UNMATCHED
+        }
+    }
+    if hit.path.starts_with("advanced-skipping/") {
+        open_skip_hit(mut s.settings.skip, hit.path)
+        s.settings.query = "advanced skipping"
+    }
+    if hit.path.starts_with("skipping/") || hit.path.starts_with("playback/") ||
+        hit.path == "sync/heading" || hit.path == "sync/sync/metadata" {
+        s.settings.query = ""
+    }
+}
+
+priv fn settings_results_key(s: State) -> str { "results-${s.settings.query}" }
+
+fn scroll_to_setting(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let searching = settings_search_open(s)
+    let list = if searching { settings_search_id().child(settings_results_key(s)) }
+        else { settings_root_id().child("section-${s.settings.tab}-false") }
+    if !searching && scene.rect_of(settings_search_id()) is .Some(_) { return false }
+    let .Some(area) = scene.rect_of(list) else { return false }
+    let target = list
+    if searching { target = list.index(s.settings.highlighted) }
+    else { for part in std.text.split(s.settings.locate, "/") { target = target.child(part) } }
+    let .Some(row) = scene.rect_of(target) else { return false }
+    s.settings.locate = ""
+    let .Some(range) = scene.scroll_range(area.x + area.w * 0.5, area.y + area.h * 0.5) else { return false }
+    if range.key != list.bits { return false }
+    let top = row.y - area.y - 6.0
+    let bottom = row.y + row.h - area.y - area.h + 6.0
+    let dy = if top < 0.0 { top } else { std.num.max<f32>(0.0, bottom) }
+    if dy == 0.0 || !scene.eph.scroll_by(list, dy, range.most, scene.now_ns) { return false }
+    scene.invalidate()
+    true
+}
+
+priv fn settings_palette_item(s: State, mut v: ui.View<Msg>, item: SettingHit, pos: u64, searching: bool) {
+    let active = pos == s.settings.highlighted
+    let fill = if active { ui.Color.from_rgb(0x2b2a28, 1.0) } else { ui.Color.clear() }
+    let row = settings_indexed(mut v, pos, fill, white_overlay(0.11), 8.0)
+    let text = type_style(mut v, 13.0, ink(), false)
+    let bold = type_style(mut v, 13.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let icons = ["library", "play-outline", "key-round", "puzzle", "radio", "users", "wifi", "palette", "info"]
+    v.row_ix(pos, ui.Box { style: row, h: .Fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if active { glyph(s, mut v, "icon", icons[item.tab], 16.0) }
+        else { settings_icon(s, mut v, "icon", icons[item.tab], 16.0) }
+        v.row("summary", ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+            if searching && item.path != "" {
+                v.text("name", settings_title(item.tab, false), soft)
+                settings_icon(s, mut v, "separator", "chevron-right", 12.0)
+                if item.path.starts_with("advanced-skipping/") && item.title != "Advanced skipping" {
+                    v.text("group", "Advanced skipping", soft)
+                    settings_icon(s, mut v, "breadcrumb", "chevron-right", 12.0)
+                }
+            }
+            v.row("label", ui.Box { w: .Fill, align: .Center, h: .Fixed(18.0) }) { mut v =>
+                let from: u64 = 0
+                if searching {
+                    let words = setting_words(s.settings.query)
+                    let lower = std.text.lower(item.title)
+                    for at in 0..lower.len() {
+                        if at != 0 && lower.byte(at-1) != ' ' { continue }
+                        for word in words {
+                            if !lower[at..].starts_with(word) { continue }
+                            if at > from { v.text("prefix-$at", item.title[from..at], text) }
+                            from = at + word.len()
+                            v.text("match-$at", item.title[at..from], bold)
+                            break
+                        }
+                    }
+                }
+                if from < item.title.len() { v.text_box("title", item.title[from..], .Fill, .Fixed(18.0), text) }
+            }
+        }
+        if active { settings_icon(s, mut v, "open", "corner-down-left", 14.0) }
+    }
+    v.on_click(pick_setting(s, pos))
+    v.on_input(|move event| {
+        if !active && event.kind is .Move { return .Send(.Settings(.Highlight(pos))) }
+        .Pass
+    })
+    v.describe(if active { ui.SELECTED } else { 0u8 }, item.title)
+}
+
+priv fn settings_hint_key(s: State, mut v: ui.View<Msg>, key: str) {
+    let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(white_overlay(0.13)) })
+    let width: f32 = if key == "esc" { 28.0 } else { 22.0 }
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(18.0), align: .Center, justify: .Center, style }) { mut v =>
+        if key == "esc" { v.text("esc", "esc", type_style(mut v, 10.0, muted(), false)) }
+        else { settings_icon(s, mut v, "key", key, 12.0) }
+    }
+}
+
+fn settings_palette(s: State, mut v: ui.View<Msg>) {
+    if !settings_search_open(s) { return }
+    let top = v.height() * 0.12
+    let searching = s.settings.query.trim() != ""
+    let items = settings_hits(s)
+    let height: f32 = if items.len() == 0 { 70.0 } else { 12.0 + items.len().to_f32() * 36.0 }
+    for i in 0..items.len() { if i == 0 || (searching && items[i].tab != items[i-1].tab) { height += 25.0 } }
+    height = std.num.min<f32>(height, std.num.min<f32>(380.0, v.height() * 0.55))
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.967)) })
+    let surface = v.style(ui.Style {
+        overlay: true, blocks_input: true, frost: 1.0, radius: 16.0, clip_children: true,
+        border_w: 1.0, border: .Some(white_overlay(0.065)), bg: .Some(ui.Color.from_rgb(0x272727, 0.50))
+    })
+    // Metal needs a separate shadow layer behind a frosted surface. The
+    // input and footer occupy 84 points plus the two outer border pixels.
+    let shadow = v.style(ui.Style { radius: 16.0, shadow_alpha: 0.48, shadow_blur: 72.0, shadow_dy: 24.0 })
+    let title_style = medium_text(mut v, 11.0, ui.Color.from_rgb(0x717171, 1.0))
+    let faint = type_style(mut v, 11.0, ui.Color.from_rgb(0x717171, 1.0), false)
+    v.stack("settings-search", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.Settings(.CloseSearch))
+        v.col("shadow", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
+            v.rect("cast", ui.Box { w: .Fixed(560.0), h: .Fixed(height + 86.0), style: shadow })
+            v.decorative()
+        }
+        v.col("position", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
+            v.col("dialog", ui.Box { style: surface, w: .Fixed(560.0), pad: ui.Insets.all(1.0) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Settings(.CloseSearch))
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Settings(.OpenSearch))
+                v.row("input", ui.Box { h: .Fixed(47.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                    settings_icon(s, mut v, "icon", "search", 16.0)
+                    text_input(mut v, "query", "Search settings", s.settings.query, .Fill, 46.0, .Plain,
+                        |move q| .Settings(.Search(move q)))
+                    v.on_key(.Enter, ui.Mods {}, .Input(.Setting))
+                    v.on_key(.Down, ui.Mods {}, .Input(.Down))
+                    v.on_key(.Up, ui.Mods {}, .Input(.Up))
+                }
+                search_divider(mut v, "input-line")
+                v.scroll(settings_results_key(s), ui.Box { h: .Fixed(height), pad: ui.Insets.all(6.0) }) { mut v =>
+                    if items.len() == 0 {
+                        let note = type_style(mut v, 13.0, muted(), false)
+                        v.row("empty", ui.Box { h: .Fixed(58.0), align: .Center, justify: .Center }) { mut v =>
+                            v.text("message", "No settings match “${s.settings.query.trim()}”", note)
+                        }
+                    }
+                    for i in 0..items.len() {
+                        if i == 0 || (searching && items[i].tab != items[i-1].tab) {
+                            let title = if searching { settings_title(items[i].tab, false) } else { "Pages" }
+                            v.row("group-$i", ui.Box { h: .Fixed(25.0), align: .Center, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 2.0 } }) { mut v =>
+                                v.text("title", title, title_style)
+                            }
+                        }
+                        settings_palette_item(s, mut v, items[i], i, searching)
+                    }
+                }
+                search_divider(mut v, "footer-line")
+                v.row("legend", ui.Box { h: .Fixed(35.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 14.0, bottom: 2.0 } }) { mut v =>
+                    settings_hint_key(s, mut v, "arrow-up")
+                    settings_hint_key(s, mut v, "arrow-down")
+                    v.text("navigate", "Navigate", faint)
+                    v.spacer("open-pad", .Fixed(4.0), .Fixed(1.0))
+                    settings_hint_key(s, mut v, "corner-down-left")
+                    v.text("open", "Open", faint)
+                    v.spacer("close-pad", .Fixed(4.0), .Fixed(1.0))
+                    settings_hint_key(s, mut v, "esc")
+                    v.text("close", "Close", faint)
+                    if searching {
+                        v.space()
+                        let count = if items.len() == 1 { "1 result" } else { "${items.len()} results" }
+                        v.text("count", count, faint)
+                    }
+                }
+            }
+        }
+    }
+}

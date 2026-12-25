@@ -1,0 +1,60 @@
+namespace loom
+
+test "video choices use mpv IDs and replace stream details on track-list changes" {
+    let p = new_player()
+    mpv_event(mut p, r#"{"event":"property-change","name":"track-list","data":[{"type":"video","albumart":true,"id":2},{"type":"video","id":5,"title":"Main","selected":true,"codec":"h264","demux-w":1920,"demux-h":1080,"demux-fps":23.976,"demux-pixelformat":"yuv420p","demux-bitrate":4000000},{"type":"audio","id":7},{"type":"video","id":12,"title":"Second angle"}]}"#)
+    assert p.video.len() == 2 && p.video[0].selected && p.video[1].name == "Second angle"
+    assert video_track_command(p, 12).contains(r#""vid",12"#)
+    assert video_track_command(p, 7) == "" && video_track_command(p, 2) == ""
+    assert p.video_specs.width == 1920 && p.video_specs.height == 1080
+    assert video_fps(p.video_specs.fps) == "23.976 fps" && p.video_specs.bitrate == 4000
+    mpv_event(mut p, r#"{"event":"property-change","name":"track-list","data":[{"type":"video","id":12,"selected":true}]}"#)
+    assert p.video.len() == 1 && p.video[0].selected && p.video[0].id == 12
+    assert video_track_command(p, 5) == "" && p.video_specs.width == 0
+}
+
+test "display sleep countdown follows continuous playback and resets when paused" {
+    let p = new_player()
+    p.running = true
+    p.loaded = true
+    assert display_sleep_label(p, 0) == "OFF"
+    assert !sleep_due(mut p, 15, 1000)
+    assert display_sleep_label(p, 15) == "15:00"
+    assert !sleep_due(mut p, 15, 361000)
+    assert display_sleep_label(p, 15) == "09:00"
+    p.paused = true
+    assert !sleep_due(mut p, 15, 400000)
+    assert display_sleep_label(p, 15) == "PAUSED"
+    p.paused = false
+    assert !sleep_due(mut p, 15, 405000)
+    assert display_sleep_label(p, 15) == "15:00"
+}
+
+priv fn video_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Transport(.VideoTrack(id)) => s.status = "video $id"
+        .Settings(.DisplayAwake(minutes)) => s.status = "timer $minutes"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "video menu selects the available video and sets the profile display timer" {
+    let s = addon_fixture()
+    s.player.section = 0
+    s.player.running = true
+    s.player.video.push(PlaybackTrack { id: 9, name: "Main", selected: false })
+    let root = ui.key("settings").child("tray").child("body-0-false")
+    let track = root.child("video-tracks").child("list").child("track-9")
+    let timer = root.child("sleep").child("controls").child("durations").child("row-1").child("duration-5")
+    let ratio = root.child("picture").child("controls").child("aspect-mode").child("aspect").child("ratio-0")
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 360.0, 900.0)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, player_settings)
+    let .Some(cell) = scene.rect_of(ratio) else { assert false; return }
+    assert cell.w >= 45.0 && cell.w <= 49.0
+    scene.input_with(mut s, .Activate { id: track }, player_settings, video_probe)
+    assert s.status == "video 9"
+    scene.input_with(mut s, .Activate { id: timer }, player_settings, video_probe)
+    assert s.status == "timer 90"
+}

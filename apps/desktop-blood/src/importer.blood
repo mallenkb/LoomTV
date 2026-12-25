@@ -1,0 +1,430 @@
+namespace loom
+
+@derive(std.Json)
+struct ElectronSettings {
+    sidebar_order: Option<Vec<str>> = .None
+    hidden_sidebar: Option<Vec<str>> = .None
+    home_order: Option<Vec<u64>> = .None
+    hidden_rows: Option<u64> = .None
+    poster_scale: Option<u64> = .None
+    grid_spacing: Option<u64> = .None
+    pins: Vec<str> = []
+    keys: str = ""
+    audio_preference: Option<PlaybackPreference> = .None
+    subtitle_preference: Option<PlaybackPreference> = .None
+    color: str = ""
+    light_mode: Option<bool> = .None
+    classic_home: Option<bool> = .None
+    show_ratings: Option<bool> = .None
+    loader: Option<u64> = .None
+    classic_controls: Option<bool> = .None
+    featured: Option<bool> = .None
+    autoplay: Option<bool> = .None
+    skip_back_seconds: Option<u64> = .None
+    skip_forward_seconds: Option<u64> = .None
+    rewind_seconds: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct ElectronData {
+    live_count: u64 = 0
+    catalog: Vec<Media> = []
+    issue: str = ""
+    roots: Vec<str> = []
+    root_kinds: Vec<str> = []
+    settings: ElectronSettings = ElectronSettings {}
+    favorites: Vec<str> = []
+    watchlist: Vec<str> = []
+    history: Vec<Watch> = []
+    titles: Vec<TitleInfo> = []
+    skipped: u64 = 0
+}
+
+@derive(std.Json)
+struct SourcePreview { sources: Vec<LiveImport> = [], issue: str = "" }
+
+@derive(std.Json)
+struct ImportSources { path: str, sourcesOnly: bool = true }
+
+struct Importer {
+    path: str = ""
+    sources_only: bool = false
+    settings_only: bool = false
+    running: bool = false
+    preview: Option<ElectronData> = .None
+    selected: Vec<str> = []
+    appearance: bool = false
+    playback: bool = false
+    index: u64 = 0
+    notice: str = ""
+}
+
+enum ImportAction { Choose, Connected, Sources, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
+
+// Only import documented profile fields. Omitted settings keep their local value.
+priv fn electron_accent(value: str) -> u32 {
+    match value {
+        "yellow" => 0xfc9c03
+        "orange" => 0x05d3eb
+        "red" => 0xe20c17
+        "blue" => 0x0367fc
+        "twitch" => 0x9449fc
+        _ => 0
+    }
+}
+
+fn electron_appearance(settings: ElectronSettings) -> str {
+    let fields = Vec.new<str>()
+    if settings.home_order is .Some(_) || settings.hidden_rows is .Some(_) { fields.push("Home shelves") }
+    if settings.pins.len() > 0 { fields.push(count_label(settings.pins.len(), "pinned title", "pinned titles")) }
+    if settings.sidebar_order is .Some(_) || settings.hidden_sidebar is .Some(_) { fields.push("Sidebar") }
+    if settings.poster_scale is .Some(n) && valid_poster_scale(n) { fields.push("Poster size $n%") }
+    if settings.grid_spacing is .Some(n) && valid_grid_spacing(n) { fields.push("Spacing $n%") }
+    let color = match settings.color {
+        "yellow" => "Sunbeam"
+        "orange" => "Tide"
+        "red" => "Ember"
+        "blue" => "Cobalt"
+        "twitch" => "Aurora"
+        _ => ""
+    }
+    if color != "" { fields.push("$color accent") }
+    if settings.featured is .Some(enabled) {
+        fields.push(if enabled { "Featured on Home" } else { "Continue Watching on Home" })
+    }
+    if settings.light_mode is .Some(light) { fields.push(if light { "Light theme" } else { "Dark theme" }) }
+    if settings.classic_home is .Some(classic) { fields.push(if classic { "Classic Home" } else { "Modern Home" }) }
+    if settings.show_ratings is .Some(show) { fields.push(if show { "Rating badges on" } else { "Rating badges off" }) }
+    if settings.loader is .Some(loader) && loader <= 2 { fields.push("Loading animation") }
+    if settings.classic_controls is .Some(classic) { fields.push(if classic { "Classic controls" } else { "Pill controls" }) }
+    std.text.join(fields, " · ")
+}
+
+fn electron_playback(settings: ElectronSettings) -> str {
+    let fields = Vec.new<str>()
+    if valid_player_keys(settings.keys) { fields.push("Player shortcuts") }
+    if settings.autoplay is .Some(enabled) { fields.push(if enabled { "Autoplay on" } else { "Autoplay off" }) }
+    if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Back ${n}s") }
+    if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Forward ${n}s") }
+    if settings.rewind_seconds is .Some(n) && n <= 30 { fields.push("Rewind on resume ${n}s") }
+    if settings.audio_preference is .Some(_) { fields.push("Audio preference") }
+    if settings.subtitle_preference is .Some(track) { fields.push(if track.enabled { "Subtitle preference" } else { "Subtitles off" }) }
+    std.text.join(fields, " · ")
+}
+
+fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appearance: bool, playback: bool) {
+    if p.version != 1 || p.child { return }
+    if appearance {
+        if settings.home_order is .Some(order) && valid_home_order(order) { p.layout.home_order = order.clone() }
+        if settings.hidden_rows is .Some(mask) && mask < (1u64 << HOME_ROWS) { p.layout.hidden_rows = mask }
+        if settings.poster_scale is .Some(n) && valid_poster_scale(n) { p.layout.poster_scale = n }
+        if settings.grid_spacing is .Some(n) && valid_grid_spacing(n) { p.layout.grid_spacing = n }
+        if settings.sidebar_order is .Some(order) && order.len() <= 256 { p.layout.sidebar_order = order.clone() }
+        if settings.hidden_sidebar is .Some(hidden) && hidden.len() <= 256 { p.layout.hidden_sidebar = hidden.clone() }
+        import_paths(mut p.layout.pins, settings.pins)
+        let accent = electron_accent(settings.color)
+        if accent != 0 { p.accent_rgb = accent }
+        if settings.featured is .Some(enabled) { p.featured_mode = enabled }
+        if settings.classic_controls is .Some(classic) { p.classic_controls = classic }
+        if settings.light_mode is .Some(light) { p.layout.light_mode = light }
+        if settings.classic_home is .Some(classic) { p.layout.classic_home = classic }
+        if settings.show_ratings is .Some(show) { p.layout.show_ratings = show }
+        if settings.loader is .Some(loader) && loader <= 2 { p.layout.loader = loader }
+    }
+    if playback {
+        if valid_player_keys(settings.keys) { p.layout.keys = settings.keys.clone() }
+        if settings.audio_preference is .Some(track) { p.audio_preference = .Some(track.clone()) }
+        if settings.subtitle_preference is .Some(track) { p.subtitle_preference = .Some(track.clone()) }
+        if settings.autoplay is .Some(enabled) { p.autoplay = enabled }
+        if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_back_seconds = n }
+        if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { p.skip_forward_seconds = n }
+        if settings.rewind_seconds is .Some(n) && n <= 30 { p.rewind_seconds = n }
+    }
+}
+
+// A merge keeps existing local progress and list order. An unchecked folder
+// is never added to a scan, even if the backup contains history from it.
+fn import_paths(mut paths: Vec<str>, incoming: Vec<str>) {
+    let seen = Map.new<str, bool>()
+    for path in paths { seen.insert(path.clone(), true) }
+    for path in incoming {
+        if !local_path(path) || seen.contains(path) { continue }
+        seen.insert(path.clone(), true)
+        paths.push(path.clone())
+    }
+}
+
+fn merge_electron(mut p: Preferences, data: ElectronData, selected: Vec<str>) {
+    if p.version != 1 || p.child { return }
+    if selected.len() > 0 {
+        let available = Map.new<str, u64>()
+        for i in 0..data.roots.len() { available.insert(data.roots[i].clone(), i) }
+        for root in selected {
+            if !local_path(root) || p.roots.contains(root) { continue }
+            let .Some(i) = available.get_cloned(root) else { continue }
+            add_root(mut p, root)
+            if data.root_kinds.len() == data.roots.len() {
+                let _ = set_folder_kind(mut p, root, data.root_kinds[i])
+            }
+        }
+    }
+    import_paths(mut p.favorites, data.favorites)
+    if data.watchlist.len() > 0 {
+        let at = p.lists.len()
+        for i in 0..p.lists.len() {
+            if p.lists[i].name == "Electron watchlist" { at = i; break }
+        }
+        if at == p.lists.len() { p.lists.push(MediaList { name: "Electron watchlist" }) }
+        import_paths(mut p.lists[at].paths, data.watchlist)
+    }
+    if !p.track_history { return }
+    let seen = Map.new<str, bool>()
+    for watch in p.history { seen.insert(watch.path.clone(), true) }
+    for watch in data.history {
+        if !local_path(watch.path) || seen.contains(watch.path) { continue }
+        seen.insert(watch.path.clone(), true)
+        p.history.push(watch.clone())
+    }
+}
+
+fn merge_electron_titles(mut book: TitleBook, titles: Vec<TitleInfo>) {
+    for entry in titles {
+        if entry.title == "" || (entry.kind != "Movie" && entry.kind != "Series") { continue }
+        let key = title_key_parts(entry.kind, entry.title, entry.year)
+        if book.index.get_cloned(key) is .Some(i) {
+            complete_import(mut book.titles[i], entry)
+            continue
+        }
+        let imported = entry.clone()
+        imported.key = move key
+        put_title(mut book, move imported)
+    }
+    index_titles(mut book)
+}
+
+// Older imports saved only title, year, anime status and summary. Fill the
+// missing fields on reimport, leaving local changes and manual matches alone.
+priv fn complete_import(mut saved: TitleInfo, incoming: TitleInfo) {
+    if saved.locked || (saved.imdb != "" && incoming.imdb != "" && saved.imdb != incoming.imdb) ||
+       (saved.tmdb != "" && incoming.tmdb != "" && saved.tmdb != incoming.tmdb) ||
+       (saved.tvdb != "" && incoming.tvdb != "" && saved.tvdb != incoming.tvdb) { return }
+    if saved.summary == "" { saved.summary = incoming.summary.clone() }
+    if saved.tagline == "" { saved.tagline = incoming.tagline.clone() }
+    if saved.content_rating == "" { saved.content_rating = incoming.content_rating.clone() }
+    if saved.runtime == "" { saved.runtime = incoming.runtime.clone() }
+    if saved.status == "" { saved.status = incoming.status.clone() }
+    if saved.trailer == "" { saved.trailer = incoming.trailer.clone() }
+    if saved.poster == "" { saved.poster = incoming.poster.clone() }
+    if saved.backdrop == "" { saved.backdrop = incoming.backdrop.clone() }
+    if saved.logo == "" { saved.logo = incoming.logo.clone() }
+    if saved.imdb == "" { saved.imdb = incoming.imdb.clone() }
+    if saved.tmdb == "" { saved.tmdb = incoming.tmdb.clone() }
+    if saved.tvdb == "" { saved.tvdb = incoming.tvdb.clone() }
+    if saved.tvmaze == "" { saved.tvmaze = incoming.tvmaze.clone() }
+    if saved.anilist == "" { saved.anilist = incoming.anilist.clone() }
+    if saved.genres.len() == 0 { saved.genres = incoming.genres.clone() }
+    if saved.scores.len() == 0 { saved.scores = incoming.scores.clone() }
+    if saved.cast.len() == 0 { saved.cast = incoming.cast.clone() }
+    if saved.crew.len() == 0 { saved.crew = incoming.crew.clone() }
+    if saved.providers.len() == 0 { saved.providers = incoming.providers.clone() }
+    if saved.studios.len() == 0 { saved.studios = incoming.studios.clone() }
+    if saved.episodes.len() == 0 { saved.episodes = incoming.episodes.clone() }
+    if saved.rating == 0 { saved.rating = incoming.rating }
+    if saved.added == 0 { saved.added = incoming.added }
+    if saved.updated == 0 { saved.updated = incoming.updated }
+}
+
+priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.importer.preview is .None || s.prefs.version != 1 { return }
+    if s.importer.settings_only && (!desktop_allowed(s) || (!s.importer.appearance && !s.importer.playback)) { return }
+    if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+    let .Some(data) = s.importer.preview else { return }
+    let count = s.importer.selected.len()
+    let note = if s.importer.settings_only { "Update preferences in ${s.prefs.profile}?" }
+        else { "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Adult profiles share title details." }
+    if s.importer.appearance { note.push("\nApply ${electron_appearance(data.settings)}.") }
+    if s.importer.playback { note.push("\nApply ${electron_playback(data.settings)}.") }
+    if SettingsHost.confirm("Import Electron library?", note) != 1 { return }
+    let next = s.prefs.clone()
+    if !s.importer.settings_only { merge_electron(mut next, data, s.importer.selected) }
+    merge_electron_settings(mut next, data.settings, s.importer.appearance, s.importer.playback)
+    if std.json.encode(next).len > 33554432 || !save_preferences(next) {
+        s.importer.notice = "Could not save the merged profile. Check space and the 32 MB size limit."
+        return
+    }
+    s.prefs = move next
+    let titles_saved = true
+    if data.titles.len() > 0 {
+        let book = s.titles.clone()
+        merge_electron_titles(mut book, data.titles)
+        if save_titles(book) { s.titles = move book } else { titles_saved = false }
+    }
+    s.importer = Importer {}
+    if count > 0 { reload(mut s) }
+    filter_items(mut s)
+    s.importer.notice = if titles_saved { "Import complete. Your Electron files are unchanged." }
+        else { "Saved the profile, but could not save title details." }
+}
+
+fn import_action(mut s: State, move msg: ImportAction)
+    needs { WorkerHost, SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child { return }
+    match move msg {
+        .Cancel => {
+            if s.importer.running { WorkerHost.cancel(SLOT_IMPORT) }
+            s.importer = Importer {}
+        }
+        .Choose => {
+            if s.importer.running || s.prefs.version != 1 { return }
+            let path = prompt_setting(4, "")
+            if path == "" { return }
+            s.importer = Importer { path: path.clone() }
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(path)) == 1i32
+            if !s.importer.running { s.importer.notice = "Could not start the import preview." }
+        }
+        .Connected => {
+            if s.importer.running || !desktop_allowed(s) { return }
+            if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+            s.importer = Importer { settings_only: true }
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "desktop-library", "{\"layout\":true,\"settingsOnly\":true}") == 1i32
+            if !s.importer.running { s.importer.notice = "Could not preview connected desktop settings." }
+        }
+        .Sources => {
+            if s.importer.running || s.importer.path == "" || s.prefs.version != 1 { return }
+            let .Some(data) = s.importer.preview else { return }
+            if data.live_count == 0 { return }
+            if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+            if SettingsHost.confirm("Import Live TV sources?", "Save the HTTPS playlist and guide links in the system credential store and refresh them now? The library import is separate.") != 1 { return }
+            let request = ImportSources { path: s.importer.path.clone() }
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(request)) == 1i32
+            s.importer.sources_only = s.importer.running
+            if !s.importer.running { s.importer.notice = "Could not start the Live TV import." }
+        }
+        .Apply => apply_import(mut s)
+        .Appearance => if s.importer.preview is .Some(data) && electron_appearance(data.settings) != "" {
+            s.importer.appearance = !s.importer.appearance
+        }
+        .Playback => if s.importer.preview is .Some(data) && electron_playback(data.settings) != "" {
+            s.importer.playback = !s.importer.playback
+        }
+        .Previous => if s.importer.index > 0 { s.importer.index -= 1 }
+        .Next => {
+            if s.importer.preview is .Some(data) && s.importer.index + 1 < data.roots.len() {
+                s.importer.index += 1
+            }
+        }
+        .Toggle => {
+            let .Some(data) = s.importer.preview else { return }
+            if s.importer.index >= data.roots.len() { return }
+            let path = data.roots[s.importer.index]
+            if approved(s.importer.selected, path) {
+                s.importer.selected.retain(|other: str| -> bool { other != path })
+            } else { s.importer.selected.push(path.clone()) }
+        }
+    }
+}
+
+fn import_poll(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
+    if !s.importer.running { return false }
+    match worker_poll(SLOT_IMPORT) {
+        .Running => return false
+        .Failed => s.importer.notice = "Could not read this Electron backup."
+        .Done(text) => {
+            if s.importer.sources_only {
+                s.importer.running = false
+                s.importer.sources_only = false
+                let data = try { std.json.decode<SourcePreview>(text)? } catch { _ => SourcePreview { issue: "format" } }
+                if data.issue != "" { s.importer.notice = "Could not read Live TV sources from this backup."; return true }
+                s.status = ""
+                let count = add_live_sources(mut s, data.sources)
+                s.importer.notice = if count > 0 { "Added ${count_label(count, "Live TV source", "Live TV sources")}." }
+                    else if s.status != "" { s.status.clone() }
+                    else { "No new sources added. Check for duplicates, unsupported links or a full source list." }
+                return true
+            }
+            let data = try { std.json.decode<ElectronData>(text)? } catch { _ => ElectronData { issue: "format" } }
+            s.importer.notice = match data.issue {
+                "live" => "Choose an exported backup. The database has active sidecar files."
+                "owner" => "Export a profile from Electron to import its local progress."
+                "size" => "This backup is too large. Try an Electron profile export."
+                "" => ""
+                _ => "Choose an Electron database backup or an adult profile export."
+            }
+            if data.issue == "" { s.importer.preview = .Some(move data) }
+        }
+    }
+    s.importer.running = false
+    true
+}
+
+fn import_panel(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    let label = type_style(mut v, 13.0, muted(), false)
+    v.col("electron-import", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "Import from LoomTV Electron", type_style(mut v, 15.0, ink(), true))
+        if s.importer.notice != "" { v.text("notice", s.importer.notice, label) }
+        if s.importer.running {
+            v.text("reading", "Reading backup…", label)
+            action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
+        } else if s.importer.preview is .Some(data) {
+            let n = data.history.len()
+            let progress = if s.prefs.track_history { "$n history entries" } else { "History disabled" }
+            if !s.importer.settings_only {
+                v.text("stats", "$progress    ${data.favorites.len()} favorites    ${data.watchlist.len()} watchlist    ${data.titles.len()} titles    ${data.skipped} skipped", label)
+            }
+            let appearance = electron_appearance(data.settings)
+            let playback = electron_playback(data.settings)
+            if appearance != "" || playback != "" {
+                v.text("options", "Choose which settings to replace in this profile.", label)
+            } else if s.importer.settings_only { v.text("empty", "No compatible settings found.", label) }
+            if appearance != "" {
+                v.row("appearance", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("values", appearance, .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "include", if s.importer.appearance { "Appearance included" } else { "Include appearance" },
+                        s.importer.appearance, .Import(.Appearance))
+                }
+            }
+            if playback != "" {
+                v.row("playback", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("values", playback, .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "include", if s.importer.playback { "Playback included" } else { "Include playback" },
+                        s.importer.playback, .Import(.Playback))
+                }
+            }
+            if data.live_count > 0 {
+                v.row("live", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("label", "HTTPS playlists in backup   ${data.live_count}", .Fill, .Fixed(22.0), label)
+                    action(s, mut v, "sources", "Import Live TV separately", false, .Import(.Sources))
+                }
+            }
+            let i = s.importer.index
+            if i < data.roots.len() {
+                let path = data.roots[i]
+                let marked = approved(s.importer.selected, path)
+                v.text_box("path", path, .Fill, .Fixed(28.0), label)
+                v.row("choose", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("count", "Folder ${i+1} of ${data.roots.len()}", label)
+                    if s.prefs.roots.contains(path) { v.text("existing", "Already added", label) }
+                    else if data.root_kinds.len() == data.roots.len() {
+                        v.text("kind", folder_kind_name(folder_kind_index(data.root_kinds[i])), label)
+                    }
+                    if i > 0 { action(s, mut v, "prev", "Previous", false, .Import(.Previous)) }
+                    if i+1 < data.roots.len() { action(s, mut v, "next", "Next", false, .Import(.Next)) }
+                    action(s, mut v, "toggle", if marked { "Remove from scan" } else { "Include in scan" }, marked, .Import(.Toggle))
+                }
+            }
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                if !s.importer.settings_only || s.importer.appearance || s.importer.playback {
+                    action(s, mut v, "apply", if s.importer.settings_only { "Apply selected settings" } else { "Merge into this profile" }, true, .Import(.Apply))
+                }
+                action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
+            }
+        } else {
+            v.text("source", "Preview an unlocked owner’s database backup or an adult profile export.", label)
+            action(s, mut v, "choose", "Preview Electron backup", false, .Import(.Choose))
+            if desktop_allowed(s) {
+                action(s, mut v, "connected", "Preview connected desktop settings", false, .Import(.Connected))
+            }
+        }
+    }
+}

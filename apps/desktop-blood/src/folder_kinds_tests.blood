@@ -1,0 +1,107 @@
+namespace loom
+
+test "video libraries override automatic categories and keep paths stable" {
+    let s = sample_state()
+    s.prefs.roots = ["/film", "/tv", "/anime", "/mixed"]
+    s.items = [
+        describe_video("/film/Orbit.S01E02.mkv", "Orbit.S01E02.mkv", ""),
+        describe_video("/tv/Coast.mkv", "Coast.mkv", ""),
+        describe_video("/anime/Signal.mkv", "Signal.mkv", ""),
+        describe_video("/mixed/Series.S01E03.mkv", "Series.S01E03.mkv", "")
+    ]
+    for i in 0u64..4u64 {
+        let path = s.prefs.roots[i].clone()
+        assert set_folder_kind(mut s.prefs, path, video_folder_kind(i))
+    }
+    classify_folders(mut s.items, s.prefs)
+    assert s.items[0].kind == "Movie" && s.items[0].episode == ""
+    assert s.items[1].kind == "Series"
+    assert is_anime(s, 2)
+    assert s.items[3].kind == "Series" && s.items[3].episode == "S01E03"
+    filter_items(mut s)
+    assert s.browse.movies == [0u64] && s.browse.anime == [2u64]
+    assert s.browse.series == [1u64, 3u64]
+    s.page = .Anime
+    filter_items(mut s)
+    assert s.results == [2u64]
+    s.page = .Movies
+    filter_items(mut s)
+    assert s.results == [0u64]
+    let rows = summarize_libraries(s)
+    for i in 0u64..4u64 { assert rows[i].folders == [i] }
+    s.prefs.child = true
+    assert !is_anime(s, 2)
+    assert !profile_permits(s, .Settings(.LibraryKind("/anime", 0)))
+}
+
+test "more specific root wins and neighboring folder names remain independent" {
+    let p = sample_preferences()
+    p.roots = ["/film", "/film/series/", "/film/series/mixed"]
+    assert set_folder_kind(mut p, "/film", "movies")
+    assert set_folder_kind(mut p, "/film/series/", "tvShows")
+    assert set_folder_kind(mut p, "/film/series/mixed", "others")
+    let items: Vec<Media> = [
+        Media { path: "/films/a.mp4", title: "A", kind: "Series" },
+        Media { path: "/film/series/b.mkv", title: "B" },
+        Media { path: "/film/series/mixed/c.mkv", title: "C" }
+    ]
+    classify_folders(mut items, p)
+    assert items[0].folder_kind == "" && items[0].kind == "Series"
+    assert items[1].kind == "Series"
+    assert items[2].kind == "Movie"
+    assert folder_contains("C:\\Films", "C:\\Films\\a.mkv")
+    assert !folder_contains("C:\\Film", "C:\\Films\\a.mkv")
+}
+
+test "library folder assignments persist per profile and disappear on removal" {
+    let p = std.json.decode<Preferences>("{\"version\":1,\"roots\":[\"/sample\"],\"favorites\":[],\"history\":[],\"volume\":70}")?
+    assert p.folder_kinds.len() == 0
+    assert !set_folder_kind(mut p, "/other", "movies")
+    assert !set_folder_kind(mut p, "/sample", "unsupported")
+    assert set_folder_kind(mut p, "/sample", "movies")
+    assert set_folder_kind(mut p, "/sample", "anime")
+    assert p.folder_kinds.len() == 1
+    let restored = std.json.decode<Preferences>(std.json.encode(p))?
+    assert configured_folder_kind(restored, "/sample") == "anime"
+    activate_profile(mut restored, LocalProfile { profile: "Second" })
+    assert restored.folder_kinds.len() == 0 && restored.others[0].folder_kinds.len() == 1
+    assert !valid_folder_kinds([], p.folder_kinds)
+    remove_root(mut p, "/sample")
+    assert p.roots.len() == 0 && p.folder_kinds.len() == 0
+}
+
+test "settings expose library type choices and configured empty categories" {
+    let s = sample_state()
+    s.prefs.roots = ["/fiction", "/empty"]
+    assert set_folder_kind(mut s.prefs, "/fiction", "movies")
+    assert set_folder_kind(mut s.prefs, "/empty", "anime")
+    s.page = .Settings
+    filter_items(mut s)
+    assert visible_category(s, .Anime)
+    assert settings_matches(0, "library folder type")
+    assert settings_matches(0, "anime") && settings_matches(0, "photos")
+    s.settings.expanded = NEW_LIBRARY
+    check_layout(s, 920.0, 640.0)
+    s.settings.expanded = 1
+    s.settings.folder_edit = "/fiction"
+    check_layout(s, 920.0, 640.0)
+}
+
+test "local scans pick up a changed folder kind without changing the files" {
+    provide { std.sys.MemFs } {
+        let s = sample_state()
+        std.sys.Fs.make_dir_all("shows")?
+        std.sys.write_text("shows/Daylight.mkv", "sample")?
+        let root = std.sys.Fs.resolve("shows")?
+        add_root(mut s.prefs, root)
+        assert set_folder_kind(mut s.prefs, root, "tvShows")
+        reload(mut s)
+        advance_scan(mut s)
+        assert s.items.len() == 1 && s.items[0].kind == "Series"
+        assert set_folder_kind(mut s.prefs, root, "others")
+        reload(mut s)
+        advance_scan(mut s)
+        assert s.items.len() == 1 && s.items[0].kind == "Movie"
+        assert std.sys.Fs.read_text("shows/Daylight.mkv")? == "sample"
+    }
+}

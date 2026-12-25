@@ -1,0 +1,128 @@
+namespace loom
+
+fn installed_addons(s: State, mut v: ui.View<Msg>) {
+    if s.hub.provider.manager || s.page == .Settings {
+        v.col("installed", ui.Box { gap: 12.0 }) { mut v =>
+            media_header(mut v, "title", "Installed add-ons", "Open a provider to refresh its catalogs or change its status for this profile.")
+            if s.prefs.addons.len() == 0 {
+                let soft = type_style(mut v, 14.0, muted(), false)
+                v.text("empty", "Open a manifest to review and install it.", soft)
+            }
+            for i in 0..s.prefs.addons.len() {
+                let addon = s.prefs.addons[i]
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    media_caption(mut v, addon.name, addon.endpoint)
+                    if addon.enabled && addon.catalogs { action(s, mut v, "open", "Open", true, .MediaOp(.Addon(.Open(i)))) }
+                    action(s, mut v, "toggle", if addon.enabled { "Disable" } else { "Enable" }, false, .MediaOp(.Addon(.Toggle(i))))
+                    action(s, mut v, "remove", "Remove", false, .MediaOp(.Addon(.Remove(i))))
+                }
+            }
+        }
+    }
+    if s.hub.provider.preview is .Some(addon) {
+        let safe = public_endpoint(addon.endpoint)
+        let capabilities: str = ""
+        if addon.catalogs { capabilities.push("Catalogs   ") }
+        if addon.metadata { capabilities.push("Title details   ") }
+        if addon.streams { capabilities.push("Streams") }
+        let source = if addon.configured { "Installation saves this link in the credential store." } else { addon.endpoint.clone() }
+        let installed = false
+        for item in s.prefs.addons { if !addon.configured && !item.configured && item.endpoint == addon.endpoint { installed = true } }
+        v.row("preview", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            media_caption(mut v, addon.name, "$source    $capabilities")
+            if safe && !discover_busy(s) {
+                action(s, mut v, "install", if installed { "Update add-on" } else { "Install add-on" }, true, .MediaOp(.Addon(.Install)))
+            }
+        }
+        if s.hub.provider.warning != "" {
+            v.text("warning", s.hub.provider.warning, type_style(mut v, 13.0, muted(), false))
+        }
+    }
+}
+
+fn provider_button(s: State, addon: Addon, index: u64, mut v: ui.View<Msg>) {
+    if !addon.enabled { return }
+    let metadata = s.hub.provider.video == ""
+    if (metadata && !addon.metadata) || (!metadata && !addon.streams) { return }
+    let note = if public_endpoint(addon.endpoint) { addon.endpoint.clone() } else { "Session provider" }
+    v.row_ix(index, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        media_caption(mut v, addon.name, note)
+        action(s, mut v, "fetch", if metadata { "Load episodes" } else { "Find streams" }, false, .MediaOp(.Addon(.Provider(index))))
+    }
+}
+
+fn matches_quality(item: HubEntry, level: u64) -> bool {
+    if level == 0 { return true }
+    let text = std.text.lower("${item.name} ${item.info}")
+    if level == 1 { return text.contains("2160") || text.contains("4k") || text.contains("uhd") }
+    if level == 2 { return text.contains("1080") }
+    text.contains("720")
+}
+
+fn stream_picker(s: State, mut v: ui.View<Msg>) {
+    let label = match s.hub.provider.resolution { 1 => "4K", 2 => "1080p", 3 => "720p", _ => "All qualities" }
+    let start = s.hub.stream_page
+    let count: u64 = 0
+    v.col("streams", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center }) { mut v =>
+            media_caption(mut v, s.hub.provider.provider, "Available streams")
+            action(s, mut v, "quality", label, false, .MediaOp(.Addon(.Quality)))
+        }
+        for i in 0..s.hub.streams.len() {
+            let entry = s.hub.streams[i]
+            if !matches_quality(entry, s.hub.provider.resolution) { continue }
+            count += 1
+            if count <= start || count > start + 20 { continue }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                media_caption(mut v, entry.name, entry.info)
+                if entry.hash != "" {
+                    action(s, mut v, "review", "Review torrent", false, .MediaOp(.Addon(.Review(i))))
+                } else {
+                    if !s.hub.downloading { action(s, mut v, "save", "Save", false, .MediaOp(.Save(i))) }
+                    action(s, mut v, "play", "Play", true, .MediaOp(.Stream(i)))
+                }
+            }
+        }
+        if count == 0 { v.text("none", "No streams match this quality.", type_style(mut v, 13.0, muted(), false)) }
+        media_pager(s, mut v, "pages", .Streams, start, count)
+    }
+}
+
+fn provider_details(s: State, mut v: ui.View<Msg>) {
+    let session = s.hub.provider
+    v.row("back", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        media_caption(mut v, session.title, session.details)
+        action(s, mut v, "back", "Back to results", false, .MediaOp(.Addon(.Back)))
+    }
+    if session.job == "service" {
+        action(s, mut v, "cancel", "Cancel file search", false, .MediaOp(.Addon(.Decline)))
+        return
+    }
+    if s.hub.pending != 0 || discover_busy(s) { return }
+    if session.service.row is .Some(i) { service_picker(s, i, mut v); return }
+    if s.hub.streams.len() > 0 { stream_picker(s, mut v) }
+    if session.episodes.len() == 0 || session.video != "" {
+        v.col("providers", ui.Box { gap: 10.0 }) { mut v =>
+            let title = if session.episode == "" { "Choose a provider" } else { "Choose a provider for ${session.episode}" }
+            media_header(mut v, "title", title, "Only the provider you select receives the title ID. Install providers from Discover.")
+            if s.prefs.addons.len() == 0 { action(s, mut v, "install", "Manage add-ons", false, .MediaOp(.Addon(.Manage))) }
+            for i in 0..s.prefs.addons.len() {
+                provider_button(s, s.prefs.addons[i], i, mut v)
+            }
+        }
+    }
+    if session.episodes.len() > 0 {
+        let end = media_end(session.episode_page, session.episodes.len(), 20)
+        v.col("episodes", ui.Box { gap: 10.0 }) { mut v =>
+            media_header(mut v, "head", "Episodes", "")
+            for i in session.episode_page..end {
+                let ep = session.episodes[i]
+                v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    media_caption(mut v, ep.name, ep.info)
+                    action(s, mut v, "choose", "Select", ep.id == session.video, .MediaOp(.Addon(.Episode(i))))
+                }
+            }
+            media_pager(s, mut v, "pages", .Episodes, session.episode_page, session.episodes.len())
+        }
+    }
+}

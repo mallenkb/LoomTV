@@ -1,0 +1,294 @@
+namespace loom
+
+priv fn hero_fixture() -> State {
+    State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [describe_video("/fixture/first.mkv", "First.2024.mkv", ""),
+                describe_video("/fixture/second.mkv", "Orbit.S01E01.mkv", ""),
+                describe_video("/fixture/third.mkv", "Transit.S02E06.mkv", "")],
+        results: [0,1,2]
+    }
+}
+
+test "Modern featured titles choose one category and prioritize continue watching" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert s.browse.heroes == [1u64, 2u64]
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", anime: true
+    })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    assert s.browse.heroes == [2u64]
+    s.browse.continuing.push(0)
+    select_heroes(mut s)
+    assert s.browse.heroes == [0u64]
+    s.locked = true
+    select_heroes(mut s)
+    assert s.browse.heroes.len() == 0
+}
+
+test "Modern banner controls and long copy lay out at desktop widths" {
+    let s = hero_fixture()
+    s.items[2].title = "Transit: Across the Northern Line"
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", rating: 81,
+        content_rating: "PG", genres: ["Drama", "Adventure"],
+        summary: "A mapmaker takes the night train north, hoping to find a station that stopped appearing on maps twenty years ago."
+    })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    hero_select(mut s, 2)
+    if s.browse.featured is .Some(chosen) { assert chosen == 2 } else { assert false }
+    hero_select(mut s, 0)
+    if s.browse.featured is .Some(chosen) { assert chosen == 2 } else { assert false }
+    check_layout(s, 920.0, 640.0)
+    check_layout(s, 1280.0, 900.0)
+    s.detail = .Some(2)
+    s.hero_more = true
+    check_layout(s, 920.0, 640.0)
+}
+
+test "Title backdrops take priority over folder art without replacing the poster" {
+    let images: Map<str, str> = Map.new()
+    images.insert("backdrop", "shared.jpg")
+    images.insert("orbit-fanart", "skyline.png")
+    images.insert("orbit-poster", "cover.webp")
+    assert backdrop_for("Orbit.mkv", images) == "skyline.png"
+    assert backdrop_for("First.mkv", images) == "shared.jpg"
+    assert poster_for("Orbit.mkv", images) == "cover.webp"
+    images.insert("logo", "shared.png")
+    images.insert("orbit-clearlogo", "orbit.png")
+    assert logo_for("Orbit.mkv", images) == "orbit.png"
+    assert logo_for("First.mkv", images) == "shared.png"
+    images.insert("orbit-backdrop", "hero.jpg")
+    assert backdrop_for("ORBIT.mkv", images) == "hero.jpg"
+}
+
+test "The banner and cards respect profile access even with stale selection" {
+    let s = hero_fixture()
+    s.items[0].poster = "cover.jpg"
+    s.detail = .Some(0)
+    assert hero_key(s) == "info|cover.jpg"
+    s.items[0].backdrop = "wide.jpg"
+    assert hero_key(s) == "info|wide.jpg"
+    s.prefs.child = true
+    assert hero_key(s) == "" && visible_posters(s).len() == 0
+    s.prefs.child = false
+    s.locked = true
+    assert hero_key(s) == "" && visible_posters(s).len() == 0
+}
+
+test "Both navigation bars keep available categories when the results change" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert visible_category(s, .Movies) && visible_category(s, .Series)
+    assert !visible_category(s, .Anime)
+    put_title(mut s.titles, TitleInfo {
+        key: title_key(s.items[2]), kind: "Series", title: "Transit", anime: true
+    })
+    index_titles(mut s.titles)
+    s.page = .Movies
+    s.query = "unmatched"
+    filter_items(mut s)
+    assert s.results.len() == 0 && visible_category(s, .Anime) && visible_category(s, .Series)
+    s.prefs.child = true
+    s.page = .Home
+    s.query = ""
+    filter_items(mut s)
+    assert s.results.len() == 0 && !visible_category(s, .Anime) && !visible_category(s, .Series)
+}
+
+test "The display heading splits a subtitle and clears on details or lock" {
+    let s = hero_fixture()
+    s.items[1].title = "Orbit: Homeward"
+    filter_items(mut s)
+    assert current_heading(s) == "Orbit"
+    s.detail = .Some(1)
+    assert current_heading(s) == ""
+    s.detail = .None
+    s.locked = true
+    assert current_heading(s) == ""
+}
+
+test "Featured Home rotates every eight seconds and pauses for search, focus and detail" {
+    let s = hero_fixture()
+    filter_items(mut s)
+    assert !advance_hero(mut s, 100)
+    assert !advance_hero(mut s, 8099)
+    assert advance_hero(mut s, 8100)
+    assert s.browse.featured == .Some(2u64)
+    s.searching = true
+    assert !advance_hero(mut s, 16100)
+    s.searching = false
+    assert !advance_hero(mut s, 16200)
+    assert !advance_hero(mut s, 0)
+    assert !advance_hero(mut s, 24300)
+    assert advance_hero(mut s, 32300)
+    assert s.browse.featured == .Some(1u64)
+    s.detail = .Some(1)
+    assert !advance_hero(mut s, 41000)
+}
+
+test "Home filters separate bookmarks, favorites and missing metadata from missing artwork" {
+    let s = hero_fixture()
+    toggle_bookmark(mut s.prefs, s.items[1].path)
+    toggle_favorite(mut s.prefs, s.items[0].path)
+    s.items[0].poster = "/fixture/cover.jpg"
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[2]), kind: "Series", title: "Transit", rating: 75 })
+    index_titles(mut s.titles)
+    s.watch_filter = 4
+    filter_items(mut s)
+    assert s.results == [0u64,1u64] && s.browse.saved == [0u64,1u64]
+    s.watch_filter = 5
+    filter_items(mut s)
+    assert s.results == [0u64] && s.browse.heroes == [0u64]
+    s.watch_filter = 6
+    filter_items(mut s)
+    assert s.results == [0u64,1u64]
+    s.watch_filter = 7
+    filter_items(mut s)
+    assert s.results == [1u64,2u64] && s.browse.movies.len() == 0
+    toggle_bookmark(mut s.prefs, s.items[1].path)
+    assert !saved_in_library(s.prefs, s.items[1].path)
+    assert is_favorite(s.prefs, s.items[0].path)
+}
+
+test "The Home banner can feature shows while keeping the resume rail" {
+    let s = hero_fixture()
+    record_watch(mut s.prefs, s.items[0].path, 120, 1500)
+    filter_items(mut s)
+    assert s.browse.heroes == [0u64]
+    s.prefs.featured_mode = true
+    filter_items(mut s)
+    assert s.browse.heroes == [1u64,2u64] && s.browse.continuing == [0u64]
+    assert hero_runtime(60) == "1h" && hero_runtime(108) == "1h 48m"
+}
+
+test "hero artwork follows centered Home and detail aspect after a resize settles" {
+    let posters = Posters {}
+    let home = "hero|/sample"
+    let detail = "info|/sample"
+    assert cover_aspect(posters.viewport, home) == 0
+    poster_viewport(mut posters, 1280.0, 900.0, 1)
+    assert cover_aspect(posters.viewport, home) == 1754
+    assert cover_aspect(posters.viewport, detail) == 2000
+    assert cover_aspect(posters.viewport, "wide|/sample") == 0
+    assert cover_aspect(posters.viewport, "logo|/sample") == 0
+    poster_viewport(mut posters, 1100.0, 760.0, 100)
+    poster_viewport(mut posters, 920.0, 640.0, 150)
+    poster_viewport(mut posters, 920.0, 640.0, 249)
+    assert cover_aspect(posters.viewport, home) == 1754
+    poster_viewport(mut posters, 920.0, 640.0, 250)
+    assert cover_aspect(posters.viewport, home) == 1382
+    assert cover_aspect(posters.viewport, detail) == 1400
+    assert posters.resize_after == 0
+    poster_viewport(mut posters, 0.0, 0.0, 330)
+    assert cover_aspect(posters.viewport, home) == 1382
+}
+
+test "Classic Home keeps search and shelf controls while suppressing featured artwork" {
+    let s = hero_fixture()
+    s.items[1].backdrop = "/fixture/home.jpg"
+    s.prefs.layout.classic_home = true
+    filter_items(mut s)
+    assert s.browse.featured is .None && s.browse.heroes.len() == 0
+    assert hero_key(s) == "" && current_heading(s) == ""
+    assert !advance_hero(mut s, 1000)
+    let v = ui.View.new<Msg>(4096, 920.0, 640.0)
+    draw(s, mut v)
+    assert v.decl.find(search_trigger(true)) is .Some(_)
+    let root = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child(page_scroll_key(s))
+    assert v.decl.find(root.child("hero")) is .None
+    assert v.decl.find(root.child("rails").child("Movies").child("head").child("all")) is .Some(_)
+    check_layout(s, 920.0, 640.0)
+    s.detail = .Some(1)
+    assert hero_key(s) == "info|/fixture/home.jpg"
+    s.detail = .None
+    s.prefs.layout.classic_home = false
+    select_heroes(mut s)
+    assert hero_key(s) == "hero|/fixture/home.jpg"
+}
+
+priv fn title_action_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .TitleActions(open) => s.title_actions = open
+        .Bookmark(i) => s.status = "list $i"
+        .Watched(i) => s.status = "watched $i"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "Compact title controls sit below the poster and preserve both actions" {
+    let s = hero_fixture()
+    s.page = .Movies
+    s.detail = .Some(0)
+    let hero = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child("detail0").child("hero")
+    let content = hero.child("content")
+    let identity = content.child("identity")
+    let controls = content.child("controls")
+    let menu = ui.key("loom").child("stage").child("title-actions").child("anchor").child("menu")
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let .Some(row) = scene.rect_of(identity) else { assert false; return }
+    let .Some(play) = scene.rect_of(controls.child("play")) else { assert false; return }
+    assert play.y == row.y + row.h + 16.0
+    assert play.x == 232.0 && play.w == 600.0 && play.h == 56.0
+    assert scene.rect_of(controls.child("actions").child("more")) is .Some(_)
+    assert scene.rect_of(menu) is .None
+    scene.input_with(mut s, .Down { x: 196.0, y: 548.0 }, draw, title_action_probe)
+    scene.input_with(mut s, .Up { x: 196.0, y: 548.0 }, draw, title_action_probe)
+    assert s.title_actions
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    for key in ["list", "watched"] {
+        let .Some(action) = scene.rect_of(menu.child(key)) else { assert false; return }
+        let x = action.x + action.w * 0.5
+        let y = action.y + action.h * 0.5
+        scene.input_with(mut s, .Down { x, y }, draw, title_action_probe)
+        scene.input_with(mut s, .Up { x, y }, draw, title_action_probe)
+        assert s.status == "$key 0"
+    }
+    let wide = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    wide.prefer(.Instant)
+    let _ = wide.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert wide.rect_of(menu) is .None
+    assert wide.rect_of(identity.child("controls").child("play")) is .Some(_)
+}
+
+test "Stage dismisses title actions on blank space below the hero and on small scrolls" {
+    let s = hero_fixture()
+    s.page = .Movies
+    s.detail = .Some(0)
+    s.title_actions = true
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x: 112.0, y: 622.0 }, draw, title_action_probe)
+    scene.input_with(mut s, .Up { x: 112.0, y: 622.0 }, draw, title_action_probe)
+    assert !s.title_actions
+    s.title_actions = true
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Wheel { x: 450.0, y: 230.0, dy: 12.0 }, draw, title_action_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert detail_scroll(mut s, scene)
+    assert !s.title_actions && !s.detail_scrolled && s.detail_offset > 0.0
+}
+
+test "Backdrop sizing preserves the ultrawide frame and refreshes fixed-pixel fades on resize" {
+    let home = "hero|/fixture"
+    let detail = "info|/fixture"
+    let full = ui.Size { w: 1280.0, h: 900.0 }
+    let tall = ui.Size { w: 1520.0, h: 1500.0 }
+    let wide = ui.Size { w: 2560.0, h: 900.0 }
+    assert hero_art_width(wide.w) == 1728.0
+    assert cover_aspect(wide, home) == 2526
+    assert cover_aspect(wide, detail) == 2880
+    assert cover_aspect(full, detail) == cover_aspect(tall, detail)
+    assert cover_viewport_width(full, cover_aspect(full, detail)) == 1280
+    assert cover_viewport_width(tall, cover_aspect(tall, detail)) == 1520
+    assert cover_viewport_width(wide, cover_aspect(wide, "wide|/fixture")) == 0
+}

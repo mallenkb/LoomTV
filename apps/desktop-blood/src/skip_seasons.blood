@@ -1,0 +1,65 @@
+namespace loom
+
+@derive(std.Json)
+struct SkipSeasonMode { key: str, mode: str }
+
+fn skip_season_key(item: Media) -> str {
+    "${title_key(item)}:${episode_number(item.episode) / 1000}"
+}
+
+fn skip_season_mode(s: State, i: u64) -> str {
+    if i >= s.items.len() || s.items[i].kind != "Series" || s.prefs.skipping.season_modes.len() == 0 { return "full" }
+    let key = skip_season_key(s.items[i])
+    for rule in s.prefs.skipping.season_modes {
+        if rule.key == key && (rule.mode == "chapter-only" || rule.mode == "providers-only") { return rule.mode.clone() }
+    }
+    "full"
+}
+
+fn playing_skip_mode(s: State) -> str {
+    if s.prefs.skipping.season_modes.len() > 0 && find_item(s, s.playing) is .Some(i) { return skip_season_mode(s, i) }
+    "full"
+}
+
+fn set_season_mode(mut s: State, i: u64, mode: str) -> bool {
+    if i >= s.items.len() || s.items[i].kind != "Series" || coverage_root(s, s.items[i].path) == "" { return false }
+    let key = skip_season_key(s.items[i])
+    if mode == "exclude" {
+        if s.prefs.skipping.excluded_seasons.contains(key) {
+            s.prefs.skipping.excluded_seasons.retain(|id: str| -> bool { id != key })
+        } else { s.prefs.skipping.excluded_seasons.push(key) }
+        s.settings.skip.seasons = .None
+    } else {
+        if mode != "full" && mode != "chapter-only" && mode != "providers-only" { return false }
+        s.prefs.skipping.season_modes.retain(|rule: SkipSeasonMode| -> bool { rule.key != key })
+        if mode != "full" { s.prefs.skipping.season_modes.push(SkipSeasonMode { key, mode: mode.clone() }) }
+    }
+    s.settings.skip.candidates.clear()
+    true
+}
+
+fn skip_season_controls(s: State, mut v: ui.View<Msg>, i: u64) {
+    let mode = skip_season_mode(s, i)
+    let excluded = s.prefs.skipping.excluded_seasons.contains(skip_season_key(s.items[i]))
+    let season = episode_number(s.items[i].episode) / 1000
+    let style = type_style(mut v, 13.0, muted(), false)
+    v.text("season-name", "Season $season", style)
+    v.row("season-mode", ui.Box { gap: 8.0 }) { mut v =>
+        for key in ["full", "chapter-only", "providers-only"] {
+            let name = match key { "full" => "Full analysis", "chapter-only" => "Chapter only", _ => "Providers only" }
+            settings_button(s, mut v, key, name, "", mode == key, .SkipControl(.Mode(key.clone())))
+        }
+    }
+    v.row("season-actions", ui.Box { gap: 8.0 }) { mut v =>
+        settings_button(s, mut v, "exclude", if excluded { "Include season" } else { "Exclude season" }, "", false, .SkipControl(.Mode("exclude")))
+        if !s.coverage.running {
+            if !excluded && mode != "chapter-only" {
+                settings_button(s, mut v, "scan", "Scan season", "", false, .SkipControl(.ScanSelected))
+            }
+            settings_button(s, mut v, "erase", "Erase season automatic markers", "", false, .SkipControl(.EraseSeason))
+        }
+    }
+    if mode == "providers-only" && !s.prefs.skipping.skipdb {
+        v.text("providers-off", "Turn on Use SkipDB to look for community markers.", style)
+    }
+}

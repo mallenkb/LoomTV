@@ -1,0 +1,47 @@
+namespace loom
+
+// Match Electron's three-second idle delay. Skip and next episode prompts stay
+// on screen without the controls, and external mpv keeps its own window controls.
+fn may_hide_controls(s: State) -> bool {
+    !s.locked && s.playing != "" && s.player.running && s.player.embedded &&
+        s.player.loaded && !s.player.paused && s.player.section == PLAYER_BAR &&
+        !dragging(s.player, false) && !dragging(s.player, true) && !preview_open(s)
+}
+
+fn player_control_mode(section: u64, eligible: bool, idle: u64) -> u64 {
+    if section != PLAYER_BAR { return 1 }
+    if eligible && idle >= 3000 { 2 } else { 0 }
+}
+
+fn sync_player_controls(mut s: State) -> bool needs { Player } {
+    if !s.player.embedded || !s.player.running { return false }
+    if s.player.unattended > 0 && Player.viewer_input() == 1 { s.player.unattended = 0 }
+    let full = Player.fullscreen() == 1
+    let changed = s.player.fullscreen != full
+    s.player.fullscreen = full
+    let eligible = may_hide_controls(s)
+    let idle = Player.idle_ms(if eligible { 0 } else { 1 })
+    let mode = player_control_mode(s.player.section, eligible, idle)
+    let hide = mode == 2
+    if hide == s.player.controls_hidden { return changed }
+    // Update layout and hit targets only after the native surface agreed to resize.
+    if Player.write("{\"command\":[\"loom-controls\",$mode]}\n") != 1 { return false }
+    s.player.controls_hidden = hide
+    true
+}
+
+// Match the desktop surface gesture without delaying the first click. The
+// proximity check also rules out separate rapid taps in different positions.
+fn surface_double_click(first: u64, now: u64, nearby: bool) -> bool {
+    nearby && first > 0 && now > first && now - first <= 220
+}
+
+fn restore_surface_playback(mut p: PlayerState) needs { Player } {
+    p.last_surface_click = 0
+    let paused = if p.surface_paused { "true" } else { "false" }
+    if Player.write("{\"command\":[\"set_property\",\"pause\",$paused]}\n") != 1 { return }
+    p.paused = p.surface_paused
+    if p.surface_paused && p.duration > 0 {
+        player_seek_to(mut p, p.surface_position)
+    }
+}

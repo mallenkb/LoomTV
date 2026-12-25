@@ -1,0 +1,108 @@
+namespace loom
+
+test "live sources keep secrets out of preferences and scope channel favorites" {
+    let s = addon_fixture()
+    s.prefs.live_sources.push(LiveSource { id: "a1", name: "News" })
+    s.prefs.live_sources.push(LiveSource { id: "b1", name: "Weather" })
+    assert valid_live_sources(s.prefs.live_sources)
+    s.hub.live.source = "a1"
+    put_source(mut s.hub.live.vault, SecretSource { id: "a1", playlist: "https://sample.invalid/playlist" })
+    s.hub.channels.push(HubEntry { name: "Shared", id: "one", url: "https://sample.invalid/stream" })
+    toggle_channel_star(mut s, 0)
+    assert channel_favorite(s, 0)
+    s.hub.live.source = "b1"
+    assert !channel_favorite(s, 0)
+    let json = std.json.encode(s.prefs)
+    assert !json.contains("sample.invalid")
+    let restored = std.json.decode<Preferences>(json)?
+    assert restored.live_sources.len() == 2
+    assert live_name(restored.live_sources[0]) == "News"
+    s.hub.channels[0].key = "region1"
+    s.hub.channels.push(HubEntry { name: "Shared", id: "one", key: "region2" })
+    assert channel_key(s, 0) != channel_key(s, 1)
+    s.prefs.live_sources[1].path = "/fixture/news.m3u"
+    s.hub.channels[0].station = "one@region1"
+    let legacy = std.hash.wyhash("one@region1", std.hash.wyhash("/fixture/news.m3u", 2))
+    s.prefs.channel_favorites.push("station:$legacy")
+    s.prefs.recent_channels.push(legacy)
+    assert migrate_channel_marks(mut s)
+    assert channel_favorite(s, 0) && s.prefs.recent_channels[0] == channel_key(s, 0)
+    s.prefs.live_sources[0].path = "/fixture/news.m3u"
+    s.hub.live.source = "a1"
+    assert !channel_favorite(s, 0) && s.prefs.recent_channels[0] != channel_key(s, 0)
+    s.prefs.live_sources.push(LiveSource { id: "../x" })
+    assert !valid_live_sources(s.prefs.live_sources)
+}
+
+test "loaded channel states and guide matches update filtered rows" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.hub.live.source = "s1"
+    s.prefs.live_sources.push(LiveSource { id: "s1", name: "Test feed", channels: 3 })
+    let loaded = std.json.decode<LoadReply>(r#"{"channels":[{"k":"a","n":"Weather","g":"Local","e":"rain","l":"","u":"https://example.invalid/rain","p":true},{"k":"b","n":"Sports","g":"Local","e":"sport","l":"","u":"https://example.invalid/ball"},{"k":"c","n":"Music","g":"","e":"music","l":"","u":"https://example.invalid/music"}],"states":"102","guide":true}"#)?
+    apply_channels(mut s, move loaded)
+    assert s.hub.live.matches.len() == 2
+    assert s.hub.guide.schedule is .Some(_)
+    assert !apply_states(mut s, "2")
+    assert apply_states(mut s, "110")
+    assert s.hub.live.matches.len() == 3
+    s.hub.filter = "morning report"
+    s.hub.live.found.insert("rain", true)
+    refresh_matches(mut s.hub, s.prefs)
+    assert s.hub.live.matches.len() == 1 && s.hub.live.matches[0] == 0
+    clear_channels(mut s)
+    assert s.hub.live.matches.len() == 0 && s.hub.live.found.len() == 0
+}
+
+test "live grid scrolls through a long source and limits visible requests" {
+    let s = addon_fixture()
+    s.page = .Live
+    s.prefs.live_sources.push(LiveSource { id: "test", name: "Fixture", channels: 600 })
+    s.hub.live.source = "test"
+    let reply = LoadReply {}
+    for i in 0..600 { reply.channels.push(LiveRow { k: "$i", n: "Station $i", g: "News", u: "https://example.invalid/$i" }) }
+    apply_channels(mut s, move reply)
+    assert live_viewport(mut s, 0.0, 1280.0, 800.0)
+    assert s.hub.live.columns == 4
+    let top = live_on_screen(s)
+    assert top.len() > 0 && top.len() < 100
+    assert live_viewport(mut s, 7500.0, 1280.0, 800.0)
+    let middle = live_on_screen(s)
+    assert middle.len() > 0 && middle.len() < 150 && middle[0] != top[0]
+    check_layout(s, 1280.0, 800.0)
+    s.hub.guide.showing = true
+    s.hub.live.editor = LiveEditor { open: true, adding: true }
+    check_layout(s, 920.0, 640.0)
+}
+
+
+test "temporary playlist history and favorites follow the source, including legacy records" {
+    let s = addon_fixture()
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-id=one,City\nhttps://media.example/live"
+    let first = "https://tv.example/feed?list=one"
+    let second = "https://tv.example/feed?list=two"
+    s.prefs.channel_favorites.push("City")
+    s.prefs.recent_channels.push(std.hash.wyhash("one", 1))
+    import_channel_list(mut s, text, first)
+    assert migrate_channel_marks(mut s)
+    assert channel_favorite(s, 0)
+    s.hub.guide.recent_only = true
+    assert matching_channels(s).len() == 1
+    let stored = std.json.encode(s.prefs)
+    assert !stored.contains("tv.example") && !stored.contains("media.example") && !stored.contains("City")
+    s.prefs = std.json.decode<Preferences>(stored)?
+    import_channel_list(mut s, text, second)
+    assert !migrate_channel_marks(mut s)
+    assert !channel_favorite(s, 0)
+    s.hub.favorites = true
+    assert matching_channels(s).len() == 0
+    s.hub.favorites = false
+    s.hub.guide.recent_only = true
+    assert matching_channels(s).len() == 0
+    record_channel(mut s, 0)
+    assert s.prefs.recent_channels.len() == 2
+    import_channel_list(mut s, text, first)
+    assert channel_favorite(s, 0)
+    s.hub.guide.recent_only = true
+    assert matching_channels(s).len() == 1
+}

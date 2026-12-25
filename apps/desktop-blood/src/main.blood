@@ -1,0 +1,524 @@
+namespace loom
+
+@derive(Eq, Copy)
+enum Page { Home, Pinned, Movies, Series, Favorites, History, Folders, Lists, Settings, Server, Live, Discover, Downloads, Photos, Anime }
+
+enum Msg {
+    CoverageScan, CoverageAuto, Lookup(LookupAction)
+    SeriesOp(SeriesOp)
+    Input(InputAction)
+    Desktop(DesktopAction)
+    LocalSearch(SearchAction), Commands(CommandAction), PlayPath(str), RevealPath(str)
+    ProfileMenu, ManageProfiles, Hero(u64), HeroMore, TitleActions(bool), ArtworkFocus(u64), Rail(Page, u64), ToggleFilters, WatchMode(u64), OrderBy(u64)
+    Go(Page), Query(str), Clear, Next, Previous, Detail(u64), Back
+    AddFolder, RemoveFolder(u64), Refresh, OpenFile, Connect
+    Favorite(u64), Bookmark(u64), Watched(u64), Play(u64), Restart(u64)
+    Prompt(u64, PlaybackPrompt)
+    Tick(u64), Pause, Seek(bool), SeekTo(u64), AddSubtitle, Stop, Volume(u64), Mute, Audio, Subtitles, Fullscreen
+    Sort, Filter, Server(ServerAction), Settings(SettingsAction), Metadata(MetadataAction)
+    Transport(TransportAction), MediaOp(MediaOp), Dismiss
+    Import(ImportAction), Details(DetailsAction), Organize(OrganizeAction), Captions(CaptionAction), Previews(PreviewAction), SkipControl(SkipControl)
+}
+
+const PAGE_SIZE: u64 = 24
+
+struct State {
+    prefs: Preferences
+    locked: bool = false
+    profile_generation: u64 = 0
+    detection: Detection = Detection {}
+    coverage: Coverage = Coverage {}
+    lookup: Lookup = Lookup {}
+    frames: Frames = Frames {}
+    server_catalog: ServerCatalog = ServerCatalog {}
+    commands: Commands = Commands {}
+    settings: SettingsView = SettingsView {}
+    rail: RailState = RailState {}
+    sync_schedule: SyncSchedule = SyncSchedule {}
+    profile_menu: bool = false
+    hero_more: bool = false
+    title_actions: bool = false
+    detail_scrolled: bool = false
+    detail_offset: f32 = 0.0
+    hero_started_ms: u64 = 0
+    searching: bool = false
+    search: LocalSearch = LocalSearch {}
+    filters: bool = false
+    markers: Markers = Markers {}
+    sort_order: u64 = 0
+    watch_filter: u64 = 0
+    browse: Browse = Browse {}
+    server_code: i32 = 0i32
+    server_root: str = ""
+    metadata: MetadataBook = MetadataBook {}
+    hub: MediaHub = MediaHub {}
+    titles: TitleBook = TitleBook {}
+    importer: Importer = Importer {}
+    desktop: DesktopSource = DesktopSource {}
+    details: Details = Details {}
+    organize: Organize = Organize {}
+    health: LibraryHealth = LibraryHealth {}
+    captions: Captions = Captions {}
+    previews: Previews = Previews {}
+    scan: Scan = Scan {}
+    posters: Posters
+    player: PlayerState
+    items: Vec<Media>
+    results: Vec<u64>
+    page: Page = .Home
+    offset: u64 = 0
+    query: str = ""
+    detail: Option<u64> = .None
+    series_panel: SeriesPanel = SeriesPanel {}
+    status: str = ""
+    playing: str = ""
+    playing_title: str = ""
+    generation: u64 = 0
+    last_saved: u64 = 0
+}
+
+fn find_item(s: State, path: str) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn reload(mut s: State) needs { std.sys.Fs } {
+    if s.locked { return }
+    if s.prefs.child {
+        s.scan = Scan {}
+        s.items = child_library(s.prefs)
+        s.detail = .None
+        filter_items(mut s)
+        return
+    }
+    s.scan = begin_scan(s.prefs.roots)
+    s.status = ""
+}
+
+fn advance_scan(mut s: State) needs { std.sys.Fs } {
+    scan_batch(mut s.scan)
+    if s.scan.pending.len() > 0 { return }
+    let scan = std.mem.replace(mut s.scan, Scan {})
+    if scan.skipped == 1 { s.status = "Could not read one folder. Check its permissions and scan again." }
+    if scan.skipped > 1 { s.status = "Could not read ${scan.skipped} folders. Check their permissions and scan again." }
+    s.metadata.skipped = scan.skipped
+    if s.prefs.analyze_new_media && s.prefs.detect_skips && !s.locked && !s.prefs.child && s.prefs.roots.len() > 0 {
+        s.coverage.pending = true
+    }
+    coverage_sources(mut s.coverage, scan.found)
+    if desktop_allowed(s) { include_desktop(mut scan.found, s.desktop.files) }
+    apply_metadata(mut scan.found, s.metadata)
+    classify_folders(mut scan.found, s.prefs)
+    scan.found.sort_by(|a: Media, b: Media| -> std.Ordering {
+        a.title.cmp(b.title).then(a.episode_order.cmp(b.episode_order)).then(a.path.cmp(b.path))
+    })
+    let selected = if s.detail is .Some(i) { s.items[i].path.clone() } else { "" }
+    s.items = move scan.found
+    s.browse.order.clear()
+    s.lookup.pending = true
+    s.lookup.complete = scan.skipped == 0
+    reset_commands(mut s)
+    s.detail = if selected == "" { .None } else { find_item(s, selected) }
+    filter_items(mut s)
+    s.health.stale = true
+    organize_scanned(mut s)
+}
+
+fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !save_preferences(s.prefs) {
+        s.status = "LoomTV could not save your changes. Check access to the preferences folder."
+    }
+}
+
+fn save_progress(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if marker_preview(s) { return }
+    let position = player_position(s.player)
+    if !is_local_media_path(s.playing) || position == 0 { return }
+    record_watch(mut s.prefs, s.playing, position, player_duration(s.player))
+    s.last_saved = position
+    persist(mut s)
+    filter_items(mut s)
+}
+
+fn finish(mut s: State) needs { std.sys.Fs, std.sys.Env, Player } {
+    s.player.asking = false
+    if s.playing != "" {
+        let _ = player_active(mut s.player)
+        save_progress(mut s)
+        player_stop(mut s.player)
+        s.playing = ""
+        s.playing_title = ""
+    }
+}
+
+fn open_local(mut s: State, path: str, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    if path == "" { return }
+    let item = media_for_file(path)
+    start_video(mut s, path, item.title, false, mut cmds)
+    if s.player.running && s.prefs.track_history {
+        remember_open(mut s.prefs, path)
+        persist(mut s)
+    }
+}
+
+fn start_video(mut s: State, path: str, title: str, restart: bool, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    if s.prefs.child {
+        let resolved = std.sys.Fs.resolve(path) ?? ""
+        if resolved != path || !allowed_media(s.prefs, path) {
+            s.status = "This video is unavailable."
+            return
+        }
+    }
+    finish(mut s)
+    let resume = if restart { 0u64 } else { resume_seconds(s.prefs, path) }
+    s.status = player_play(mut s.player, path, resume, s.prefs)
+    if s.status != "" { return }
+    s.playing = path.clone()
+    s.playing_title = title.clone()
+    s.last_saved = resume
+    s.generation += 1
+    player_volume(s.prefs.volume)
+    apply_playback_defaults(mut s)
+    cmds.after(marker_tick_delay(s), .Tick(s.generation))
+}
+
+// Only natural completion starts automatic playback. The next episode
+// button is also available when automatic playback is turned off.
+fn next_episode(s: State) -> Option<u64> {
+    if marker_preview(s) || !s.prefs.autoplay || !s.player.eof || s.player.error != "" { return .None }
+    upcoming_episode(s)
+}
+
+fn poll_video(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player, Platform, WorkerHost } {
+    if generation != s.generation || s.playing == "" || s.player.asking { return }
+    if !player_active(mut s.player) {
+        cancel_caption_alignment(mut s.player)
+        s.status = player_error(s.player)
+        save_progress(mut s)
+        player_stop(mut s.player)
+        if next_episode(s) is .Some(i) {
+            if wait_for_viewer(mut s.player) { return }
+            let unattended = s.player.unattended
+            start_episode(mut s, i, unattended, mut cmds)
+        } else {
+            s.playing = ""
+            s.playing_title = ""
+        }
+        return
+    }
+    if marker_preview(s) && player_position_ms(s.player) >= preview_until_ms(s.settings.skip) { finish(mut s); return }
+    check_sleep_timer(mut s.player, s.prefs.display_awake_minutes, Platform.monotonic_ms())
+    apply_track_defaults(mut s)
+    let pos = player_position(s.player)
+    if pos >= s.last_saved + 15 || pos < s.last_saved { save_progress(mut s) }
+    cmds.after(marker_tick_delay(s), .Tick(generation))
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost } {
+    if !profile_permits(s, msg) { return }
+    if s.player.asking && !(msg is .Prompt(_, .KeepWatching) | .Stop) { return }
+    if s.playing != "" && !(msg is .Tick(_)) { s.player.unattended = 0 }
+    // Keep profile and path references stable until a confirmed file move finishes.
+    if s.organize.unsaved && msg is .Settings(.SwitchProfile(_)) | .Settings(.Import) {
+        s.status = "Save the pending file changes before switching profiles or restoring a backup."
+        return
+    }
+    if s.organize.applying && !(msg is .Tick(_)) { return }
+    s.hero_started_ms = 0
+    if !(msg is .ProfileMenu | .Tick(_)) { s.profile_menu = false }
+    if s.searching && msg is .Detail(_) | .Play(_) | .Restart(_) {
+        finish_search(mut s, true, mut cmds)
+    }
+    if msg is .Go(_) | .Detail(_) | .Back | .Settings(_) | .Commands(_) {
+        s.hero_more = false
+        s.filters = false
+        if s.searching { finish_search(mut s, false, mut cmds) }
+    }
+    if msg is .Detail(_) | .Go(_) | .Back { s.series_panel = SeriesPanel {}; s.detail_scrolled = false; s.detail_offset = 0.0 }
+    if s.title_actions && !(msg is .TitleActions(_) | .Tick(_)) { s.title_actions = false }
+    if s.hero_more && !(msg is .HeroMore | .ArtworkFocus(_) | .Tick(_)) { s.hero_more = false }
+    match move msg {
+        .SeriesOp(a) => series_action(mut s, move a)
+        .Input(a) => if input_target(s, a) is .Some(target) { cmds.send(move target) }
+        .LocalSearch(a) => local_search_action(mut s, move a, mut cmds)
+        .Commands(a) => command_action(mut s, move a, mut cmds)
+        .RevealPath(path) => MediaHost.show(path, 1)
+        .PlayPath(path) => open_local(mut s, path, mut cmds)
+        .Server(a) => server_action(mut s, move a)
+        .Transport(a) => {
+            transport(mut s, move a)
+            if !s.prefs.detect_skips && (s.coverage.running || s.coverage.pending) { coverage_stop(mut s) }
+        }
+        .CoverageScan => {
+            if s.coverage.running { coverage_stop(mut s) }
+            else if s.prefs.detect_skips { coverage_scan(mut s, false) }
+        }
+        .CoverageAuto => {
+            s.prefs.analyze_new_media = !s.prefs.analyze_new_media
+            if !s.prefs.analyze_new_media && (s.coverage.automatic || s.coverage.pending) { coverage_stop(mut s) }
+            persist(mut s)
+        }
+        .Lookup(a) => lookup_action(mut s, move a)
+        .Metadata(a) => {
+            metadata_action(mut s, move a)
+            s.browse.order.clear()
+        }
+        .Settings(a) => {
+            if a is .SkipEdit(.Save) | .Skipping(_) | .Exclusion(.Add) | .Exclusion(.Remove(_)) {
+                coverage_stop(mut s)
+                if s.detection.running { DetectionHost.cancel() }
+                s.detection = Detection { enabled: s.detection.enabled, generation: s.generation }
+            }
+            if a is .SwitchProfile(_) | .LockNow | .Import | .RefreshMetadata { lookup_close(mut s) }
+            let key_changed = a is .ProviderKey(_, _)
+            let profile_generation = s.profile_generation
+            let was_locked = s.locked
+            let focus_language = a is .Language(.Edit(_))
+            let editing_language = s.settings.language_edit != 0
+            let focus_settings = a is .OpenSearch
+            let close_search = s.settings.searching && a is .CloseSearch | .Tab(_) | .ChooseSetting(_)
+            let select_tab = a is .Tab(_)
+            settings_action(mut s, move a)
+            if key_changed && s.settings.key_notice.ends_with("key saved.") {
+                lookup_stop(mut s)
+                s.lookup.force = true
+                s.lookup.pending = true
+            }
+            if focus_language && s.settings.language_edit != 0 {
+                let row = if s.settings.language_edit == 2 { "caption-default" } else { "audio-default" }
+                let settings = ui.key("loom").child("stage").child("desktop").child("body").child("settings")
+                cmds.focus(settings.child("section-1-false").child("playback").child(row).child("language"))
+            } else if editing_language && s.settings.language_edit == 0 { cmds.focus(ui.Id.none()) }
+            if focus_settings {
+                cmds.focus(settings_input_id())
+            }
+            if close_search { cmds.focus(settings_root_id().child("tabs").child("search-settings")) }
+            else if select_tab { cmds.focus(settings_root_id().child("tabs").child("sections").index(s.settings.tab)) }
+            if was_locked != s.locked || s.profile_generation != profile_generation {
+                s.series_panel = SeriesPanel {}
+                server_detach(mut s)
+                DetectionHost.cancel()
+                s.detection = Detection {}
+                coverage_stop(mut s)
+                s.coverage = Coverage {}
+                close_monitor()
+                s.metadata = MetadataBook {}
+                s.markers = Markers {}
+                s.hub = MediaHub {}
+                s.rail = RailState {}
+                s.settings = SettingsView {}
+                s.search = LocalSearch {}
+                s.searching = false
+                MediaHost.shutdown()
+                worker_shutdown()
+                s.titles = TitleBook {}
+                s.lookup = Lookup {}
+                frames_reset(mut s)
+                s.importer = Importer {}
+                s.desktop = DesktopSource {}
+                s.details = Details {}
+                s.organize = Organize {}
+                s.health = LibraryHealth {}
+                s.captions = Captions {}
+                s.previews = Previews {}
+                s.scan = Scan {}
+                s.items.clear()
+                s.results.clear()
+                s.browse = Browse {}
+                s.detail = .None
+                s.query = ""
+                s.offset = 0
+                reset_commands(mut s)
+                if !s.locked && !s.prefs.child {
+                    s.metadata = load_metadata()
+                    s.markers = load_markers()
+                    s.titles = load_titles()
+                    load_hub(mut s)
+                    desktop_request(mut s)
+                }
+                reload(mut s)
+                s.sort_order = 0
+                s.watch_filter = 0
+                filter_items(mut s)
+            }
+        }
+        .MediaOp(a) => {
+            // A manual retry may unlock the credential store. Background polls
+            // must not repeatedly prompt after an access refusal.
+            if s.hub.live.vault.refused { s.hub.live.vault = Vault {} }
+            media_action(mut s, move a, mut cmds)
+        }
+        .Import(a) => import_action(mut s, move a)
+        .Desktop(a) => desktop_action(mut s, move a)
+        .Details(a) => {
+            let opening = a is .Open | .Provider(_) | .Candidates(_)
+            let closing = a is .Cancel
+            details_action(mut s, move a)
+            if opening && details_modal_open(s) { cmds.focus(details_query_id()) }
+            if closing { cmds.focus(ui.Id.none()) }
+        }
+        .Organize(a) => organize_action(mut s, move a)
+        .Captions(a) => captions_action(mut s, move a)
+        .SkipControl(a) => skip_control(mut s, move a, mut cmds)
+        .Previews(a) => previews_action(mut s, move a)
+        .Sort => { s.sort_order = (s.sort_order + 1) % 4; s.offset = 0; filter_items(mut s) }
+        .Filter => { s.watch_filter = (s.watch_filter + 1) % 4; s.offset = 0; filter_items(mut s) }
+        .ProfileMenu => toggle_profile_popup(mut s, mut cmds)
+        .ManageProfiles => {
+            s.settings = SettingsView { tab: 5 }
+            cmds.send(.Go(.Settings))
+        }
+        .Hero(i) => hero_select(mut s, i)
+        .TitleActions(open) => s.title_actions = open
+        .HeroMore => toggle_artwork_menu(mut s, mut cmds)
+        .ArtworkFocus(n) => if s.hero_more && n < 7 { cmds.focus(artwork_choice(n)) }
+        .Rail(page, offset) => move_rail(mut s, page, offset)
+        .ToggleFilters => s.filters = !s.filters
+        .WatchMode(mode) => if mode < 8 {
+            s.watch_filter = mode
+            s.filters = false
+            s.offset = 0
+            filter_items(mut s)
+        }
+        .OrderBy(mode) => if mode < 4 {
+            s.sort_order = mode
+            s.filters = false
+            s.offset = 0
+            filter_items(mut s)
+        }
+        .Go(page) => {
+            s.rail = RailState {}
+            s.sort_order = 0
+            s.watch_filter = 0
+            s.page = page
+            s.detail = .None
+            s.offset = 0
+            s.query = ""
+            filter_items(mut s)
+        }
+        .Query(value) => {
+            s.query = move value
+            s.offset = 0
+            s.detail = .None
+            filter_items(mut s)
+        }
+        .Clear => { finish_search(mut s, false, mut cmds); s.query = ""; s.offset = 0; filter_items(mut s) }
+        .Next => if s.offset + PAGE_SIZE < s.results.len() { s.offset += PAGE_SIZE }
+        .Previous => if s.offset >= PAGE_SIZE { s.offset -= PAGE_SIZE }
+        .Detail(i) => if i < s.items.len() { s.detail = .Some(i) }
+        .Back => s.detail = .None
+        .AddFolder => {
+            let folder = choose_folder()
+            if folder == "" { return }
+            add_root(mut s.prefs, folder)
+            s.page = .Home
+            s.query = ""
+            reload(mut s)
+            persist(mut s)
+        }
+        .RemoveFolder(i) => {
+            if i >= s.prefs.roots.len() { return }
+            let path = s.prefs.roots[i].clone()
+            coverage_stop(mut s)
+            remove_root(mut s.prefs, path)
+            reload(mut s)
+            persist(mut s)
+        }
+        .Refresh => {
+            desktop_request(mut s)
+            reload(mut s)
+            if s.page == .Photos { scan_photos(mut s) }
+        }
+        .OpenFile => open_local(mut s, choose_video(), mut cmds)
+        .Connect => s.status = open_server()
+        .Bookmark(i) => {
+            if i >= s.items.len() { return }
+            toggle_bookmark(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
+        .Favorite(i) => {
+            if i >= s.items.len() { return }
+            toggle_favorite(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
+        .Watched(i) => {
+            if i >= s.items.len() { return }
+            toggle_watched(mut s.prefs, s.items[i].path)
+            persist(mut s)
+            filter_items(mut s)
+        }
+        .Play(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            let title = s.items[i].title.clone()
+            start_video(mut s, path, title, false, mut cmds)
+        }
+        .Restart(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            let title = s.items[i].title.clone()
+            start_video(mut s, path, title, true, mut cmds)
+        }
+        .Prompt(generation, action) => accept_playback_prompt(mut s, generation, move action, mut cmds)
+        .Tick(generation) => poll_video(mut s, generation, mut cmds)
+        .Pause => { player_pause(mut s.player, rewind_interval(s.prefs)); save_progress(mut s) }
+        .Seek(forward) => {
+            let step = skip_interval(s.prefs, forward).to_i64()
+            nudge_player(mut s, if forward { step } else { -step })
+        }
+        .SeekTo(seconds) => player_seek_to(mut s.player, seconds)
+        .AddSubtitle => {
+            let path = choose_subtitle()
+            if path != "" {
+                if s.captions.running { WorkerHost.cancel(SLOT_SUBTITLES) }
+                s.captions = Captions { open: can_find_captions(s), generation: s.generation }
+                submit_caption(mut s, path, "")
+            }
+        }
+        .Stop => { cancel_caption_alignment(mut s.player); finish(mut s) }
+        .Volume(level) => {
+            s.prefs.volume = level
+            show_volume(mut s.player, level)
+            player_volume(level)
+            persist(mut s)
+        }
+        .Mute => {
+            show_volume(mut s.player, if s.player.muted { s.prefs.volume } else { 0u64 })
+            player_mute()
+        }
+        .Audio => cycle_preferred_track(mut s, false)
+        .Subtitles => { cancel_caption_alignment(mut s.player); cycle_preferred_track(mut s, true) }
+        .Fullscreen => player_fullscreen()
+        .Dismiss => s.status = ""
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+    let s = State {
+        prefs: load_preferences(), posters: Posters {}, player: new_player()
+        items: Vec.new<Media>(), results: Vec.new<u64>()
+    }
+    s.locked = s.prefs.pin_required
+    if !s.locked && !s.prefs.child {
+        s.metadata = load_metadata()
+        s.markers = load_markers()
+        s.titles = load_titles()
+    }
+    reload(mut s)
+    if s.prefs.version == 0 {
+        s.status = "Could not read preferences. Changes will only last until LoomTV closes."
+    }
+    provide { ui.WindowHost, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost, SubtitlePicker } {
+        if !s.locked && !s.prefs.child { load_hub(mut s) }
+        desktop_request(mut s)
+        run_desktop(move s)
+    }
+}

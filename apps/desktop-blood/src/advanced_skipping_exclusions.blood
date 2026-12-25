@@ -1,0 +1,110 @@
+namespace loom
+
+enum ExclusionAction { Edit(str), Add, Clear, Remove(u64) }
+
+// Compare local paths without opening the file or requiring a mounted volume.
+priv fn exclusion_key(path: str) -> str {
+    if std.path.host_flavor() is .Windows { return std.text.lower(path.replace("\\", "/")) }
+    path.clone()
+}
+
+priv fn exclusion_path(input: str) -> str {
+    let path = input.trim()
+    if !is_local_media_path(path) || path.contains("\0") || path.contains("\n") || path.contains("\r") { return "" }
+    let key = exclusion_key(path)
+    if key.contains("//") { return "" }
+    for part in key.split("/") {
+        if part == "." || part == ".." { return "" }
+    }
+    if key.ends_with("/") && key != "/" && !key.ends_with(":/") {
+        return path[0..path.len() - 1].clone()
+    }
+    path.clone()
+}
+
+fn skip_path_excluded(options: SkipOptions, path: str) -> bool {
+    if options.exclusions.len() == 0 || !is_local_media_path(path) { return false }
+    let file = exclusion_key(path)
+    for entry in options.exclusions {
+        if entry == "" { continue }
+        let folder = exclusion_key(entry)
+        if file == folder || (file.starts_with(folder) && (folder.ends_with("/") || file.byte(folder.len()) == '/')) { return true }
+    }
+    false
+}
+
+fn change_exclusion(mut s: State, move action: ExclusionAction) -> bool {
+    if s.locked || s.prefs.child || !s.prefs.detect_skips { return false }
+    s.settings.exclusion_error = ""
+    match move action {
+        .Edit(input) => { s.settings.exclusion_input = move input; return false }
+        .Clear => { s.settings.exclusion_input = ""; return false }
+        .Add => {
+            let path = exclusion_path(s.settings.exclusion_input)
+            if path == "" {
+                s.settings.exclusion_error = "Enter the full path to a local folder or file."
+                return false
+            }
+            for entry in s.prefs.skipping.exclusions {
+                if exclusion_key(entry) == exclusion_key(path) {
+                    s.settings.exclusion_error = "This path is already excluded."
+                    return false
+                }
+            }
+            s.prefs.skipping.exclusions.push(move path)
+            s.settings.exclusion_input = ""
+        }
+        .Remove(index) => {
+            if index >= s.prefs.skipping.exclusions.len() { return false }
+            let path = s.prefs.skipping.exclusions[index].clone()
+            s.prefs.skipping.exclusions.retain(|entry: str| -> bool { entry != path })
+        }
+    }
+    true
+}
+
+fn skip_exclusions(s: State, mut v: ui.View<Msg>) {
+    settings_line(mut v, "line-exclusions")
+    v.col("exclusions", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
+        playback_caption(mut v, "Excluded local paths", "Skip analysis for these folders and files. Saved markers still work.")
+        v.row("entry", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            text_input(mut v, "path", "Full path to a local folder or file", s.settings.exclusion_input, .Fill, 36.0, .Form,
+                |move text| .Settings(.Exclusion(.Edit(move text))))
+            v.on_key(.Enter, ui.Mods {}, .Settings(.Exclusion(.Add)))
+            v.on_key(.Escape, ui.Mods {}, .Settings(.Exclusion(.Clear)))
+            settings_button(s, mut v, "add", "Add", "plus", true, .Settings(.Exclusion(.Add)))
+        }
+        let note = type_style(mut v, 13.0, muted(), false)
+        if s.settings.exclusion_error != "" { v.text("error", s.settings.exclusion_error, note) }
+        for i in 0..s.prefs.skipping.exclusions.len() {
+            v.row("item-$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("path", s.prefs.skipping.exclusions[i], .Fill, .Fixed(20.0), note)
+                settings_button(s, mut v, "remove", "Remove", "", false, .Settings(.Exclusion(.Remove(i))))
+            }
+        }
+    }
+}
+
+fn skip_id_matches(s: State, i: u64, id: str) -> bool {
+    if id == "" || i >= s.items.len() { return false }
+    if id == title_key(s.items[i]) { return true }
+    let .Some(t) = title_for_item(s, i) else { return false }
+    let info = s.titles.titles[t]
+    id == info.imdb || (info.tmdb != "" && id == "tmdb:${info.tmdb}") ||
+        (info.tvdb != "" && id == "tvdb:${info.tvdb}") || (info.mal != "" && id == "mal:${info.mal}")
+}
+
+fn skip_id_excluded(s: State, i: u64) -> bool {
+    let options = s.prefs.skipping
+    if s.items[i].kind == "Movie" {
+        for id in options.excluded_movies { if skip_id_matches(s, i, id) { return true } }
+        return false
+    }
+    for id in options.excluded_series { if skip_id_matches(s, i, id) { return true } }
+    if options.excluded_seasons.len() == 0 { return false }
+    let suffix = ":${episode_number(s.items[i].episode) / 1000}"
+    for id in options.excluded_seasons {
+        if id.ends_with(suffix) && skip_id_matches(s, i, id[..id.len() - suffix.len()]) { return true }
+    }
+    false
+}

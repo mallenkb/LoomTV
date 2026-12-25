@@ -1,0 +1,242 @@
+namespace loom
+
+@derive(std.Json)
+struct SkipRange {
+    path: str, kind: str, begin: u64, until: u64
+    begin_ms: u64 = 0, until_ms: u64 = 0, through_end: bool = false
+}
+
+// Version 1 stores whole seconds. Keep the enclosing second boundaries so
+// older installs can read edits, but always prefer the recorded millisecond.
+fn range_begin_ms(r: SkipRange) -> u64 {
+    if r.begin_ms > 0 { r.begin_ms } else if r.begin <= 9007199254740 { r.begin * 1000 } else { 9007199254740991 }
+}
+
+fn range_until_ms(r: SkipRange) -> u64 {
+    if r.until_ms > 0 { r.until_ms } else if r.until <= 9007199254740 { r.until * 1000 } else { 0 }
+}
+
+fn skip_range_ms(path: str, kind: str, begin_ms: u64, until_ms: u64) -> SkipRange {
+    SkipRange { path: path.clone(), kind: kind.clone(), begin: begin_ms / 1000,
+        until: (until_ms + 999) / 1000, begin_ms, until_ms }
+}
+
+@derive(std.Json)
+struct Markers { version: u64 = 1, ranges: Vec<SkipRange> = [] }
+
+fn load_markers() -> Markers needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return Markers { version: 0 } }
+    let file = std.path.join(std.path.join(base, "loomtv-blood"), "markers.json")
+    try {
+        if !std.sys.Fs.exists(file)? { return Markers {} }
+        let data = std.json.decode<Markers>(std.sys.Fs.read_text(file)?)?
+        if data.version != 1 { return Markers { version: 0 } }
+        move data
+    } catch { _ => Markers { version: 0 } }
+}
+
+fn save_markers(m: Markers) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if m.version != 1 || base == "" { return false }
+    let dir = std.path.join(base, "loomtv-blood")
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        std.sys.write_text(std.path.join(dir, "markers.json"), std.json.encode(m))?
+        true
+    } catch { _ => false }
+}
+
+enum MarkerAction { Begin, End, Clear, Use(u64, u64) }
+
+priv fn marker_kind(p: PlayerState) -> str {
+    if p.section == 5 { return "recap" }
+    if p.section != 6 { return "intro" }
+    if p.end_marker == 1 { "outro" } else if p.end_marker == 2 { "preview" } else { "credits" }
+}
+
+// The duration is outside the valid start interval. An end of zero is unfinished.
+fn marker_range(m: Markers, path: str, kind: str, duration: u64) -> (u64, u64) {
+    let (begin, until) = marker_range_ms(m, path, kind, duration * 1000)
+    (begin / 1000, (until + 999) / 1000)
+}
+
+fn marker_range_ms(m: Markers, path: str, kind: str, duration_ms: u64) -> (u64, u64) {
+    marker_bounds(m, path, kind, duration_ms, true)
+}
+
+// Editors preserve a blank end so that saving an unrelated field does not
+// convert "through the end" into an explicit timestamp.
+fn stored_marker_ms(m: Markers, path: str, kind: str) -> (u64, u64) {
+    marker_bounds(m, path, kind, MARKER_DAY_MS, false)
+}
+
+priv fn marker_bounds(m: Markers, path: str, kind: str, duration_ms: u64, resolve_end: bool) -> (u64, u64) {
+    for r in m.ranges {
+        if r.path != path || r.kind != kind { continue }
+        let begin = range_begin_ms(r)
+        let until = if r.through_end && resolve_end { duration_ms }
+            else { range_until_ms(r) }
+        if begin < duration_ms { return (begin, if until <= duration_ms { until } else { 0u64 }) }
+    }
+    (duration_ms, 0u64)
+}
+
+fn edit_marker(mut m: Markers, path: str, p: PlayerState, move edit: MarkerAction)
+    needs { std.sys.Fs, std.sys.Env } {
+    let duration = player_duration_ms(p)
+    if m.version != 1 || !is_local_media_path(path) || duration == 0 { return }
+    let kind = marker_kind(p)
+    let (start, end) = marker_range_ms(m, path, kind, duration)
+    let now = player_position_ms(p)
+    let (begin, until) = match move edit {
+        .Begin => {
+            if now >= duration { return }
+            (now, if end >= now + 1000 { end } else if kind == "credits" && duration >= now + 1000 { duration } else { 0u64 })
+        }
+        .End => {
+            if start >= now || now - start < 1000 || now > duration { return }
+            (start, now)
+        }
+        .Clear => (duration, 0u64)
+        .Use(a, b) => {
+            if start < duration || a >= b || b > duration { return }
+            (a, b)
+        }
+    }
+    m.ranges.retain(|r: SkipRange| -> bool { r.path != path || r.kind != kind })
+    if begin < duration {
+        m.ranges.push(skip_range_ms(path, kind, begin, until))
+    }
+    if !save_markers(m) { m = load_markers(); m.version = 0 }
+}
+
+fn marker_editor(s: State, mut v: ui.View<Msg>) {
+    let duration = player_duration_ms(s.player)
+    let section = s.player.section
+    let kind = marker_kind(s.player)
+    let style = type_style(mut v, 13.0, ink(), false)
+    if s.markers.version == 0 { v.text("warning", "Skip markers are read-only.", style); return }
+    let group = tray_segments(mut v)
+    v.col("type", ui.Box { gap: 8.0 }) { mut v =>
+        tray_heading(mut v, "Skip markers")
+        v.row("types", group) { mut v =>
+            tray_option(mut v, "intro", "Intro", section == 4, .Transport(.Section(4)))
+            tray_option(mut v, "recap", "Recap", section == 5, .Transport(.Section(5)))
+            tray_option(mut v, "credits", "Credits", kind == "credits", .Transport(.Section(6)))
+        }
+        let endings = tray_segments(mut v)
+        v.row("endings", endings) { mut v =>
+            tray_option(mut v, "outro", "Outro", kind == "outro", .Transport(.EndMarker(1)))
+            tray_option(mut v, "preview", "Preview", kind == "preview", .Transport(.EndMarker(2)))
+        }
+    }
+    let manual = marker_range_ms(s.markers, s.playing, kind, duration)
+    let offered = suggestion_ms(s, kind, 0)
+    let auto = manual.0 == duration && offered.1 > 0
+    let (begin, until) = if auto { offered } else { manual }
+    let start = if begin < duration { marker_clock_text(begin) } else { "--:--" }
+    let end = if until > begin { marker_clock_text(until) } else { "--:--" }
+    let label = if auto { "Detected  $start to $end" }
+        else if manual.0 < duration { "$start to $end" }
+        else if s.detection.running { "Analyzing video…" }
+        else if s.detection.failed { "Chapter data only" }
+        else { "No marker" }
+    v.text_box("range", label, .Fill, .Fixed(20.0), style)
+    let enabled = s.detection.enabled
+    v.row("detection", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.text_box("label", "Detect intros and outros", .Fill, .Fixed(20.0), style)
+        preference_switch(s, mut v, "switch", "Detect intros and outros", enabled, .Transport(.Detection))
+    }
+    v.col("edit", ui.Box { gap: 8.0 }) { mut v =>
+        if auto { tray_action(mut v, "save-detected", "Save detected marker", .Transport(.Marker(.Use(begin, until)))) }
+        tray_action(mut v, "start", "Set start", .Transport(.Marker(.Begin)))
+        if manual.0 < duration && player_position_ms(s.player) >= manual.0 + 1000 { tray_action(mut v, "end", "Set end", .Transport(.Marker(.End))) }
+        if manual.0 < duration { tray_action(mut v, "clear", "Clear marker", .Transport(.Marker(.Clear))) }
+    }
+}
+
+// Retire a prompt 250 ms before its endpoint, consistent with activeSkipSegmentAt.
+// The same guard prevents a short overlap from pulling a skip into a new block.
+const SKIP_MARGIN_MS: u64 = 250
+const TERMINAL_MARGIN_MS: u64 = 1500
+
+struct SkipOffer { kind: str, until_ms: u64 }
+
+// Hidden controls normally poll at 500 ms. Sample more often near a boundary
+// to keep the prompt and preview in sync with the picture at playback speed.
+priv fn near_boundary(now: u64, at: u64, speed: u64) -> bool {
+    at > now && at - now <= 500 + speed * 6
+}
+
+fn marker_tick_delay(s: State) -> std.time.Duration {
+    let p = s.player
+    if !p.running || p.paused || !is_local_media_path(s.playing) { return tick_delay(p) }
+    let now = player_position_ms(p)
+    if marker_preview(s) && near_boundary(now, preview_until_ms(s.settings.skip), p.speed) {
+        return std.time.millis(25)
+    }
+    let duration = player_duration_ms(p)
+    if near_boundary(now, duration, p.speed) { return std.time.millis(25) }
+    for r in s.markers.ranges {
+        if r.path != s.playing { continue }
+        if near_boundary(now, range_begin_ms(r), p.speed) || near_boundary(now, range_until_ms(r), p.speed) {
+            return std.time.millis(25)
+        }
+    }
+    if s.detection.enabled {
+        for r in s.detection.suggestions {
+            if near_boundary(now, detected_begin_ms(r), p.speed) || near_boundary(now, detected_until_ms(r), p.speed) {
+                return std.time.millis(25)
+            }
+        }
+        for at in p.chapter_times_ms {
+            if near_boundary(now, at, p.speed) { return std.time.millis(25) }
+        }
+    }
+    tick_delay(p)
+}
+
+// A single click clears overlapping opening and recap ranges. An adjacent
+// marker starts a separate block, and credits never extend a nonterminal skip.
+fn skip_target_ms(s: State, until: u64) -> u64 {
+    let duration = player_duration_ms(s.player)
+    let target = until
+    for _ in 0..4 {
+        let previous = target
+        for kind in ["recap", "intro", "outro", "preview"] {
+            if !skip_prompt(s, kind) { continue }
+            let manual = marker_range_ms(s.markers, s.playing, kind, duration)
+            let range = if manual.0 < duration { manual } else { suggestion_ms(s, kind, target) }
+            if range.0 < target && range.1 > target + SKIP_MARGIN_MS && range.1 <= duration { target = range.1 }
+        }
+        if target == previous { break }
+    }
+    target
+}
+
+fn current_skip(s: State) -> Option<SkipOffer> {
+    let duration = player_duration_ms(s.player)
+    let position = player_position_ms(s.player)
+    if !is_local_media_path(s.playing) || s.locked || s.prefs.child { return .None }
+    for kind in ["recap", "intro", "outro", "preview", "credits"] {
+        if !skip_prompt(s, kind) { continue }
+        // An unfinished manual edit also overrides the detector for this type.
+        let manual = marker_range_ms(s.markers, s.playing, kind, duration)
+        let (begin, until) = if manual.0 < duration { manual }
+            else { suggestion_ms(s, kind, position) }
+        if begin <= position && position + SKIP_MARGIN_MS < until {
+            return .Some(SkipOffer { kind: kind.clone(), until_ms: skip_target_ms(s, until) })
+        }
+    }
+    .None
+}
+
+fn skip_action(s: State, mut v: ui.View<Msg>) {
+    if current_skip(s) is .Some(offer) {
+        action(s, mut v, "skip", player_skip_label(offer.kind), true, .Prompt(s.generation, .Skip(offer.kind.clone(), offer.until_ms)))
+    }
+}

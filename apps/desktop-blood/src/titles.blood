@@ -1,0 +1,243 @@
+namespace loom
+
+// Provider and imported details for a movie or a whole series, shared by the
+// library import, metadata lookups, the detail page and the browsing filters.
+// Artwork fields are absolute local file paths, never remote URLs.
+@derive(std.Json)
+struct Person { name: str, role: str = "", image: str = "", actor: str = "", actor_image: str = "" }
+
+// What the video file itself holds, read once when details are looked up.
+@derive(std.Json)
+struct MediaFacts {
+    width: u64 = 0, height: u64 = 0, video: str = "", audio: str = ""
+    duration: u64 = 0, size: u64 = 0, subtitles: u64 = 0
+}
+
+@derive(std.Json)
+struct SeasonName { number: u64, title: str = "" }
+
+@derive(std.Json)
+struct Score { source: str, value: str }
+
+@derive(std.Json)
+struct EpisodeInfo {
+    order: u64                 // season * 1000 + episode, as in Media.episode_order
+    title: str = ""
+    summary: str = ""
+    still: str = ""
+    air_date: str = ""         // YYYY-MM-DD
+    rating: u64 = 0            // tenths, so 84 means 8.4
+    runtime: u64 = 0           // minutes
+}
+
+@derive(std.Json)
+struct TitleInfo {
+    custom_summary: bool = false
+    custom_poster: bool = false
+    custom_backdrop: bool = false
+    custom_logo: bool = false
+    from_desktop: bool = false
+    metadata_source: str = ""  // identifies the chosen source even when IMDb IDs overlap
+    key: str = ""              // computed locally after an import
+    title: str = ""
+    year: str = ""
+    kind: str = "Movie"        // "Movie" or "Series"
+    anime: bool = false
+    summary: str = ""
+    tagline: str = ""
+    rating: u64 = 0            // tenths
+    scores: Vec<Score> = []
+    content_rating: str = ""
+    runtime: str = ""
+    status: str = ""
+    genres: Vec<str> = []
+    cast: Vec<Person> = []
+    crew: Vec<Person> = []
+    studios: Vec<str> = []
+    providers: Vec<str> = []   // where to watch
+    trailer: str = ""          // HTTPS URL
+    poster: str = ""
+    backdrop: str = ""
+    logo: str = ""
+    imdb: str = ""
+    tmdb: str = ""
+    tvdb: str = ""
+    tvmaze: str = ""
+    anilist: str = ""
+    mal: str = ""
+    format: str = ""           // "TV", "MOVIE", "OVA" and so on, for the small badge
+    seasons: Vec<SeasonName> = []
+    media: MediaFacts = MediaFacts {}
+    episodes: Vec<EpisodeInfo> = []
+    added: u64 = 0             // unix seconds
+    updated: u64 = 0           // unix seconds of the last provider lookup
+    locked: bool = false       // edited or matched by hand, so lookups must not replace it
+}
+
+@derive(std.Json)
+struct TitleFile { version: u64, titles: Vec<TitleInfo> }
+
+struct TitleBook {
+    version: u64 = 1           // zero means titles.json is unreadable and must not be replaced
+    titles: Vec<TitleInfo> = []
+    index: Map<str, u64> = Map.new<str, u64>()
+    by_name: Map<str, u64> = Map.new<str, u64>()
+}
+
+// Episodes of one series share a key. Punctuation and case never matter.
+fn title_key_parts(kind: str, title: str, year: str) -> str {
+    let lower = std.text.lower(title)
+    let name: str = ""
+    for word in std.text.split_whitespace(lower.replace(":", " ").replace("-", " ").replace(".", " ")
+        .replace("'", "").replace("’", "").replace(",", " ").replace("!", " ").replace("?", " ").replace("&", " and ")) {
+        if name.len() > 0 { name.push(" ") }
+        name.push(word)
+    }
+    "${if kind == "Series" { "series" } else { "movie" }}|$name|$year"
+}
+
+fn title_key(item: Media) -> str { title_key_parts(item.kind, item.title, item.year) }
+
+// A yearless item can use a unique match. Never guess between two releases.
+fn find_title(book: TitleBook, item: Media) -> Option<u64> {
+    if book.index.get_cloned(title_key(item)) is .Some(i) { return .Some(i) }
+    let loose = title_key_parts(item.kind, item.title, "")
+    if item.year != "" {
+        if book.index.get_cloned(loose) is .Some(i) {
+            let year = book.titles[i].year
+            if year == "" || year == item.year { return .Some(i) }
+        }
+        return .None
+    }
+    if book.by_name.get_cloned(loose) is .Some(i) {
+        if i < book.titles.len() { return .Some(i) }
+    }
+    .None
+}
+
+fn index_titles(mut book: TitleBook) {
+    let index = Map.new<str, u64>()
+    let by_name = Map.new<str, u64>()
+    for i in 0..book.titles.len() {
+        let info = book.titles[i]
+        if info.key == "" { continue }
+        index.insert(info.key.clone(), i)
+        if info.title == "" { continue }
+        let loose = title_key_parts(info.kind, info.title, "")
+        let unique = if by_name.contains(loose) { book.titles.len() } else { i }
+        by_name.insert(move loose, unique)
+    }
+    book.index = move index
+    book.by_name = move by_name
+}
+
+priv fn titles_path() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(std.path.join(base, "loomtv-blood"), "titles.json")
+}
+
+// Holds downloaded and imported artwork. Workers write here.
+fn artwork_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.state_dir() ?? ""
+    if base == "" { return "" }
+    std.path.join(std.path.join(base, "loomtv-blood"), "artwork")
+}
+
+fn load_titles() -> TitleBook needs { std.sys.Fs, std.sys.Env } {
+    let file = titles_path()
+    if file == "" { return TitleBook { version: 0 } }
+    try {
+        if !std.sys.Fs.exists(file)? { return TitleBook {} }
+        let saved = std.json.decode<TitleFile>(std.sys.Fs.read_text(file)?)?
+        if saved.version != 1 { return TitleBook { version: 0 } }
+        let book = TitleBook { titles: move saved.titles }
+        index_titles(mut book)
+        move book
+    } catch { _ => TitleBook { version: 0 } }
+}
+
+fn save_titles(book: TitleBook) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let file = titles_path()
+    if book.version != 1 || file == "" { return false }
+    try {
+        let dir = std.path.parent(file)?
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        let local = Vec.new<TitleInfo>()
+        for info in book.titles {
+            if !info.from_desktop { local.push(info.clone()) }
+        }
+        std.sys.write_text(file, std.json.encode(TitleFile { version: 1, titles: move local }))?
+        true
+    } catch { _ => false }
+}
+
+// Replaces or adds one record. Call index_titles and save_titles after a batch.
+fn put_title(mut book: TitleBook, move info: TitleInfo) {
+    if book.index.get_cloned(info.key) is .Some(i) {
+        if i < book.titles.len() && book.titles[i].key == info.key { book.titles[i] = move info; return }
+    }
+    book.index.insert(info.key.clone(), book.titles.len())
+    book.titles.push(move info)
+}
+
+fn title_for_item(s: State, i: u64) -> Option<u64> {
+    if i >= s.items.len() || s.locked || s.prefs.child { return .None }
+    find_title(s.titles, s.items[i])
+}
+
+fn is_anime(s: State, i: u64) -> bool {
+    if i >= s.items.len() || s.locked || s.prefs.child { return false }
+    if s.items[i].folder_kind == "anime" { return true }
+    if s.items[i].folder_kind == "movies" || s.items[i].folder_kind == "tvShows" { return false }
+    if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].anime }
+    false
+}
+
+// Decimal text for a rating in tenths.
+fn rating_text(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
+
+fn poster_path(s: State, i: u64) -> str {
+    if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return "" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.custom_poster && is_local_media_path(info.poster) { return info.poster.clone() }
+    }
+    if s.items[i].poster != "" { return s.items[i].poster.clone() }
+    if title_for_item(s, i) is .Some(t) {
+        let path = s.titles.titles[t].poster
+        if is_local_media_path(path) { return path.clone() }
+    }
+    ""
+}
+
+fn episode_label(s: State, i: u64) -> str {
+    let item = s.items[i]
+    if item.episode_title != "" { return item.episode_title.clone() }
+    if title_for_item(s, i) is .Some(t) {
+        for ep in s.titles.titles[t].episodes {
+            if ep.order == item.episode_order && ep.title != "" { return ep.title.clone() }
+        }
+    }
+    item.description.clone()
+}
+
+fn catalog_matches(s: State, i: u64, query: str) -> bool {
+    let item = s.items[i]
+    if media_matches(item, query) { return true }
+    let .Some(t) = title_for_item(s, i) else { return false }
+    let info = s.titles.titles[t]
+    let extra = "${info.title} ${info.year} ${info.content_rating}"
+    for genre in info.genres { extra.push(" "); extra.push(genre) }
+    for person in info.cast { extra.push(" "); extra.push(person.name) }
+    for person in info.crew { extra.push(" "); extra.push(person.name) }
+    if item.episode != "" { extra.push(" "); extra.push(episode_label(s, i)) }
+    let fields = std.text.lower(extra)
+    for word in std.text.split_whitespace(std.text.lower(query)) {
+        if !fields.contains(word) && !media_matches(item, word) { return false }
+    }
+    true
+}

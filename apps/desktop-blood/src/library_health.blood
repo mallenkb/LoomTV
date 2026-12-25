@@ -1,0 +1,77 @@
+namespace loom
+
+const HEALTH_MISSING: u64 = 21
+const HEALTH_SPLIT: u64 = 22
+const HEALTH_NO_CAPTIONS: u64 = 23
+const HEALTH_SKIPPED: u64 = 24
+
+// Indexes belong to the current scan. Rebuild only while Library settings is visible.
+struct LibraryHealth {
+    stale: bool = true
+    absent: Vec<u64> = []
+    episodes: u64 = 0
+    split: Vec<u64> = []
+    groups: u64 = 0
+    silent: Vec<u64> = []
+}
+
+fn library_matched(s: State, i: u64) -> bool {
+    let .Some(t) = title_for_item(s, i) else { return false }
+    let info = s.titles.titles[t]
+    info.locked || info.from_desktop || title_matched(info)
+}
+
+priv fn split_id(s: State, i: u64) -> str {
+    let .Some(t) = title_for_item(s, i) else { return "" }
+    let info = s.titles.titles[t]
+    if info.tvdb != "" { return "tvdb:${info.tvdb}" }
+    if info.tmdb != "" { return "tmdb:${info.tmdb}" }
+    if info.tvmaze != "" { return "tvmaze:${info.tvmaze}" }
+    ""
+}
+
+fn refresh_health(mut s: State) -> bool {
+    if s.page != .Settings || s.settings.tab != 0 || s.scan.active || s.locked || s.prefs.child {
+        s.health.stale = true
+        return false
+    }
+    if !s.health.stale { return false }
+    let h = LibraryHealth { stale: false }
+    let bare = Map.new<str, bool>()
+    for path in s.organize.bare { bare.insert(path.clone(), true) }
+    let seen = Map.new<str, bool>()
+    let first = Map.new<str, u64>()
+    let repeated = Map.new<str, bool>()
+    let folders = Map.new<str, bool>()
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if bare.contains(item.path) { h.silent.push(i) }
+        if item.kind != "Series" { continue }
+        let key = title_key(item)
+        if !seen.contains(key) {
+            seen.insert(move key, true)
+            if show_news(s, i) is .Some(news) && news.missing.len() > 0 {
+                h.episodes += news.missing.len()
+                h.absent.push(i)
+            }
+        }
+        let id = split_id(s, i)
+        if id == "" { continue }
+        let dir = std.path.parent(item.path) ?? ""
+        if season_folder(folder_name(item.path)) is .Some(_) { dir = std.path.parent(dir) ?? "" }
+        if dir == "" { continue }
+        let marker = "$id|$dir"
+        if folders.contains(marker) { continue }
+        folders.insert(move marker, true)
+        if first.get_cloned(id) is .Some(j) {
+            if !repeated.contains(id) {
+                repeated.insert(id.clone(), true)
+                h.groups += 1
+                h.split.push(j)
+            }
+            h.split.push(i)
+        } else { first.insert(id.clone(), i) }
+    }
+    s.health = move h
+    true
+}

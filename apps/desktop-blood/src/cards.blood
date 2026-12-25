@@ -1,0 +1,428 @@
+namespace loom
+
+// ModernHome's rows each remember their own horizontal position.
+struct RailState {
+    pinned: u64 = 0
+    watching: u64 = 0
+    saved: u64 = 0
+    anime: u64 = 0
+    series: u64 = 0
+    movies: u64 = 0
+}
+
+fn move_rail(mut s: State, page: Page, offset: u64) {
+    if !is_shelf_view(s) || s.detail is .Some(_) { return }
+    let prior = rail_offset(s.rail, page)
+    match page {
+        .Pinned => if offset < s.browse.pinned.len() { s.rail.pinned = offset }
+        .History => if offset < s.browse.continuing.len() { s.rail.watching = offset }
+        .Favorites => if offset < s.browse.saved.len() { s.rail.saved = offset }
+        .Anime => if offset < s.browse.anime.len() { s.rail.anime = offset }
+        .Series => if offset < s.browse.series.len() { s.rail.series = offset }
+        .Movies => if offset < s.browse.movies.len() { s.rail.movies = offset }
+        _ => {}
+    }
+    let target = rail_offset(s.rail, page)
+    if s.posters.motion.live { animate_shelf(mut s.posters.motion, page, prior, target) }
+}
+
+priv fn rail_offset(rails: RailState, page: Page) -> u64 {
+    match page {
+        .Pinned => rails.pinned
+        .History => rails.watching
+        .Favorites => rails.saved
+        .Anime => rails.anime
+        .Series => rails.series
+        .Movies => rails.movies
+        _ => 0u64
+    }
+}
+
+priv fn rail_start(rails: RailState, page: Page, count: u64) -> u64 {
+    let offset = rail_offset(rails, page)
+    if offset < count { offset } else { 0u64 }
+}
+
+priv fn rail_position(s: State, page: Page, count: u64) -> f32 {
+    let first = rail_start(s.rail, page, count)
+    let x = slide_position(s.posters.motion, page, first)
+    if x < count.to_f32() { x } else { first.to_f32() }
+}
+
+priv fn rail_gap(s: State) -> f32 {
+    (if s.prefs.layout.classic_home { 24.0 } else { 16.0 }) * grid_spacing(s)
+}
+
+// Include the partly visible last card at the maximum desktop frame width.
+priv fn rail_limit(s: State, width: f32) -> u64 {
+    let gap = rail_gap(s)
+    ((1440.0 + gap) / (width * poster_scale(s) + gap)).to_u64() + 1
+}
+priv fn rail_covers(mut paths: Vec<str>, s: State, items: Vec<u64>, page: Page) {
+    let position = rail_position(s, page, items.len())
+    let first = position.to_u64()
+    let limit = rail_limit(s, 200.0) + if position > first.to_f32() { 1u64 } else { 0u64 }
+    for n in first..items.len() {
+        if n - first >= limit { break }
+        add_poster(mut paths, s, items[n])
+    }
+}
+
+fn visible_rail_posters(s: State, mut paths: Vec<str>) {
+    if home_row_visible(s.prefs.layout, 5) { rail_covers(mut paths, s, s.browse.pinned, .Pinned) }
+    if home_row_visible(s.prefs.layout, 1) { rail_covers(mut paths, s, s.browse.saved, .Favorites) }
+    if home_row_visible(s.prefs.layout, 2) { rail_covers(mut paths, s, s.browse.anime, .Anime) }
+    if home_row_visible(s.prefs.layout, 3) { rail_covers(mut paths, s, s.browse.series, .Series) }
+    if home_row_visible(s.prefs.layout, 4) { rail_covers(mut paths, s, s.browse.movies, .Movies) }
+}
+
+fn visible_landscapes(s: State) -> Vec<u64> {
+    let items = Vec.new<u64>()
+    if s.locked || !home_row_visible(s.prefs.layout, 0) || !is_shelf_view(s) || s.detail is .Some(_) { return move items }
+    let position = rail_position(s, .History, s.browse.continuing.len())
+    let first = position.to_u64()
+    let limit = rail_limit(s, 280.0) + if position > first.to_f32() { 1u64 } else { 0u64 }
+    for n in first..s.browse.continuing.len() {
+        if n - first >= limit { break }
+        items.push(s.browse.continuing[n])
+    }
+    move items
+}
+
+fn record_season(mut counts: Map<str, u64>, mut seen: Map<str, bool>, item: Media) {
+    let series = title_key(item)
+    let key = "$series|${item.episode_order / 1000}"
+    if seen.contains(key) { return }
+    seen.insert(move key, true)
+    let count = counts.get_cloned(series) ?? 0u64
+    counts.insert(move series, count + 1)
+}
+
+fn catalog_width(s: State, mut v: ui.View<Msg>) -> f32 {
+    let w = v.width() - sidebar_width(s) - 2.0 * frame_inset(s, mut v)
+    if w < 104.0 { 104.0 } else { w }
+}
+
+// Match the default VirtualPosterGrid breakpoints, maximum width and row pitch.
+struct PosterGrid {
+    columns: u64
+    cell: f32
+    gap: f32
+    height: f32
+}
+
+fn poster_grid(w: f32, scale: f32, spacing: f32) -> PosterGrid {
+    let gap: f32 = (if w < 640.0 { 14.0 } else { 24.0 }) * spacing
+    let minimum: f32 = (if w < 640.0 { 104.0 } else { 176.0 }) * scale
+    let maximum: f32 = (if w < 640.0 { 150.0 } else { 200.0 }) * scale
+    let columns = std.num.max<u64>(1, ((w + gap) / (minimum + gap)).to_u64())
+    let cell = std.num.min<f32>(maximum, (w - (columns-1).to_f32()*gap) / columns.to_f32())
+    let height = if w < 640.0 { 176.0 * scale + 60.0 } else { maximum * 1.5 + 60.0 }
+    PosterGrid { columns, cell, gap, height }
+}
+
+priv fn poster_meta(s: State, i: u64) -> str {
+    let item = s.items[i]
+    let year = if item.year != "" { item.year.clone() }
+        else if title_for_item(s, i) is .Some(t) { s.titles.titles[t].year.clone() } else { "" }
+    if item.kind == "Series" {
+        let seasons = s.browse.season_counts.get_cloned(title_key(item)) ?? 0u64
+        if seasons > 0 {
+            let label = if seasons == 1 { "1 Season" } else { "$seasons Seasons" }
+            if year == "" { return move label }
+            return "$year · $label"
+        }
+    }
+    move year
+}
+
+priv fn poster_fallback(s: State, i: u64, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style {
+        color: .Some(muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Center)
+    })
+    v.col("fallback", ui.Box { h: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, justify: .Center, align: .Center }) { mut v =>
+        glyph(s, mut v, "movie", "film", 24.0)
+        v.text_box("name", display_title(s, i), .Fill, .Hug, label)
+    }
+}
+
+fn artwork(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
+    poster_art(s, i, w, 1.0, mut v)
+}
+
+priv fn poster_art(s: State, i: u64, w: f32, zoom: f32, mut v: ui.View<Msg>) {
+    let h = w * 1.5
+    let image = poster_id(s.posters, cover_path(s, i))
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
+    })
+    v.col("art", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: frame }) { mut v =>
+        if image.is_none() { poster_fallback(s, i, mut v) }
+        else { v.image("poster", ui.Size { w: w*zoom, h: h*zoom }, image) }
+    }
+}
+
+priv fn card_badges(s: State, i: u64, show_toggle: bool, mut v: ui.View<Msg>) {
+    let rating = if !s.prefs.layout.show_ratings { 0u64 } else if title_for_item(s, i) is .Some(t) { s.titles.titles[t].rating } else { 0u64 }
+    let marked = watched(s.prefs, s.items[i].path)
+    if !show_toggle && rating == 0 { return }
+    v.row("badges", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+        if show_toggle {
+            let mark = control_style(mut v, "watched", ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x050608, 0.72)), radius: 14.0,
+                hover_bg: .Some(ui.Color.from_rgb(0x37373a, 0.92)),
+                border: .Some(white_overlay(0.14)), border_w: 1.0
+            })
+            v.row("watched", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: mark }) { mut v =>
+                glyph(s, mut v, "check", if marked { "check" } else { "eye" }, 16.0)
+            }
+            v.on_click(.Watched(i))
+        }
+        v.space()
+        if rating > 0 {
+            let text = type_style(mut v, 11.0, ui.Color.from_rgb(0xf5c451, 1.0), true)
+            let chip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.91)), radius: 14.0 })
+            v.row("rating", ui.Box { w: .Hug, h: .Fixed(28.0), style: chip, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+                glyph(s, mut v, "star", "star", 12.0)
+                v.text("score", rating_text(rating), text)
+            }
+        }
+    }
+}
+
+priv fn play_overlay(s: State, i: u64, strength: f32, hover: bool, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { opacity: strength, bg: .Some(ui.Color.from_rgb(0x000000, 0.40)), radius: 16.0 })
+    let play = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), pressed_opacity: .Some(0.8), radius: 18.0
+    })
+    v.col("overlay", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        let label = type_style(mut v, 14.0, black(), true)
+        v.row("play", ui.Box { w: .Fixed(85.0), h: .Fixed(36.0), gap: 6.0, style: play, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", "play-black", 16.0)
+            v.text("label", "Play", label)
+        }
+        if hover { v.on_click(.Play(i)) }
+    }
+}
+
+fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let title = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 12.0, muted(), false)
+    let meta = poster_meta(s, i)
+    let content = if title_for_item(s, i) is .Some(t) { s.titles.titles[t].content_rating.clone() } else { "" }
+    v.col_ix(i, ui.Box { w: .Fixed(width), gap: 8.0 }) { mut v =>
+        let scope = v.scope_id()
+        let hover = v.hover_within(scope)
+        let strength = v.spring("zoom", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+        v.stack("frame", ui.Box { w: .Fixed(width), h: .Fixed(width * 1.5) }) { mut v =>
+            poster_art(s, i, width, 1.0 + 0.05*strength, mut v)
+            if strength > 0.0 { play_overlay(s, i, strength, hover, mut v) }
+            card_badges(s, i, true, mut v)
+            let news = news_badge(s, i)
+            if news != "" {
+                let chip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.84)), radius: 8.0 })
+                let text = type_style(mut v, 11.0, ink(), true)
+                v.col("news", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+                    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 4.0), style: chip }) { mut v =>
+                        v.text("label", news, text)
+                    }
+                }
+            }
+        }
+        // MediaPosterCard uses a 1.25 line height for the 14 pt title.
+        // The rating's two border pixels increase the metadata row height.
+        v.col("caption", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.25 } }) { mut v =>
+            v.row("name", ui.Box { pad: ui.Insets { left: 0.25 } }) { mut v =>
+                v.text_box("title", display_title(s, i), .Fill, .Fixed(17.5), title)
+            }
+            if meta != "" || content != "" {
+                let line: f32 = if content == "" { 16.0 } else { 18.0 }
+                v.row("line", ui.Box { gap: 6.0, align: .Center, h: .Fixed(line) }) { mut v =>
+                    if meta != "" && content == "" { v.text("meta", meta, soft) }
+                    else if meta != "" {
+                        v.row("description", ui.Box { w: .Hug, pad: ui.Insets { bottom: 1.0 } }) { mut v =>
+                            v.text("meta", meta, soft)
+                        }
+                    }
+                    if content != "" {
+                        let badge = v.style(ui.Style {
+                            bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 6.0,
+                            border: .Some(ui.Color.from_rgb(0x8f8f90, 1.0)), border_w: 1.0, pad: ui.Insets.xy(5.0, 0.0)
+                        })
+                        let code = medium_text(mut v, 11.0, ink())
+                        v.row("badge", ui.Box { w: .Hug, h: .Fixed(18.0), style: badge, align: .Center }) { mut v =>
+                            v.text("rating", content, code)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(.Detail(i))
+}
+
+priv fn watching_card(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let height = width * 0.5625
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
+    })
+    // Two black ramps in linear light approximate the desktop's sRGB
+    // 70% scrim. The fade begins halfway down the image at every card size.
+    let shade = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.71), vertical: true })
+    })
+    let text = type_style(mut v, 14.0, ink(), true)
+    let image = landscape_id(s, i)
+    v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(height), style: frame }) { mut v =>
+        let id = v.scope_id()
+        let hover = v.hover_within(id)
+        let strength = v.spring("zoom", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+        if !image.is_none() {
+            let scale = 1.0 + 0.05*strength
+            v.row("picture", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.image("backdrop", ui.Size { w: width*scale, h: height*scale }, image)
+            }
+        }
+        v.col("shade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.stack("fade", ui.Box { h: .Fixed(height * 0.5), style: shade }) { mut v =>
+                v.rect("ramp", ui.Box { h: .Fill, style: shade })
+            }
+        }
+        v.col("caption", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.col("fade", ui.Box { justify: .End, pad: ui.Insets { left: 12.25, right: 12.0, bottom: 12.0 } }) { mut v =>
+                v.text_box("title", display_title(s, i), .Fill, .Fixed(20.0), text)
+            }
+            progress_bar(s, s.items[i].path, width, mut v)
+        }
+        if strength > 0.0 { play_overlay(s, i, strength, hover, mut v) }
+        card_badges(s, i, false, mut v)
+    }
+    v.on_click(.Detail(i))
+}
+
+priv fn rail_arrow(s: State, page: Page, right: bool, enabled: bool, offset: u64, mut v: ui.View<Msg>) {
+    let name = if right { "chevron-right" } else { "chevron-left" }
+    let classic = s.prefs.layout.classic_home
+    let side: f32 = if classic { 40.0 } else { 36.0 }
+    let radius: f32 = if classic { 8.0 } else { 18.0 }
+    let button = control_style(mut v, name, ui.Style {
+        border_w: if classic { 1.0 } else { 0.0 }, border: .Some(white_overlay(0.05)),
+        bg: .Some(white_overlay(if enabled { 0.10 } else { 0.04 })),
+        radius, hover_bg: .Some(white_overlay(if enabled { 0.18 } else { 0.04 }))
+    })
+    v.stack(name, ui.Box { w: .Fixed(side), h: .Fixed(side), style: button }) { mut v =>
+        v.row("arrow", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            glyph(s, mut v, "icon", name, 20.0)
+        }
+        if !enabled {
+            let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050608, 0.68)), radius })
+            v.rect("dim", ui.Box { h: .Fill, style: dim })
+        }
+    }
+    if enabled { v.on_click(.Rail(page, offset)) }
+}
+
+fn shelf(s: State, title: str, items: Vec<u64>, destination: Page, skip: u64, mut v: ui.View<Msg>) {
+    if items.len() <= skip { return }
+    let w = catalog_width(s, mut v)
+    let card: f32 = (if destination == .History { 280.0 } else { 200.0 }) * poster_scale(s)
+    let gap = rail_gap(s)
+    let count = items.len() - skip
+    let step = ((w + gap) / (card + gap)).to_u64()
+    let per_page = if step == 0 { 1u64 } else { step }
+    let first = rail_start(s.rail, destination, count)
+    let next = if first + per_page < count { first + per_page } else { first }
+    let classic = s.prefs.layout.classic_home
+    let heading = if classic {
+        v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: .Some(ink()) })
+    } else { type_style(mut v, 20.0, ink(), true) }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(title, ui.Box { w: .Fixed(w), style: clip, gap: 8.0, pad: ui.Insets { bottom: if classic { 12.0 } else { 8.0 } } }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 4.0, min_h: 28.0 }) { mut v =>
+            v.row("label", ui.Box { w: .Hug, pad: ui.Insets { left: 0.5, bottom: 2.0 } }) { mut v =>
+                v.text("title", title, heading)
+            }
+            v.on_click(.Go(destination))
+            v.space()
+            if classic && (destination is .Anime | .Series | .Movies) {
+                let see = control_style(mut v, "all", ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x171717, 0.88)), radius: 8.0,
+                    border_w: 1.0, border: .Some(white_overlay(0.05)), hover_bg: .Some(white_overlay(0.15)),
+                    font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(muted()), pad: ui.Insets.xy(16.0, 10.0)
+                })
+                v.button_styled("all", "See All", see, .Go(destination))
+            }
+            if count > per_page || first > 0 {
+                let prev = if first > per_page { first - per_page } else { 0u64 }
+                rail_arrow(s, destination, false, first > 0, prev, mut v)
+                rail_arrow(s, destination, true, next > first, next, mut v)
+            }
+        }
+        // End alignment on an overflowing fixed row shifts the first card
+        // past the left clip without resizing the cards or their hit targets.
+        let position = rail_position(s, destination, count)
+        let start = position.to_u64()
+        let extra = if position > start.to_f32() { 1u64 } else { 0u64 }
+        let end = std.num.min<u64>(count, start + per_page + 1 + extra)
+        let span = std.num.max<f32>(0.0, (end.to_f32() - position) * (card + gap) - gap)
+        v.row("titles", ui.Box { w: .Fixed(span), gap, justify: .End }) { mut v =>
+            for n in start..end {
+                if destination == .History { watching_card(s, items[n+skip], card, mut v) }
+                else { tile(s, items[n+skip], card, mut v) }
+            }
+        }
+    }
+}
+
+fn home_shelves(s: State, mut v: ui.View<Msg>) {
+    if s.results.len() == 0 { empty_library(s, mut v); return }
+    let classic = s.prefs.layout.classic_home
+    if !classic && s.browse.featured is .Some(i) { feature(s, i, false, mut v) }
+    let inset = frame_inset(s, mut v)
+    let spacing: f32 = if classic { 32.0 } else { 40.0 }
+    let top: f32 = if classic { 96.0 } else { 28.0 }
+    v.col("rails", ui.Box { gap: spacing * grid_spacing(s), pad: ui.Insets { top, left: inset, right: inset, bottom: 40.0 } }) { mut v =>
+        for row in home_order(s.prefs.layout) {
+            if !home_row_visible(s.prefs.layout, row) { continue }
+            match row {
+                5 => shelf(s, "Pinned", s.browse.pinned, .Pinned, 0, mut v)
+                0 => shelf(s, "Continue Watching", s.browse.continuing, .History, 0, mut v)
+                1 => shelf(s, "My List", s.browse.saved, .Favorites, 0, mut v)
+                2 => shelf(s, "Anime", s.browse.anime, .Anime, 0, mut v)
+                3 => shelf(s, "TV Shows", s.browse.series, .Series, 0, mut v)
+                4 => shelf(s, "Movies", s.browse.movies, .Movies, 0, mut v)
+                _ => {}
+            }
+        }
+    }
+}
+
+fn library_grid(s: State, mut v: ui.View<Msg>) {
+    if s.results.len() == 0 { empty_library(s, mut v); return }
+    let w = catalog_width(s, mut v)
+    let grid = poster_grid(w, poster_scale(s), grid_spacing(s))
+    let cols = grid.columns
+    let width = grid.cell
+    let gap = grid.gap
+    let height = grid.height
+    let end = page_end(s)
+    v.col("grid${s.offset}", ui.Box { gap }) { mut v =>
+        for start in s.offset..end {
+            if (start - s.offset) % cols != 0 { continue }
+            v.row_ix(start, ui.Box { gap, h: .Fixed(height) }) { mut v =>
+                for j in 0..cols {
+                    if start + j >= end { break }
+                    tile(s, s.results[start + j], width, mut v)
+                }
+            }
+        }
+    }
+    if s.results.len() > PAGE_SIZE {
+        let soft = type_style(mut v, 13.0, muted(), false)
+        v.row("pages", ui.Box { gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            if s.offset > 0 { action(s, mut v, "previous", "Previous", false, .Previous) }
+            v.text("count", "${s.offset + 1} to $end of ${s.results.len()}", soft)
+            if end < s.results.len() { action(s, mut v, "next", "Next", false, .Next) }
+        }
+    }
+}

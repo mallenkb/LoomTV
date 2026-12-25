@@ -1,0 +1,166 @@
+namespace loom
+
+test "local subtitle results belong to one playing video in one adult session" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: []
+    }
+    s.player.running = true
+    s.playing = if std.path.host_flavor() is .Windows { "C:\\fixture\\episode.mkv" } else { "/fixture/episode.mkv" }
+    s.generation = 3
+    s.captions = Captions { open: true, generation: 3 }
+    assert caption_browser_open(s)
+    s.generation = 4
+    assert !caption_browser_open(s)
+    s.generation = 3
+    s.prefs.child = true
+    assert !caption_browser_open(s)
+    assert !profile_permits(s, .Captions(.Find))
+    s.prefs.child = false
+    s.locked = true
+    assert !caption_browser_open(s)
+    s.locked = false
+    s.playing = "https://example.invalid/video.mp4"
+    assert !can_find_captions(s)
+}
+
+test "subtitle results decode filenames and retain the search limit" {
+    let data = r#"{"files":[{"path":"/fixture/film.en.SRT","label":"English · film.en.SRT"}],"truncated":true}"#
+    let result = std.json.decode<CaptionMatches>(data)?
+    assert result.truncated && result.files.len() == 1
+    assert caption_extension(result.files[0].path)
+    assert !caption_extension("film.srt.mp4")
+    assert !caption_extension("film.srt/command")
+}
+
+test "online subtitle requests accept only matched IMDb movies and complete episodes" {
+    assert valid_subtitle_target("tt1234567") && valid_subtitle_target("tt1234567:0:1")
+    for value in ["", "/fixture/show.mkv", "https://example.invalid/movie", "tt1234", "tt1234567:1", "tt1234567:1:0", "tt1234567:1:1?query"] {
+        assert !valid_subtitle_target(value)
+    }
+    let s = addon_fixture()
+    s.playing = if std.path.host_flavor() is .Windows { "C:\\fixture\\episode.mkv" } else { "/fixture/episode.mkv" }
+    s.items.push(describe_video(s.playing, "Sample.S02E03.mkv", ""))
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", imdb: "tt1234567" })
+    s.player.running = true
+    s.player.section = 2
+    assert subtitle_target(s) == "tt1234567:2:3"
+    let query = std.json.encode(SubtitleRequest { operation: "search", target: subtitle_target(s) })
+    assert !query.contains("fixture") && !query.contains("Sample")
+    s.playing = "stream"
+    assert !can_search_subtitles(s)
+    s.player.subtitle_video = "tt7654321"
+    assert subtitle_target(s) == "tt7654321"
+    s.captions = Captions { generation: s.generation, open: true, online: true }
+    assert caption_browser_open(s)
+    s.generation += 1
+    assert !caption_browser_open(s)
+    s.prefs.child = true
+    assert !can_search_subtitles(s) && !profile_permits(s, .Captions(.Online))
+    s.prefs.child = false
+    s.locked = true
+    assert !can_search_subtitles(s)
+}
+
+test "subtitle filters retain the source index and display only after a user request" {
+    let s = addon_fixture()
+    s.playing = "stream"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.subtitle_video = "tt1234567:2:3"
+    s.player.section = 2
+    assert !caption_browser_open(s) && !s.captions.running
+    s.captions = Captions { generation: s.generation, open: true, online: true, target: subtitle_target(s) }
+    for i in 0..32 {
+        s.captions.matches.files.push(CaptionFile { path: "", label: "Edition $i", language: if i == 30 { "German" } else { "English" } })
+    }
+    check_layout(s, 920.0, 640.0)
+    s.captions.filter = "german"
+    let matches = subtitle_matches(s.captions)
+    assert matches.len() == 1 && matches[0] == 30
+    check_layout(s, 1280.0, 900.0)
+}
+
+priv fn subtitle_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Captions(.Online) => s.captions = Captions { generation: s.generation, open: true, online: true }
+        .Captions(.Target(text)) => s.captions.target = move text
+        .Captions(.Search) => s.status = "search"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "opening Open Subtitles does not search and typing there does not trigger player shortcuts" {
+    let s = addon_fixture()
+    s.playing = "stream"
+    s.player.running = true
+    s.player.loaded = true
+    s.player.embedded = true
+    s.player.duration = 1800
+    s.player.subtitle_video = "tt1234567"
+    s.player.section = 2
+    let host = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let tray = ui.key("movie").child("panels").child("panel").child("settings").child("tray")
+    let tab = tray.child("header").child("tabs").child("files")
+    scene.input_with(mut s, .Activate { id: tab }, player_controls, subtitle_probe)
+    assert s.captions.online && !s.captions.running && s.status == ""
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+    let id = tray.child("body-2-true").child("online").child("id")
+    scene.input_with(mut s, .Focus { id }, player_controls, subtitle_probe)
+    assert scene.focused() == id
+    scene.input_with(mut s, .Key { key: .Char { ch: '1' } }, player_controls, subtitle_probe)
+    assert s.captions.target == "1" && s.status == ""
+    scene.input_with(mut s, .Key { key: .Enter }, player_controls, subtitle_probe)
+    assert s.status == "search" && !s.captions.running
+}
+
+test "sub-add identifies each subtitle request and safely quotes online labels" {
+    let file = if std.path.host_flavor() is .Windows { "C:\\fixture\\sample.srt" } else { "/fixture/sample.srt" }
+    assert subtitle_add_command(file, "", 1) == ""
+    assert subtitle_add_command("https://example.invalid/movie.vtt", "", 2) == ""
+    let local = subtitle_add_command(file, "", 2)
+    assert local.contains(r#""sub-add","#) && local.contains(r#""select"],"request_id":2"#)
+    let named = subtitle_add_command(file, "French · \"Release\"\n", 3)
+    assert named.contains(r#""select","French · \"Release\"\n"],"request_id":3"#)
+}
+
+test "online results stay open until mpv confirms a load and survive a failed release" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.loaded = true
+    s.player.section = 2
+    s.player.caption_request = 3
+    s.captions = Captions { loading: true, online: true, open: true, generation: s.generation }
+    s.captions.matches.files.push(CaptionFile { path: "", label: "Sample" })
+    assert !caption_load_poll(mut s)
+    mpv_event(mut s.player, r#"{"request_id":2,"error":"success"}"#)
+    assert !caption_load_poll(mut s) && s.captions.loading
+    mpv_event(mut s.player, r#"{"request_id":3,"error":"failed"}"#)
+    assert caption_load_poll(mut s)
+    assert s.player.running && s.player.error == ""
+    assert s.captions.open && !s.captions.loading && s.captions.notice.contains("another release")
+    assert s.captions.matches.files.len() == 1
+    s.player.caption_request = 4
+    s.captions.loading = true
+    mpv_event(mut s.player, r#"{"request_id":4,"error":"success"}"#)
+    assert caption_load_poll(mut s) && !s.captions.open && s.player.running
+    assert s.player.caption_result is .None
+}
+
+test "subtitle rejection never ends playback or marks a later session successful" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.caption_request = 2
+    s.captions = Captions { loading: true, open: true, generation: s.generation }
+    mpv_event(mut s.player, r#"{"request_id":2,"error":"error running command"}"#)
+    assert caption_load_poll(mut s) && s.player.running
+    assert s.captions.notice.contains("another file")
+    s.captions.loading = true
+    s.generation += 1
+    assert caption_load_poll(mut s) && !s.captions.open
+    mpv_event(mut s.player, r#"{"request_id":1,"error":"error running command"}"#)
+    assert !s.player.running && s.player.error != ""
+}

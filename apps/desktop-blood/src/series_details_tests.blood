@@ -1,0 +1,78 @@
+namespace loom
+
+test "series groups respect year, season, progress, and child permissions" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), detail: .Some(0),
+        items: [
+            Media { title: "Sample", year: "2024", path: "/two", kind: "Series", episode: "S02E01", episode_order: 2001 },
+            Media { title: "Sample", year: "2024", path: "/next", kind: "Series", episode: "S01E02", episode_order: 1002 },
+            Media { title: "Sample", year: "2024", path: "/first", kind: "Series", episode: "S01E01", episode_order: 1001 },
+            Media { title: "Sample", year: "2000", path: "/older", kind: "Series", episode: "S02E01", episode_order: 2001 }
+        ], results: [] }
+    let groups = series_groups(s, 0)
+    assert groups.len() == 2 && groups[0].files[0] == 2 && groups[1].files.len() == 1
+    assert season_target(s, groups[0]) == .Some(2)
+    record_watch(mut s.prefs, "/next", 50, 80)
+    assert season_target(s, groups[0]) == .Some(1)
+    toggle_watched(mut s.prefs, "/next")
+    toggle_watched(mut s.prefs, "/first")
+    assert season_target(s, groups[0]) is .None
+    s.prefs.child = true
+    s.prefs.allowed_paths = ["/two"]
+    assert series_groups(s, 0).len() == 1 && series_groups(s, 1).len() == 0
+    assert profile_permits(s, .SeriesOp(.Season(2)))
+    assert !profile_permits(s, .SeriesOp(.Mark(2, true)))
+}
+
+test "episode stills follow season pages, tab selection and profile changes" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        detail: .Some(0), items: [], results: [] }
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\sample" } else { "/fixture/sample" }
+    let episodes = Vec.new<EpisodeInfo>()
+    for n in 1..15 {
+        s.items.push(Media { title: "Sample", year: "2024", path: "$path$n.mkv", kind: "Series", episode: "S01E$n", episode_order: 1000+n })
+        episodes.push(EpisodeInfo { order: 1000+n, title: "Episode $n", still: "$path$n.jpg" })
+    }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Sample", kind: "Series",
+        year: "2024", episodes: move episodes, cast: [Person { name: "Actor", image: "$path.jpg" }] })
+    index_titles(mut s.titles)
+    let paths = Vec.new<str>()
+    visible_detail_artwork(s, mut paths)
+    assert paths.len() == 12 && paths[0] == "wide|${path}1.jpg"
+    paths.clear()
+    record_watch(mut s.prefs, s.items[12].path, 45, 100)
+    visible_detail_artwork(s, mut paths)
+    assert paths.len() == 2 && paths[0] == "wide|${path}13.jpg"
+    paths.clear()
+    s.series_panel = selected_series(s, 0, series_groups(s, 0))
+    s.series_panel.details = true
+    visible_detail_artwork(s, mut paths)
+    assert paths.len() == 1 && paths[0] == "cast|$path.jpg"
+    s.profile_generation += 1
+    assert !selected_series(s, 0, series_groups(s, 0)).details
+    s.prefs.child = true
+    paths.clear()
+    visible_detail_artwork(s, mut paths)
+    assert paths.len() == 0
+}
+
+test "series accordions open one season and preserve selection through details" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), detail: .Some(0),
+        items: [
+            Media { title: "Sample", path: "/one", kind: "Series", episode: "S01E01", episode_order: 1001 },
+            Media { title: "Sample", path: "/two", kind: "Series", episode: "S02E01", episode_order: 2001 }
+        ], results: [] }
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        series_action(mut s, .Season(2))
+        assert s.detail == .Some(0) && s.series_panel.season == .Some(2)
+        series_action(mut s, .Menu(2))
+        assert s.series_panel.menu == .Some(2)
+        series_action(mut s, .Open(1))
+        assert s.series_panel.menu is .None && s.series_panel.details && s.detail == .Some(1)
+        series_action(mut s, .Tab(false))
+        assert !s.series_panel.details && s.series_panel.season == .Some(2)
+        series_action(mut s, .Season(2))
+        assert s.series_panel.season is .None
+        series_action(mut s, .Mark(1, true))
+        assert watched(s.prefs, "/one") && !watched(s.prefs, "/two")
+    }
+}

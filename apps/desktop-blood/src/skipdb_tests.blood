@@ -1,0 +1,180 @@
+namespace loom
+
+test "SkipDB is opt-in per profile and uses only matched local media" {
+    let s = local_coverage_sample()
+    assert !s.prefs.skipping.skipdb
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", imdb: "tt1234567" })
+    assert !skipdb_lookup(s, 0, false).enabled
+    toggle_skipping(mut s.prefs.skipping, .SkipDB)
+    let .Some(job) = coverage_request(s, 0) else { assert false; return }
+    assert job.skipdb.enabled && job.skipdb.imdb == "tt1234567"
+    assert job.skipdb.season == 1 && job.skipdb.episode == 1
+    assert job.skipdb.intro && job.skipdb.recap && job.skipdb.outro && job.skipdb.preview
+    assert !std.json.encode(job.skipdb).contains("fixture")
+    assert !skipdb_lookup(s, 4, false).enabled
+    s.prefs.child = true
+    assert !skipdb_lookup(s, 0, false).enabled
+    s.prefs.child = false
+    s.titles.titles[0].imdb = "tt1234567?foo"
+    assert !skipdb_lookup(s, 0, false).enabled
+    activate_profile(mut s.prefs, LocalProfile { profile: "Guest" })
+    let p = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert !p.skipping.skipdb && p.others[0].skipping.skipdb
+}
+
+test "manual edits, chapter boundaries and detection settings take priority over SkipDB" {
+    let s = local_coverage_sample()
+    s.prefs.skipping.skipdb = true
+    s.playing = s.items[0].path.clone()
+    s.player.duration = 1500
+    s.player.chapter_titles = ["Opening", "Episode"]
+    s.player.chapter_times = [0, 95]
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", imdb: "tt1234567" })
+    s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "recap", begin: 5, until: 0 })
+    toggle_skipping(mut s.prefs.skipping, .Outro)
+    let query = skipdb_lookup(s, 0, true)
+    assert query.enabled && !query.intro && !query.recap && !query.outro && query.preview
+    toggle_skipping(mut s.prefs.skipping, .Preview)
+    assert !skipdb_lookup(s, 0, true).enabled
+    assert skipdb_lookup(s, 0, false).intro
+    toggle_skipping(mut s.prefs.skipping, .FirstIntro)
+    assert !skipdb_lookup(s, 0, false).enabled
+}
+
+test "SkipDB suggestions never outlive consent or alter saved markers" {
+    let s = local_coverage_sample()
+    s.prefs.skipping.skipdb = true
+    s.playing = s.items[0].path.clone()
+    s.player.duration = 1500
+    s.player.seconds = 1460
+    s.detection = Detection { generation: s.generation, enabled: true }
+    let reply = std.json.decode<DetectionResult>(r#"{"ranges":[{"kind":"preview","begin":1450,"until":1500,"source":"skipdb"}]}"#)?
+    s.detection.suggestions = move reply.ranges
+    assert current_skip(s) is .Some(_)
+    s.prefs.skipping.skipdb = false
+    assert current_skip(s) is .None
+    assert s.markers.ranges.len() == 0
+}
+
+test "advanced controls target one local season and preserve other kinds of manual marker" {
+    let s = local_coverage_sample()
+    let path = s.items[0].path.clone()
+    let key = title_key(s.items[0])
+    assert coverage_season(s, 0, key, 1) && !coverage_season(s, 0, key, 2)
+    s.prefs.skipping.excluded_seasons = skip_ids("$key:1, $key:1")
+    assert s.prefs.skipping.excluded_seasons.len() == 1 && !analyze_episode(s, 0)
+    s.prefs.skipping.excluded_seasons.clear()
+    s.prefs.skipping.excluded_series = skip_ids(key)
+    assert !analyze_episode(s, 0)
+    s.prefs.skipping.excluded_series.clear()
+    assert analyze_episode(s, 0)
+    skip_marker_select(mut s, path, "intro")
+    assert s.settings.skip.media_id == key
+    assert skip_marker_change(mut s, false)
+    skip_marker_select(mut s, path, "preview")
+    s.settings.skip.start = "1490"
+    assert !skip_marker_change(mut s, false)
+    s.settings.skip.end = "1500"
+    assert skip_marker_change(mut s, false)
+    assert marker_range(s.markers, path, "preview", 1500).0 == 1490
+    assert skip_marker_change(mut s, true)
+    assert marker_range(s.markers, path, "intro", 1500).1 == 90
+}
+
+test "advanced skipping disclosures expose all sections at desktop and compact widths" {
+    let s = local_coverage_sample()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.settings.expanded = SKIPPING_GROUP
+    for key in ["intro", "maintenance", "manual", "exclusions"] {
+        open_skip_hit(mut s.settings.skip, "advanced-skipping/$key")
+    }
+    let path = s.items[0].path.clone()
+    skip_marker_select(mut s, path, "outro")
+    assert s.settings.skip.sections && s.settings.skip.manual && s.settings.skip.exclusions && s.settings.skip.maintenance
+    check_layout(s, 1280.0, 900.0)
+    check_layout(s, 920.0, 640.0)
+}
+
+test "a marker preview cannot replace watch history or start the next episode" {
+    let s = local_coverage_sample()
+    s.playing = s.items[0].path.clone()
+    s.prefs.autoplay = true
+    s.prefs.track_history = true
+    s.player.eof = true
+    s.player.duration = 1500
+    s.player.seconds = 100
+    s.generation = 5
+    assert next_episode(s) is .Some(_)
+    s.settings.skip.preview_generation = s.generation
+    s.settings.skip.preview_end = 100
+    assert marker_preview(s) && next_episode(s) is .None
+    provide { std.sys.MemFs, std.sys.SystemEnv } { save_progress(mut s) }
+    assert s.prefs.history.len() == 0
+    s.generation += 1
+    assert !marker_preview(s) && next_episode(s) is .Some(_)
+}
+
+test "rejecting a suggestion only hides that exact range for the local file" {
+    let s = local_coverage_sample()
+    s.playing = s.items[0].path.clone()
+    s.player.duration = 1500
+    s.player.seconds = 20
+    s.detection = Detection { enabled: true, generation: s.generation }
+    s.detection.suggestions.push(DetectedRange { kind: "intro", begin: 10, until: 90 })
+    assert current_skip(s) is .Some(_)
+    s.prefs.skipping.rejected.push(SkipRange { path: s.playing.clone(), kind: "intro", begin: 10, until: 90 })
+    assert current_skip(s) is .None
+    s.detection.suggestions[0].until = 110
+    assert current_skip(s) is .Some(_)
+}
+
+test "approval skips withdrawn community suggestions and preserves unfinished edits" {
+    let s = local_coverage_sample()
+    s.settings.skip.path = s.items[0].path.clone()
+    s.settings.skip.candidates = [DetectedRange { kind: "intro", begin: 10, until: 90, source: "skipdb" },
+        DetectedRange { kind: "credits", begin: 1460, until: 1500 }, DetectedRange { kind: "recap", begin: 0, until: 35 }]
+    s.markers.ranges.push(SkipRange { path: s.settings.skip.path.clone(), kind: "credits", begin: 1450, until: 0 })
+    assert approve_markers(mut s) == 1
+    assert s.markers.ranges.len() == 2 && s.markers.ranges[0].until == 0
+    assert s.markers.ranges[1].kind == "recap"
+    s.prefs.skipping.skipdb = true
+    assert approve_markers(mut s) == 1
+    assert s.markers.ranges[2].kind == "intro"
+}
+
+test "season modes apply to both coverage and playback and round-trip with the profile" {
+    let s = local_coverage_sample()
+    s.prefs.skipping.skipdb = true
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", imdb: "tt1234567" })
+    s.playing = s.items[0].path.clone()
+    s.player.duration = 1500
+    s.player.chapter_titles = ["Opening", "Episode"]
+    s.player.chapter_times = [0, 95]
+    assert set_season_mode(mut s, 0, "chapter-only")
+    assert current_skip(s) is .Some(_) && coverage_request(s, 1) is .None
+    assert !skipdb_lookup(s, 0, true).enabled
+    assert set_season_mode(mut s, 0, "providers-only")
+    assert current_skip(s) is .None
+    let .Some(job) = coverage_request(s, 1) else { assert false; return }
+    assert job.skipdb.enabled && !job.credits && !job.recap && !job.intro && job.peer == ""
+    let profile = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert profile.skipping.season_modes.len() == 1 && profile.skipping.season_modes[0].mode == "providers-only"
+    assert set_season_mode(mut s, 0, "exclude")
+    assert !analyze_episode(s, 1)
+    assert set_season_mode(mut s, 0, "exclude") && set_season_mode(mut s, 0, "full")
+    assert analyze_episode(s, 1) && current_skip(s) is .Some(_)
+}
+
+test "marker filters combine type, source, and status without approving hidden candidates" {
+    let s = local_coverage_sample()
+    s.settings.skip.path = s.items[0].path.clone()
+    s.prefs.skipping.skipdb = true
+    let intro = DetectedRange { kind: "intro", begin: 10, until: 80, source: "skipdb" }
+    s.settings.skip.candidates = [intro.clone(), DetectedRange { kind: "recap", begin: 0, until: 30 }]
+    assert candidate_matches(intro, "review", "intro SkipDB review")
+    assert !candidate_matches(intro, "rejected", "intro review")
+    s.settings.skip.filter = "SkipDB review"
+    assert approve_markers(mut s) == 1 && candidate_status(s, intro) == "saved"
+    assert s.markers.ranges.len() == 1 && s.markers.ranges[0].kind == "intro"
+}

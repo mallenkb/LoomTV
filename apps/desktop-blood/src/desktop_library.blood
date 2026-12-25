@@ -1,0 +1,195 @@
+namespace loom
+
+// Keep the canonical desktop source separate from local scan roots. In
+// particular, connecting never starts a recursive scan of a network mount.
+struct DesktopSource {
+    running: bool = false
+    ready: bool = false
+    pending: bool = false
+    files: Vec<Media> = []
+    folders: Vec<FolderKind> = []
+    notice: str = ""
+}
+
+enum DesktopAction { Connect, Disconnect, Refresh }
+
+fn desktop_allowed(s: State) -> bool {
+    s.prefs.version == 1 && !s.locked && !s.prefs.child && s.prefs.desktop_library
+}
+
+priv fn seed_desktop_settings(p: Preferences) -> bool {
+    !p.desktop_seeded && p.roots.len() == 0 && p.history.len() == 0 && p.favorites.len() == 0
+}
+
+fn desktop_request(mut s: State) needs { WorkerHost } {
+    if !desktop_allowed(s) || s.desktop.running { return }
+    s.desktop.pending = false
+    let request = if seed_desktop_settings(s.prefs) { "{\"layout\":true}" } else { "{}" }
+    s.desktop.running = WorkerHost.start(SLOT_DESKTOP, "desktop-library", request) == 1i32
+    s.desktop.notice = if s.desktop.running { "Reading the desktop library…" } else { "Could not start the desktop library reader." }
+}
+
+// Desktop records provide the original match and the episode identity. Keep
+// explicit sidecar artwork discovered by a Blood scan of the same file.
+fn include_desktop(mut files: Vec<Media>, catalog: Vec<Media>) {
+    if catalog.len() == 0 { return }
+    let positions = Map.new<str, u64>()
+    for i in 0..files.len() { positions.insert(files[i].path.clone(), i) }
+    for item in catalog {
+        if !local_path(item.path) || !video_file(item.path) || item.title == "" { continue }
+        if positions.get_cloned(item.path) is .Some(i) {
+            let copy = item.clone()
+            if files[i].poster != "" { copy.poster = files[i].poster.clone() }
+            if files[i].backdrop != "" { copy.backdrop = files[i].backdrop.clone() }
+            if files[i].logo != "" { copy.logo = files[i].logo.clone() }
+            files[i] = move copy
+        } else {
+            positions.insert(item.path.clone(), files.len())
+            files.push(item.clone())
+        }
+    }
+}
+
+fn clear_desktop_titles(mut book: TitleBook) {
+    book.titles.retain(|entry: TitleInfo| -> bool { !entry.from_desktop })
+    index_titles(mut book)
+}
+
+fn desktop_update(mut s: State, move data: ElectronData) {
+    if !desktop_allowed(s) || data.issue != "" { return }
+    clear_desktop_titles(mut s.titles)
+    // Local matches win. Do not copy the shared catalog into titles.json
+    // when an unrelated manual metadata edit is saved.
+    for entry in data.titles {
+        if entry.title == "" || (entry.kind != "Movie" && entry.kind != "Series") { continue }
+        let key = title_key_parts(entry.kind, entry.title, entry.year)
+        if s.titles.index.contains(key) { continue }
+        let imported = entry.clone()
+        imported.key = move key
+        imported.from_desktop = true
+        put_title(mut s.titles, move imported)
+    }
+    index_titles(mut s.titles)
+    if !s.prefs.desktop_seeded {
+        // First connection seeds local progress once. Later refreshes must
+        // not undo a local removal, a cleared history or a changed shortcut.
+        let empty: Vec<str> = []
+        let fresh = seed_desktop_settings(s.prefs)
+        merge_electron(mut s.prefs, data, empty)
+        if fresh { merge_electron_settings(mut s.prefs, data.settings, true, true) }
+        s.prefs.desktop_seeded = true
+    }
+    s.desktop.folders.clear()
+    for i in 0..data.roots.len() {
+        let root = data.roots[i]
+        if !local_path(root) { continue }
+        let kind = if i < data.root_kinds.len() && folder_kind_index(data.root_kinds[i]) < 4 {
+            data.root_kinds[i].clone()
+        } else { "others" }
+        s.desktop.folders.push(FolderKind { root: root.clone(), kind: move kind })
+    }
+    s.desktop.files = move data.catalog
+    s.desktop.ready = true
+    s.desktop.notice = if s.desktop.files.len() == 0 { "The desktop library has no local videos." }
+        else { "Connected to the desktop library. Changes stay in Blood." }
+}
+
+fn desktop_file(s: State, path: str) -> bool {
+    if !desktop_allowed(s) { return false }
+    for folder in s.desktop.folders {
+        if folder_contains(folder.root, path) { return true }
+    }
+    false
+}
+
+fn desktop_action(mut s: State, move action: DesktopAction)
+    needs { WorkerHost, SettingsHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child || s.prefs.version != 1 { return }
+    if action is .Disconnect {
+        if !s.prefs.desktop_library { return }
+        if s.desktop.running { WorkerHost.cancel(SLOT_DESKTOP) }
+        s.prefs.desktop_library = false
+        lookup_close(mut s)
+        frames_reset(mut s)
+        s.desktop = DesktopSource {}
+        clear_desktop_titles(mut s.titles)
+        s.items.clear()
+        s.detail = .None
+        reset_commands(mut s)
+        filter_items(mut s)
+        persist(mut s)
+        reload(mut s)
+        return
+    }
+    if action is .Connect {
+        if s.prefs.desktop_library || s.desktop.running { return }
+        if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+        if SettingsHost.confirm("Use the desktop library?", "Read LoomTV’s local catalog and copy lists and progress to this profile? A new profile also gets playback and appearance settings. The original database stays unchanged.") == 0 { return }
+        s.prefs.desktop_library = true
+    }
+    desktop_request(mut s)
+}
+
+fn desktop_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if !desktop_allowed(s) { return false }
+    if s.desktop.pending && !jobs_running(s) && !s.scan.active && s.playing == "" {
+        desktop_request(mut s)
+        return true
+    }
+    if !s.desktop.running || s.organize.running || s.details.running || s.importer.running { return false }
+    let result = match worker_poll(SLOT_DESKTOP) {
+        .Running => return false
+        .Failed => ElectronData { issue: "read" }
+        .Done(text) => try { std.json.decode<ElectronData>(text)? } catch { _ => ElectronData { issue: "format" } }
+    }
+    s.desktop.running = false
+    if result.issue != "" {
+        s.desktop.notice = match result.issue {
+            "owner" => "This owner profile is protected. Use an exported adult profile instead."
+            "missing" => "No desktop library found. Set up LoomTV or add a folder."
+            "busy" => "The desktop library is busy. Try again after the current scan."
+            "size" => "The library exceeds the current import limit."
+            _ => "Could not read the desktop library. Try again or import a backup."
+        }
+        if result.issue == "owner" && s.desktop.ready {
+            lookup_close(mut s)
+            frames_reset(mut s)
+            clear_desktop_titles(mut s.titles)
+            s.desktop.files.clear()
+            s.desktop.folders.clear()
+            s.desktop.ready = false
+            s.items.clear()
+            s.detail = .None
+            reset_commands(mut s)
+            filter_items(mut s)
+            reload(mut s)
+        }
+        s.status = s.desktop.notice.clone()
+        return true
+    }
+    let first = !s.desktop.ready
+    desktop_update(mut s, move result)
+    if first { persist(mut s) }
+    // The normal scan completion path also sorts and rebuilds search indexes.
+    if !s.scan.active { reload(mut s) }
+    true
+}
+
+fn desktop_source_row(s: State, mut v: ui.View<Msg>) {
+    if s.locked || s.prefs.child { return }
+    let label = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 13.0, muted(), false)
+    v.row("desktop-source", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("summary", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("title", "Desktop library", label)
+            let info = if s.desktop.notice != "" { s.desktop.notice } else { "Use the existing LoomTV catalog on this computer." }
+            v.text_box("note", info, .Fill, .Fixed(38.0), note)
+        }
+        if !s.prefs.desktop_library {
+            action(s, mut v, "attach", "Use desktop library", false, .Desktop(.Connect))
+        } else {
+            if !s.desktop.running { action(s, mut v, "refresh", "Refresh", false, .Desktop(.Refresh)) }
+            action(s, mut v, "detach", "Disconnect", false, .Desktop(.Disconnect))
+        }
+    }
+}

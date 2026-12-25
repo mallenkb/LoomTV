@@ -19,6 +19,8 @@
     "start": "pnpm desktop:start",
     "desktop": "pnpm --filter loom-media-server-desktop",
     "desktop:start": "pnpm --filter loom-media-server-desktop start",
+    "desktop:blood:build": "bash apps/desktop-blood/build.sh",
+    "desktop:blood": "pnpm desktop:blood:build && open \"apps/desktop-blood/out/LoomTV Blood.app\"",
     "desktop:gpui": "node apps/desktop-gpui/start.mjs",
     "desktop:gpui:bundle": "node apps/desktop-gpui/bundle.mjs",
     "desktop:start:built": "pnpm --filter loom-media-server-desktop start:built",

@@ -1,0 +1,103 @@
+namespace loom
+
+test "playback language selections follow metadata across reordered episode streams" {
+    let p = new_player()
+    let prefs = sample_preferences()
+    mpv_event(mut p, r#"{"event":"property-change","name":"track-list","data":[{"type":"audio","id":4,"lang":"eng","selected":true},{"type":"audio","id":7,"title":"Main","lang":"fr","codec":"aac"},{"type":"sub","id":5,"lang":"en","title":"English"}]}"#)
+    assert remember_track(mut prefs, p.audio, false, 7)
+    assert remember_track(mut prefs, p.subtitles, true, 5)
+    mpv_event(mut p, r#"{"event":"property-change","name":"track-list","data":[{"type":"audio","id":7,"lang":"deu","selected":true},{"type":"audio","id":8,"lang":"fra","title":"Commentary"},{"type":"audio","id":12,"lang":"fre","title":"Main","codec":"aac"},{"type":"sub","id":6,"lang":"eng","forced":true},{"type":"sub","id":9,"lang":"en-US","forced":false}]}"#)
+    assert preferred_track(p.audio, false, prefs.audio_preference) == .Some(12)
+    assert preferred_track(p.subtitles, true, prefs.subtitle_preference) == .Some(9)
+    assert default_track_command(p, prefs, false) == "{\"command\":[\"set_property\",\"aid\",12]}\n"
+    assert default_track_command(p, prefs, true) == "{\"command\":[\"set_property\",\"sid\",9]}\n"
+    assert cycle_choice(p.audio, false) == 8
+    assert remember_track(mut prefs, p.subtitles, true, 0)
+    assert default_track_command(p, prefs, true) == "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n"
+    prefs.audio_preference = .Some(PlaybackPreference { enabled: true, language: "German" })
+    assert default_track_command(p, prefs, false) == ""
+    prefs.audio_preference = .Some(PlaybackPreference { enabled: true, language: "ja" })
+    assert default_track_command(p, prefs, false) == ""
+}
+
+test "language settings survive backup and remain scoped to a single profile" {
+    let s = addon_fixture()
+    s.page = .Settings
+    s.settings.tab = 1
+    assert !change_playback_language(mut s, .Edit(false))
+    check_layout(s, 920.0, 640.0)
+    assert !change_playback_language(mut s, .Query("not a language code"))
+    assert !change_playback_language(mut s, .Save)
+    assert s.prefs.audio_preference is .None
+    assert !change_playback_language(mut s, .Query("ja"))
+    assert change_playback_language(mut s, .Save)
+    assert change_playback_language(mut s, .Off)
+    check_layout(s, 920.0, 640.0)
+    let encoded = std.json.encode(s.prefs)
+    let p = std.json.decode<Preferences>(encoded) ?? sample_preferences()
+    assert playback_language_label(p.audio_preference) == "ja"
+    assert playback_language_label(p.subtitle_preference) == "Off"
+    activate_profile(mut p, LocalProfile { profile: "Second" })
+    assert p.audio_preference is .None && p.subtitle_preference is .None
+    assert playback_language_label(p.others[0].audio_preference) == "ja"
+    assert playback_language_label(p.others[0].subtitle_preference) == "Off"
+    assert change_playback_language(mut s, .Automatic(true))
+    assert s.prefs.subtitle_preference is .None
+    s.prefs.child = true
+    assert !change_playback_language(mut s, .Off)
+    assert !remember_track(mut s.prefs, s.player.subtitles, true, 0)
+    assert !profile_permits(s, .Settings(.Language(.Edit(true))))
+}
+
+test "track defaults reject private filenames and preserve legacy profile behavior" {
+    let legacy = std.json.decode<Preferences>(r#"{"version":1,"roots":[],"favorites":[],"history":[],"volume":75}"#) ?? sample_preferences()
+    assert legacy.audio_preference is .None && legacy.subtitle_preference is .None
+    let tracks: Vec<PlaybackTrack> = [PlaybackTrack { id: 1, name: "External", title: "/fixture/input.srt", language: "en", selected: true }]
+    assert remember_track(mut legacy, tracks, true, 1)
+    assert playback_language_label(legacy.subtitle_preference) == "en"
+    assert !std.json.encode(legacy).contains("/fixture")
+    assert cycle_choice(tracks, true) == 0
+    assert cycle_choice(tracks, false) == 1
+}
+
+test "mpv receives only normalized language codes before load" {
+    assert startup_language_command(.None, false) == ""
+    let en = PlaybackPreference { enabled: true, language: "en-US", title: "Main" }
+    assert startup_language_command(.Some(move en), false) == "{\"command\":[\"set_property\",\"alang\",\"eng\"]}\n"
+    let french = PlaybackPreference { enabled: true, language: "fr" }
+    assert startup_language_command(.Some(move french), true) == "{\"command\":[\"set_property\",\"slang\",\"fra\"]}\n"
+    let off = PlaybackPreference { enabled: false }
+    assert startup_language_command(.Some(move off), true) == "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n"
+    let invalid = PlaybackPreference { enabled: true, language: "a\"b" }
+    assert startup_language_command(.Some(move invalid), false) == ""
+}
+
+test "libmpv selection keeps primary captions distinct from a secondary external file" {
+    let p = new_player()
+    mpv_event(mut p, r#"{"event":"property-change","name":"track-list","data":[{"type":"sub","id":2,"title":"Primary","main-selection":0,"selected":true,"default":true},{"type":"sub","id":3,"title":"Translation","selected":true,"main-selection":1,"external":true,"external-filename":"/fixture/two.srt"}]}"#)
+    assert p.subtitles.len() == 2 && p.subtitles[0].is_default && p.subtitles[0].selected
+    assert p.secondary_caption == 3 && p.last_caption == 2 && p.sub_track == "Primary"
+    assert p.subtitles[1].external && !p.subtitles[1].selected && p.subtitles[1].file == "/fixture/two.srt"
+    mpv_event(mut p, r#"{"event":"property-change","name":"secondary-sid","data":false}"#)
+    assert p.secondary_caption == 0 && p.last_caption == 2
+}
+
+test "only adult local playback enables automatic sidecars and child defaults stay embedded" {
+    assert subtitle_discovery_command(false, 0) == "{\"command\":[\"set_property\",\"options/sub-auto\",\"exact\"]}\n"
+    assert subtitle_discovery_command(true, 0) == ""
+    assert subtitle_discovery_command(false, 1) == ""
+    assert subtitle_discovery_command(true, 1) == ""
+    let s = addon_fixture()
+    s.prefs.subtitle_preference = .Some(PlaybackPreference { enabled: true, language: "en" })
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"track-list","data":[{"type":"sub","id":5,"lang":"en","external":true},{"type":"sub","id":7,"lang":"eng","forced":true}]}"#)
+    assert default_track_command(s.player, s.prefs, true) == track_command(s.player, true, 5)
+    s.prefs.child = true
+    assert default_track_command(s.player, s.prefs, true) == track_command(s.player, true, 7)
+    s.player.subtitles[1].language = "fr"
+    assert default_track_command(s.player, s.prefs, true) == ""
+    s.player.subtitles[0].selected = true
+    assert default_track_command(s.player, s.prefs, true) == track_command(s.player, true, 0)
+    s.prefs.subtitle_preference = .None
+    assert default_track_command(s.player, s.prefs, true) == track_command(s.player, true, 0)
+    assert !profile_permits(s, .AddSubtitle)
+}

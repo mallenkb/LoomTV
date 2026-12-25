@@ -1,0 +1,185 @@
+namespace loom
+
+// CSS transitions solve x(t) first. Reversals start at the currently painted
+// value so a pointer movement during the idle fade never flashes the controls.
+fn player_curve(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let a: f32 = 0.0
+    let b: f32 = 1.0
+    for _ in 0..22 {
+        let t = (a + b) * 0.5
+        let u = 1.0 - t
+        if t * (3.0*x1*u*u + 3.0*x2*u*t + t*t) < x { a = t } else { b = t }
+    }
+    let t = (a + b) * 0.5
+    let u = 1.0 - t
+    t * (3.0*y1*u*u + 3.0*y2*u*t + t*t)
+}
+
+fn player_fade(x: f32) -> f32 { player_curve(x, 0.4, 0.0, 0.2, 1.0) }
+fn player_panel_ease(x: f32) -> f32 { player_curve(x, 0.2, 0.85, 0.25, 1.0) }
+fn player_ease_out(x: f32) -> f32 { player_curve(x, 0.0, 0.0, 0.58, 1.0) }
+
+@derive(Copy)
+pub struct PlayerMotion {
+    ready: bool = false
+    hidden: bool = false
+    frame: u64 = 0
+    changed: u64 = 0
+    top: f32 = 1.0
+    bar: f32 = 1.0
+    next: f32 = 1.0
+    top_start: f32 = 1.0
+    bar_start: f32 = 1.0
+    next_start: f32 = 1.0
+    expanded: bool = false
+    opened: u64 = 0
+    tray: f32 = 1.0
+    feedback: PlayerFeedback = PlayerFeedback {}
+    feedback_at: u64 = 0
+    feedback_start: f32 = 0.0
+    feedback_alpha: f32 = 0.0
+    showing_feedback: bool = false
+    paused: bool = false
+    paused_at: u64 = 0
+    pause_start: f32 = 0.0
+    pause_alpha: f32 = 0.0
+}
+
+// All three properties in player-side-panel-in share the same CSS curve.
+// Switching tabs leaves the open tray in place.
+fn tray_progress(p: PlayerState) -> f32 {
+    if !p.visuals.ready || p.section == PLAYER_BAR || !p.embedded { return 1.0 }
+    if p.visuals.expanded { p.visuals.tray } else { 0.0 }
+}
+
+fn tray_visible_width(p: PlayerState, viewport: f32 = 0.0) -> f32 {
+    std.num.max<f32>(0.0, player_panel_width(p, viewport) - 28.0 * (1.0 - tray_progress(p)))
+}
+
+fn tray_blur_radius(p: PlayerState) -> f32 {
+    if p.controls_hidden || !p.running { return 0.0 }
+    8.0 * (1.0 - tray_progress(p))
+}
+
+fn feedback_visible(f: PlayerFeedback) -> bool { f.seconds != 0 || f.volume is .Some(_) }
+
+// The player clock and the view's named clocks both interpolate between two
+// endpoints. Reversing a CSS transition shortens its duration by the remaining
+// fraction, independently for each property.
+priv fn player_css_value(start: f32, end: f32, elapsed: f32, full_ms: f32, ease_out: bool) -> f32 {
+    let span = full_ms * (end - start).abs()
+    if elapsed >= span { return end }
+    let phase = if ease_out { player_ease_out(elapsed / span) } else { player_fade(elapsed / span) }
+    start + (end - start) * phase
+}
+
+fn advance_player_motion(mut s: State, now: u64) -> bool {
+    if !s.player.running || !s.player.embedded { return false }
+    let m = s.player.visuals
+    let hidden = s.player.controls_hidden
+    let expanded = s.player.section != PLAYER_BAR
+    let paused = player_paused_details(s)
+    let feedback = s.player.feedback
+    let showing = feedback_visible(feedback)
+    let target: f32 = if hidden { 0.0 } else { 1.0 }
+    let changed = m.hidden != hidden || m.expanded != expanded || m.showing_feedback != showing || m.paused != paused
+    if !m.ready || s.posters.motion.reduced || now < m.frame {
+        s.player.visuals = PlayerMotion { ready: true, hidden, expanded, frame: now, top: target, bar: target, next: target,
+            paused, pause_alpha: if paused { 1.0 } else { 0.0 }, feedback, showing_feedback: showing, feedback_alpha: if showing { 1.0 } else { 0.0 } }
+        return changed || m.changed != 0 || m.opened != 0 || m.feedback_at != 0 || m.paused_at != 0
+    }
+    if showing { s.player.visuals.feedback = feedback }
+    // The runner paces frames. Sample every new timestamp, including the
+    // shorter intervals on high refresh rate displays.
+    let idle = m.changed == 0 && m.opened == 0 && m.feedback_at == 0 && m.paused_at == 0
+    if !changed && (idle || now == m.frame) { return false }
+    m.frame = now
+    if m.hidden != hidden {
+        m.hidden = hidden
+        m.changed = now
+        m.top_start = m.top
+        m.bar_start = m.bar
+        m.next_start = m.next
+    }
+    if m.changed != 0 {
+        let elapsed = (now - m.changed).to_f32()
+        m.top = player_css_value(m.top_start, target, elapsed, 200.0, false)
+        m.bar = player_css_value(m.bar_start, target, elapsed, 300.0, false)
+        m.next = player_css_value(m.next_start, target, elapsed, 300.0, true)
+        if m.top == target && m.bar == target && m.next == target { m.changed = 0 }
+    }
+    if m.expanded != expanded {
+        m.expanded = expanded
+        m.opened = if expanded { now } else { 0 }
+        m.tray = 1.0
+    }
+    if m.opened != 0 {
+        m.tray = player_panel_ease((now - m.opened).to_f32() / 220.0)
+        if now - m.opened >= 220 { m.opened = 0 }
+    }
+    if m.showing_feedback != showing {
+        m.showing_feedback = showing
+        m.feedback_start = m.feedback_alpha
+        m.feedback_at = now
+    }
+    if showing { m.feedback = feedback }
+    if m.feedback_at != 0 {
+        let end: f32 = if showing { 1.0 } else { 0.0 }
+        m.feedback_alpha = player_css_value(m.feedback_start, end, (now - m.feedback_at).to_f32(), 150.0, false)
+        if m.feedback_alpha == end { m.feedback_at = 0; m.feedback = feedback }
+    }
+    if m.paused != paused {
+        m.paused = paused
+        m.paused_at = now
+        m.pause_start = m.pause_alpha
+    }
+    if m.paused_at != 0 {
+        let progress = modern_ease(now - m.paused_at, 150)
+        let end: f32 = if paused { 1.0 } else { 0.0 }
+        m.pause_alpha = m.pause_start + (end - m.pause_start)*progress
+        if now - m.paused_at >= 150 { m.paused_at = 0 }
+    }
+    s.player.visuals = m
+    true
+}
+
+// The linear track records the start of this leg and drives frame scheduling.
+// Sample its original value at time zero, even after a change of direction.
+priv fn player_transition_value(track: ui.motion.Track, now: u64, ease_out: bool) -> f32 {
+    let end = track.target()
+    if !track.is_active(now) { return end }
+    let start = track.sample(0).x
+    if start == end { return end }
+    let time = ui.clamp01((track.sample(now).x - start) / (end - start))
+    let phase = if ease_out { player_ease_out(time) } else { player_fade(time) }
+    start + (end - start) * phase
+}
+
+fn player_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32, ease_out: bool) -> f32 {
+    // Register with the view so scoping, redraws and rollback work like other
+    // named tracks. The view's cursor advances past the slot just requested.
+    let level = v.spring(name, goal, ui.motion.SWIFT)
+    if !(v.springs.pref is .Full) { return level }
+    let index = v.springs.next - 1
+    let track = v.springs.items[index].track
+    if !v.springs.probing && v.springs.items[index].before is .Some(before) && before.target() != goal {
+        // CSS shortens a reversal in proportion to the distance back to
+        // the endpoint. Start from the eased value, never the linear clock.
+        let start = player_transition_value(before, v.now_ns, ease_out)
+        track.start_from(ui.motion.Pose { x: start, v: 0.0 }, goal, .Rate(1.0 / seconds), v.now_ns)
+        v.springs.items[index].track = track
+    }
+    player_transition_value(track, v.now_ns, ease_out)
+}
+
+fn player_hover(mut v: ui.View<Msg>, key: str, seconds: f32) -> f32 {
+    let hot = v.hover_within(v.scope_id().child(key))
+    player_transition(mut v, "hover-$key", if hot { 1.0 } else { 0.0 }, seconds, false)
+}
+
+fn player_motion_running(p: PlayerState) -> bool {
+    p.running && p.embedded && (p.visuals.opened != 0 || p.visuals.changed != 0 ||
+        p.visuals.feedback_at != 0 || p.visuals.paused_at != 0 || p.visuals.showing_feedback != feedback_visible(p.feedback))
+}

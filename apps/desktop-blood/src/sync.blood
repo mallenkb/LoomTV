@@ -1,0 +1,312 @@
+namespace loom
+
+// Server state is scoped to the current signed-in WebKit session. The opaque
+// selection handle changes on account changes, profile changes and reloading.
+@derive(std.Json)
+struct ServerTitle {
+    id: str
+    title: str
+    info: str
+    available: bool
+    favorite: bool
+    listed: bool
+    completed: bool
+    position: u64
+    duration: u64
+}
+
+@derive(std.Json)
+struct ServerLibrary {
+    scope: str = ""
+    label: str = ""
+    issue: u64 = 0
+    shared: bool = false
+    rows: Vec<ServerTitle> = []
+}
+
+@derive(std.Json)
+struct CatalogRequest {
+    scope: str
+    id: str
+    value: bool = false
+    position: u64 = 0
+    duration: u64 = 0
+    completed: bool = false
+    history: bool = false
+}
+
+struct MatchedVideo { id: str, path: str, sync: LinkSync = LinkSync {} }
+
+struct ServerCatalog {
+    library: ServerLibrary = ServerLibrary {}
+    epoch: u64 = 0
+    loading: bool = false
+    notice: str = ""
+    query: str = ""
+    offset: u64 = 0
+    links: Vec<MatchedVideo> = []
+    pull: str = ""
+    schedule: LinkSchedule = LinkSchedule {}
+}
+
+enum CatalogAction {
+    Refresh, Search(str), Page(u64), Favorite(u64), List(u64), Watched(u64),
+    Play(u64), Match(u64), Automatic(u64), Upload(u64), Download(u64), Disconnect
+}
+
+priv fn matched_path(c: ServerCatalog, id: str) -> str {
+    for entry in c.links {
+        if entry.id == id { return entry.path.clone() }
+    }
+    ""
+}
+
+priv fn request_catalog(mut c: ServerCatalog, op: i32, text: str) needs { ServerHost } {
+    let result = ServerHost.sync(op, text)
+    c.loading = result == 1i32
+    c.notice = if result == 0i32 { "Open the viewer, sign in and select a profile first." }
+        else if result == 2i32 { "A request is already in progress." } else { "" }
+}
+
+// A pull refreshes the server selection before writing any local changes.
+// Only the path chosen for this item can be updated, never an inferred match.
+priv fn pull_title(mut s: State, id: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = matched_path(s.server_catalog, id)
+    if path == "" || s.playing == path { return }
+    for row in s.server_catalog.library.rows {
+        if row.id != id { continue }
+        if is_favorite(s.prefs, path) != row.favorite { toggle_favorite(mut s.prefs, path) }
+        apply_link_progress(mut s.prefs, path, link_remote(row))
+        resolve_link_conflict(mut s.server_catalog, id)
+        s.server_catalog.notice = "Updated the linked file in this profile."
+        break
+    }
+    persist(mut s)
+    filter_items(mut s)
+}
+
+// Keep these codes aligned with the WebKit and portable HTTPS clients.
+fn catalog_issue(issue: u64) -> str {
+    match issue {
+        1 => if std.os.target() is .MacOs { "Sign in and select an unlocked profile in the viewer." }
+             else { "Choose Sync profile to sign in and unlock a profile." }
+        3 => "This title is unavailable. Sync again or check the server library."
+        4 => "Access denied. Check the selected profile and its library permissions."
+        5 => "The active profile changed. Sync again before updating this library."
+        6 => "The server did not respond. Check the address and connection, then retry."
+        7 => "This catalog is too large to sync. Browse the library in the server viewer."
+        8 => "Check the server’s HTTPS address and certificate, then reconnect."
+        9 => "Finish account setup on the server before connecting."
+        10 => "The server is limiting requests. Wait a moment before retrying."
+        11 => "Create a profile on the server, then sync again."
+        12 => "Check that the address points to a compatible LoomTV server."
+        13 => "Sign-in failed. Check your account name and password."
+        _ => "Could not sync the library. Check the server and try again."
+    }
+}
+
+fn receive_catalog(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys.Env } {
+    let epoch = ServerHost.epoch()
+    if epoch == s.server_catalog.epoch { return false }
+    let hint = std.bytes.Bytes.zeroed(1)
+    let tmp = hint.slice_mut(0, 1)
+    let size = ServerHost.snapshot(mut tmp)
+    if size == 0 || size > 16777216 {
+        s.server_catalog = ServerCatalog { epoch }
+        return true
+    }
+    let bytes = std.bytes.Bytes.zeroed(size)
+    let buf = bytes.slice_mut(0, size)
+    let n = ServerHost.snapshot(mut buf)
+    let text = bytes.to_str_range(0, n) ?? ""
+    let library = try { std.json.decode<ServerLibrary>(text)? }
+        catch { _ => ServerLibrary { issue: 2 } }
+    let background = s.server_catalog.schedule.background
+    if background && (library.issue == 6 || library.issue == 10) {
+        s.server_catalog.epoch = epoch
+        s.server_catalog.loading = false
+        s.server_catalog.schedule.background = false
+        s.server_catalog.schedule.check_at = s.server_catalog.schedule.refresh_at
+        s.server_catalog.notice = catalog_issue(library.issue)
+        return true
+    }
+    if library.issue != 0 || library.scope == "" {
+        let notice = catalog_issue(library.issue)
+        s.server_catalog = ServerCatalog { epoch, notice: move notice }
+        return true
+    }
+    if library.scope != s.server_catalog.library.scope || library.shared { s.server_catalog = ServerCatalog {} }
+    s.server_catalog.schedule.background = false
+    s.server_catalog.schedule.fresh = background && s.server_catalog.links.len() != 0
+    if background { s.server_catalog.notice = "" }
+    s.server_catalog.epoch = epoch
+    s.server_catalog.loading = false
+    s.server_catalog.library = move library
+    let pull = std.mem.replace(mut s.server_catalog.pull, "")
+    if pull != "" { pull_title(mut s, pull) }
+    true
+}
+
+priv fn update_title(mut s: State, index: u64, op: i32) needs { ServerHost, Platform } {
+    if index >= s.server_catalog.library.rows.len() { return }
+    if s.server_catalog.library.shared && op != 4i32 { return }
+    let row = s.server_catalog.library.rows[index]
+    let id = row.id.clone()
+    let request = CatalogRequest { scope: s.server_catalog.library.scope.clone(), id: id.clone() }
+    if op == 1i32 { request.value = !row.favorite }
+    if op == 2i32 { request.value = !row.listed }
+    if op == 3i32 {
+        request.completed = !row.completed
+        request.duration = row.duration
+        if request.completed { request.position = row.duration }
+    }
+    if op >= 5i32 {
+        let path = matched_path(s.server_catalog, id)
+        if op == 6i32 {
+            if path != "" {
+                s.server_catalog.links.retain(|link: MatchedVideo| -> bool { link.id != id })
+                return
+            }
+            let picked = choose_video()
+            if picked == "" { return }
+            for link in s.server_catalog.links {
+                if picked == link.path { s.status = "This file is already linked to another title."; return }
+            }
+            s.server_catalog.links.push(MatchedVideo { id: move id, path: move picked })
+            return
+        }
+        if path == "" { return }
+        if s.playing == path { s.status = "Stop playback before syncing this file."; return }
+        if op == 7i32 {
+            request_catalog(mut s.server_catalog, 0i32, "")
+            if s.server_catalog.loading { s.server_catalog.pull = move id }
+            return
+        }
+        let values = link_local(s.prefs, path)
+        let fields: i32 = if s.prefs.track_history { 5i32 } else { 1i32 }
+        request = link_request(s.server_catalog.library.scope, id, values, fields)
+    }
+    request_catalog(mut s.server_catalog, op, std.json.encode(request))
+    if op == 5i32 && s.server_catalog.loading { resolve_link_conflict(mut s.server_catalog, id) }
+}
+
+fn catalog_action(mut s: State, move operation: CatalogAction) needs { ServerHost, Platform } {
+    if operation is .Disconnect { server_detach(mut s); return }
+    if s.server_catalog.epoch != ServerHost.epoch() { return }
+    if s.server_catalog.loading && !(s.server_catalog.schedule.background && operation is .Search(_) | .Page(_) | .Automatic(_)) { return }
+    match move operation {
+        .Refresh => request_catalog(mut s.server_catalog, 0i32, "")
+        .Search(value) => { s.server_catalog.query = move value; s.server_catalog.offset = 0 }
+        .Page(offset) => s.server_catalog.offset = offset
+        .Favorite(i) => update_title(mut s, i, 1i32)
+        .List(i) => update_title(mut s, i, 2i32)
+        .Watched(i) => update_title(mut s, i, 3i32)
+        .Play(i) => update_title(mut s, i, 4i32)
+        .Upload(i) => update_title(mut s, i, 5i32)
+        .Match(i) => update_title(mut s, i, 6i32)
+        .Automatic(i) => toggle_link_sync(mut s, i)
+        .Download(i) => update_title(mut s, i, 7i32)
+        .Disconnect => {}
+    }
+}
+
+priv fn catalog_button(s: State, mut v: ui.View<Msg>, key: str, title: str, move command: CatalogAction) {
+    action(s, mut v, key, title, false, .Server(.Catalog(move command)))
+}
+
+priv fn catalog_row(s: State, i: u64, mut v: ui.View<Msg>) {
+    let row = s.server_catalog.library.rows[i]
+    let linked = matched_path(s.server_catalog, row.id)
+    let shared = s.server_catalog.library.shared
+    let progress = if shared { "" } else if row.completed { "Watched" } else if row.position > 0 {
+        "Resume at ${clock_text(row.position)}"
+    } else { "Not watched" }
+    v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("entry", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+            media_caption(mut v, row.title, "${row.info}   ${progress}")
+            if row.available {
+                let title = if std.os.target() is .MacOs { "Play" } else { "Open viewer" }
+                catalog_button(s, mut v, "play", title, .Play(i))
+            }
+            if !shared {
+                catalog_button(s, mut v, "star", if row.favorite { "Unfavorite" } else { "Favorite" }, .Favorite(i))
+                catalog_button(s, mut v, "list", if row.listed { "Unlist" } else { "List" }, .List(i))
+            }
+        }
+        if shared { return }
+        v.row("state", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+            if linked != "" {
+                let automatic = false
+                let conflict = false
+                for link in s.server_catalog.links {
+                    if link.id == row.id { automatic = link.sync.enabled; conflict = link.sync.conflict; break }
+                }
+                let detail = if conflict { "Both copies changed. Choose which to keep." }
+                    else if automatic { "Syncing changes this session" } else { "Linked for this session" }
+                media_caption(mut v, media_name(linked), detail)
+                if !conflict {
+                    catalog_button(s, mut v, "automatic", if automatic { "Stop auto sync" } else { "Auto sync" }, .Automatic(i))
+                }
+                catalog_button(s, mut v, "pull", "Use server", .Download(i))
+                catalog_button(s, mut v, "push", "Send local", .Upload(i))
+                catalog_button(s, mut v, "unlink", "Unlink", .Match(i))
+            } else {
+                catalog_button(s, mut v, "watched", if row.completed { "Mark unwatched" } else { "Mark watched" }, .Watched(i))
+                catalog_button(s, mut v, "link", "Link file", .Match(i))
+            }
+        }
+    }
+}
+
+fn server_search_matches(c: ServerCatalog) -> Vec<u64> {
+    let needle = std.text.lower(c.query.trim())
+    let matches = Vec.new<u64>()
+    for i in 0..c.library.rows.len() {
+        if needle == "" || std.text.lower(c.library.rows[i].title).contains(needle) { matches.push(i) }
+    }
+    move matches
+}
+
+fn catalog_panel(s: State, mut v: ui.View<Msg>) {
+    let c = s.server_catalog
+    let head = type_style(mut v, 19.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let title = if c.library.scope == "" { "Profile library" } else if c.library.shared { "Shared library" }
+        else { "Watching as ${c.library.label}" }
+    v.row("sync", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+        v.text_box("profile", title, .Fill, .Fixed(26.0), head)
+        if !c.loading { catalog_button(s, mut v, "sync", "Sync profile", .Refresh) }
+        else if c.schedule.background { v.text("updating", "Syncing linked files…", soft) }
+        catalog_button(s, mut v, "leave", "Disconnect", .Disconnect)
+    }
+    if c.loading && !c.schedule.background { v.text("busy", "Syncing with the viewer…", soft); return }
+    if c.notice != "" { v.text("notice", c.notice, soft) }
+    if c.library.scope == "" {
+        let hint = if std.os.target() is .MacOs { "Sign in and select a profile in the viewer. Keep it open and choose Sync profile." }
+            else { "Start or connect to a server, then select Sync profile to sign in. Disconnect ends desktop sync only." }
+        v.text_box("hint", hint, .Fill, .Fixed(36.0), soft)
+        return
+    }
+    let matches = server_search_matches(c)
+    let first = if c.offset < matches.len() { c.offset } else { 0u64 }
+    let end = if first + 8 < matches.len() { first + 8 } else { matches.len() }
+    v.row("filter", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+        text_input(mut v, "find", "Search server titles", c.query, .Fixed(248.0), 40.0, .Search,
+            |move value| .Server(.Catalog(.Search(move value))))
+        v.on_key(.Escape, ui.Mods {}, .Server(.Catalog(.Search(""))))
+        v.on_key(.Enter, ui.Mods {}, .Input(.Server))
+        if c.query != "" { catalog_button(s, mut v, "clear", "Clear", .Search("")) }
+        v.text("count", "${matches.len()} titles", soft)
+        v.space()
+        if first > 0 { catalog_button(s, mut v, "back", "Previous", .Page(first - 8)) }
+        if end < matches.len() { catalog_button(s, mut v, "next", "Next", .Page(end)) }
+    }
+    if c.links.len() > 0 {
+        v.text("pull", "Use server replaces local progress and favorite status for the linked file.", soft)
+        v.text("push", "Send local replaces those values on the server. File paths stay local.", soft)
+        let hint = if s.prefs.track_history { "Auto sync shares new favorite and progress changes both ways for this session." }
+            else { "Auto sync shares favorite changes both ways. Progress stays local while watch history is off." }
+        v.text_box("automatic", hint, .Fill, .Fixed(36.0), soft)
+    }
+    for i in first..end { catalog_row(s, matches[i], mut v) }
+}

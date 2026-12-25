@@ -236,3 +236,29 @@ test('SkipDB null per-type means unknown, never confirmed absent', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('SkipDB decodes nested matches independently and never shifts their timestamps', async () => {
+  const body = {
+    imdb_id: 'tt1234567', season: 1, episode: 3,
+    segments: {
+      intro: { start_ms: 12_500, end_ms: 67_500, match: 'exact', adjusted: false, offset_ms: 1500 },
+      recap: { start_ms: 0, end_ms: 12_500, match: 'out-of-range' },
+      outro: { start_ms: 1_300_000, end_ms: 1_400_000, match: 'exact' },
+      preview: { start_ms: 1_200_000, end_ms: 1_235_000, match: 'unknown' },
+    },
+  };
+  const get = () => fetchSkipDBSegments({
+    ...providerNetwork,
+    ids: { imdbId: 'tt1234567' }, season: 1, episode: 3, durationMs: 1_400_000,
+    requestImpl: async () => Response.json(body),
+  });
+  const result = await get();
+  assert.equal(result.kind, 'success');
+  if (result.kind === 'success') {
+    assert.deepEqual(result.segments.map(({ type, startMs, endMs }) => [type, startMs, endMs]), [
+      ['intro', 12_500, 67_500], ['outro', 1_300_000, 1_400_000],
+    ]);
+  }
+  body.episode = 4;
+  assert.equal((await get()).kind, 'error');
+});

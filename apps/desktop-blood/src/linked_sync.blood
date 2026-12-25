@@ -1,0 +1,238 @@
+namespace loom
+
+// Links and their baselines live only in the signed-in viewer session.
+// Keep separate baselines: opting in does not choose a winner for old data.
+@derive(Copy)
+struct LinkValues {
+    favorite: bool = false
+    position: u64 = 0
+    duration: u64 = 0
+    completed: bool = false
+}
+
+struct LinkSync {
+    enabled: bool = false
+    conflict: bool = false
+    tracking: bool = false
+    local: LinkValues = LinkValues {}
+    remote: LinkValues = LinkValues {}
+    sent: i32 = 0i32
+    expected: LinkValues = LinkValues {}
+}
+
+struct LinkSchedule {
+    check_at: u64 = 0
+    refresh_at: u64 = 0
+    background: bool = false
+    fresh: bool = false
+}
+
+struct LinkBatch {
+    changed: bool = false
+    op: i32 = 0i32
+    index: u64 = 0
+    values: LinkValues = LinkValues {}
+}
+
+fn link_local(p: Preferences, path: str) -> LinkValues {
+    let values = LinkValues { favorite: is_favorite(p, path) }
+    if p.track_history {
+        for watch in p.history {
+            if watch.path != path { continue }
+            values.position = watch.position_seconds
+            values.duration = watch.duration_seconds
+            values.completed = watch.completed
+            break
+        }
+    }
+    values
+}
+
+fn link_remote(row: ServerTitle) -> LinkValues {
+    // Drop invalid or out-of-range times before they can enter a profile.
+    let duration = std.num.min<u64>(row.duration, 1000000000)
+    let position = std.num.min<u64>(row.position, if duration == 0 { 1000000000 } else { duration })
+    LinkValues { favorite: row.favorite, position, duration, completed: row.completed }
+}
+
+priv fn same_progress(a: LinkValues, b: LinkValues) -> bool {
+    a.position == b.position && a.duration == b.duration && a.completed == b.completed
+}
+
+fn apply_link_progress(mut p: Preferences, path: str, values: LinkValues) {
+    if !p.track_history { return }
+    p.history.retain(|item: Watch| -> bool { item.path != path })
+    if values.position > 0 || values.completed {
+        let watch = Watch {
+            path: path.clone(), position_seconds: values.position,
+            duration_seconds: values.duration, completed: values.completed
+        }
+        p.history.insert(0, move watch) ?? ()
+    }
+}
+
+fn link_request(scope: str, id: str, values: LinkValues, op: i32) -> CatalogRequest {
+    // Only the opaque server ID leaves this machine. In particular a
+    // favorite-only change must not carry a position or a history flag.
+    let request = CatalogRequest { scope: scope.clone(), id: id.clone() }
+    if op == 1i32 || op == 5i32 { request.value = values.favorite }
+    if op == 3i32 || op == 5i32 {
+        request.history = true
+        request.position = values.position
+        request.duration = values.duration
+        request.completed = values.completed
+    }
+    move request
+}
+
+fn toggle_link_sync(mut s: State, index: u64) {
+    let c = s.server_catalog
+    if s.locked || s.prefs.child || c.library.shared || c.library.scope == "" || index >= c.library.rows.len() { return }
+    let row = c.library.rows[index]
+    for j in 0..c.links.len() {
+        if c.links[j].id != row.id { continue }
+        if c.links[j].sync.conflict { return }
+        if c.links[j].sync.enabled {
+            s.server_catalog.links[j].sync = LinkSync {}
+        } else {
+            let local = link_local(s.prefs, c.links[j].path)
+            let remote = link_remote(row)
+            s.server_catalog.links[j].sync = LinkSync { enabled: true, tracking: s.prefs.track_history, local, remote }
+            s.server_catalog.schedule.refresh_at = 0
+            s.server_catalog.schedule.check_at = 0
+        }
+        return
+    }
+}
+
+fn resolve_link_conflict(mut c: ServerCatalog, id: str) {
+    for link in mut c.links {
+        if link.id == id && link.sync.conflict { link.sync = LinkSync {} }
+    }
+}
+
+priv fn link_allowed(s: State) -> bool {
+    !s.locked && !s.prefs.child && !s.organize.applying && !s.server_catalog.loading &&
+        !s.server_catalog.library.shared && s.server_catalog.library.scope != "" &&
+        s.server_catalog.links.len() != 0
+}
+
+// Detect local edits cheaply. Even an outgoing change must first refresh
+// the server selection and compare with the most recent remote values.
+fn link_refresh_due(mut s: State, now: u64) -> bool {
+    if !link_allowed(s) || now < s.server_catalog.schedule.check_at { return false }
+    s.server_catalog.schedule.check_at = now + 2000
+    for link in s.server_catalog.links {
+        if !link.sync.enabled || link.path == s.playing { continue }
+        if now >= s.server_catalog.schedule.refresh_at || s.prefs.track_history != link.sync.tracking { return true }
+        let local = link_local(s.prefs, link.path)
+        if local.favorite != link.sync.local.favorite || !same_progress(local, link.sync.local) { return true }
+    }
+    false
+}
+
+priv fn pause_link(mut link: MatchedVideo) {
+    link.sync = LinkSync { conflict: true }
+}
+
+// Compare favorites and progress independently. The native clients support
+// one in-flight request, so each response can start at most one more write.
+fn reconcile_links(mut s: State) -> LinkBatch {
+    let batch = LinkBatch {}
+    if !link_allowed(s) { return batch }
+    for j in 0..s.server_catalog.links.len() {
+        let link = s.server_catalog.links[j]
+        if !link.sync.enabled || link.path == s.playing { continue }
+        let index = s.server_catalog.library.rows.len()
+        for k in 0..s.server_catalog.library.rows.len() {
+            if s.server_catalog.library.rows[k].id == link.id { index = k; break }
+        }
+        if index == s.server_catalog.library.rows.len() {
+            s.server_catalog.links[j].sync = LinkSync {}
+            continue
+        }
+        let remote = link_remote(s.server_catalog.library.rows[index])
+        let local = link_local(s.prefs, link.path)
+        let before = link.sync.local
+        let prior = link.sync.remote
+        let track = s.prefs.track_history && link.sync.tracking
+        let sent = link.sync.sent
+        // A local edit may arrive while a write is awaiting acknowledgement.
+        // Compare it to the transmitted value, never to a newer local value.
+        if sent == 1i32 || sent == 5i32 {
+            if remote.favorite != link.sync.expected.favorite { pause_link(mut s.server_catalog.links[j]); continue }
+            before.favorite = remote.favorite
+            prior.favorite = remote.favorite
+        }
+        if track && (sent == 3i32 || sent == 5i32) {
+            if !same_progress(remote, link.sync.expected) { pause_link(mut s.server_catalog.links[j]); continue }
+            before = LinkValues { favorite: before.favorite, ..remote }
+            prior = LinkValues { favorite: prior.favorite, ..remote }
+        }
+        let favorite_diff = local.favorite != remote.favorite
+        let progress_diff = track && !same_progress(local, remote)
+        let send_star = favorite_diff && local.favorite != before.favorite
+        let send_watch = progress_diff && !same_progress(local, before)
+        let get_star = favorite_diff && remote.favorite != prior.favorite
+        let get_watch = progress_diff && !same_progress(remote, prior)
+        if (send_star && get_star) || (send_watch && get_watch) {
+            pause_link(mut s.server_catalog.links[j])
+            continue
+        }
+        if get_star { toggle_favorite(mut s.prefs, link.path) }
+        if get_watch { apply_link_progress(mut s.prefs, link.path, remote) }
+        if get_star || get_watch { batch.changed = true }
+        let next_local = if get_star || get_watch { link_local(s.prefs, link.path) } else { local }
+        // Leave unsent values dirty until the next response. A queued write
+        // can then be cancelled by unlinking the file or turning sync off.
+        if send_star || send_watch {
+            if batch.op == 0i32 {
+                batch.op = if send_star && send_watch { 5i32 } else if send_star { 1i32 } else { 3i32 }
+                batch.index = j
+                batch.values = next_local
+            }
+            if send_star { next_local.favorite = before.favorite }
+            if send_watch { next_local = LinkValues { favorite: next_local.favorite, ..before } }
+        }
+        s.server_catalog.links[j].sync = LinkSync {
+            enabled: true, tracking: s.prefs.track_history, local: next_local, remote
+        }
+    }
+    batch
+}
+
+fn poll_link_sync(mut s: State, now: u64) -> bool needs { ServerHost, std.sys.Fs, std.sys.Env } {
+    if !link_allowed(s) { return false }
+    let op = 0i32
+    let index = 0u64
+    let values = LinkValues {}
+    let id = ""
+    if s.server_catalog.schedule.fresh {
+        if s.server_catalog.epoch != ServerHost.epoch() { return false }
+        s.server_catalog.schedule.fresh = false
+        let batch = reconcile_links(mut s)
+        if batch.changed { persist(mut s); filter_items(mut s) }
+        if batch.op == 0i32 { return true }
+        op = batch.op
+        index = batch.index
+        values = batch.values
+        id = s.server_catalog.links[index].id.clone()
+    } else if !link_refresh_due(mut s, now) { return false }
+    if s.server_catalog.epoch != ServerHost.epoch() { return false }
+    let request = link_request(s.server_catalog.library.scope, id, values, op)
+    let result = ServerHost.sync(op, std.json.encode(request))
+    s.server_catalog.schedule.check_at = now + 2000
+    s.server_catalog.schedule.refresh_at = now + 60000
+    if result != 1i32 {
+        s.server_catalog.schedule.check_at = now + 60000
+        s.server_catalog.notice = "Automatic sync could not reach the selected profile. Retrying in a minute."
+        return true
+    }
+    if op != 0i32 {
+        s.server_catalog.links[index].sync.sent = op
+        s.server_catalog.links[index].sync.expected = values
+    }
+    s.server_catalog.loading = true
+    s.server_catalog.schedule.background = true
+    true
+}

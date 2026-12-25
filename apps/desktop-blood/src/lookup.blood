@@ -1,0 +1,526 @@
+namespace loom
+
+// Fetches posters, details and episode lists on its own after each scan. The rules live
+// in scripts/workers/lookup.mjs, which runs Electron's provider modules. This side
+// decides what is due, keeps one small batch running, and never touches a title that
+// someone locked, matched or imported.
+const LOOKUP_BATCH: u64 = 4
+const LOOKUP_DAY: u64 = 86400
+const LOOKUP_RETRY: u64 = 600
+
+enum LookupAction { Auto, Title }
+
+@derive(std.Json)
+struct LookupIds { imdb: str = "", tmdb: str = "", tvdb: str = "", tvmaze: str = "", mal: str = "" }
+
+@derive(std.Json)
+struct LookupEpisode { path: str, order: u64, started: bool = false }
+
+@derive(std.Json)
+struct LookupTitle {
+    key: str, kind: str, title: str, year: str, path: str
+    known: str = "", folder_kind: str = "", anime: bool = false, started: bool = false
+    ids: LookupIds = LookupIds {}
+    episodes: Vec<LookupEpisode> = []
+}
+
+@derive(std.Json)
+struct LookupRequest {
+    operation: str, folder: str, online: bool, complete: bool = false, manual: bool = false
+    titles: Vec<LookupTitle> = []
+    items: Vec<LookupTitle> = []
+    used: Vec<str> = []
+}
+
+@derive(std.Json)
+struct LookupResult { key: str, error: str = "", info: Option<TitleInfo> = .None }
+
+@derive(std.Json)
+struct LookupReply { results: Vec<LookupResult> = [], left: u64 = 0, missing: Vec<str> = [] }
+
+// New, missing and upcoming episodes of one show.
+@derive(std.Json)
+struct ShowNews {
+    key: str, season: u64 = 0
+    fresh: Vec<u64> = []
+    missing: Vec<EpisodeInfo> = []
+    next: Vec<EpisodeInfo> = []
+}
+
+@derive(std.Json)
+struct LibraryNews { left: u64 = 0, added: Vec<str> = [], shows: Vec<ShowNews> = [] }
+
+@derive(Eq, Copy)
+enum LookupStage { News, Titles, Pictures, Schedules, Clean }
+
+struct Lookup {
+    pending: bool = false
+    complete: bool = false             // a finished scan can also confirm what is gone
+    force: bool = false                // a key changed, so every title may gain something
+    urgent: str = ""                   // the title whose page asked for an update
+    manual: bool = false               // the current worker request is for the selected title
+    running: bool = false
+    busy: bool = false
+    stage: LookupStage = .News
+    generation: u64 = 0
+    groups: Vec<Vec<u64>> = []         // the items of each title, valid until the next scan
+    queue: Vec<u64> = []
+    next: u64 = 0
+    found: u64 = 0
+    unknown: u64 = 0
+    notice: str = ""
+    retry: Map<str, u64> = Map.new<str, u64>()
+    wake_ms: u64 = 0
+    dirty: bool = false
+    saved_ms: u64 = 0
+    cleaned: bool = false
+    added: Map<str, bool> = Map.new<str, bool>()
+    shows: Map<str, ShowNews> = Map.new<str, ShowNews>()
+}
+
+fn lookup_allowed(s: State) -> bool {
+    !s.locked && !s.prefs.child && !s.prefs.pin_required && s.titles.version == 1
+}
+
+fn title_matched(info: TitleInfo) -> bool {
+    info.imdb != "" || info.tmdb != "" || info.tvdb != "" || info.tvmaze != "" || info.mal != "" || info.anilist != ""
+}
+
+// Ratings and schedules age after a week. An incomplete title is tried again after a day.
+fn lookup_due(info: TitleInfo, now: u64, force: bool) -> bool {
+    if info.locked || info.from_desktop { return false }
+    if force || info.updated == 0 || info.updated > now { return true }
+    let complete = title_matched(info) && info.poster != "" && info.summary != ""
+    now - info.updated >= if complete { 7 * LOOKUP_DAY } else { LOOKUP_DAY }
+}
+
+priv fn new_episode(s: State, info: TitleInfo, group: Vec<u64>) -> bool {
+    if info.kind != "Series" { return false }
+    let known = Map.new<u64, bool>()
+    for ep in info.episodes { known.insert(ep.order, true) }
+    for i in group { if !known.contains(s.items[i].episode_order) { return true } }
+    false
+}
+
+priv fn lookup_groups(s: State) -> Vec<Vec<u64>> {
+    let groups = Vec.new<Vec<u64>>()
+    let positions = Map.new<str, u64>()
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if !is_local_media_path(item.path) || !video_file(item.path) { continue }
+        let key = title_key(item)
+        if positions.get_cloned(key) is .Some(n) { groups[n].push(i); continue }
+        positions.insert(move key, groups.len())
+        groups.push([i])
+    }
+    move groups
+}
+
+priv fn lookup_queue(s: State, groups: Vec<Vec<u64>>, now: u64) -> Vec<u64> {
+    let queue = Vec.new<u64>()
+    for n in 0..groups.len() {
+        let first = groups[n][0]
+        let key = title_key(s.items[first])
+        if (s.lookup.retry.get_cloned(key) ?? 0) > now { continue }
+        if title_for_item(s, first) is .Some(t) {
+            let info = s.titles.titles[t]
+            if !lookup_due(info, now, s.lookup.force) && (info.locked || info.from_desktop || !new_episode(s, info, groups[n])) { continue }
+        }
+        queue.push(n)
+    }
+    move queue
+}
+
+priv fn lookup_title(s: State, group: Vec<u64>, watched_too: bool) -> LookupTitle {
+    let item = s.items[group[0]]
+    let entry = LookupTitle {
+        key: title_key(item), kind: item.kind.clone(), title: item.title.clone(), year: item.year.clone(),
+        path: item.path.clone(), folder_kind: item.folder_kind.clone(), anime: is_anime(s, group[0])
+    }
+    if title_for_item(s, group[0]) is .Some(t) {
+        let info = s.titles.titles[t]
+        // A protected title can still have local activity, but should not trigger a provider request.
+        if !info.locked && !info.from_desktop {
+            if title_matched(info) { entry.known = info.title.clone() }
+            entry.ids = LookupIds { imdb: info.imdb.clone(), tmdb: info.tmdb.clone(), tvdb: info.tvdb.clone(),
+                tvmaze: info.tvmaze.clone(), mal: info.mal.clone() }
+        }
+    }
+    if watched_too && item.kind != "Series" { entry.started = started(s, group[0]) }
+    if item.kind == "Series" {
+        for i in group {
+            entry.episodes.push(LookupEpisode { path: s.items[i].path.clone(), order: s.items[i].episode_order,
+                started: watched_too && started(s, i) })
+        }
+    }
+    move entry
+}
+
+priv fn started(s: State, i: u64) -> bool {
+    for watch in s.prefs.history {
+        if watch.path == s.items[i].path { return watch.completed || watch.position_seconds > 0 }
+    }
+    false
+}
+
+fn lookup_stop(mut s: State) needs { WorkerHost } {
+    if s.lookup.busy { WorkerHost.cancel(SLOT_LOOKUP) }
+    s.lookup.busy = false
+    s.lookup.manual = false
+    s.lookup.urgent = ""
+    s.lookup.running = false
+    s.lookup.groups.clear()
+    s.lookup.queue.clear()
+}
+
+// Call before the title book is replaced or the app closes.
+fn lookup_close(mut s: State) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    lookup_stop(mut s)
+    lookup_save(mut s, 0)
+}
+
+priv fn lookup_save(mut s: State, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
+    if !s.lookup.dirty { return }
+    if now_ms != 0 && now_ms < s.lookup.saved_ms + 60000 { return }
+    s.lookup.saved_ms = now_ms
+    if save_titles(s.titles) { s.lookup.dirty = false }
+    else { s.status = "Could not save title details. Check access to the LoomTV folder." }
+}
+
+fn lookup_action(mut s: State, move a: LookupAction) needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child { return }
+    match move a {
+        .Auto => {
+            s.prefs.auto_details = !s.prefs.auto_details
+            lookup_close(mut s)
+            s.lookup.notice = ""
+            s.lookup.force = s.prefs.auto_details
+            s.lookup.pending = true
+            persist(mut s)
+        }
+        .Title => {
+            let .Some(i) = s.detail else { return }
+            if i >= s.items.len() || s.lookup.urgent != "" { return }
+            if !lookup_allowed(s) || s.importer.running || s.scan.active || s.organize.applying { return }
+            if title_for_item(s, i) is .Some(t) {
+                if s.titles.titles[t].locked || s.titles.titles[t].from_desktop { return }
+            }
+            s.lookup.urgent = title_key(s.items[i])
+        }
+    }
+}
+
+// Every item that belongs on the current title page, whichever episode is selected.
+fn updating_title(s: State, i: u64) -> bool {
+    s.lookup.urgent != "" && i < s.items.len() && title_key(s.items[i]) == s.lookup.urgent
+}
+
+priv fn lookup_start(mut s: State) needs { WorkerHost } {
+    let urgent = !s.lookup.pending
+    s.lookup.pending = false
+    s.lookup.running = true
+    s.lookup.generation = s.profile_generation
+    s.lookup.next = 0
+    s.lookup.found = 0
+    s.lookup.unknown = 0
+    s.lookup.groups = lookup_groups(s)
+    s.lookup.stage = if urgent { .Titles } else { .News }
+    s.lookup.queue.clear()
+    if !urgent && s.prefs.auto_details {
+        s.lookup.queue = lookup_queue(s, s.lookup.groups, WorkerHost.now())
+    }
+    s.lookup.force = false
+}
+
+priv fn lookup_send(mut s: State, move request: LookupRequest) -> bool needs { WorkerHost } {
+    if request.folder == "" || WorkerHost.start(SLOT_LOOKUP, "lookup", std.json.encode(request)) != 1i32 {
+        lookup_stop(mut s)
+        s.lookup.notice = "Could not start the title lookup. Restart LoomTV and try again."
+        return true
+    }
+    s.lookup.manual = request.manual
+    s.lookup.busy = true
+    true
+}
+
+priv fn news_request(s: State, folder: str, online: bool) -> LookupRequest {
+    let request = LookupRequest { operation: "updates", folder: folder.clone(), online, complete: s.lookup.complete && !online }
+    for group in s.lookup.groups { request.items.push(lookup_title(s, group, true)) }
+    move request
+}
+
+priv fn used_pictures(s: State) -> Vec<str> {
+    let used = Vec.new<str>()
+    for info in s.titles.titles {
+        if info.poster != "" { used.push(info.poster.clone()) }
+        if info.backdrop != "" { used.push(info.backdrop.clone()) }
+        if info.logo != "" { used.push(info.logo.clone()) }
+        for person in info.cast {
+            if person.image != "" { used.push(person.image.clone()) }
+            if person.actor_image != "" { used.push(person.actor_image.clone()) }
+        }
+        for ep in info.episodes { if ep.still != "" { used.push(ep.still.clone()) } }
+    }
+    move used
+}
+
+priv fn lookup_next(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    let folder = artwork_folder()
+    let online = s.prefs.auto_details
+    if s.lookup.urgent != "" {
+        for n in 0..s.lookup.groups.len() {
+            let i = s.lookup.groups[n][0]
+            if title_key(s.items[i]) != s.lookup.urgent { continue }
+            if title_for_item(s, i) is .Some(t) {
+                if s.titles.titles[t].locked || s.titles.titles[t].from_desktop { break }
+            }
+            let request = LookupRequest { operation: "titles", folder: move folder, online: true, manual: true }
+            request.titles.push(lookup_title(s, s.lookup.groups[n], false))
+            return lookup_send(mut s, move request)
+        }
+        s.lookup.urgent = ""
+    }
+    if s.lookup.stage == .News { return lookup_send(mut s, news_request(s, folder, false)) }
+    if s.lookup.stage == .Titles {
+        let request = LookupRequest { operation: "titles", folder: folder.clone(), online }
+        while s.lookup.next < s.lookup.queue.len() && request.titles.len() < LOOKUP_BATCH {
+            let group = s.lookup.groups[s.lookup.queue[s.lookup.next]]
+            s.lookup.next += 1
+            // A match can be locked while a previous batch is running.
+            if title_for_item(s, group[0]) is .Some(t) {
+                if s.titles.titles[t].locked || s.titles.titles[t].from_desktop { continue }
+            }
+            request.titles.push(lookup_title(s, group, false))
+        }
+        if request.titles.len() > 0 {
+            s.lookup.notice = "Looking up titles   ${s.lookup.next} of ${s.lookup.queue.len()}"
+            return lookup_send(mut s, move request)
+        }
+        lookup_save(mut s, 0)
+        s.lookup.stage = .Pictures
+    }
+    if !online && s.lookup.stage == .Pictures { s.lookup.stage = .Clean }
+    if s.lookup.stage == .Pictures && online {
+        return lookup_send(mut s, LookupRequest { operation: "pictures", folder: move folder, online })
+    }
+    if s.lookup.stage == .Schedules && online { return lookup_send(mut s, news_request(s, folder, true)) }
+    if s.lookup.stage == .Clean && !s.lookup.cleaned {
+        return lookup_send(mut s, LookupRequest { operation: "clean", folder: move folder, online, used: used_pictures(s) })
+    }
+    lookup_save(mut s, 0)
+    lookup_stop(mut s)
+    let checked = s.lookup.found + s.lookup.unknown
+    if checked > 0 {
+        s.lookup.notice = "Found details for ${s.lookup.found} of $checked titles."
+    } else if s.lookup.notice.starts_with("Looking") || s.lookup.notice.starts_with("Paused") { s.lookup.notice = "" }
+    true
+}
+
+// An unanswered lookup never erases what an earlier one found.
+fn apply_lookup(mut book: TitleBook, move info: TitleInfo) -> bool {
+    if info.key == "" { return false }
+    if book.index.get_cloned(info.key) is .Some(t) {
+        let old = book.titles[t]
+        if old.locked || old.from_desktop || old.kind != info.kind { return false }
+        if !title_matched(info) && title_matched(old) {
+            book.titles[t].updated = info.updated
+            if info.media.size > 0 { book.titles[t].media = move info.media }
+            return true
+        }
+        merge_title_metadata(mut info, old)
+    }
+    put_title(mut book, move info)
+    true
+}
+
+priv fn lookup_titles_done(mut s: State, reply: LookupReply, single: bool) needs { WorkerHost } {
+    let now = WorkerHost.now()
+    let offline: u64 = 0
+    for result in reply.results {
+        if result.error != "" {
+            if single { s.status = "Could not update this title. Try again later." }
+            if result.error == "offline" { offline += 1 }
+            s.lookup.retry.insert(result.key.clone(), now + LOOKUP_RETRY)
+            if !single { s.lookup.unknown += 1 }
+            continue
+        }
+        let .Some(info) = result.info else { continue }
+        if info.key != result.key { continue }
+        let matched = title_matched(info)
+        if single { s.status = if matched { "Title details updated." } else { "No provider found a match. Try searching by name." } }
+        else if matched { s.lookup.found += 1 } else { s.lookup.unknown += 1 }
+        let _ = s.lookup.retry.remove(result.key)
+        if apply_lookup(mut s.titles, info.clone()) { s.lookup.dirty = true }
+    }
+    if single && (offline > 0 || reply.results.len() == 0) {
+        s.status = "Could not reach the metadata providers. Check the connection and try again."
+    } else if offline > 0 && offline == reply.results.len() {
+        // Nothing answers, so leave the rest for the next attempt.
+        s.lookup.queue.clear()
+        s.lookup.found = 0
+        s.lookup.unknown = 0
+        s.lookup.notice = "Could not reach the metadata providers. LoomTV will try again in 10 minutes."
+    }
+    index_titles(mut s.titles)
+    refresh_titles(mut s)
+}
+
+// Artwork that failed to load before may exist now.
+priv fn refresh_titles(mut s: State) {
+    s.posters.entries.retain(|entry: Cover| -> bool { !entry.image.is_none() })
+    s.browse.order.clear()
+    filter_items(mut s)
+}
+
+priv fn forget_pictures(mut book: TitleBook, missing: Vec<str>) {
+    if missing.len() == 0 { return }
+    let gone = Map.new<str, bool>()
+    for path in missing { gone.insert(path.clone(), true) }
+    for info in mut book.titles {
+        for person in mut info.cast {
+            if gone.contains(person.image) { person.image = "" }
+            if gone.contains(person.actor_image) { person.actor_image = "" }
+        }
+        for ep in mut info.episodes { if gone.contains(ep.still) { ep.still = "" } }
+    }
+}
+
+priv fn take_news(mut s: State, news: LibraryNews) {
+    s.lookup.added = Map.new<str, bool>()
+    s.lookup.shows = Map.new<str, ShowNews>()
+    for key in news.added { s.lookup.added.insert(key.clone(), true) }
+    for show in news.shows { s.lookup.shows.insert(show.key.clone(), show.clone()) }
+}
+
+priv fn lookup_reply(mut s: State, text: str) needs { WorkerHost } {
+    if s.lookup.manual {
+        let reply = std.json.decode<LookupReply>(text) ?? LookupReply {}
+        if reply.results.len() == 1 && reply.results[0].key == s.lookup.urgent {
+            lookup_titles_done(mut s, reply, true)
+        } else { s.status = "Could not update this title. Try again later." }
+        s.lookup.urgent = ""
+        return
+    }
+    match s.lookup.stage {
+        .News | .Schedules => {
+            let news = std.json.decode<LibraryNews>(text) ?? LibraryNews {}
+            take_news(mut s, news)
+            if s.lookup.stage == .News { s.lookup.complete = false; s.lookup.stage = .Titles }
+            else if news.left == 0 { s.lookup.stage = .Clean }
+        }
+        .Titles => lookup_titles_done(mut s, std.json.decode<LookupReply>(text) ?? LookupReply {}, false)
+        .Pictures => {
+            let reply = std.json.decode<LookupReply>(text) ?? LookupReply {}
+            forget_pictures(mut s.titles, reply.missing)
+            if reply.missing.len() > 0 { s.lookup.dirty = true }
+            if reply.left == 0 { s.lookup.stage = .Schedules }
+            refresh_titles(mut s)
+        }
+        .Clean => { s.lookup.cleaned = true }
+    }
+}
+
+// A failed job moves on, so one bad reply cannot repeat forever.
+priv fn lookup_failed(mut s: State) needs { WorkerHost } {
+    if s.lookup.manual {
+        s.lookup.urgent = ""
+        s.status = "Could not update this title. Try again later."
+        return
+    }
+    s.lookup.stage = match s.lookup.stage {
+        .News => .Titles
+        .Titles => .Titles
+        .Pictures => .Schedules
+        _ => .Clean
+    }
+    if s.lookup.stage == .Clean { s.lookup.cleaned = true }
+}
+
+fn lookup_poll(mut s: State, now_ms: u64) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if !lookup_allowed(s) {
+        if s.lookup.running { lookup_stop(mut s) }
+        s.lookup.pending = false
+        return false
+    }
+    let blocked = s.scan.active || s.organize.applying || s.importer.running
+    if !s.lookup.running {
+        if s.lookup.wake_ms != 0 && now_ms >= s.lookup.wake_ms { s.lookup.wake_ms = 0; s.lookup.pending = true }
+        if blocked || (!s.lookup.pending && s.lookup.urgent == "") { return false }
+        if s.items.len() == 0 { s.lookup.pending = false; s.lookup.urgent = ""; return false }
+        lookup_start(mut s)
+    } else if blocked || s.lookup.generation != s.profile_generation {
+        lookup_stop(mut s)
+        s.lookup.pending = true
+        return true
+    }
+    let changed = false
+    if s.lookup.busy {
+        let reply = worker_poll(SLOT_LOOKUP)
+        if reply is .Running { return false }
+        s.lookup.busy = false
+        if reply is .Done(text) { lookup_reply(mut s, text) } else { lookup_failed(mut s) }
+        lookup_save(mut s, now_ms)
+        changed = true
+    }
+    // One small batch at a time, and nothing new while a video plays.
+    if s.playing != "" && s.lookup.urgent == "" {
+        if s.lookup.notice != "Paused during playback." && s.lookup.next < s.lookup.queue.len() {
+            s.lookup.notice = "Paused during playback."
+            return true
+        }
+        return changed
+    }
+    let _ = lookup_next(mut s)
+    if !s.lookup.running {
+        s.lookup.wake_ms = now_ms + if s.lookup.retry.len() > 0 { LOOKUP_RETRY * 1000 } else { 3600000 }
+        return true
+    }
+    changed || s.lookup.stage == .Titles
+}
+
+// ---- What the pages show ----
+
+// The provider's name for a title, unless someone edited it by hand.
+fn display_title(s: State, i: u64) -> str {
+    let item = s.items[i]
+    if item.edited { return item.title.clone() }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.title != "" && title_matched(info) { return info.title.clone() }
+    }
+    item.title.clone()
+}
+
+fn show_news(s: State, i: u64) -> Option<ShowNews> {
+    if i >= s.items.len() || s.locked || s.prefs.child { return .None }
+    s.lookup.shows.get_cloned(title_key(s.items[i]))
+}
+
+// One badge per poster. A new season wins over new episodes, then newly added.
+fn news_badge(s: State, i: u64) -> str {
+    if i >= s.items.len() || s.locked || s.prefs.child { return "" }
+    let key = title_key(s.items[i])
+    if s.lookup.shows.get_cloned(key) is .Some(show) {
+        if show.season > 0 { return "New Season" }
+        if show.fresh.len() == 1 { return "New Episode" }
+        if show.fresh.len() > 1 { return "${show.fresh.len()} New Episodes" }
+    }
+    if s.lookup.added.contains(key) && !s.browse.begun.contains(key) { return "Newly Added" }
+    ""
+}
+
+fn lookup_settings(s: State, mut v: ui.View<Msg>) {
+    let card = settings_card(mut v, 0.0)
+    v.col("lookup", ui.Box { style: card }) { mut v =>
+        v.row("automatic", playback_row()) { mut v =>
+            let name = "Get details automatically"
+            let hint = "Send titles, years and IDs to metadata providers for artwork and episode details. File paths stay on this device."
+            playback_caption(mut v, name, hint)
+            preference_switch(s, mut v, "toggle", name, s.prefs.auto_details, .Lookup(.Auto))
+        }
+        if s.lookup.notice != "" {
+            let text = type_style(mut v, 13.0, muted(), false)
+            v.text("notice", s.lookup.notice, text)
+        }
+    }
+}

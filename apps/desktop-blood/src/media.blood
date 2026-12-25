@@ -1,0 +1,578 @@
+namespace loom
+
+pub extern service MediaHost {
+    fn input(kind: u64, mut bytes: [u8]) -> u64 = "loom_media_input"
+    fn local(path: [u8], mut data: [u8]) -> u64 = "loom_media_local"
+    fn start(url: [u8], download: u64) -> i64 = "loom_media_start"
+    fn clock(seconds: u64, mut bytes: [u8]) -> u64 = "loom_media_clock"
+    fn poll(download: u64) -> i64 = "loom_media_poll"
+    fn take(download: u64, mut bytes: [u8]) -> u64 = "loom_media_take"
+    fn show(path: [u8], reveal: u64) = "loom_media_show"
+    fn cancel(download: u64) = "loom_media_cancel"
+    fn shutdown() = "loom_media_shutdown"
+    fn vault_read(mut bytes: [u8]) -> i64 = "loom_media_vault_read"
+    fn vault_write(text: [u8]) -> i32 = "loom_media_vault_write"
+    fn random(mut bytes: [u8]) -> u64 = "loom_media_random"
+    fn picture(source: [u8], width: u64, fill: u64, mut pixels: [u8]) -> u64 = "loom_media_picture"
+}
+
+struct HubEntry {
+    hash: str = ""
+    file: u64 = 0
+    size: u64 = 0
+    station: str = ""
+    key: str = ""
+    text: str = ""
+    logo: str = ""
+    listed: bool = false
+    health: u8 = 0
+    geo_blocked: bool = false
+    genres: Vec<str> = []
+    poster: str = ""
+    year: str = ""
+    rating: str = ""
+    order: u64 = 0
+    search: bool = false
+    skip: bool = false
+    name: str
+    info: str = ""
+    url: str = ""
+    id: str = ""
+    kind: str = ""
+}
+
+struct MediaHub {
+    live: LiveState = LiveState {}
+    playlist_request: str = ""
+    discover_kind: str = "movie"
+    discover_search: bool = false
+    discover_query: str = ""
+    discover_page: u64 = 0
+    discover_sort: str = "Popular"
+    discover_genre: str = ""
+    discover_year: str = ""
+    discover_menu: u64 = 0
+    archive: ArchiveSession = ArchiveSession {}
+    provider: ProviderSession = ProviderSession {}
+    guide: Guide = Guide {}
+    photos: Vec<str> = []
+    photo_page: u64 = 0
+    channels: Vec<HubEntry> = []
+    channel_page: u64 = 0
+    manifest_page: u64 = 0
+    download_page: u64 = 0
+    stream_page: u64 = 0
+    favorites: bool = false
+    filter: str = ""
+    covers: Vec<CatalogCover> = []
+    covers_loading: bool = false
+    catalog: Vec<HubEntry> = []
+    catalogs: Vec<HubEntry> = []
+    catalog_page: u64 = 0
+    streams: Vec<HubEntry> = []
+    endpoint: str = ""
+    heading: str = ""
+    pending: u64 = 0
+    downloading: bool = false
+    percent: u64 = 0
+}
+
+enum MediaOp {
+    Live(LiveOp)
+    DiscoverMenu(u64), DiscoverFilter(u64, str)
+    Covers, Discovery(str), DiscoverSearch, DiscoverQuery(str), DiscoverPage(u64)
+    Archive(ArchiveAction)
+    Addon(ProviderOp), Guide(GuideOp)
+    Photos, ClearPhotos, Show(u64), PhotoPage(u64)
+    Local, Remote, Direct, Channel(u64), Star(u64), Favorites, Channels(u64), Filter(str)
+    Catalog(str), Search(str), Manifest, Browse(u64), Results(u64), Select(u64), Stream(u64), ServiceFile(u64)
+    StreamPage(u64), CatalogPage(u64), DownloadPage(u64)
+    Download, Save(u64), Cancel, File(u64), Reveal(u64), Forget(u64), CancelFeed
+}
+
+fn media_input(kind: u64) -> str needs { MediaHost } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(8192, 0u8)
+        let n = MediaHost.input(kind, mut bytes)
+        std.text.from_utf8_slice(bytes[..n]) ?? ""
+    }
+}
+
+fn media_text(mode: u64, path: str) -> str needs { MediaHost } {
+    let data = std.bytes.Bytes.zeroed(if mode == 1 || mode >= 3 { 8192u64 } else { 4194304u64 })
+    let buf = data.slice_mut(0, data.len())
+    let n = if mode == 2 { MediaHost.local(path, mut buf) } else { MediaHost.take(mode, mut buf) }
+    data.to_str_range(0, n) ?? ""
+}
+
+fn scan_photos(mut s: State) needs { std.sys.Fs } {
+    s.hub.photos.clear()
+    s.hub.photo_page = 0
+    if s.prefs.photo_root == "" { return }
+    let entries = std.sys.Fs.list(s.prefs.photo_root) ?? Vec.new()
+    for file in entries {
+        if file.hidden || file.kind != .File || file.name.starts_with(".") { continue }
+        let ext = std.text.ascii_lower_str(std.path.extension(file.name) ?? "")
+        if ext is "jpg" | "jpeg" | "heic" | "webp" | "tif" | "tiff" | "png" | "gif" {
+            s.hub.photos.push(std.path.join_in(std.path.host_flavor(), s.prefs.photo_root, file.name))
+        }
+    }
+    s.hub.photos.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+}
+
+// Only the first comma outside a quoted attribute separates the display title.
+fn m3u_title_start(line: str) -> u64 {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 { quote = c }
+        else if c == ',' { return i + 1 }
+    }
+    line.len()
+}
+
+fn import_channels(mut s: State, text: str) {
+    import_channel_list(mut s, text, "")
+}
+
+fn import_channel_list(mut s: State, text: str, source: str) {
+    let channels = Vec.new<HubEntry>()
+    let current_group = ""
+    let seen = Map.new<str, bool>()
+    let entry = HubEntry { name: "" }
+    for row in std.text.lines(text) {
+        let line = row.trim()
+        if line == "" { continue }
+        // An HLS playlist represents one stream. Keep individual renditions,
+        // segment locations and encryption directives out of the channel list.
+        if line.starts_with("#EXT-X-TARGETDURATION:") || line.starts_with("#EXT-X-STREAM-INF:") ||
+           line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            if !media_https(source) {
+                s.status = "Open the original HTTPS stream to play this HLS playlist."
+                return
+            }
+            channels.clear()
+            channels.push(HubEntry { name: "Live TV", url: source.clone() })
+            break
+        }
+        if line.starts_with("#EXTINF:") {
+            let start = m3u_title_start(line)
+            let header = line[..start]
+            let id = guide_attribute(header, "tvg-id")
+            let name = line[start..].trim().clone()
+            if name == "" { name = guide_attribute(header, "tvg-name") }
+            if name == "" { name = id.clone() }
+            entry = HubEntry { geo_blocked: channel_blocked(header, name), info: guide_attribute(header, "group-title"), name, id }
+        } else if line.starts_with("#EXTGRP:") {
+            current_group = line[8..].trim().clone()
+        } else if !line.starts_with("#") {
+            if media_https(line) && !seen.contains(line) {
+                if channels.len() >= 20000 { break }
+                seen.insert(line.clone(), true)
+                if entry.name == "" { entry.name = "Channel ${channels.len()+1}" }
+                if entry.info == "" { entry.info = current_group.clone() }
+                entry.url = line.clone()
+                channels.push(move entry)
+            }
+            entry = HubEntry { name: "" }
+        }
+    }
+    if channels.len() == 0 { s.status = "No HTTPS channels found in the playlist."; return }
+    s.status = ""
+    s.hub.live.source = ""
+    s.hub.guide = Guide { remote: source != "", remote_key: std.hash.wyhash(source, 4) }
+    s.hub.channels = move channels
+    index_channels(mut s.hub)
+    s.hub.filter = ""
+    s.hub.channel_page = 0
+    s.hub.favorites = false
+}
+
+fn load_hub(mut s: State) needs { std.sys.Fs, std.sys.Env, MediaHost } {
+    if s.prefs.child || s.locked { return }
+    scan_photos(mut s)
+    if migrate_playlists(mut s) { persist(mut s) }
+}
+
+fn reset_hub(mut s: State) needs { std.sys.Fs, std.sys.Env, MediaHost } {
+    MediaHost.shutdown()
+    s.hub = MediaHub {}
+    load_hub(mut s)
+}
+
+fn request_feed(mut s: State, url: str, purpose: u64) needs { MediaHost } {
+    if !media_https(url) || MediaHost.start(url, 0) != 1 { s.status = "Enter a valid HTTPS address."; return }
+    if purpose == 2 || purpose == 3 {
+        clear_catalog_covers(mut s)
+        if purpose == 2 || s.hub.provider.catalog_offset == 0 { reset_discover_filters(mut s) }
+    }
+    s.hub.playlist_request = if purpose == 1 { url.clone() } else { "" }
+    s.hub.pending = purpose
+    s.status = ""
+}
+
+fn start_transfer(mut s: State, url: str) needs { MediaHost } {
+    if url == "" { return }
+    let result = MediaHost.start(url, 1)
+    if result == 1 {
+        s.hub.downloading = true
+        s.hub.percent = 0
+        s.page = .Downloads
+        s.detail = .None
+        s.status = ""
+    } else if result == -3 { s.status = "Choose a new filename for the video." }
+    else if result == -2 { s.status = "Wait for the current download to finish." }
+    else if result < 0 { s.status = "Enter a direct HTTPS video address." }
+}
+
+fn hub_field(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(value) { return value.as_str() ?? "" }
+    ""
+}
+
+fn catalog_part(text: str) -> bool {
+    if text == "" || text == "." || text == ".." || text.len() > 1024 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+            || c == '_' || c == '-' || c == ':' || c == '.') { return false }
+    }
+    true
+}
+
+fn parse_catalog(mut s: State, text: str, purpose: u64) {
+    let data = std.json.Value.parse(text) ?? std.json.Value.Null
+    if purpose == 5 { parse_episodes(mut s, data); return }
+    let key = if purpose == 2 { "catalogs" } else if purpose == 3 { "metas" } else { "streams" }
+    let .Some(list) = data.get_view(key) else {
+        if purpose == 2 { provider_manifest(mut s, data) }
+        else { s.status = "This provider returned an unsupported response." }
+        return
+    }
+    if !list.is_array() { s.status = "This provider returned an unsupported response."; return }
+    let entries = Vec.new<HubEntry>()
+    for i in 0..list.len() {
+        if entries.len() >= 500 { break }
+        let .Some(obj) = list.at_view(i) else { continue }
+        let id = hub_field(obj, "id")
+        let kind = hub_field(obj, "type")
+        let name = hub_field(obj, "name")
+        if purpose == 4 {
+            let url = hub_field(obj, "url")
+            if !media_https(url) { continue }
+            if obj.get_view("behaviorHints") is .Some(hints) {
+                if hints.get_view("proxyHeaders") is .Some(_) { continue }
+            }
+            let title = hub_field(obj, "title")
+            let detail = if title == "" { hub_field(obj, "description") } else { title.clone() }
+            entries.push(HubEntry { name: if name == "" { "Stream ${i+1}" } else { name.clone() },
+                info: move detail, url: move url })
+        } else if catalog_part(id) && catalog_part(kind) {
+            let date = hub_field(obj, "releaseInfo")
+            let year = episode_number_field(obj, "year")
+            if year == 0 { year = std.num.parse_u64(hub_field(obj, "year")) ?? 0 }
+            let image = hub_field(obj, "poster")
+            entries.push(HubEntry {
+                genres: discover_genres(obj),
+                poster: if purpose == 3 && trusted_cover(image) { image.clone() } else { "" },
+                year: if date != "" && date.len() <= 16 { date.clone() } else if year >= 1800 && year <= 3000 { "$year" } else { "" },
+                rating: hub_field(obj, "imdbRating"),
+                name: if name == "" { id.clone() } else { name.clone() },
+                info: hub_field(obj, "description"), kind: move kind, id: move id,
+                search: has_resource(obj, "extra", "search") || has_resource(obj, "extraSupported", "search"),
+                skip: has_resource(obj, "extra", "skip") || has_resource(obj, "extraSupported", "skip") })
+        }
+    }
+    if entries.len() == 0 {
+        s.status = if purpose == 4 { "This title has no direct HTTPS streams." } else { "No titles found." }
+    }
+    if purpose == 2 {
+        s.hub.manifest_page = 0
+        s.hub.catalogs = move entries
+        provider_manifest(mut s, data)
+        if s.hub.provider.preview is .None { s.hub.catalogs.clear() }
+    }
+    else if purpose == 3 { s.hub.catalog = move entries; s.hub.catalog_page = 0 }
+    else { s.hub.stream_page = 0; s.hub.streams = move entries }
+}
+
+fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.prefs.child || s.locked { return false }
+    let changed = poll_catalog_covers(mut s)
+    if s.page == .Live && (s.hub.live.source != "" || s.hub.guide.schedule is .Some(_)) {
+        let timestamp = MediaHost.poll(2)
+        if timestamp > 0 && timestamp.to_u64() / 60 != s.hub.guide.now / 60 {
+            s.hub.guide.now = timestamp.to_u64()
+            changed = true
+        }
+    }
+    if s.hub.pending != 0 {
+        let code = MediaHost.poll(0)
+        if code == 1 || code < 0 {
+            let purpose = s.hub.pending
+            let source = std.mem.replace(mut s.hub.playlist_request, "")
+            s.hub.pending = 0
+            changed = true
+            if code < 0 {
+                MediaHost.cancel(0)
+                s.status = if code == -2 { "The response exceeded 4 MB." } else if purpose == 6 { "Could not load the XMLTV guide." } else { "Could not load the requested catalog or playlist." }
+            } else {
+                let text = media_text(0, "")
+                if purpose == 1 {
+                    import_channel_list(mut s, text, source)
+                    if s.status == "" && migrate_channel_marks(mut s) { persist(mut s) }
+                }
+                else if purpose == 6 { import_schedule(mut s, text) }
+                else if purpose == 7 || purpose == 8 { archive_response(mut s, text, purpose) }
+                else { parse_catalog(mut s, text, purpose) }
+            }
+        }
+    }
+    if s.hub.downloading {
+        let code = MediaHost.poll(1)
+        if code == 1 || code < 0 {
+            changed = true
+            s.hub.downloading = false
+            if code == 1 {
+                let path = media_text(1, "")
+                if path != "" {
+                    s.hub.download_page = 0
+                    s.prefs.downloads.insert(0, move path) ?? ()
+                    persist(mut s)
+                    s.status = "Video saved."
+                }
+            } else {
+                MediaHost.cancel(1)
+                s.status = "Could not save the video. Check the link and destination."
+            }
+        } else if code >= 2 && s.hub.percent != (code - 2).to_u64() {
+            s.hub.percent = (code - 2).to_u64()
+            changed = true
+        }
+    }
+    changed
+}
+
+fn launch_stream(mut s: State, url: str, label: str, mut cmds: ui.Cmds<Msg>)
+    needs { Player, std.sys.Fs, std.sys.Env } {
+    launch_provider_stream(mut s, url, label, "", mut cmds)
+}
+
+fn launch_provider_stream(mut s: State, url: str, label: str, video: str, mut cmds: ui.Cmds<Msg>)
+    needs { Player, std.sys.Fs, std.sys.Env } {
+    if !media_https(url) { s.status = "Choose a direct HTTPS stream."; return }
+    finish(mut s)
+    s.status = player_stream(mut s.player, url, s.prefs)
+    stream_ready(mut s, label, video, mut cmds)
+}
+
+priv fn stream_ready(mut s: State, label: str, video: str, mut cmds: ui.Cmds<Msg>) needs { Player, std.sys.Fs, std.sys.Env } {
+    if s.status != "" { return }
+    s.playing = "stream"
+    if valid_subtitle_target(video) { s.player.subtitle_video = video.clone() }
+    s.playing_title = label.clone()
+    s.generation += 1
+    player_volume(s.prefs.volume)
+    apply_playback_defaults(mut s)
+    cmds.after(std.time.seconds(1), .Tick(s.generation))
+}
+
+fn reset_discover_source(mut s: State) needs { MediaHost, WorkerHost } {
+    discover_cancel(mut s)
+    clear_catalog_covers(mut s)
+    reset_discover_filters(mut s)
+    // Playlists and the TV guide can finish loading while browsing Discover.
+    if s.hub.pending != 0 && s.hub.pending != 1 && s.hub.pending != 6 {
+        MediaHost.cancel(0)
+        s.hub.pending = 0
+    }
+    s.hub.provider = ProviderSession {}
+    s.hub.endpoint = ""
+    s.hub.heading = ""
+    s.hub.catalog.clear()
+    s.hub.catalogs.clear()
+    s.hub.streams.clear()
+    s.hub.discover_query = ""
+    s.hub.discover_page = 0
+}
+
+fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
+    needs { Player, Platform, MediaHost, SettingsHost, WorkerHost, std.sys.Fs, std.sys.Env } {
+    if s.prefs.child || s.locked { return }
+    s.status = ""
+    if !(op is .DiscoverMenu(_)) { s.hub.discover_menu = 0 }
+    match move op {
+        .Live(a) => live_action(mut s, move a, mut cmds)
+        .DiscoverMenu(menu) => s.hub.discover_menu = if s.hub.discover_menu == menu { 0 } else { menu }
+        .DiscoverFilter(menu, value) => {
+            clear_catalog_covers(mut s)
+            choose_discover_filter(mut s, menu, value)
+        }
+        .Discovery(kind) => {
+            if kind != "movie" && kind != "series" && kind != "anime" { return }
+            reset_discover_source(mut s)
+            s.hub.discover_kind = move kind
+            s.hub.discover_search = false
+        }
+        .DiscoverSearch => {
+            reset_discover_source(mut s)
+            s.hub.discover_search = !s.hub.discover_search
+            if s.hub.discover_search { cmds.focus(page_frame_id(s).child("search-box").child("query")) }
+            else { cmds.focus(ui.Id.none()) }
+        }
+        .DiscoverQuery(q) => {
+            s.hub.discover_query = move q
+            s.hub.discover_page = 0
+            if s.hub.discover_query == "" { cmds.focus(page_frame_id(s).child("search-box").child("query")) }
+        }
+        .DiscoverPage(page) => s.hub.discover_page = page
+        .Archive(a) => {
+            let opening = a is .Open
+            let closing = a is .Back
+            archive_action(mut s, move a, mut cmds)
+            if opening && s.hub.archive.open { cmds.focus(page_frame_id(s).child("archive-search").child("title")) }
+            if closing { cmds.focus(ui.Id.none()) }
+        }
+        .Addon(a) => provider_action(mut s, move a)
+        .Guide(a) => {
+            let changing = a is .Menu(_) | .Select(_)
+            let selected = a is .Select(_)
+            guide_action(mut s, move a)
+            if selected { refresh_matches(mut s.hub, s.prefs) }
+            if changing {
+                if s.hub.guide.menu is .Group | .Subcategory { cmds.focus(page_frame_id(s).child("menu").child("find")) }
+                else { cmds.focus(ui.Id.none()) }
+            }
+        }
+        .StreamPage(n) => s.hub.stream_page = n
+        .CatalogPage(n) => s.hub.manifest_page = n
+        .DownloadPage(n) => s.hub.download_page = n
+        .Photos => {
+            let folder = choose_folder()
+            if folder == "" { return }
+            s.prefs.photo_root = move folder
+            scan_photos(mut s)
+            persist(mut s)
+        }
+        .ClearPhotos => { s.prefs.photo_root = ""; scan_photos(mut s); persist(mut s) }
+        .PhotoPage(n) => s.hub.photo_page = n
+        .Show(i) => if i < s.hub.photos.len() { MediaHost.show(s.hub.photos[i], 0) }
+        .Local => {
+            let path = media_input(0)
+            if path != "" {
+                s.hub.live.editor = LiveEditor { open: true, adding: true, name: file_stem(media_name(path)), path: move path }
+                cmds.focus(live_editor_id("name"))
+            }
+        }
+        .Remote => live_action(mut s, .Add, mut cmds)
+        .Direct => {
+            let address = media_input(2)
+            launch_stream(mut s, address, "Live TV", mut cmds)
+        }
+        .Channel(i) => if i < s.hub.channels.len() {
+            let stepping = current_player_channel(s) is .Some(_)
+            let channel = s.hub.channels[i].url.clone()
+            let label = s.hub.channels[i].name.clone()
+            launch_stream(mut s, channel, label, mut cmds)
+            if s.status == "" {
+                note_live_channel(mut s, i, stepping)
+                if s.prefs.track_history {
+                    record_channel(mut s, i)
+                    if s.hub.guide.recent_only { refresh_matches(mut s.hub, s.prefs) }
+                    persist(mut s)
+                }
+            }
+        }
+        .Star(i) => if i < s.hub.channels.len() {
+            toggle_channel_star(mut s, i)
+            refresh_matches(mut s.hub, s.prefs)
+            persist(mut s)
+        }
+        .Favorites => { s.hub.favorites = !s.hub.favorites; s.hub.channel_page = 0; refresh_matches(mut s.hub, s.prefs) }
+        .Filter(text) => {
+            s.hub.filter = move text
+            s.hub.channel_page = 0
+            s.hub.live.find = if s.hub.guide.schedule is .Some(_) { s.hub.filter.clone() } else { "" }
+            s.hub.live.found = Map.new<str, bool>()
+            refresh_matches(mut s.hub, s.prefs)
+        }
+        .Channels(n) => s.hub.channel_page = n
+        .Catalog(kind) => discover_browse(mut s, kind, "")
+        .Search(kind) => {
+            let text = ""
+            if s.hub.discover_search && s.hub.discover_query.trim() != "" {
+                let query = s.hub.discover_query.trim()
+                if query.len() > 256 { s.status = "Try a shorter title."; return }
+                if SettingsHost.confirm("Search the online catalog?", "Send your search text and media type to the selected catalog provider?") != 1 {
+                    cmds.focus(page_frame_id(s).child("search-box").child("query"))
+                    return
+                }
+                text = query.clone()
+            } else { text = media_input(5) }
+            if text != "" { discover_browse(mut s, kind, text) }
+        }
+        .Manifest => {
+            let url = media_input(4)
+            open_manifest(mut s, url)
+        }
+        .Browse(i) => provider_catalog(mut s, i, "")
+        .Covers => toggle_catalog_covers(mut s)
+        .Results(n) => { clear_catalog_covers(mut s); s.hub.catalog_page = n }
+        .Select(i) => if i < s.hub.catalog.len() {
+            if s.hub.endpoint == "" {
+                s.page = .Home
+                s.query = s.hub.catalog[i].name.clone()
+                s.offset = 0
+                s.watch_filter = 0
+                filter_items(mut s)
+            } else {
+                show_provider_title(mut s, i)
+            }
+        }
+        .ServiceFile(i) => {
+            let uri = service_selection(s, i)
+            if uri == "" { return }
+            let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
+            let video = s.hub.provider.video.clone()
+            s.hub.provider.service = ServiceChoice {}
+            s.hub.stream_page = 0
+            finish(mut s)
+            s.status = player_service(mut s.player, uri, s.prefs)
+            stream_ready(mut s, label, video, mut cmds)
+        }
+        .Stream(i) => if i < s.hub.streams.len() && s.hub.streams[i].hash == "" {
+            let url = s.hub.streams[i].url.clone()
+            let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
+            let video = s.hub.provider.video.clone()
+            launch_provider_stream(mut s, url, label, video, mut cmds)
+        }
+        .Download => {
+            let url = media_input(3)
+            start_transfer(mut s, url)
+        }
+        .Save(i) => if i < s.hub.streams.len() && s.hub.streams[i].hash == "" {
+            let url = s.hub.streams[i].url.clone()
+            start_transfer(mut s, url)
+        }
+        .Cancel => { MediaHost.cancel(1); s.hub.downloading = false }
+        .CancelFeed => { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
+        .File(i) => if i < s.prefs.downloads.len() {
+            let path = s.prefs.downloads[i].clone()
+            let item = media_for_file(path)
+            start_video(mut s, path, item.title, false, mut cmds)
+        }
+        .Reveal(i) => if i < s.prefs.downloads.len() { MediaHost.show(s.prefs.downloads[i], 1) }
+        .Forget(i) => { let _ = s.prefs.downloads.try_remove(i); s.hub.download_page = 0; persist(mut s) }
+    }
+}
+
+fn channel_favorite(s: State, i: u64) -> bool {
+    if i >= s.hub.channels.len() { return false }
+    let key = channel_star(s, i)
+    for name in s.prefs.channel_favorites {
+        if name == key { return true }
+    }
+    false
+}

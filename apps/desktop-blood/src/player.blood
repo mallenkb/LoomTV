@@ -1,0 +1,430 @@
+namespace loom
+
+pub extern service Player {
+    fn url(text: [u8]) -> u64 = "loom_player_url"
+    fn open(network: u64) -> u64 = "loom_player_open"
+    fn write(frame: [u8]) -> u64 = "loom_player_write"
+    fn read(mut frame: [u8]) -> i64 = "loom_player_read"
+    fn intervals(back: u64, forward: u64, rewind: u64) = "loom_player_intervals"
+    fn publish(paused: u64, pos: u64, duration: u64, percent: u64) = "loom_player_publish"
+    fn tray_blur(width_milli: u64, radius_milli: u64) = "loom_player_tray_blur"
+    fn nearby_click() -> u64 = "loom_player_nearby_click"
+    fn fullscreen() -> u64 = "loom_player_fullscreen"
+    fn viewer_input() -> u64 = "loom_player_viewer_input"
+    fn idle_ms(hold: u64) -> u64 = "loom_player_idle_ms"
+    fn close() = "loom_player_close"
+}
+
+// Electron's one-second confirmation of a seek or volume change. The runner
+// stamps a new entry with its own clock and clears it, so nothing here waits.
+@derive(Copy)
+struct PlayerFeedback {
+    seconds: i64 = 0
+    volume: Option<u64> = .None
+    fresh: bool = false
+    until_ms: u64 = 0
+}
+
+pub struct PlayerState {
+    unattended: u64 = 0,
+    asking: bool = false,
+    end_marker: u64 = 0,
+    scrub: Scrub = Scrub {},
+    visuals: PlayerMotion = PlayerMotion {},
+    panels: PlayerPanelWidths = PlayerPanelWidths {},
+    embedded: bool = false,
+    controls_hidden: bool = false,
+    feedback: PlayerFeedback = PlayerFeedback {},
+    backdrops: str = "",
+    sleep_started_ms: u64 = 0,
+    sleep_minutes: u64 = 0,
+    sleep_requested: bool = false,
+    sleep_remaining: u64 = 0,
+    fullscreen: bool = false,
+    last_surface_click: u64 = 0,
+    surface_paused: bool = false,
+    surface_position: u64 = 0,
+    section: u64 = PLAYER_BAR,
+    nav_page: u64 = 0,
+    remaining_time: bool = false,
+    muted: bool = false,
+    eof: bool = false,
+    chapter: u64 = 0,
+    chapter_titles: Vec<str> = [],
+    chapter_times: Vec<u64> = [],
+    chapter_times_ms: Vec<u64> = [],
+    video: Vec<PlaybackTrack> = [],
+    video_specs: VideoSpecs = VideoSpecs {},
+    audio: Vec<PlaybackTrack> = [],
+    subtitles: Vec<PlaybackTrack> = [],
+    audio_applied: bool = false,
+    captions_applied: bool = false,
+    caption_request: u64 = 1,
+    caption_result: Option<bool> = .None,
+    track_picker: bool = false,
+    track_page: u64 = 0,
+    last_caption: u64 = 0,
+    millis: u64 = 0,
+    stepping: bool = false,
+    audio_track: str = "Default",
+    sub_track: str = "Off",
+    subtitle_video: str = "",
+    speed: u64 = 100,
+    picture: PlayerPicture = PlayerPicture {},
+    alignment: CaptionAlignment = CaptionAlignment {},
+    subtitle_style: SubtitleStyle = SubtitleStyle {},
+    subtitle_options: bool = false,
+    subtitle_edit: u64 = 0,
+    secondary_caption: u64 = 0,
+    sub_scale: u64 = 100,
+    sub_delay: i64 = 0,
+    audio_delay: i64 = 0,
+    sound_error: str = "",
+    sound: TitleSound = TitleSound {},
+    running: bool,
+    loaded: bool,
+    paused: bool,
+    seconds: u64,
+    duration: u64,
+    duration_ms: u64 = 0,
+    error: str,
+}
+
+pub fn new_player() -> PlayerState {
+    PlayerState { running: false, loaded: false, paused: false, seconds: 0, duration: 0, error: "" }
+}
+
+pub fn player_embedded(p: PlayerState) -> bool { p.embedded }
+pub fn player_position(p: PlayerState) -> u64 { p.seconds }
+pub fn player_duration(p: PlayerState) -> u64 { p.duration }
+// libmpv provides fractional seconds. Round once, including a carry into
+// the next second, then use integer milliseconds throughout the marker path.
+fn timestamp_ms(seconds: f64) -> u64 {
+    if seconds >= 0.0 && seconds <= 9007199254740.0 { (seconds * 1000.0 + 0.5).to_u64() } else { 0 }
+}
+
+fn player_duration_ms(p: PlayerState) -> u64 {
+    if p.duration_ms > 0 { p.duration_ms } else { p.duration * 1000 }
+}
+
+fn player_position_ms(p: PlayerState) -> u64 {
+    if p.eof && player_duration_ms(p) > 0 { player_duration_ms(p) } else { p.seconds * 1000 + p.millis }
+}
+
+pub fn player_paused(p: PlayerState) -> bool { p.paused }
+pub fn player_error(p: PlayerState) -> str { p.error.clone() }
+
+pub fn player_stop(mut p: PlayerState) needs { Player } {
+    Player.close()
+    p.controls_hidden = false
+    p.last_surface_click = 0
+    p.fullscreen = false
+    p.running = false
+    p.paused = false
+}
+
+pub fn is_local_media_path(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    if flavor is .Windows { return std.path.is_fully_qualified_win(path) }
+    std.path.is_abs_in(flavor, path)
+}
+
+pub fn player_play(mut p: PlayerState, path: str, resume_seconds: u64, prefs: Preferences) -> str needs { Player } {
+    player_play_ms(mut p, path, resume_seconds * 1000, prefs)
+}
+
+fn player_play_ms(mut p: PlayerState, path: str, resume_ms: u64, prefs: Preferences) -> str needs { Player } {
+    if !is_local_media_path(path) { return "Choose a local video file." }
+    launch_player(mut p, path, resume_ms, 0, prefs)
+}
+
+pub fn player_stream(mut p: PlayerState, url: str, prefs: Preferences) -> str needs { Player } {
+    if Player.url(url) != 1 { return "Choose an HTTPS stream without a username or password." }
+    launch_player(mut p, url, 0, 1, prefs)
+}
+
+fn player_service(mut p: PlayerState, uri: str, prefs: Preferences) -> str needs { Player } {
+    if prefs.child || !uri.starts_with("loomservice://") { return "Choose a Stremio Service file." }
+    launch_player(mut p, uri, 0, 2, prefs)
+}
+
+priv fn launch_player(mut p: PlayerState, path: str, resume_ms: u64, network: u64, prefs: Preferences) -> str needs { Player } {
+    player_stop(mut p)
+    p = new_player()
+    let status = Player.open(network)
+    p.embedded = status == 3
+    if network == 2 && !p.embedded { Player.close(); return "Stremio Service requires the embedded player." }
+    if status == 1 { return "Install mpv to play local videos." }
+    if status != 0 && !p.embedded { return "Could not start mpv." }
+
+    if p.embedded && prefs.classic_controls {
+        let _ = Player.write("{\"command\":[\"loom-classic-controls\"]}\n")
+    }
+    if p.embedded && prefs.fit_video {
+        let _ = Player.write("{\"command\":[\"loom-fit-video\"]}\n")
+    }
+
+    // All hosts start with sidecar discovery off. Only adult profiles
+    // opening local media may ask mpv to read neighboring subtitle files.
+    let discovery = subtitle_discovery_command(prefs.child, network)
+    if discovery != "" { let _ = Player.write(discovery) }
+
+    // Optional engine preferences cannot prevent loading an otherwise playable file.
+    let audio = startup_language_command(prefs.audio_preference, false)
+    let sub = startup_language_command(prefs.subtitle_preference, true)
+    if audio != "" { let _ = Player.write(audio) }
+    if sub != "" { let _ = Player.write(sub) }
+
+    // Keep file paths off the command line. JSON escaping protects the line framing.
+    let file = std.json.encode(path)
+    let watch_time = "{\"command\":[\"observe_property\",1,\"time-pos\"]}\n"
+    let watch_duration = "{\"command\":[\"observe_property\",2,\"duration\"]}\n"
+    let watch_pause = "{\"command\":[\"observe_property\",3,\"pause\"]}\n"
+    let tracks = "{\"command\":[\"observe_property\",4,\"track-list\"]}\n{\"command\":[\"observe_property\",5,\"mute\"]}\n"
+    let chapters = "{\"command\":[\"observe_property\",6,\"chapter-list\"]}\n{\"command\":[\"observe_property\",7,\"chapter\"]}\n"
+    let speed = "{\"command\":[\"observe_property\",8,\"speed\"]}\n"
+    let secondary = "{\"command\":[\"observe_property\",9,\"secondary-sid\"]}\n"
+    let start = if resume_ms > 0 {
+        let resume_seconds = resume_ms.to_f64() / 1000.0
+        "{\"command\":[\"set_property\",\"options/start\",\"${resume_seconds}\"]}\n"
+    } else { "" }
+    let load = "{\"command\":[\"loadfile\",${file}],\"request_id\":1}\n"
+    if Player.write("${watch_time}${watch_duration}${watch_pause}${tracks}${chapters}${speed}${secondary}${start}${load}") != 1 {
+        Player.close()
+        return "Could not open the video in mpv."
+    }
+    p.running = true
+    p.seconds = resume_ms / 1000
+    p.millis = resume_ms % 1000
+    ""
+}
+
+// Apply the rewind only when unpausing a seekable video. Opening a file
+// uses its saved position and live streams have no fixed duration.
+fn pause_rewind(p: PlayerState, seconds: u64) -> u64 {
+    if !p.paused || !p.loaded || p.duration == 0 || p.eof { return 0 }
+    if p.seconds < seconds { p.seconds } else { seconds }
+}
+
+pub fn player_pause(mut p: PlayerState, seconds: u64) needs { Player } {
+    p.last_surface_click = 0
+    let back = pause_rewind(p, seconds)
+    if back > 0 { player_seek(false, back) }
+    if Player.write("{\"command\":[\"cycle\",\"pause\"]}\n") == 1 {
+        p.paused = !p.paused
+    }
+}
+
+pub fn player_seek(forward: bool, seconds: u64) needs { Player } {
+    let sign = if forward { "" } else { "-" }
+    let _ = Player.write("{\"command\":[\"seek\",${sign}${seconds},\"relative+exact\"]}\n")
+}
+
+pub fn player_seek_to(mut p: PlayerState, seconds: u64) needs { Player } {
+    if seconds > p.duration { return }
+    player_seek_to_ms(mut p, seconds * 1000)
+}
+
+fn player_seek_to_ms(mut p: PlayerState, ms: u64) needs { Player } {
+    if ms > player_duration_ms(p) || !p.running { return }
+    let seconds = ms.to_f64() / 1000.0
+    if Player.write("{\"command\":[\"seek\",${seconds},\"absolute+exact\"]}\n") == 1 {
+        p.seconds = ms / 1000
+        p.millis = ms % 1000
+        p.stepping = false
+    }
+}
+
+fn subtitle_add_command(path: str, label: str, id: u64) -> str {
+    if !is_local_media_path(path) || path.contains("\0") || id < 2 { return "" }
+    let file = std.json.encode(path)
+    let name = if label == "" { "" } else { ",${std.json.encode(label)}" }
+    "{\"command\":[\"sub-add\",${file},\"select\"${name}],\"request_id\":${id}}\n"
+}
+
+pub fn player_volume(volume: u64) needs { Player } {
+    let level = if volume > 100 { 100u64 } else { volume }
+    let _ = Player.write("{\"command\":[\"set_property\",\"volume\",${level}]}\n")
+}
+
+pub fn player_fullscreen() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"fullscreen\"]}\n")
+}
+
+pub fn player_mute() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"mute\"]}\n")
+}
+
+pub fn player_subtitles() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"sid\"]}\n")
+}
+
+pub fn player_audio() needs { Player } {
+    let _ = Player.write("{\"command\":[\"cycle\",\"aid\"]}\n")
+}
+
+priv fn mpv_text(msg: std.json.Value, key: str) -> str {
+    let .Some(value) = msg.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn selected_tracks(mut p: PlayerState, tracks: std.json.Value) {
+    p.audio_track = "Off"
+    p.sub_track = "Off"
+    p.video.clear()
+    p.video_specs = VideoSpecs {}
+    p.audio.clear()
+    p.subtitles.clear()
+    for i in 0..tracks.len() {
+        let .Some(track) = tracks.at_view(i) else { continue }
+        let kind = mpv_text(track, "type")
+        if kind != "audio" && kind != "sub" && kind != "video" { continue }
+        let selected = if track.get_view("selected") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let id = if track.get_view("id") is .Some(num) { num.as_u64() ?? 0u64 } else { 0u64 }
+        if kind == "video" {
+            if id > 0 { add_video_track(mut p, track, id, selected) }
+            continue
+        }
+        let title = mpv_text(track, "title")
+        let lang = mpv_text(track, "lang")
+        let name = if title != "" { title.clone() } else if lang != "" { lang.clone() } else { "Track ${i + 1}" }
+        if selected && kind == "audio" { p.audio_track = name.clone() }
+        if selected && kind == "sub" {
+            // mpv flags both visible tracks as selected. Only the primary owns sid.
+            if track.get_view("main-selection") is .Some(slot) {
+                if slot.as_u64() is .Some(1) { selected = false; p.secondary_caption = id }
+            } else if id == p.secondary_caption { selected = false }
+        }
+        if selected && kind == "sub" { p.sub_track = name.clone(); p.last_caption = id }
+        if id == 0 { continue }
+        let forced = if track.get_view("forced") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let is_default = if track.get_view("default") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let external = if track.get_view("external") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        let choice = PlaybackTrack {
+            external, is_default, file: mpv_text(track, "external-filename"),
+            id, name: move name, selected, forced, language: move lang,
+            title: move title, codec: mpv_text(track, "codec")
+        }
+        if kind == "audio" { p.audio.push(move choice) } else { p.subtitles.push(move choice) }
+    }
+    let count = if p.section == 2 { p.subtitles.len() } else { p.audio.len() }
+    if p.track_page >= count { p.track_page = 0 }
+    if count == 0 { p.track_picker = false }
+}
+
+priv fn chapter_names(mut p: PlayerState, chapters: std.json.Value) {
+    p.chapter_titles.clear()
+    p.chapter_times.clear()
+    p.chapter_times_ms.clear()
+    for i in 0..chapters.len() {
+        let .Some(entry) = chapters.at_view(i) else { continue }
+        let time = if entry.get_view("time") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }
+        let ms = timestamp_ms(time)
+        p.chapter_times.push(ms / 1000)
+        p.chapter_times_ms.push(ms)
+        let title = mpv_text(entry, "title")
+        if title == "" { p.chapter_titles.push("Chapter ${i + 1}") }
+        else { p.chapter_titles.push(move title) }
+    }
+}
+
+fn mpv_event(mut p: PlayerState, frame: [u8]) {
+    let msg = std.json.Value.parse_bytes(frame) ?? std.json.Value.Null
+    let event = mpv_text(msg, "event")
+    if event == "file-loaded" { p.loaded = true }
+    if event == "end-file" {
+        let why = mpv_text(msg, "reason")
+        if why == "redirect" { return }
+        if why == "error" { p.error = "mpv could not play this file." }
+        if why == "eof" { p.eof = true; if p.duration > 0 { p.seconds = p.duration } }
+        p.running = false
+    }
+    if event == "" && msg.get_view("request_id") is .Some(request) {
+        let id = request.as_u64() ?? 0
+        let ok = mpv_text(msg, "error") == "success"
+        if id >= 2 && id == p.caption_request { p.caption_result = .Some(ok) }
+        if id == 1 && !ok { p.error = "mpv could not open this file."; p.running = false }
+        return
+    }
+    if event != "property-change" { return }
+    let name = mpv_text(msg, "name")
+    let .Some(value) = msg.get_view("data") else { return }
+    if name == "secondary-sid" { p.secondary_caption = value.as_u64() ?? 0; return }
+    if name == "track-list" { selected_tracks(mut p, value); return }
+    if name == "chapter-list" { chapter_names(mut p, value); return }
+    if name == "chapter" { p.chapter = value.as_u64() ?? 0; return }
+    if name == "mute" { p.muted = value.as_bool() ?? false; return }
+    if name == "eof-reached" && p.loaded && (value.as_bool() ?? false) {
+        p.eof = true
+        if p.duration > 0 { p.seconds = p.duration }
+        p.running = false
+        return
+    }
+    // A preview pauses mpv and seeks without changing the saved position.
+    if p.scrub.preview_at is .Some(_) && (name == "pause" || name == "time-pos") { return }
+    if name == "pause" {
+        p.paused = value.as_bool() ?? false
+        if p.paused { p.sleep_minutes = 0 }
+        if !p.paused { p.stepping = false }
+    }
+    let .Some(seconds) = value.as_f64() else { return }
+    if seconds < 0.0 || seconds > 9007199254740991.0 { return }
+    if name == "speed" && seconds <= 100.0 { p.speed = (seconds * 100.0).to_u64() }
+    if name == "duration" { p.duration_ms = timestamp_ms(seconds); p.duration = p.duration_ms / 1000 }
+    if name == "time-pos" {
+        let ms = timestamp_ms(seconds)
+        p.seconds = ms / 1000
+        p.millis = ms % 1000
+    }
+}
+
+// Measure uninterrupted play time on the monotonic clock. Seeks and playback
+// speed changes must not affect the display timer.
+fn sleep_due(mut p: PlayerState, minutes: u64, now: u64) -> bool {
+    if !p.loaded || !p.running || p.paused || minutes == 0 || minutes > 480 {
+        p.sleep_minutes = 0
+        p.sleep_requested = false
+        return false
+    }
+    if minutes != p.sleep_minutes || now < p.sleep_started_ms {
+        p.sleep_started_ms = now
+        p.sleep_minutes = minutes
+        p.sleep_requested = false
+    }
+    let elapsed = (now - p.sleep_started_ms) / 1000
+    p.sleep_remaining = if elapsed < minutes * 60 { minutes * 60 - elapsed } else { 0u64 }
+    !p.sleep_requested && p.sleep_remaining == 0
+}
+
+fn check_sleep_timer(mut p: PlayerState, minutes: u64, now: u64) needs { Player } {
+    if sleep_due(mut p, minutes, now) {
+        // The existing display assertion remains held until mpv confirms pause.
+        p.sleep_requested = Player.write("{\"command\":[\"set_property\",\"pause\",true]}\n") == 1
+    }
+}
+
+// Drain a bounded number of frames per UI tick. Keep the last valid sample after close.
+pub fn player_active(mut p: PlayerState) -> bool needs { Player } {
+    if !p.running { return false }
+    provide { std.mem.Arena } {
+        let frame: [u8] = std.slice.new<u8>(65536u64, 0u8)
+        for _ in 0u64..256u64 {
+            let count = Player.read(mut frame)
+            if count == 0 { break }
+            if count < 0 {
+                if count < -1 || !p.loaded { p.error = "Playback ended unexpectedly." }
+                player_stop(mut p)
+                break
+            }
+            mpv_event(mut p, frame[0u64..count.to_u64()])
+            if !p.running {
+                player_stop(mut p)
+                break
+            }
+        }
+    }
+    if p.running && p.loaded {
+        Player.publish(if p.paused { 1u64 } else { 0u64 }, p.seconds, p.duration, p.speed)
+    }
+    p.running
+}

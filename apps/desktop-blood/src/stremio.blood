@@ -1,0 +1,75 @@
+namespace loom
+
+// A consent and the prepared files belong to one selection, never a profile.
+struct ServiceChoice {
+    row: Option<u64> = .None
+    hash: str = ""
+    notice: str = ""
+    files: Vec<HubEntry> = []
+}
+
+fn service_hash(hash: str) -> bool {
+    if hash.len() != 40 { return false }
+    for i in 0..40 {
+        let c = hash.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn service_review(mut s: State, i: u64) {
+    if s.locked || s.prefs.child || discover_busy(s) || i >= s.hub.streams.len() { return }
+    let entry = s.hub.streams[i]
+    if !service_hash(entry.hash) || entry.url != "" || entry.file > 65536 { return }
+    s.hub.provider.service = ServiceChoice { row: .Some(i), hash: entry.hash.clone() }
+    s.hub.stream_page = 0
+}
+
+fn service_request(s: State, i: u64) -> Option<DiscoverRequest> {
+    let p = s.hub.provider
+    if s.locked || s.prefs.child || discover_busy(s) || i >= s.hub.streams.len() || p.service.row != .Some(i) { return .None }
+    let entry = s.hub.streams[i]
+    if entry.url != "" || entry.hash != p.service.hash || !service_hash(entry.hash) || entry.file > 65536 { return .None }
+    .Some(DiscoverRequest { cmd: "service", consent: true, id: entry.hash.clone(), file: entry.file,
+        kind: p.kind.clone(), video: p.video.clone() })
+}
+
+fn service_selection(s: State, n: u64) -> str {
+    let choice = s.hub.provider.service
+    let .Some(i) = choice.row else { return "" }
+    if service_request(s, i) is .None || n >= choice.files.len() { return "" }
+    let item = choice.files[n]
+    if item.file == 0 || item.file > 65536 || item.size == 0 || item.size > 9007199254740991 { return "" }
+    "loomservice://${choice.hash}/${item.file - 1}/${item.size}"
+}
+
+fn service_picker(s: State, i: u64, mut v: ui.View<Msg>) {
+    if i >= s.hub.streams.len() || s.locked || s.prefs.child { return }
+    let choice = s.hub.provider.service
+    let entry = s.hub.streams[i]
+    v.col("stremio", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            media_caption(mut v, "Stremio Service", entry.name)
+            action(s, mut v, "back", "Back to streams", false, .MediaOp(.Addon(.Decline)))
+        }
+        if choice.files.len() == 0 {
+            let text = type_style(mut v, 14.0, ink(), false)
+            v.text("service", "This torrent requires Stremio Service on this Mac.", text)
+            v.text("notice", "Other peers can see your IP address and receive data from you.", text)
+            v.text("rights", "Continue only if you have permission to share this video.", text)
+            action(s, mut v, "prepare", "Use Stremio Service and choose a file", true, .MediaOp(.Addon(.Prepare(i))))
+        } else {
+            let text = type_style(mut v, 14.0, muted(), false)
+            v.text("notice", choice.notice, text)
+            let start = s.hub.stream_page
+            let end = media_end(start, choice.files.len(), 20)
+            for n in start..end {
+                v.row_ix(n, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    media_caption(mut v, choice.files[n].name, choice.files[n].info)
+                    action(s, mut v, "play", "Play", true, .MediaOp(.ServiceFile(n)))
+                }
+            }
+            media_pager(s, mut v, "pages", .Streams, start, choice.files.len())
+        }
+    }
+}

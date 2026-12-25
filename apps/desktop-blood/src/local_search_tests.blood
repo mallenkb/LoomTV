@@ -1,0 +1,299 @@
+namespace loom
+
+priv fn search_fixture() -> State {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), results: [],
+        items: [
+            Media { path: "/sample/one.mkv", title: "Amélie", year: "2001" },
+            Media { path: "/sample/two.mkv", title: "Signal", kind: "Series", episode: "S01E01", episode_order: 1001 },
+            Media { path: "/sample/three.mkv", title: "Signal", kind: "Series", episode: "S01E02", episode_order: 1002 },
+            Media { path: "/sample/four.mkv", title: "Afterlight", folder_kind: "anime" }
+        ]
+    }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Amélie", summary: "A café in Paris",
+        genres: ["Comedy"], cast: [Person { name: "Actor", role: "Narrator" }] })
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[2]), title: "Signal", kind: "Series",
+        episodes: [EpisodeInfo { order: 1002, summary: "A missing boat", air_date: "2024-08-12" }] })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    move s
+}
+
+test "search drafts preserve the page and match accents, casts, episode details and local filenames" {
+    let s = search_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    start_search(mut s, mut cmds)
+    assert s.searching && s.search.results.len() == 0
+    local_search_action(mut s, .Change("  AMELIE  "), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 0
+    assert s.query == "" && s.results.len() == 3
+    for phrase in ["cafe in paris", "Actor Narrator", "one.mkv"] {
+        local_search_action(mut s, .Change(phrase.clone()), mut cmds)
+        assert s.search.results.len() == 1 && s.search.results[0] == 0
+    }
+    for phrase in ["cafe paris", "cafe  in paris", "narrator actor"] {
+        local_search_action(mut s, .Change(phrase.clone()), mut cmds)
+        assert s.search.results.len() == 0
+    }
+    local_search_action(mut s, .Change("signal"), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 1
+    for phrase in ["three.mkv", "s01e02", "missing boat"] {
+        local_search_action(mut s, .Change(phrase.clone()), mut cmds)
+        assert s.search.results.len() == 1 && s.search.results[0] == 2
+    }
+    local_search_action(mut s, .Filter(1), mut cmds)
+    assert s.search.results.len() == 0
+    local_search_action(mut s, .Filter(3), mut cmds)
+    local_search_action(mut s, .Change("after"), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 3
+    local_search_action(mut s, .Close, mut cmds)
+    assert !s.searching && s.search.entries.len() == 0 && s.query == "after"
+    assert s.results.len() == 1 && s.results[0] == 3
+}
+
+test "locked and child searches never index an unapproved title or an adult match" {
+    let s = search_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    s.locked = true
+    start_search(mut s, mut cmds)
+    assert !s.searching
+    s.locked = false
+    s.prefs.child = true
+    s.prefs.allowed_paths = ["/sample/one.mkv"]
+    start_search(mut s, mut cmds)
+    assert s.search.entries.len() == 1 && s.search.entries[0].index == 0
+    local_search_action(mut s, .Change("cafe"), mut cmds)
+    assert s.search.results.len() == 0
+    local_search_action(mut s, .Change("signal"), mut cmds)
+    assert s.search.results.len() == 0
+    local_search_action(mut s, .Change("amelie"), mut cmds)
+    assert s.search.results.len() == 1
+    assert !profile_permits(s, .Detail(1))
+    s.prefs.allowed_paths.clear()
+    filter_items(mut s)
+    assert s.search.entries.len() == 0 && s.search.results.len() == 0
+}
+
+// No filesystem, player, credential or network effects are dispatched.
+priv fn search_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !profile_permits(s, msg) { return move cmds }
+    match move msg {
+        .LocalSearch(action) => local_search_action(mut s, move action, mut cmds)
+        .Commands(op) => command_action(mut s, move op, mut cmds)
+        .Detail(i) => s.status = "title $i"
+        _ => s.status = "unexpected"
+    }
+    move cmds
+}
+
+test "the library search shadow follows the empty and populated dialog bounds" {
+    let s = search_fixture()
+    s.searching = true
+    for draft in ["", "signal"] {
+        s.search.draft = draft.clone()
+        refresh_search(mut s)
+        let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+        local_search_dialog(s, mut v)
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+        let root = ui.Id.root().child("library-search")
+        let height: f32 = 0.0
+        let found: u64 = 0
+        for i in 0..v.decl.len() {
+            if v.decl.id[i] == root.child("shadow").child("cast") {
+                height = laid.target[i].h
+                assert laid.target[i].w == 1040.0
+                found += 1
+            }
+            if v.decl.id[i] == root.child("position").child("dialog") {
+                assert height > 0.0 && height == laid.target[i].h
+                assert laid.target[i].w == 1040.0
+                found += 1
+            }
+        }
+        assert found == 2
+    }
+}
+
+test "the command palette preserves the query focus and selection at narrow widths" {
+    let s = search_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 600.0, 720.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.commands.active && scene.eph.focus == ui.key("commands").child("panel").child("query")
+    scene.input_with(mut s, .Key { key: .Down }, draw, search_probe)
+    assert s.commands.selected == 1
+    scene.input_with(mut s, .Key { key: .Escape }, draw, search_probe)
+    assert !s.commands.active
+}
+
+test "search keyboard shortcut, entry, poster arrows, return and escape stay in the dialog" {
+    let s = search_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.searching && scene.eph.focus == local_input_id()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.search.draft == "a" && s.search.results.len() == 3
+    assert s.search.results[0] == 3 && s.search.results[1] == 1 && s.search.results[2] == 0
+    scene.input_with(mut s, .Key { key: .Down }, draw, search_probe)
+    assert scene.eph.focus == search_tile_id(s.search, 0, 5)
+    scene.input_with(mut s, .Key { key: .Right }, draw, search_probe)
+    assert scene.eph.focus == search_tile_id(s.search, 1, 5)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, search_probe)
+    assert s.status == "title 1"
+    scene.input_with(mut s, .Key { key: .Up }, draw, search_probe)
+    assert scene.eph.focus == local_input_id()
+    scene.input_with(mut s, .Key { key: .Escape }, draw, search_probe)
+    assert !s.searching && s.query == "a"
+}
+
+test "movie page search can switch categories and refresh after a scan" {
+    let s = search_fixture()
+    s.page = .Movies
+    let cmds = ui.Cmds.new<Msg>()
+    start_search(mut s, mut cmds)
+    assert s.search.kind == 1 && s.search.retained == 0
+    local_search_action(mut s, .Change("a"), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 0
+    local_search_action(mut s, .Filter(2), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 1
+    local_search_action(mut s, .Filter(3), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 3
+    s.items = [Media { title: "Atlas", path: "/sample/five.mkv", folder_kind: "anime" }]
+    filter_items(mut s)
+    assert s.search.results.len() == 1 && s.search.results[0] == 0
+    assert s.search.retained < 4194304
+    finish_search(mut s, false, mut cmds)
+    assert s.search.draft == "" && s.search.entries.len() == 0 && s.search.retained == 0
+}
+
+test "poster navigation crosses result pages and clicking outside dismisses the search" {
+    let s = search_fixture()
+    for n in 0..30 { s.items.push(Media { path: "/sample/movie-$n.mkv", title: "Movie $n" }) }
+    let cmds = ui.Cmds.new<Msg>()
+    start_search(mut s, mut cmds)
+    local_search_action(mut s, .Change("movie"), mut cmds)
+    assert s.search.results.len() == 30
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let first = search_tile_id(s.search, 0, 5)
+    scene.input_with(mut s, .Focus { id: first }, draw, search_probe)
+    assert scene.eph.focus == first
+    scene.input_with(mut s, .Key { key: .End }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.search.offset == 24
+    assert scene.eph.focus == search_tile_id(s.search, 29, 5)
+    scene.input_with(mut s, .Key { key: .Home }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.search.offset == 0
+    assert scene.eph.focus == first
+    scene.input_with(mut s, .Down { x: 40.0, y: 128.0 }, draw, search_probe)
+    scene.input_with(mut s, .Up { x: 40.0, y: 128.0 }, draw, search_probe)
+    assert !s.searching && s.query == "movie" && s.status == ""
+}
+
+test "keyboard search reveals offscreen tiles after a wheel scroll at both desktop sizes" {
+    for compact in [false, true] {
+        let width: f32 = if compact { 920.0 } else { 1280.0 }
+        let height: f32 = if compact { 640.0 } else { 900.0 }
+        let cols: u64 = if compact { 4 } else { 5 }
+        let s = search_fixture()
+        for n in 0..47 { s.items.push(Media { path: "/sample/movie-$n.mkv", title: "Movie $n" }) }
+        let cmds = ui.Cmds.new<Msg>()
+        start_search(mut s, mut cmds)
+        local_search_action(mut s, .Change("movie"), mut cmds)
+        let scene = ui.Scene.open<Msg>(4096, width, height)
+        scene.prefer(.Instant)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Focus { id: local_input_id() }, draw, search_probe)
+        scene.input_with(mut s, .Wheel { x: 420.0, y: 360.0, dy: 820.0 }, draw, search_probe)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        let page = local_search_id().child(search_results_key(s.search))
+        assert scene.scroll_of(page) == 820.0
+        assert !reveal_search_tile(mut s, mut scene)
+        scene.input_with(mut s, .Key { key: .Down }, draw, search_probe)
+        assert reveal_search_tile(mut s, mut scene)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        assert scene.scroll_of(page) == 0.0 && scene.focused() == search_tile_id(s.search, 0, cols)
+        scene.input_with(mut s, .Key { key: .End }, draw, search_probe)
+        assert !reveal_search_tile(mut s, mut scene) && !s.search.reveal.is_none()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        assert s.search.offset == 24 && reveal_search_tile(mut s, mut scene)
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        assert scene.focused() == search_tile_id(s.search, 46, cols)
+        let last = local_search_id().child(search_results_key(s.search))
+        let prior = scene.scroll_of(last)
+        assert prior > 500.0
+        scene.input_with(mut s, .Key { key: .Enter }, draw, search_probe)
+        assert s.status == "title 50"
+        scene.input_with(mut s, .Wheel { x: 420.0, y: 360.0, dy: -60.0 }, draw, search_probe)
+        assert !reveal_search_tile(mut s, mut scene)
+        assert scene.scroll_of(last) == prior - 60.0
+    }
+}
+
+test "localized title search matches Vietnamese accents and full-width ASCII" {
+    assert search_fold("  VẮNG LẶNG  ") == "vang lang"
+    assert search_fold("Mười Người Yêu Dấu") == "muoi nguoi yeu dau"
+    assert search_fold("映画　Ｓｉｇｎａｌ－２") == "映画 signal-2"
+    let s = search_fixture()
+    s.items[0].title = "Ｖｉệｔ Ｎａｍ"
+    let cmds = ui.Cmds.new<Msg>()
+    start_search(mut s, mut cmds)
+    local_search_action(mut s, .Change("viet nam"), mut cmds)
+    assert s.search.results.len() == 1 && s.search.results[0] == 0
+    local_search_action(mut s, .Close, mut cmds)
+    assert s.results.len() == 1 && s.results[0] == 0
+}
+
+test "search can find episode metadata without a matching episode file" {
+    let s = search_fixture()
+    let .Some(t) = title_for_item(s, 1) else { assert false; return }
+    s.titles.titles[t].episodes.push(EpisodeInfo { order: 2011, title: "The cold shore", summary: "After the storm" })
+    let cmds = ui.Cmds.new<Msg>()
+    start_search(mut s, mut cmds)
+    for phrase in ["cold shore", "after the storm", "s02e11"] {
+        local_search_action(mut s, .Change(phrase.clone()), mut cmds)
+        assert s.search.results.len() == 1 && s.search.results[0] == 1
+    }
+    local_search_action(mut s, .Close, mut cmds)
+    assert s.results.len() == 1 && s.results[0] == 1
+}
+
+test "search normalizes compatibility characters and composed scripts like desktop" {
+    assert search_fold("Ḳříž ﬃ ② Ⅳ") == "kriz ffi 2 iv"
+    assert search_fold("ビデオ") == search_fold("ビデオ")
+    assert search_fold("ｼﾘｰｽﾞ") == search_fold("シリーズ")
+    assert search_fold("서울") == search_fold("서울")
+    assert search_fold("Café 🎬 劇場") == "cafe 🎬 劇場"
+}
+
+test "search selection replacement and Return use the latest Unicode draft before redraw" {
+    let s = search_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 920.0, 640.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let initial = ui.FieldChange { operation: .Paste, text: "未知", selection: ui.FieldSelection {anchor: 0, caret: 0} }
+    assert scene.edit_field_with(mut s, local_input_id(), initial, draw, search_probe)
+    assert s.search.results.len() == 0
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let replacement = ui.FieldChange { operation: .Paste, text: "Ａｍéｌｉｅ", selection: ui.FieldSelection {anchor: 0, caret: 6} }
+    assert scene.edit_field_with(mut s, local_input_id(), replacement, draw, search_probe)
+    assert s.search.draft == "Ａｍéｌｉｅ"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, search_probe)
+    assert s.status == "title 0"
+}

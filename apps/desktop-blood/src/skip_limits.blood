@@ -1,0 +1,124 @@
+namespace loom
+
+@derive(std.Json)
+pub struct SkipLength { minimum: u64 = 15, maximum: u64 = 180 }
+
+@derive(std.Json)
+pub struct SkipLimits {
+    intro: SkipLength = SkipLength {}
+    recap: SkipLength = SkipLength { maximum: 120 }
+    outro: SkipLength = SkipLength { maximum: 300 }
+    preview: SkipLength = SkipLength { maximum: 120 }
+    credits: SkipLength = SkipLength { maximum: 300 }
+    movie_credits: SkipLength = SkipLength { maximum: 900 }
+}
+
+fn skip_length(limits: SkipLimits, kind: str) -> SkipLength {
+    let current = match kind {
+        "intro" => limits.intro
+        "recap" => limits.recap
+        "outro" => limits.outro
+        "preview" => limits.preview
+        "movieCredits" => limits.movie_credits
+        _ => limits.credits
+    }
+    let minimum = std.num.clamp<u64>(current.minimum, 1, 900)
+    SkipLength { minimum, maximum: std.num.clamp<u64>(current.maximum, minimum, 1800) }
+}
+
+fn skip_length_permits_ms(length: SkipLength, begin: u64, until: u64) -> bool {
+    until > begin && until - begin >= length.minimum * 1000 && until - begin <= length.maximum * 1000
+}
+
+fn set_skip_limit(mut limits: SkipLimits, kind: str, upper: bool, seconds: u64) {
+    let length = skip_length(limits, kind)
+    if upper { length.maximum = std.num.clamp<u64>(seconds, length.minimum, 1800) }
+    else {
+        length.minimum = std.num.clamp<u64>(seconds, 1, 900)
+        length.maximum = std.num.max<u64>(length.minimum, length.maximum)
+    }
+    match kind {
+        "intro" => limits.intro = move length
+        "recap" => limits.recap = move length
+        "outro" => limits.outro = move length
+        "preview" => limits.preview = move length
+        "credits" => limits.credits = move length
+        "movieCredits" => limits.movie_credits = move length
+        _ => {}
+    }
+}
+
+enum SkipEdit { Input(str, bool, str), Save, Cancel }
+struct LimitDraft { kind: str = "", upper: bool = false, value: str = "", error: str = "" }
+
+// A partially typed number may be empty or below the current minimum.
+fn change_limit(mut s: State, move edit: SkipEdit) -> bool {
+    if s.locked || s.prefs.child || !s.prefs.detect_skips { return false }
+    match move edit {
+        .Input(kind, upper, value) => s.settings.limit_edit = LimitDraft { kind, upper, value }
+        .Cancel => s.settings.limit_edit = LimitDraft {}
+        .Save => {
+            let draft = s.settings.limit_edit
+            if draft.kind == "" { return false }
+            let current = skip_length(s.prefs.skipping.limits, draft.kind)
+            let seconds = std.num.parse_u64(draft.value.trim()) ?? 0
+            let lo = if draft.upper { current.minimum } else { 1u64 }
+            let hi = if draft.upper { 1800u64 } else { std.num.min<u64>(current.maximum, 900) }
+            if seconds < lo || seconds > hi {
+                s.settings.limit_edit.error = "Enter $lo to $hi seconds."
+                return false
+            }
+            set_skip_limit(mut s.prefs.skipping.limits, draft.kind, draft.upper, seconds)
+            s.settings.limit_edit = LimitDraft {}
+            return true
+        }
+    }
+    false
+}
+
+fn skip_limits(s: State, mut v: ui.View<Msg>, key: str) {
+    let options = s.prefs.skipping.limits
+    limit_fields(s, mut v, key, skip_length(options, key))
+    if key == "credits" { limit_fields(s, mut v, "movieCredits", skip_length(options, "movieCredits")) }
+}
+
+priv fn limit_fields(s: State, mut v: ui.View<Msg>, kind: str, length: SkipLength) {
+    let label = type_style(mut v, 13.0, muted(), false)
+    let field = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(white_overlay(0.12)), bg: .Some(black()),
+        color: .Some(ink()), pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    let caption = match kind {
+        "movieCredits" => "Movie credits"
+        "credits" => "Episode credits"
+        "intro" => "Intro length"
+        "outro" => "Outro length"
+        "preview" => "Preview length"
+        _ => "Recap length"
+    }
+    v.row("limits-$kind", ui.Box { pad: ui.Insets.xy(16.0, 8.0), align: .Center, gap: 12.0 }) { mut v =>
+        v.text("caption", caption, label)
+        v.space()
+        for n in 0..2 {
+            let upper = n == 1
+            let bound = if upper { "Max seconds" } else { "Min seconds" }
+            let value = if upper { length.maximum } else { length.minimum }
+            v.col_ix(n, ui.Box { w: .Fixed(112.0), gap: 6.0 }) { mut v =>
+                v.text("label", bound, label)
+                let draft = s.settings.limit_edit
+                let input = if draft.kind == kind && draft.upper == upper { draft.value.clone() } else { "$value" }
+                v.field("seconds", "$caption $bound", input, ui.FieldSpec { style: field, w: .Fill, h: .Fixed(36.0) },
+                    |move q| .Settings(.SkipEdit(.Input(kind.clone(), upper, move q))))
+                v.on_key(.Enter, ui.Mods {}, .Settings(.SkipEdit(.Save)))
+                v.on_key(.Escape, ui.Mods {}, .Settings(.SkipEdit(.Cancel)))
+            }
+        }
+    }
+    if s.settings.limit_edit.kind == kind {
+        v.row("confirm-$kind", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+            v.text_box("error", s.settings.limit_edit.error, .Fill, .Fixed(20.0), label)
+            action(s, mut v, "cancel", "Cancel", false, .Settings(.SkipEdit(.Cancel)))
+            action(s, mut v, "save", "Save", true, .Settings(.SkipEdit(.Save)))
+        }
+    }
+}

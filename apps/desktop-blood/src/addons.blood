@@ -1,0 +1,307 @@
+namespace loom
+
+// Only a public root is stored. A configured manifest can contain credentials
+// in its path. Only the credential store holds the configured address.
+@derive(std.Json)
+pub struct Addon {
+    name: str
+    id: str = ""
+    configured: bool = false
+    endpoint: str
+    streams: bool = false
+    catalogs: bool = false
+    metadata: bool = false
+    enabled: bool = true
+}
+
+struct ProviderSession {
+    service: ServiceChoice = ServiceChoice {}
+    job: str = ""
+    local: bool = false
+    online: bool = false
+    refresh: bool = false
+    cover_page: u64 = 0
+    covers_pending: bool = false
+    review_url: str = ""
+    approval: str = ""
+    warning: str = ""
+    owner: Option<Addon> = .None
+    catalog_index: u64 = 0
+    catalog_next: u64 = 0
+    catalog_query: str = ""
+    imdb: str = ""
+    preview: Option<Addon> = .None
+    title: str = ""
+    details: str = ""
+    kind: str = ""
+    id: str = ""
+    video: str = ""
+    episode: str = ""
+    episodes: Vec<HubEntry> = []
+    episode_page: u64 = 0
+    provider: str = ""
+    manager: bool = false
+    resolution: u64 = 0
+    catalog_offset: u64 = 0
+    can_skip: bool = false
+}
+
+@derive(Copy)
+enum ProviderOp {
+    Manage, Library, Install, Toggle(u64), Remove(u64), Open(u64)
+    Search(u64), More, Earlier, Details(u64), Back
+    Episodes(u64), Episode(u64), Provider(u64), Quality, Review(u64), Prepare(u64), Decline
+}
+
+fn public_endpoint(endpoint: str) -> bool {
+    if !endpoint.starts_with("https://") || endpoint.len() <= 8 || endpoint.len() > 267 { return false }
+    for i in 8..endpoint.len() {
+        let c = endpoint.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+            || c == '-' || c == '.' || c == ':') { return false }
+    }
+    true
+}
+
+fn media_https(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 || url.len() > 8192 || (url.byte(8) == '/' || url.byte(8) == '?' || url.byte(8) == ':') { return false }
+    let authority = true
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' { authority = false }
+        if c <= 32 || c == 127 || c == 92 || c == '#' || (authority && c == '@') { return false }
+    }
+    true
+}
+
+fn has_resource(data: std.json.Value, key: str, name: str) -> bool {
+    let .Some(list) = data.get_view(key) else { return false }
+    for i in 0..list.len() {
+        let .Some(resource) = list.at_view(i) else { continue }
+        if (resource.as_str() ?? "") == name || hub_field(resource, "name") == name { return true }
+    }
+    false
+}
+
+fn provider_manifest(mut s: State, data: std.json.Value) {
+    let title = hub_field(data, "name")
+    if title == "" || title.len() > 150 || hub_field(data, "id") == "" {
+        s.status = "This manifest has no valid add-on name or ID."
+        return
+    }
+    let streams = has_resource(data, "resources", "stream")
+    let metadata = has_resource(data, "resources", "meta")
+    let catalogs = s.hub.catalogs.len() > 0
+    if !streams && !metadata && !catalogs {
+        s.status = "This add-on has no supported catalogs, title details or streams."
+        return
+    }
+    s.hub.provider.preview = .Some(Addon {
+        name: move title, endpoint: s.hub.endpoint.clone(), streams, metadata, catalogs
+    })
+    s.status = ""
+}
+
+// Stremio install links describe the same HTTPS manifest. Preserve the
+// case-sensitive path and query. Only the credential store may retain configured endpoints.
+fn manifest_url(value: str) -> str {
+    let text = value.trim()
+    if text.len() > 8192 { return "" }
+    let lower = std.text.ascii_lower_str(text)
+    let url = if lower.starts_with("stremio://") { "https://${text[10..]}" }
+        else if lower.starts_with("https://") { "https://${text[8..]}" }
+        else { return "" }
+    if !media_https(url) { return "" }
+    let end = lower.find("?") ?? lower.len()
+    if !lower[..end].ends_with("/manifest.json") { return "" }
+    move url
+}
+
+fn manifest_endpoint(url: str) -> str {
+    let end = url.find("?") ?? url.len()
+    let suffix = "/manifest.json"
+    if end < suffix.len() || !std.text.ascii_lower_str(url[..end].clone()).ends_with(suffix) { return "" }
+    "${url[..end - suffix.len()]}${url[end..]}"
+}
+
+// Append provider resource paths before any session query parameters.
+fn provider_url(base: str, route: str) -> str {
+    let end = base.find("?") ?? base.len()
+    "${base[..end]}$route${base[end..]}"
+}
+
+fn open_manifest(mut s: State, input: str) needs { MediaHost, WorkerHost, std.sys.Env } {
+    if input == "" { return }
+    let url = manifest_url(input)
+    if url == "" { s.status = "Enter an HTTPS or stremio:// link ending in /manifest.json."; return }
+    reset_discover_source(mut s)
+    s.hub.provider.manager = true
+    s.hub.provider.review_url = url.clone()
+    discover_start(mut s, DiscoverRequest { cmd: "review", url: move url })
+}
+
+fn reset_selection(mut s: State) {
+    s.hub.provider.service = ServiceChoice {}
+    s.hub.provider.imdb = ""
+    s.hub.provider.title = ""
+    s.hub.provider.details = ""
+    s.hub.provider.id = ""
+    s.hub.provider.kind = ""
+    s.hub.provider.video = ""
+    s.hub.provider.episode = ""
+    s.hub.provider.episodes.clear()
+    s.hub.provider.episode_page = 0
+    s.hub.provider.provider = ""
+    s.hub.provider.resolution = 0
+    s.hub.streams.clear()
+    s.hub.stream_page = 0
+}
+
+fn provider_catalog(mut s: State, i: u64, query: str) needs { MediaHost, WorkerHost, std.sys.Env } {
+    if i >= s.hub.catalogs.len() { return }
+    s.hub.provider.catalog_index = i
+    s.hub.provider.catalog_query = query.clone()
+    reset_discover_filters(mut s)
+    addon_page(mut s, 0)
+}
+
+fn addon_page(mut s: State, offset: u64) needs { MediaHost, WorkerHost, std.sys.Env } {
+    let i = s.hub.provider.catalog_index
+    if i >= s.hub.catalogs.len() { return }
+    let .Some(owner) = s.hub.provider.owner else { return }
+    let addon = owner.clone()
+    let entry = s.hub.catalogs[i]
+    let req = DiscoverRequest { cmd: "catalog", kind: entry.kind.clone(), catalog: entry.id.clone(),
+        query: s.hub.provider.catalog_query.clone(), offset }
+    s.hub.heading = entry.name.clone()
+    s.hub.provider.catalog_offset = offset
+    s.hub.catalog_page = 0
+    clear_catalog_covers(mut s)
+    s.hub.catalog.clear()
+    reset_selection(mut s)
+    addon_request(mut s, addon, move req)
+}
+
+fn episode_number_field(obj: std.json.Value, field: str) -> u64 {
+    let .Some(value) = obj.get_view(field) else { return 0 }
+    value.as_u64() ?? std.num.parse_u64(value.as_str() ?? "") ?? 0
+}
+
+fn parse_episodes(mut s: State, data: std.json.Value) {
+    let .Some(meta) = data.get_view("meta") else { s.status = "No episode information is available."; return }
+    let .Some(videos) = meta.get_view("videos") else { s.status = "No episodes are available."; return }
+    let entries = Vec.new<HubEntry>()
+    for i in 0..videos.len() {
+        if entries.len() >= 2000 { break }
+        let .Some(video) = videos.at_view(i) else { continue }
+        let id = hub_field(video, "id")
+        if !catalog_part(id) { continue }
+        let n = episode_number_field(video, "episode")
+        let season = episode_number_field(video, "season")
+        let ep = if n == 0 { i + 1 } else { n }
+        if ep > 99999 || season > 9999 { continue }
+        let title = hub_field(video, "title")
+        let label = if season == 0 { "Episode $ep" } else { "S${season} E${ep}" }
+        entries.push(HubEntry {
+            id: move id, name: move label, info: move title, order: season * 100000 + ep
+        })
+    }
+    entries.sort_by(|a: HubEntry, b: HubEntry| -> std.Ordering { a.order.cmp(b.order) })
+    if entries.len() == 0 { s.status = "No episodes are available." }
+    s.hub.provider.episodes = move entries
+    s.hub.provider.episode_page = 0
+}
+
+fn show_provider_title(mut s: State, i: u64) needs { MediaHost, WorkerHost, std.sys.Env } {
+    if i >= s.hub.catalog.len() { return }
+    reset_selection(mut s)
+    let item = s.hub.catalog[i]
+    s.hub.provider.title = item.name.clone()
+    s.hub.provider.details = item.info.clone()
+    s.hub.provider.kind = item.kind.clone()
+    s.hub.provider.id = item.id.clone()
+    if item.kind == "movie" { s.hub.provider.video = item.id.clone() }
+    let req = DiscoverRequest { cmd: "detail", kind: item.kind.clone(), title_id: item.id.clone(), title: item.name.clone() }
+    if s.hub.provider.owner is .Some(owner) {
+        let addon = owner.clone()
+        addon_request(mut s, addon, move req)
+    } else { discover_start(mut s, move req) }
+}
+
+fn select_provider(mut s: State, addon: Addon) needs { MediaHost, WorkerHost, std.sys.Env } {
+    if !addon.enabled || s.hub.provider.id == "" { return }
+    let p = s.hub.provider
+    if p.video == "" && addon.metadata {
+        let req = DiscoverRequest { cmd: "detail", kind: p.kind.clone(), title_id: p.id.clone(), title: p.title.clone(), imdb: p.imdb.clone() }
+        addon_request(mut s, addon, move req)
+    } else if p.video != "" && addon.streams {
+        let req = DiscoverRequest { cmd: "sources", kind: p.kind.clone(), video: p.video.clone() }
+        s.hub.provider.provider = addon.name.clone()
+        s.hub.provider.resolution = 0
+        s.hub.stream_page = 0
+        s.hub.streams.clear()
+        addon_request(mut s, addon, move req)
+    }
+}
+
+fn provider_action(mut s: State, move op: ProviderOp) needs { std.sys.Env, std.sys.Fs, MediaHost, WorkerHost } {
+    match op {
+        .Library => { reset_discover_source(mut s); s.hub.provider.local = true }
+        .Manage => {
+            let opening = !s.hub.provider.manager
+            reset_discover_source(mut s)
+            s.hub.provider.manager = opening
+        }
+        .Open(i) => if i < s.prefs.addons.len() && s.prefs.addons[i].enabled {
+            let addon = s.prefs.addons[i].clone()
+            s.page = .Discover
+            open_addon(mut s, addon)
+        }
+        .Install => install_addon(mut s)
+        .Toggle(i) | .Remove(i) => if i < s.prefs.addons.len() {
+            reset_discover_source(mut s)
+            if op is .Remove(_) { remove_addon(mut s, i) }
+            else { s.prefs.addons[i].enabled = !s.prefs.addons[i].enabled }
+            s.hub.provider.manager = true
+            persist(mut s)
+        }
+        .Search(i) => if i < s.hub.catalogs.len() && s.hub.catalogs[i].search {
+            let query = media_input(6)
+            if query != "" { provider_catalog(mut s, i, query) }
+        }
+        .More => if s.hub.provider.can_skip {
+            let offset = s.hub.provider.catalog_next
+            addon_page(mut s, offset)
+        }
+        .Earlier => if s.hub.provider.catalog_offset > 0 { addon_page(mut s, 0) }
+        .Details(i) => show_provider_title(mut s, i)
+        .Back => {
+            discover_cancel(mut s)
+            reset_selection(mut s)
+        }
+        .Episodes(n) => s.hub.provider.episode_page = n
+        .Episode(i) => if i < s.hub.provider.episodes.len() {
+            discover_cancel(mut s)
+            s.hub.provider.video = s.hub.provider.episodes[i].id.clone()
+            s.hub.provider.episode = s.hub.provider.episodes[i].name.clone()
+            s.hub.provider.service = ServiceChoice {}
+            s.hub.streams.clear()
+            s.hub.provider.provider = ""
+        }
+        .Provider(i) => if i < s.prefs.addons.len() {
+            let addon = s.prefs.addons[i].clone()
+            select_provider(mut s, addon)
+        }
+        .Review(i) => service_review(mut s, i)
+        .Prepare(i) => if service_request(s, i) is .Some(req) { discover_start(mut s, move req) }
+        .Decline => {
+            if s.hub.provider.job == "service" { discover_cancel(mut s) }
+            s.hub.provider.service = ServiceChoice {}
+            s.hub.stream_page = 0
+        }
+        .Quality => {
+            s.hub.provider.resolution = (s.hub.provider.resolution + 1) % 4
+            s.hub.stream_page = 0
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace loom
+
+enum PlaybackPrompt { NextEpisode, KeepWatching, Skip(str, u64) }
+
+fn upcoming_episode(s: State) -> Option<u64> {
+    if s.locked || !is_local_media_path(s.playing) { return .None }
+    let .Some(i) = find_item(s, s.playing) else { return .None }
+    nearby_episode(s, i, true)
+}
+
+// Use the playback clock, including pause and seek changes, instead of a
+// separate timer. A manual advance never depends on the autoplay setting.
+fn next_prompt_progress(s: State) -> Option<f32> {
+    let p = s.player
+    if !p.running || p.asking || p.eof || p.duration == 0 || dragging(p, false) { return .None }
+    let duration = player_duration_ms(p)
+    let at = std.num.min<u64>(duration, player_position_ms(p))
+    let remaining = duration - at
+    if remaining > 20000 || upcoming_episode(s) is .None { return .None }
+    .Some((20000 - remaining).to_f32() / 20000.0)
+}
+
+fn wait_for_viewer(mut p: PlayerState) -> bool {
+    p.unattended += 1
+    p.asking = p.unattended >= 2
+    p.asking
+}
+
+fn start_episode(mut s: State, index: u64, unattended: u64, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    let path = s.items[index].path.clone()
+    let title = s.items[index].title.clone()
+    let generation = s.generation
+    // The previous episode was already saved by poll_video at EOF.
+    if s.player.eof && !s.player.running {
+        s.playing = ""
+        s.playing_title = ""
+        s.player.asking = false
+    }
+    start_video(mut s, path, title, true, mut cmds)
+    if s.generation != generation {
+        s.detail = .Some(index)
+        s.player.unattended = unattended
+    }
+}
+
+// An overlay event may arrive after a seek, profile change or rescan. Check
+// the active generation and resolve the neighbor again before opening it.
+fn accept_playback_prompt(mut s: State, generation: u64, move action: PlaybackPrompt, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Env, Player } {
+    if generation != s.generation || s.playing == "" || s.locked { return }
+    match move action {
+        .KeepWatching => {
+            if !s.player.asking { return }
+            if next_episode(s) is .Some(i) { start_episode(mut s, i, 0, mut cmds) }
+            else { finish(mut s) }
+        }
+        .NextEpisode => {
+            if next_prompt_progress(s) is .None { return }
+            if upcoming_episode(s) is .Some(i) { start_episode(mut s, i, 0, mut cmds) }
+        }
+        .Skip(kind, target) => {
+            if !s.player.running || s.player.asking || s.player.eof { return }
+            let .Some(offer) = current_skip(s) else { return }
+            if offer.kind != kind || offer.until_ms != target || target <= player_position_ms(s.player) { return }
+            if player_duration_ms(s.player) - target > TERMINAL_MARGIN_MS {
+                player_seek_to_ms(mut s.player, target)
+                return
+            }
+            // The explicit end-marker action finishes this item even if
+            // automatic advancement is disabled. Nonterminal credits seek.
+            s.player.seconds = s.player.duration
+            s.player.eof = true
+            save_progress(mut s)
+            player_stop(mut s.player)
+            if upcoming_episode(s) is .Some(i) { start_episode(mut s, i, 0, mut cmds) }
+            else { s.playing = ""; s.playing_title = "" }
+        }
+    }
+}
+
+fn still_watching(s: State, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(black()), fade_enter: true })
+    let heading = type_style(mut v, 24.0, ink(), true)
+    let caption = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), text_align: .Some(.Center), color: .Some(white_overlay(0.70)) })
+    let primary = control_style(mut v, "continue", ui.Style {
+        bg: .Some(ink()), radius: 8.0, color: .Some(black()), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+        text_align: .Some(.Center), hover_bg: .Some(white_overlay(0.88))
+    })
+    let secondary = control_style(mut v, "stop", ui.Style {
+        color: .Some(ink()), radius: 8.0, border_w: 1.0, border: .Some(white_overlay(0.30)),
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), text_align: .Some(.Center), hover_bg: .Some(white_overlay(0.10))
+    })
+    v.col("still-watching", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Stop)
+        v.key(.Enter, ui.Mods {}, .Prompt(s.generation, .KeepWatching))
+        v.text("heading", "Are you still watching?", heading)
+        if s.playing_title != "" { v.text_box("series", s.playing_title, .Fixed(400.0), .Hug, caption) }
+        v.row("actions", ui.Box { justify: .Center, gap: 12.0, pad: ui.Insets { top: 16.0 } }) { mut v =>
+            v.button_box("continue", "Continue watching", .Fixed(178.0), .Fixed(40.0), primary, .Prompt(s.generation, .KeepWatching))
+            v.button_box("stop", "Stop", .Fixed(84.0), .Fixed(40.0), secondary, .Stop)
+        }
+    }
+}

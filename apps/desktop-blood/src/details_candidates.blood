@@ -1,0 +1,124 @@
+namespace loom
+
+fn image_target(target: str) -> bool {
+    target == "poster" || target == "backdrop" || target == "logo"
+}
+
+fn candidate_caption(target: str) -> str {
+    if target == "summary" { return "Choose Description" }
+    if target == "poster" { return "Choose Poster" }
+    if target == "backdrop" { return "Choose Background" }
+    if target == "logo" { return "Choose Logo" }
+    "Choose Metadata"
+}
+
+fn candidate_label(target: str) -> str {
+    if target == "summary" { return "Use description" }
+    if target == "poster" { return "Use poster" }
+    if target == "backdrop" { return "Use background" }
+    if target == "logo" { return "Use logo" }
+    "Apply"
+}
+
+// Explicit choices override sidecars for this title without writing to media
+// folders or changing the current provider, match, ratings or other artwork.
+fn apply_title_choice(mut book: TitleBook, item: Media, target: str, value: str) -> bool {
+    if value.trim() == "" || value.contains("\0") { return false }
+    let record = find_title(book, item)
+    let info = if record is .Some(t) { book.titles[t].clone() } else {
+        TitleInfo { key: title_key(item), kind: item.kind.clone(), title: item.title.clone(), year: item.year.clone() }
+    }
+    if target == "summary" {
+        info.summary = value.trim().clone()
+        info.custom_summary = true
+    } else {
+        if !is_local_media_path(value) || value.starts_with("//") || value.starts_with("\\\\") { return false }
+        if target == "poster" { info.poster = value.clone(); info.custom_poster = true }
+        else if target == "backdrop" { info.backdrop = value.clone(); info.custom_backdrop = true }
+        else if target == "logo" { info.logo = value.clone(); info.custom_logo = true }
+        else { return false }
+    }
+    info.from_desktop = false
+    put_title(mut book, move info)
+    true
+}
+
+fn keep_title_choices(mut info: TitleInfo, old: TitleInfo) {
+    if old.custom_poster { info.poster = old.poster.clone(); info.custom_poster = true }
+    if old.custom_backdrop { info.backdrop = old.backdrop.clone(); info.custom_backdrop = true }
+    if old.custom_logo { info.logo = old.logo.clone(); info.custom_logo = true }
+    if old.custom_summary { info.summary = old.summary.clone(); info.custom_summary = true }
+}
+
+fn candidate_provider(d: Details, series: bool, provider: str) -> bool {
+    if d.target == "logo" && provider != "tmdb" && provider != "tvdb" { return false }
+    if d.target == "backdrop" && provider == "omdb" { return false }
+    details_source_ready(d, series, provider)
+}
+
+fn edit_candidate(s: State, mut v: ui.View<Msg>) {
+    if s.details.target == "summary" && !s.details.manual {
+        action(s, mut v, "manual", "Write a description", false, .Details(.Manual))
+    } else if s.details.target == "summary" {
+        v.row("description", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            text_input(mut v, "edit", "Description", s.details.draft, .Fill, 40.0, .Form,
+                |move text| .Details(.Description(move text)))
+            v.on_key(.Enter, ui.Mods {}, .Details(.SaveDescription))
+            action(s, mut v, "apply", "Save description", true, .Details(.SaveDescription))
+        }
+    }
+    if image_target(s.details.target) && std.os.target() is .MacOs {
+        v.row("image", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            action(s, mut v, "pick", "Choose local image…", false, .Details(.ChooseImage))
+        }
+    }
+}
+
+fn candidate_preview(target: str, path: str) -> str {
+    if !is_local_media_path(path) || path.contains("\0") || path.starts_with("//") || path.starts_with("\\\\") { return "" }
+    if target == "backdrop" { "wide|$path" } else if target == "logo" { "logo|$path" } else { path.clone() }
+}
+
+priv fn scoped_choices(s: State, width: f32, mut v: ui.View<Msg>) {
+    let target = s.details.target
+    let images = image_target(target)
+    let cols: u64 = if !images { 1 } else if v.width() < 1024.0 { 2 } else if target == "logo" || v.width() < 1280.0 { 3 } else { 4 }
+    let cell = (width-34.0-(cols-1).to_f32()*12.0)/cols.to_f32()
+    let count = s.details.matches.len()
+    let rows = (count+cols-1)/cols
+    let art = if target == "logo" { cell*0.375 } else if target == "backdrop" { cell*0.625 } else { cell*1.5 }
+    let height = std.num.min<f32>(v.height()-396.0, rows.to_f32()*(if images { art+12.0 } else { 173.0 }))
+    let card = v.style(ui.Style { radius: 12.0, border: .Some(white_overlay(0.10)), border_w: 1.0, bg: .Some(ui.Color.from_rgb(0x202020, 1.0)), clip_children: true })
+    let label = type_style(mut v, 12.0, muted(), false)
+    let summary = type_style(mut v, 14.0, muted(), false)
+    let button = v.style(ui.Style { radius: 8.0, bg: .Some(ink()), color: .Some(black()), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 8.0), hover_bg: .Some(ui.Color.from_rgb(0xe6e6e6, 1.0)) })
+    v.scroll("matches", ui.Box { h: .Fixed(height) }) { mut v =>
+        for row in 0..rows {
+            v.row_ix(row, ui.Box { gap: 12.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+                for col in 0..cols {
+                    let n = row*cols+col
+                    if n >= count { break }
+                    let pick = s.details.matches[n]
+                    if images {
+                        v.stack_ix(n, ui.Box { style: card, w: .Fixed(cell), h: .Fixed(art) }) { mut v =>
+                            let image = poster_id(s.posters, candidate_preview(target, pick.preview))
+                            if !image.is_none() { v.image("preview", ui.Size { w: cell, h: art }, image) }
+                            v.col("action", ui.Box { h: .Fill, justify: .End, align: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+                                v.button_styled("select", candidate_label(target), button, .Details(.Select(n, false)))
+                            }
+                        }
+                        v.describe(0u8, pick.title)
+                    } else {
+                        v.col_ix(n, ui.Box { style: card, w: .Fixed(cell), gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                            v.text("source", "${provider_name(s.details.provider)} · ${pick.title} ${pick.year}", label)
+                            v.text_box("summary", pick.summary, .Fill, .Hug, summary)
+                            v.row("action", ui.Box { justify: .End }) { mut v =>
+                                v.button_styled("select", "Use description", button, .Details(.Select(n, false)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

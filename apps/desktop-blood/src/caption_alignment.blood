@@ -1,0 +1,213 @@
+namespace loom
+
+@derive(std.Json)
+struct AlignmentRequest {
+    operation: str = "align"
+    video: str
+    source: str
+    reference: u64
+    kind: str = "embedded"
+    reference_file: str = ""
+    reference_id: u64 = 0
+    audio_delay: i64 = 0
+}
+
+@derive(std.Json)
+struct AlignmentReply { matched: bool, ms: i64 }
+
+struct CaptionAlignment {
+    running: bool = false
+    message: str = ""
+    generation: u64 = 0
+    track: u64 = 0
+    request: Option<AlignmentRequest> = .None
+    // mpv has one global delay. Remember the last adjustment for the
+    // external track that owns it when toggling subtitles off and back on.
+    saved_track: u64 = 0
+    saved_ms: i64 = 0
+}
+
+priv fn selected_external_id(p: PlayerState) -> u64 {
+    for t in p.subtitles { if t.selected && t.external { return t.id } }
+    0
+}
+
+fn external_caption_selected(s: State) -> bool { selected_external_id(s.player) != 0 }
+
+priv fn bitmap_subtitle(name: str) -> bool {
+    let codec = std.text.ascii_lower_str(name)
+    codec.contains("pgs") || codec.contains("dvd_subtitle") || codec.contains("dvdsub") ||
+        codec.contains("dvb_subtitle") || codec.contains("dvbsub") || codec.contains("xsub")
+}
+
+// FFmpeg maps 0:s:N by subtitle ordinal, including skipped embedded tracks.
+// External tracks and mpv's non-contiguous track IDs do not affect N.
+fn caption_reference(p: PlayerState) -> Option<u64> {
+    let ordinal: u64 = 0
+    for track in p.subtitles {
+        if track.external { continue }
+        let title = std.text.ascii_lower_str(track.title)
+        if !track.forced && !bitmap_subtitle(track.codec) && !title.contains("signs") &&
+            !title.contains("forced") && !title.contains("commentary") { return .Some(ordinal) }
+        ordinal += 1
+    }
+    .None
+}
+
+priv fn text_sidecar(track: PlaybackTrack) -> bool {
+    if !track.external || bitmap_subtitle(track.codec) || !is_local_media_path(track.file) || !caption_extension(track.file) { return false }
+    let ext = std.text.ascii_lower_str(std.path.extension(track.file) ?? "")
+    ext != "idx" && ext != "sup"
+}
+
+// Limit alternate text references to tracks already loaded for this video.
+// The worker rechecks their location and file identity before opening them.
+priv fn nearby_caption(video: str, path: str) -> bool {
+    let folder = std.path.parent(video) ?? ""
+    let dir = std.path.parent(path) ?? ""
+    if dir == folder { return true }
+    let name = std.text.ascii_lower_str(folder_name(path))
+    (std.path.parent(dir) ?? "") == folder && (name == "sub" || name == "subs" || name == "subtitle" || name == "subtitles" || name == "captions")
+}
+
+fn alignment_request(s: State) -> Option<AlignmentRequest> {
+    if !can_find_captions(s) { return .None }
+    for t in s.player.subtitles {
+        if !t.selected || !text_sidecar(t) { continue }
+        let job = AlignmentRequest { video: s.playing.clone(), source: t.file.clone(), reference: 0 }
+        if caption_reference(s.player) is .Some(reference) {
+            job.reference = reference
+            return .Some(move job)
+        }
+        for other in s.player.subtitles {
+            if other.selected || other.forced || other.id == t.id || other.file == t.file || !text_sidecar(other) { continue }
+            if !nearby_caption(s.playing, other.file) { continue }
+            if t.language != "" && other.language != "" && t.language != other.language { continue }
+            let name = std.text.ascii_lower_str("${other.title} ${media_name(other.file)}")
+            if name.contains("forced") || name.contains("signs") || name.contains("commentary") { continue }
+            job.kind = "sidecar"
+            job.reference_file = other.file.clone()
+            job.reference_id = other.id
+            return .Some(move job)
+        }
+        let ordinal: u64 = 0
+        for audio in s.player.audio {
+            if audio.external { continue }
+            if audio.selected {
+                if std.text.ascii_lower_str(audio.title).contains("commentary") { return .None }
+                job.kind = "audio"
+                job.reference = ordinal
+                job.reference_id = audio.id
+                job.audio_delay = s.player.audio_delay
+                return .Some(move job)
+            }
+            ordinal += 1
+        }
+        return .None
+    }
+    .None
+}
+
+fn current_alignment(s: State) -> bool {
+    let a = s.player.alignment
+    if a.generation != s.generation || a.track != selected_external_id(s.player) { return false }
+    let .Some(job) = a.request else { return false }
+    let .Some(now) = alignment_request(s) else { return false }
+    job.video == now.video && job.source == now.source && job.reference == now.reference &&
+        job.kind == now.kind && job.reference_file == now.reference_file && job.reference_id == now.reference_id && job.audio_delay == now.audio_delay
+}
+
+fn cancel_caption_alignment(mut p: PlayerState) needs { WorkerHost } {
+    if p.alignment.running { WorkerHost.cancel(SLOT_ALIGNMENT) }
+    p.alignment.running = false
+    p.alignment.request = .None
+    p.alignment.message = ""
+}
+
+const ALIGNMENT_ERROR: str = "Could not read the reference track. Adjust timing manually."
+
+fn start_caption_alignment(mut s: State) needs { WorkerHost } {
+    if s.player.section != 2 { return }
+    let .Some(job) = alignment_request(s) else { return }
+    cancel_caption_alignment(mut s.player)
+    let audio = job.kind == "audio"
+    let running = WorkerHost.start(SLOT_ALIGNMENT, "captions", std.json.encode(job)) == 1i32
+    s.player.alignment.generation = s.generation
+    s.player.alignment.track = selected_external_id(s.player)
+    s.player.alignment.request = .Some(move job)
+    s.player.alignment.running = running
+    s.player.alignment.message = if !running { ALIGNMENT_ERROR } else if audio { "Checking audio timing…" } else { "Comparing dialogue…" }
+}
+
+priv fn write_sub_delay(mut p: PlayerState, ms: i64) -> bool needs { Player } {
+    let value = ms.to_f64() / 1000.0
+    if Player.write("{\"command\":[\"set_property\",\"sub-delay\",${value}]}\n") != 1 { return false }
+    p.sub_delay = ms
+    true
+}
+
+priv fn save_sub_delay(mut p: PlayerState, ms: i64) -> bool needs { Player } {
+    if !write_sub_delay(mut p, ms) { return false }
+    p.alignment.saved_track = selected_external_id(p)
+    p.alignment.saved_ms = ms
+    true
+}
+
+fn manual_sub_delay(mut p: PlayerState, ms: i64) needs { WorkerHost, Player } {
+    if ms < -sync_limit(true) || ms > sync_limit(true) { return }
+    cancel_caption_alignment(mut p)
+    let _ = save_sub_delay(mut p, ms)
+}
+
+fn track_sub_delay(p: PlayerState) -> i64 {
+    if selected_external_id(p) == p.alignment.saved_track { p.alignment.saved_ms } else { 0 }
+}
+
+fn alignment_result(text: str) -> Option<AlignmentReply> {
+    let result = try { std.json.decode<AlignmentReply>(text)? } catch { _ => return .None }
+    if result.ms < -sync_limit(true) || result.ms > sync_limit(true) || result.ms % 10 != 0 { return .None }
+    .Some(result)
+}
+
+fn alignment_poll(mut s: State) -> bool needs { WorkerHost, Player } {
+    let changed = false
+    if s.player.running && s.player.alignment.saved_track != 0 {
+        let wanted = track_sub_delay(s.player)
+        if wanted != s.player.sub_delay { changed = write_sub_delay(mut s.player, wanted) }
+    }
+    if s.player.alignment.request is .None { return changed }
+    if !current_alignment(s) { cancel_caption_alignment(mut s.player); return true }
+    if !s.player.alignment.running { return changed }
+    let reply: Option<AlignmentReply> = match worker_poll(SLOT_ALIGNMENT) {
+        .Running => return changed
+        .Failed => .None
+        .Done(text) => alignment_result(text)
+    }
+    s.player.alignment.running = false
+    let .Some(result) = reply else { s.player.alignment.message = ALIGNMENT_ERROR; return true }
+    if !result.matched { s.player.alignment.message = "No consistent match. Timing stayed unchanged." }
+    else if save_sub_delay(mut s.player, result.ms) {
+        s.player.alignment.message = "Aligned · ${sync_offset_text(result.ms)}"
+    } else { s.player.alignment.message = "Could not apply the timing. Adjust it manually." }
+    true
+}
+
+fn caption_alignment_controls(s: State, mut v: ui.View<Msg>) {
+    let .Some(job) = alignment_request(s) else { return }
+    let label = match job.kind {
+        "audio" => "Auto-sync to audio"
+        "sidecar" => "Auto-sync to local subtitles"
+        _ => "Auto-sync to embedded subtitles"
+    }
+    let button = v.style(ui.Style {
+        radius: 8.0, bg: .Some(white_overlay(0.10)), pad: ui.Insets.xy(12.0, 8.0),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ink())
+    })
+    v.button_box("align", label, .Hug, .Fixed(32.0), button, .Captions(.Align))
+    let note = type_style(mut v, 12.0, white_overlay(0.70), false)
+    let message = if s.player.alignment.message != "" && current_alignment(s) { s.player.alignment.message.clone() }
+        else if job.kind == "audio" { "Checks the first 10 minutes of audio." }
+        else if job.kind == "sidecar" { "Compares dialogue with ${media_name(job.reference_file)}." }
+        else { "Uses matching dialogue in the same language." }
+    v.text_box("alignment", message, .Fill, .Hug, note)
+}

@@ -1,0 +1,119 @@
+namespace loom
+
+test "organizer updates every profile, server link, marker and artwork reference" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [Media { title: "Signal", path: "/fixture/old.mkv", poster: "/fixture/old.jpg" }],
+        results: []
+    }
+    s.prefs.favorites.push("/fixture/old.mkv")
+    s.prefs.others.push(LocalProfile { profile: "Child", child: true, allowed_paths: ["/fixture/old.mkv"] })
+    s.server_catalog.links.push(MatchedVideo { id: "fixture", path: "/fixture/old.mkv" })
+    s.markers.ranges.push(SkipRange { path: "/fixture/old.mkv", kind: "intro", begin: 5, until: 35 })
+    s.titles.titles.push(TitleInfo { key: "signal", poster: "/fixture/old.jpg" })
+    let files: Vec<FileMove> = [FileMove { from: "/fixture/old.mkv", to: "/fixture/new.mkv" },
+        FileMove { from: "/fixture/old.jpg", to: "/fixture/new.jpg" }]
+    let batch = Delivery { id: 3, files: move files }
+    let changed = MovedState {}
+    assert take_deliveries(mut s, [batch.clone()], mut changed)
+    assert changed.titles && changed.markers && s.prefs.organize_seen == 3
+    assert !take_deliveries(mut s, [batch.clone()], mut changed)
+    assert s.items[0].path == "/fixture/new.mkv"
+    assert s.items[0].poster == "/fixture/new.jpg"
+    assert s.titles.titles[0].poster == "/fixture/new.jpg"
+    assert s.prefs.favorites[0] == "/fixture/new.mkv"
+    assert s.prefs.others[0].allowed_paths[0] == "/fixture/new.mkv"
+    assert s.server_catalog.links[0].path == "/fixture/new.mkv"
+    assert s.markers.ranges[0].path == "/fixture/new.mkv"
+}
+
+test "organizer blocks busy libraries and stale destinations" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    assert organize_ready(s)
+    s.playing = "/fixture/other.mkv"
+    assert !organize_ready(s)
+    s.playing = ""
+    s.scan.active = true
+    assert !organize_ready(s)
+    s.scan.active = false
+    s.importer.running = true
+    assert !organize_ready(s)
+    s.prefs.others.push(LocalProfile { profile: "Child", child: true, allowed_paths: ["/fixture/missing.mkv"] })
+    move_preference_paths(mut s.prefs, "/fixture/old.mkv", "/fixture/missing.mkv")
+    assert s.prefs.others[0].allowed_paths.len() == 0
+}
+
+test "organizer maps nested folders in reverse order on undo" {
+    let d = std.json.decode<Delivery>(r#"{"id":42,"files":[{"from":"/root/a/1/old","to":"/root/a/1/new"}],"folders":[{"from":"/root/a/1","to":"/root/a/01"},{"from":"/root/a","to":"/root/b"}]}"#)?
+    let forward = path_moves(d)
+    assert moved_path(forward, "/root/a/1/old") == "/root/b/01/new"
+    assert moved_path(forward, "/root/a/11/old") == "/root/b/11/old"
+    assert moved_path(forward, "/root/a2/1/old") == "/root/a2/1/old"
+    let undo = std.json.decode<Delivery>(r#"{"id":43,"folders_first":true,"files":[{"from":"/root/a/1/new","to":"/root/a/1/old"}],"folders":[{"from":"/root/b","to":"/root/a"},{"from":"/root/a/01","to":"/root/a/1"}]}"#)?
+    assert moved_path(path_moves(undo), "/root/b/01/new") == "/root/a/1/old"
+}
+
+test "organizer keeps a moved title's sound and progress when a destination already has saved data" {
+    let p = initial_preferences(1)
+    p.title_sounds.push(TitleSound { key: "/old", speed: 150 })
+    p.title_sounds.push(TitleSound { key: "/new", speed: 125 })
+    p.history.push(Watch { path: "/new", position_seconds: 10, duration_seconds: 200, completed: false })
+    p.history.push(Watch { path: "/old", position_seconds: 75, duration_seconds: 200, completed: false })
+    move_preference_paths(mut p, "/old", "/new")
+    assert p.history.len() == 1 && p.history[0].position_seconds == 75 && p.history[0].path == "/new"
+    assert p.title_sounds.len() == 1 && p.title_sounds[0].speed == 150 && p.title_sounds[0].key == "/new"
+}
+
+test "organizer selects a title without selecting a film with the same name" {
+    let plan = std.json.decode<OrganizeReply>(r#"{"entries":[{"id":"1","kind":"tv","title":"Port"},{"id":"2","kind":"movie","title":"Port"},{"id":"3","kind":"tv","title":"Port","folder":true}]}"#)?
+    let o = Organize { entries: move plan.entries, picked: [true, false, false] }
+    pick_title(mut o, 0)
+    assert picked_count(o.picked) == 2 && !o.picked[1]
+    pick_title(mut o, 2)
+    assert picked_count(o.picked) == 0 && pending_renames(o) == 2
+}
+
+test "a failed marker save keeps the delivery pending even after a preference write" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+        s.prefs.organize_seen = 6
+        s.markers.version = 0
+        s.markers.ranges.push(SkipRange { path: "/old", kind: "intro", begin: 5, until: 35 })
+        let batch = Delivery { id: 7, files: [FileMove { from: "/old", to: "/new" }] }
+        organize_receive(mut s, "apply", true, OrganizeReply { deliveries: [move batch] })
+        assert s.organize.unsaved && s.prefs.organize_seen == 6 && s.organize.last_delivery == 7
+        assert s.markers.ranges[0].path == "/new"
+        assert std.json.decode<Preferences>(std.json.encode(s.prefs))?.organize_seen == 6
+    }
+}
+
+test "organizer updates local edits and removes stale metadata when a name is reused" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    for path in ["/old", "/new"] {
+        s.metadata.saved.entries.push(LocalEdit { path: path.clone(), title: path.clone(), year: "2026", kind: "Movie",
+            description: "", poster: "/old.jpg", episode: "" })
+        s.markers.ranges.push(SkipRange { path: path.clone(), kind: "intro", begin: 5, until: 35 })
+    }
+    let batch = Delivery { id: 9, files: [FileMove { from: "/old", to: "/new" }, FileMove { from: "/old.jpg", to: "/new.jpg" }] }
+    let changed = MovedState {}
+    assert take_deliveries(mut s, [batch.clone()], mut changed)
+    assert s.metadata.saved.entries.len() == 1 && s.metadata.saved.entries[0].title == "/old"
+    assert s.metadata.saved.entries[0].path == "/new" && s.metadata.saved.entries[0].poster == "/new.jpg"
+    assert s.markers.ranges.len() == 1 && s.markers.ranges[0].path == "/new"
+    assert changed.metadata && changed.markers
+    assert !take_deliveries(mut s, [batch.clone()], mut changed)
+}
+
+test "choosing a poster alone does not confirm a title for automatic renaming" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), results: [],
+        items: [Media { title: "Film", year: "2026", path: "/fixture/film.mkv" }] }
+    s.metadata.saved.entries.push(LocalEdit { path: "/fixture/film.mkv", title: "Film", year: "2026", kind: "Movie",
+        description: "", poster: "/fixture/poster.jpg", episode: "" })
+    let preview = OrganizeRequest { mode: "plan" }
+    organize_library(s, mut preview)
+    assert preview.files.len() == 1 && preview.files[0].own_title == ""
+    s.metadata.saved.entries[0].confirmed = true
+    let confirmed = OrganizeRequest { mode: "plan" }
+    organize_library(s, mut confirmed)
+    assert confirmed.files[0].own_title == "Film" && confirmed.files[0].own_year == "2026"
+}

@@ -1,0 +1,383 @@
+namespace loom
+
+// Keep the expanded season and its episode window independent of the playing
+// file. Browsing another season must not change the hero's resume target.
+struct SeriesPanel {
+    path: str = ""
+    generation: u64 = 0
+    details: bool = false
+    season: Option<u64> = .None
+    offset: u64 = 0
+    menu: Option<u64> = .None
+}
+
+enum SeriesOp { Open(u64), Tab(bool), Season(u64), Page(u64), Menu(u64), Mark(u64, bool) }
+const EPISODES_PER_PAGE: u64 = 12
+
+struct SeasonGroup {
+    number: u64
+    files: Vec<u64> = []
+}
+
+fn series_groups(s: State, i: u64) -> Vec<SeasonGroup> {
+    let groups = Vec.new<SeasonGroup>()
+    if s.locked || !child_item(s, i) { return move groups }
+    let current = s.items[i]
+    let files = Vec.new<u64>()
+    for j in 0..s.items.len() {
+        let item = s.items[j]
+        if item.kind != "Series" || item.episode == "" || item.title != current.title ||
+           item.year != current.year || !child_item(s, j) { continue }
+        files.push(j)
+    }
+    files.sort_by(|a: u64, b: u64| -> std.Ordering {
+        s.items[a].episode_order.cmp(s.items[b].episode_order).then(s.items[a].path.cmp(s.items[b].path))
+    })
+    for j in files {
+        let number = s.items[j].episode_order / 1000
+        let n = groups.len()
+        if n == 0 || groups[n-1].number != number { groups.push(SeasonGroup { number }) }
+        let last = groups.len() - 1
+        groups[last].files.push(j)
+    }
+    move groups
+}
+
+fn season_target(s: State, group: SeasonGroup) -> Option<u64> {
+    let first: Option<u64> = .None
+    for j in group.files {
+        if resume_seconds(s.prefs, s.items[j].path) > 0 { return .Some(j) }
+        if first is .None && !watched(s.prefs, s.items[j].path) { first = .Some(j) }
+    }
+    first
+}
+
+fn selected_series(s: State, i: u64, groups: Vec<SeasonGroup>) -> SeriesPanel {
+    let item = s.items[i]
+    if s.series_panel.path == item.path && s.series_panel.generation == s.profile_generation {
+        return s.series_panel.clone()
+    }
+    // The library card points at the first episode. Open its in-progress
+    // season, then the next unwatched one. Explicit episode links stay put.
+    let selected = i
+    if groups.len() > 0 && groups[0].files[0] == i {
+        let found = false
+        for group in groups {
+            if season_target(s, group) is .Some(j) {
+                if resume_seconds(s.prefs, s.items[j].path) > 0 { selected = j; break }
+                if !found { selected = j; found = true }
+            }
+        }
+    }
+    let season = s.items[selected].episode_order / 1000
+    let panel = SeriesPanel { path: item.path.clone(), generation: s.profile_generation, season: .Some(season) }
+    for group in groups {
+        if group.number != season { continue }
+        for n in 0..group.files.len() {
+            if group.files[n] == selected { panel.offset = n / EPISODES_PER_PAGE * EPISODES_PER_PAGE; break }
+        }
+        break
+    }
+    move panel
+}
+
+fn series_action(mut s: State, move op: SeriesOp) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = s.detail else { return }
+    if s.locked || !child_item(s, i) || s.items[i].kind != "Series" { return }
+    let groups = series_groups(s, i)
+    let panel = selected_series(s, i, groups)
+    if !(op is .Menu(_)) { panel.menu = .None }
+    match move op {
+        .Open(j) => {
+            if s.prefs.child || !child_item(s, j) || s.items[j].kind != "Series" ||
+               s.items[j].title != s.items[i].title || s.items[j].year != s.items[i].year { return }
+            s.detail = .Some(j)
+            panel.path = s.items[j].path.clone()
+            panel.details = true
+        }
+        .Tab(details) => {
+            if s.prefs.child { return }
+            panel.details = details
+        }
+        .Season(number) => {
+            for group in groups {
+                if group.number != number { continue }
+                panel.season = if panel.season is .Some(n) && n == number { .None } else { .Some(number) }
+                panel.offset = 0
+                break
+            }
+        }
+        .Page(start) => {
+            let .Some(number) = panel.season else { return }
+            for group in groups {
+                if group.number == number && start < group.files.len() { panel.offset = start }
+            }
+        }
+        .Menu(order) => panel.menu = if panel.menu is .Some(n) && n == order { .None } else { .Some(order) }
+        .Mark(number, complete) => {
+            if s.prefs.child { return }
+            for group in groups {
+                if group.number != number { continue }
+                for j in group.files {
+                    let path = s.items[j].path
+                    if watched(s.prefs, path) != complete { toggle_watched(mut s.prefs, path) }
+                }
+                persist(mut s)
+                filter_items(mut s)
+                break
+            }
+        }
+    }
+    s.series_panel = move panel
+}
+
+fn episode_info(s: State, j: u64) -> EpisodeInfo {
+    let order = s.items[j].episode_order
+    if title_for_item(s, j) is .Some(t) {
+        for ep in s.titles.titles[t].episodes {
+            if ep.order == order { return ep.clone() }
+        }
+    }
+    EpisodeInfo { order }
+}
+
+fn still_key(path: str) -> str {
+    if !is_local_media_path(path) || path.contains("\0") || path.starts_with("//") || path.starts_with("\\\\") { return "" }
+    "wide|$path"
+}
+
+fn episode_image(s: State, i: u64, info: EpisodeInfo) -> str {
+    let still = still_key(info.still)
+    if still != "" { return move still }
+    let frame = frame_path(s, s.items[i].path)
+    if frame == "" { return "" }
+    "wide|$frame"
+}
+
+fn visible_detail_artwork(s: State, mut paths: Vec<str>) {
+    let .Some(i) = s.detail else { return }
+    if i >= s.items.len() || s.locked || s.prefs.child { return }
+    if details_modal_open(s) && image_target(s.details.target) {
+        for match_ in s.details.matches {
+            let image = candidate_preview(s.details.target, match_.preview)
+            if image != "" { paths.push(move image) }
+        }
+    }
+    if s.items[i].episode == "" || s.items[i].kind != "Series" {
+        visible_cast_posters(s, mut paths)
+        return
+    }
+    if s.series_panel.details && s.series_panel.path == s.items[i].path && s.series_panel.generation == s.profile_generation {
+        visible_cast_posters(s, mut paths)
+        return
+    }
+    let groups = series_groups(s, i)
+    let panel = selected_series(s, i, groups)
+    let .Some(season) = panel.season else { return }
+    for group in groups {
+        if group.number != season { continue }
+        for n in panel.offset..std.num.min<u64>(panel.offset + EPISODES_PER_PAGE, group.files.len()) {
+            let key = episode_image(s, group.files[n], episode_info(s, group.files[n]))
+            if key != "" { paths.push(move key) }
+        }
+    }
+}
+
+priv fn series_tabs(details: bool, mut v: ui.View<Msg>) {
+    let pos = std.num.clamp<f32>(v.spring("tab", if details { 1.0 } else { 0.0 }, ui.motion.SWIFT), 0.0, 1.0)
+    let active = v.style(ui.Style { bg: .Some(ink()) })
+    let line = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
+    v.row("tabs", ui.Box { h: .Fixed(36.0), gap: 32.0 }) { mut v =>
+        for n in 0..2 {
+            let selected = (n == 1) == details
+            let label = if n == 0 { "EPISODES" } else { "DETAILS" }
+            let style = type_style(mut v, 14.0, if selected { ink() } else { muted() }, true)
+            v.row_ix(n, ui.Box { w: .Fixed(if n == 0 { 85.0 } else { 73.0 }), h: .Fill,
+                pad: ui.Insets { top: 4.0, bottom: 12.0 }, align: .Center, gap: 2.24 }) { mut v =>
+                for k in 0..label.len() { v.label_styled(label[k..k+1], style) }
+            }
+            v.on_click(.SeriesOp(.Tab(n == 1)))
+            v.describe(if selected { ui.SELECTED } else { 0u8 }, if n == 0 { "Episodes" } else { "Details" })
+        }
+    }
+    v.row("rule", ui.Box { align: .End, h: .Fixed(2.0) }) { mut v =>
+        v.rect("before", ui.Box { w: .Fixed(117.0*pos), h: .Fixed(1.0), style: line })
+        v.rect("selected", ui.Box { w: .Fixed(85.0-12.0*pos), h: .Fixed(2.0), style: active })
+        v.rect("after", ui.Box { h: .Fixed(1.0), style: line })
+    }
+    v.spacer("space", .Fill, .Fixed(24.0))
+}
+
+priv fn series_more(s: State, token: u64, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { hover_bg: .Some(white_overlay(0.12)), radius: 16.0 })
+    v.row("options", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style, align: .Center, justify: .Center }) { mut v =>
+        glyph(s, mut v, "more", "ellipsis", 18.0)
+    }
+    v.on_click(.SeriesOp(.Menu(token)))
+    v.describe(0u8, if token < 1000 { "Season options" } else { "Episode options" })
+}
+
+fn episode_still(s: State, j: u64, info: EpisodeInfo, done: bool, resume: bool, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 4.0, clip_children: true })
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.55)) })
+    let label = type_style(mut v, 12.0, muted(), false)
+    let image = poster_id(s.posters, episode_image(s, j, info))
+    v.stack("still", ui.Box { w: .Fixed(112.0), h: .Fixed(64.0), style: frame }) { mut v =>
+        if !image.is_none() { v.image("image", ui.Size { w: 112.0, h: 64.0 }, image) }
+        else if !done && !resume {
+            v.row("fallback", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("code", s.items[j].episode, label)
+            }
+        }
+        if done || resume {
+            let disk = v.style(ui.Style { bg: .Some(if done { ui.Color.from_rgb(0x059669, 1.0) } else { accent(s) }), radius: 16.0 })
+            v.row("wash", ui.Box { h: .Fill, style: dim, align: .Center, justify: .Center }) { mut v =>
+                v.row("disk", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: disk, align: .Center, justify: .Center }) { mut v =>
+                    glyph(s, mut v, "state", if done { "check" } else { "play-black" }, 16.0)
+                }
+            }
+        }
+        if resume {
+            v.col("bottom", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                progress_bar(s, s.items[j].path, 112.0, mut v)
+            }
+        }
+    }
+}
+
+priv fn series_episode(s: State, j: u64, panel: SeriesPanel, mut v: ui.View<Msg>) {
+    let item = s.items[j]
+    let ep = episode_info(s, j)
+    let done = watched(s.prefs, item.path)
+    let resume = resume_seconds(s.prefs, item.path) > 0
+    let label = type_style(mut v, 14.0, ink(), true)
+    let note = type_style(mut v, 12.0, muted(), false)
+    let badge = type_style(mut v, 11.0, accent(s), true)
+    let name = if item.episode_title != "" { item.episode_title.clone() }
+        else if ep.title != "" { ep.title.clone() } else { "Episode ${ep.order % 1000}" }
+    let title = "${item.episode} - $name"
+    let row = v.style(ui.Style { hover_bg: .Some(white_overlay(0.08)) })
+    let divider = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
+    let reveal = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter) })
+    v.col_ix(j, ui.Box { style: reveal }) { mut v =>
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: divider })
+        v.row("episode", ui.Box { align: .Center, pad: ui.Insets { right: 16.0 } }) { mut v =>
+            v.row("play", ui.Box { w: .Fill, style: row, gap: 16.0, pad: ui.Insets.all(16.0), align: .Center }) { mut v =>
+                episode_still(s, j, ep, done, resume, mut v)
+                v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text_box("title", title, .Fill, .Fixed(20.0), label)
+                        if resume { v.text("resume", "RESUME", badge) }
+                        if ep.air_date != "" { v.text("date", ep.air_date, note) }
+                    }
+                    v.row("body", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let summary = if ep.summary == "" { "No episode description available." } else { ep.summary.clone() }
+                        v.text_box("summary", summary, .Fill, .Fixed(36.0), note)
+                        if s.prefs.layout.show_ratings && ep.rating > 0 { v.text("rating", "★ ${rating_text(ep.rating)}", badge) }
+                    }
+                }
+            }
+            v.on_click(.Play(j))
+            v.describe(0u8, if resume { "Resume $title" } else { "Play $title" })
+            series_more(s, 1000 + j, mut v)
+        }
+        if panel.menu is .Some(n) && n == 1000 + j {
+            v.row("actions", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, bottom: 12.0 } }) { mut v =>
+                if s.prefs.child { action(s, mut v, "open", "Select episode", false, .Detail(j)) }
+                else { action(s, mut v, "open", "Episode details", false, .SeriesOp(.Open(j))) }
+                action(s, mut v, "seen", if done { "Mark unwatched" } else { "Mark watched" }, false, .Watched(j))
+                if resume { action(s, mut v, "restart", "Start over", false, .Restart(j)) }
+            }
+        }
+    }
+}
+
+priv fn season_card(s: State, group: SeasonGroup, panel: SeriesPanel, mut v: ui.View<Msg>) {
+    let season = group.number
+    let name = if season == 0 { "Specials" } else { "Season $season" }
+    let expanded = panel.season is .Some(n) && n == season
+    let target = season_target(s, group)
+    let frame = v.style(ui.Style { bg: .Some(white_overlay(0.07)), radius: 8.0, clip_children: true })
+    let heading = type_style(mut v, 16.0, ink(), false)
+    let label = type_style(mut v, 14.0, muted(), false)
+    let count = group.files.len()
+    let count_text = if count == 1 { "1 episode" } else { "$count episodes" }
+    v.col_ix(season, ui.Box { style: frame }) { mut v =>
+        v.row("header", ui.Box { align: .Center, pad: ui.Insets { right: 16.0 }, gap: 6.0, h: .Fixed(56.0) }) { mut v =>
+            v.row("toggle", ui.Box { h: .Fill, w: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0 }, align: .Center }) { mut v =>
+                glyph(s, mut v, "indicator", if expanded { "chevron-down" } else { "chevron-right" }, 16.0)
+                v.text("title", name, heading)
+                v.text("count", count_text, label)
+            }
+            v.on_click(.SeriesOp(.Season(season)))
+            v.describe(0u8, if expanded { "Collapse $name" } else { "Expand $name" })
+            if !s.prefs.child { series_more(s, season, mut v) }
+            let done = target is .None
+            let fill = if done { ui.Color.from_rgb(0x047857, 1.0) } else { accent(s) }
+            let play = v.style(ui.Style { radius: 14.0, bg: .Some(fill) })
+            let text = type_style(mut v, 12.0, if done { ink() } else { black() }, true)
+            let resume = if target is .Some(j) { resume_seconds(s.prefs, s.items[j].path) > 0 } else { false }
+            let title = if done { "Completed" } else if resume { "Resume" } else { "Play" }
+            v.row("play", ui.Box { w: .Hug, h: .Fixed(28.0), style: play, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 4.0 }) { mut v =>
+                glyph(s, mut v, "icon", if done { "check" } else { "play-black" }, 13.0)
+                v.text("title", title, text)
+            }
+            if target is .Some(j) { v.on_click(.Play(j)); v.describe(0u8, "$title $name") }
+        }
+        if !s.prefs.child && panel.menu is .Some(n) && n == season {
+            v.row("commands", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, bottom: 12.0 } }) { mut v =>
+                action(s, mut v, "watched", "Mark season watched", false, .SeriesOp(.Mark(season, true)))
+                action(s, mut v, "unwatched", "Mark season unwatched", false, .SeriesOp(.Mark(season, false)))
+            }
+        }
+        if expanded {
+            let start = if panel.offset < count { panel.offset } else { 0u64 }
+            let end = std.num.min<u64>(count, start + EPISODES_PER_PAGE)
+            if count > EPISODES_PER_PAGE {
+                v.row("pages", ui.Box { pad: ui.Insets.xy(16.0, 8.0), align: .Center, gap: 12.0 }) { mut v =>
+                    v.text("range", "${start + 1}–$end of $count", label)
+                    v.space()
+                    if start >= EPISODES_PER_PAGE {
+                        action(s, mut v, "earlier", "Earlier episodes", false, .SeriesOp(.Page(start - EPISODES_PER_PAGE)))
+                    }
+                    if end < count { action(s, mut v, "later", "More episodes", false, .SeriesOp(.Page(end))) }
+                }
+            }
+            for n in start..end { series_episode(s, group.files[n], panel, mut v) }
+        }
+    }
+}
+
+fn title_sections(s: State, i: u64, mut v: ui.View<Msg>) {
+    if s.locked || !child_item(s, i) { return }
+    if s.items[i].kind != "Series" || s.items[i].episode == "" {
+        if !s.prefs.child { details_panel(s, mut v) }
+        return
+    }
+    let groups = series_groups(s, i)
+    let panel = selected_series(s, i, groups)
+    v.col("series", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v =>
+        if !s.prefs.child { series_tabs(panel.details, mut v) }
+        let reveal = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter) })
+        if panel.details && !s.prefs.child {
+            v.col("info", ui.Box { style: reveal }) { mut v => details_panel(s, mut v) }
+        } else {
+            v.col("seasons", ui.Box { gap: 8.0, style: reveal }) { mut v =>
+                if show_news(s, i) is .Some(news) {
+                    let label = type_style(mut v, 14.0, muted(), false)
+                    if news.next.len() > 0 {
+                        let ep = news.next[0]
+                        v.text("next", "Next episode    S${ep.order / 1000} E${ep.order % 1000}    ${ep.air_date}    ${ep.title}", label)
+                    }
+                    if news.missing.len() > 0 {
+                        let ep = news.missing[0]
+                        let count = news.missing.len()
+                        let more = if count > 1 { " and ${count - 1} more" } else { "" }
+                        v.text("missing", "Missing    S${ep.order / 1000} E${ep.order % 1000}$more", label)
+                    }
+                }
+                for group in groups { season_card(s, group, panel, mut v) }
+            }
+        }
+    }
+}

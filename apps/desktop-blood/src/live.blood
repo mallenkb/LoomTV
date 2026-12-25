@@ -1,0 +1,455 @@
+namespace loom
+
+// Live TV sources. Preferences keep a name, an icon and counts. The playlist and
+// guide links often hold a password, so only the Keychain has them.
+@derive(std.Json)
+pub struct LiveSource {
+    id: str
+    name: str = ""
+    icon: str = "general"
+    path: str = ""
+    guide_path: str = ""
+    channels: u64 = 0
+    insecure: u64 = 0
+    invalid: u64 = 0
+    programs: u64 = 0
+    refreshed: u64 = 0
+    error: str = ""
+    warning: str = ""
+    guide: bool = false
+}
+
+// The import step fills one of these per source it finds.
+@derive(std.Json)
+struct LiveImport { name: str = "", playlist: str = "", guide: str = "", icon: str = "general" }
+
+struct LiveEditor {
+    open: bool = false
+    id: str = ""
+    name: str = ""
+    playlist: str = ""
+    guide: str = ""
+    path: str = ""
+    guide_path: str = ""
+    icon: str = "general"
+    adding: bool = false
+    busy: bool = false
+    removing: bool = false
+    error: str = ""
+}
+
+@derive(std.Json)
+struct LiveCount { id: str = "", working: u64 = 0, hidden: u64 = 0, waiting: u64 = 0 }
+@derive(std.Json)
+struct LiveProgress { id: str = "", checked: u64 = 0, total: u64 = 0 }
+
+struct LiveLine { y: f32, h: f32, start: u64, count: u64, title: bool }
+
+@derive(Copy, Eq)
+enum LiveAsk { Nothing, Channels, States, Programs, Find }
+
+struct LiveState {
+    vault: Vault = Vault {}
+    editor: LiveEditor = LiveEditor {}
+    source: str = ""
+    loaded: str = ""
+    failed: bool = false
+    queue: Vec<str> = []
+    forgotten: Vec<str> = []
+    refreshing: str = ""
+    guide_stage: bool = false
+    asking: LiveAsk = .Nothing
+    states: str = ""
+    want_states: bool = false
+    counts: Vec<LiveCount> = []
+    progress: LiveProgress = LiveProgress {}
+    checking: bool = false
+    check_after: u64 = 0
+    check_age: u64 = 1800
+    check_only: str = ""
+    polled: u64 = 0
+    unchecked: bool = false
+    matches: Vec<u64> = []
+    lines: Vec<LiveLine> = []
+    columns: u64 = 0
+    scroll: f32 = 0.0
+    height: f32 = 900.0
+    asked: Map<str, bool> = Map.new<str, bool>()
+    asked_until: u64 = 0
+    window_keys: Vec<str> = []
+    art: Map<str, str> = Map.new<str, str>()
+    art_busy: bool = false
+    found: Map<str, bool> = Map.new<str, bool>()
+    find: str = ""
+    finding: str = ""
+    guide_from: u64 = 0
+}
+
+enum LiveOp {
+    Open(str), Add, Edit(str), Close, Name(str), Playlist(str), Guide(str), Icon(str), File, GuideFile
+    Save, Refresh(str), AskRemove, Remove(str), Move(str, bool), Check(str)
+    Search(str), Earlier, Later, Now
+}
+
+@derive(std.Json)
+struct LiveRequest {
+    cmd: str
+    dir: str
+    key: str = ""
+    id: str = ""
+    ids: Vec<str> = []
+    url: str = ""
+    path: str = ""
+    guide_path: str = ""
+    guide: str = ""
+    count: u64 = 0
+    fresh: u64 = 0
+    keys: Vec<str> = []
+    from: u64 = 0
+    to: u64 = 0
+    query: str = ""
+    now: u64 = 0
+}
+@derive(std.Json)
+struct PlaylistReply { error: str = "", channels: u64 = 0, insecure: u64 = 0, invalid: u64 = 0, guide: bool = false, refreshed: u64 = 0 }
+@derive(std.Json)
+struct GuideReply { error: str = "", entries: u64 = 0, warning: str = "" }
+@derive(std.Json)
+struct LiveRow { k: str, n: str, v: str = "", g: str = "", x: str = "", e: str = "", l: str = "", b: bool = false, u: str, p: bool = false }
+@derive(std.Json)
+struct LoadReply { error: str = "", missing: bool = false, channels: Vec<LiveRow> = [], states: str = "", guide: bool = false }
+@derive(std.Json)
+struct StateReply { error: str = "", states: str = "", sources: Vec<LiveCount> = [], progress: Option<LiveProgress> = .None }
+@derive(std.Json)
+struct GuideRow { start: u64, end: u64, title: str, about: str = "" }
+@derive(std.Json)
+struct WindowReply { error: str = "", rows: Vec<Vec<GuideRow>> = [] }
+@derive(std.Json)
+struct FindReply { error: str = "", keys: Vec<str> = [] }
+@derive(std.Json)
+struct HealthReply { error: str = "", unavailable: bool = false, transient: u64 = 0, checked: u64 = 0 }
+
+const LIVE_STOPPED: str = "The refresh stopped before it finished. Try again."
+const LIVE_LIMIT: u64 = 24
+
+fn live_index(p: Preferences, id: str) -> Option<u64> {
+    for i in 0..p.live_sources.len() { if p.live_sources[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn live_name(source: LiveSource) -> str {
+    let name = source.name.trim()
+    let lower = std.text.lower(name)
+    if lower is "" | "index" | "index.m3u" | "index.m3u8" | "index.txt" { "IPTV" } else { name.clone() }
+}
+
+fn live_title(s: State) -> str {
+    if live_index(s.prefs, s.hub.live.source) is .Some(i) { return live_name(s.prefs.live_sources[i]) }
+    "Live TV"
+}
+
+fn valid_live_sources(sources: Vec<LiveSource>) -> bool {
+    if sources.len() > LIVE_LIMIT { return false }
+    let ids = Map.new<str, bool>()
+    for source in sources {
+        if ids.contains(source.id) { return false }
+        ids.insert(source.id.clone(), true)
+        if source.id == "" || source.id.len() > 40 || source.name.len() > 240 { return false }
+        for i in 0..source.id.len() {
+            let c = source.id.byte(i)
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') { return false }
+        }
+        if source.path != "" && !local_path(source.path) { return false }
+        if source.guide_path != "" && !local_path(source.guide_path) { return false }
+    }
+    true
+}
+
+fn live_new_id() -> str needs { MediaHost } {
+    provide { std.mem.Arena } {
+        let bytes: [u8] = std.slice.new<u8>(12, 0u8)
+        if MediaHost.random(mut bytes) != 1 { return "" }
+        hex_text(bytes)
+    }
+}
+
+// Earlier versions remembered playlist files by path. Each becomes a source.
+fn migrate_playlists(mut s: State) -> bool needs { MediaHost } {
+    if s.prefs.playlist == "" && s.prefs.playlists.len() == 0 { return false }
+    let files = std.mem.replace(mut s.prefs.playlists, Vec.new<str>())
+    let current = std.mem.replace(mut s.prefs.playlist, "")
+    files.retain(|path: str| -> bool { path != current })
+    if current != "" { files.insert(0, move current) ?? () }
+    for path in files {
+        if !local_path(path) { continue }
+        let known = false
+        for source in s.prefs.live_sources { if source.path == path { known = true; break } }
+        if known { continue }
+        let id = live_new_id()
+        if id == "" || s.prefs.live_sources.len() >= LIVE_LIMIT {
+            s.prefs.playlists.push(path.clone())
+            continue
+        }
+        s.hub.live.queue.push(id.clone())
+        s.prefs.live_sources.push(LiveSource { id: move id, name: file_stem(media_name(path)), path: path.clone() })
+    }
+    true
+}
+
+// Playlist and guide links go straight to the Keychain. Returns how many sources
+// were added. A link that is already saved for this profile is skipped.
+fn add_live_sources(mut s: State, items: Vec<LiveImport>) -> u64 needs { MediaHost, std.sys.Env, std.sys.Fs } {
+    if s.locked || s.prefs.child || items.len() == 0 { return 0 }
+    if !open_vault(mut s.hub.live.vault) { s.status = VAULT_REFUSED; return 0 }
+    let added = Vec.new<LiveSource>()
+    for item in items {
+        if s.prefs.live_sources.len() + added.len() >= LIVE_LIMIT { break }
+        if !media_https(item.playlist) || (item.guide != "" && !media_https(item.guide)) { continue }
+        let known = false
+        for secret in s.hub.live.vault.secrets.live {
+            if secret.playlist != item.playlist { continue }
+            if live_index(s.prefs, secret.id) is .Some(_) { known = true }
+            for other in added { if other.id == secret.id { known = true } }
+        }
+        let id = live_new_id()
+        if known || id == "" { continue }
+        put_source(mut s.hub.live.vault, SecretSource { id: id.clone(), playlist: item.playlist.clone(), guide: item.guide.clone() })
+        added.push(LiveSource { id: move id, name: clip_name(item.name), icon: item.icon.clone() })
+    }
+    if added.len() == 0 { return 0 }
+    if !save_vault(mut s.hub.live.vault) {
+        s.hub.live.vault = Vault {}
+        s.status = VAULT_UNSAVED
+        return 0
+    }
+    let next = s.prefs.clone()
+    for source in added { next.live_sources.push(source.clone()) }
+    if !save_preferences(next) {
+        for source in added { put_source(mut s.hub.live.vault, SecretSource { id: source.id.clone() }) }
+        let _ = save_vault(mut s.hub.live.vault)
+        s.status = "Could not save the imported sources. Check access to the preferences folder."
+        return 0
+    }
+    s.prefs = move next
+    for source in added { s.hub.live.queue.push(source.id.clone()) }
+    added.len()
+}
+
+fn clip_name(name: str) -> str {
+    let text = name.trim()
+    text[..text.floor_char_boundary(std.num.min<u64>(60, text.len()))].clone()
+}
+
+// Links that no profile uses any more are dropped the next time the vault is saved.
+fn prune_vault(mut s: State) {
+    let live = Map.new<str, bool>()
+    let addons = Map.new<str, bool>()
+    for source in s.prefs.live_sources { live.insert(source.id.clone(), true) }
+    for addon in s.prefs.addons { addons.insert(addon.id.clone(), true) }
+    for other in s.prefs.others {
+        for source in other.live_sources { live.insert(source.id.clone(), true) }
+        for addon in other.addons { addons.insert(addon.id.clone(), true) }
+    }
+    s.hub.live.vault.secrets.live.retain(|item: SecretSource| -> bool { live.contains(item.id) })
+    s.hub.live.vault.secrets.addons.retain(|item: SecretAddon| -> bool { addons.contains(item.id) })
+}
+
+// The key encrypts the channel lists on disk, because stream links repeat the password.
+fn live_key(mut s: State) -> str needs { MediaHost } {
+    if !open_vault(mut s.hub.live.vault) { return "" }
+    if s.hub.live.vault.secrets.key == "" && !save_vault(mut s.hub.live.vault) {
+        s.hub.live.vault = Vault { refused: true }
+        return ""
+    }
+    s.hub.live.vault.secrets.key.clone()
+}
+
+fn live_clock() -> u64 needs { MediaHost } {
+    let now = MediaHost.poll(2)
+    if now > 0 { now.to_u64() } else { 0u64 }
+}
+
+// Channels
+
+fn clear_channels(mut s: State) {
+    s.hub.channels.clear()
+    s.hub.guide = Guide { now: s.hub.guide.now, sort: s.hub.guide.sort }
+    s.hub.filter = ""
+    s.hub.favorites = false
+    s.hub.live.loaded = ""
+    s.hub.live.states = ""
+    s.hub.live.scroll = 0.0
+    s.hub.live.asked = Map.new<str, bool>()
+    s.hub.live.found = Map.new<str, bool>()
+    s.hub.live.find = ""
+    s.hub.live.finding = ""
+    s.hub.live.guide_from = 0
+    s.hub.channel_page = 0
+    refresh_matches(mut s.hub, s.prefs)
+}
+
+fn apply_channels(mut s: State, move reply: LoadReply) {
+    let filter = s.hub.filter.clone()
+    clear_channels(mut s)
+    s.hub.filter = move filter
+    let channels = Vec.new<HubEntry>()
+    let i: u64 = 0
+    for row in move reply.channels {
+        channels.push(HubEntry {
+            name: row.n.clone(), info: row.g.clone(), station: row.v.clone(), id: row.e.clone(), url: row.u.clone(), key: row.k.clone(), text: row.x.clone(),
+            logo: row.l.clone(), geo_blocked: row.b, listed: row.p, health: channel_state(reply.states, i)
+        })
+        i += 1
+    }
+    s.hub.channels = move channels
+    s.hub.live.states = move reply.states
+    index_channels(mut s.hub)
+    if reply.guide {
+        s.hub.guide.schedule = .Some(Schedule { programs: [] })
+        s.hub.live.find = s.hub.filter.clone()
+    }
+    refresh_matches(mut s.hub, s.prefs)
+}
+
+fn channel_state(states: str, i: u64) -> u8 {
+    if i >= states.len() { return 0 }
+    let c = states.byte(i)
+    if c == '1' { 1 } else if c == '2' { 2 } else { 0 }
+}
+
+fn apply_states(mut s: State, states: str) -> bool {
+    if states == "" || states == s.hub.live.states || states.len() != s.hub.channels.len() { return false }
+    for i in 0..s.hub.channels.len() { s.hub.channels[i].health = channel_state(states, i) }
+    s.hub.live.states = states.clone()
+    refresh_matches(mut s.hub, s.prefs)
+    true
+}
+
+// Filter, search and layout work happens here, once per change. Drawing only
+// looks at the rows on screen.
+fn refresh_matches(mut hub: MediaHub, prefs: Preferences) {
+    let matches = match_channels(hub, prefs)
+    hub.live.matches = move matches
+    let columns = if hub.live.columns == 0 { 1u64 } else { hub.live.columns }
+    let lines = live_lines(hub, columns)
+    hub.live.lines = move lines
+}
+
+fn live_lines(hub: MediaHub, columns: u64) -> Vec<LiveLine> {
+    let lines = Vec.new<LiveLine>()
+    let matches = hub.live.matches
+    let y: f32 = 0.0
+    let start: u64 = 0
+    while start < matches.len() {
+        let end = matches.len()
+        if hub.guide.sort == 0 {
+            let title = channel_category(hub.channels[matches[start]].info)
+            end = start + 1
+            while end < matches.len() && channel_category(hub.channels[matches[end]].info) == title { end += 1 }
+            if start > 0 { y += 12.0 }
+            lines.push(LiveLine { y, h: 20.0, start, count: 0, title: true })
+            y += 32.0
+        }
+        while start < end {
+            let count = std.num.min<u64>(columns, end - start)
+            let tall = false
+            for n in start..start + count { if hub.channels[matches[n]].listed { tall = true } }
+            let h: f32 = if tall { 131.0 } else { 76.0 }
+            lines.push(LiveLine { y, h, start, count, title: false })
+            y += h + 12.0
+            start += count
+        }
+    }
+    move lines
+}
+
+// The lines that touch the window, with some room above and below.
+fn live_window(lines: Vec<LiveLine>, scroll: f32, height: f32) -> (u64, u64) {
+    let top = scroll - 900.0
+    let bottom = scroll + height + 900.0
+    let low: u64 = 0
+    let high = lines.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if lines[mid].y + lines[mid].h < top { low = mid + 1 } else { high = mid }
+    }
+    let end = low
+    while end < lines.len() && lines[end].y < bottom { end += 1 }
+    (low, end)
+}
+
+fn live_columns(width: f32) -> u64 { std.num.max<u64>(1, ((width + 12.0) / 252.0).to_u64()) }
+
+fn live_on_screen(s: State) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    let live = s.hub.live
+    let (first, end) = live_window(live.lines, live.scroll, live.height)
+    for at in first..end {
+        for n in live.lines[at].start..live.lines[at].start + live.lines[at].count { found.push(live.matches[n]) }
+    }
+    move found
+}
+
+// The runner calls this with the page's scroll offset and the window size.
+fn live_viewport(mut s: State, scroll: f32, w: f32, h: f32) -> bool {
+    if s.page != .Live || w <= 0.0 { return false }
+    let columns = live_columns(std.num.max<f32>(104.0, w - sidebar_width(s) - 2.0 * live_frame_inset(s, w)))
+    let moved = scroll - s.hub.live.scroll
+    if columns == s.hub.live.columns && h == s.hub.live.height && moved < 200.0 && moved > -200.0 { return false }
+    s.hub.live.scroll = scroll
+    s.hub.live.height = h
+    if columns != s.hub.live.columns {
+        s.hub.live.columns = columns
+        let lines = live_lines(s.hub, columns)
+        s.hub.live.lines = move lines
+    }
+    true
+}
+
+priv fn live_frame_inset(s: State, w: f32) -> f32 {
+    let inset = std.num.clamp<f32>(0.026 * w, 32.0, 56.0)
+    std.num.max<f32>(2.0 * inset, (w - sidebar_width(s) - 1440.0) / 2.0)
+}
+
+fn player_channel_rows(s: State) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    if current_player_channel(s) is .None { return move rows }
+    if s.hub.guide.lineup.len() == 0 { return matching_channels(s) }
+    for i in s.hub.guide.lineup { if i < s.hub.channels.len() { rows.push(i) } }
+    move rows
+}
+
+fn live_player_visible(s: State) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    if current_player_channel(s) is .Some(current) {
+        if current < s.hub.channels.len() { rows.push(current) }
+        if s.player.section == 9 || s.player.section == 10 {
+            let list = player_list(s)
+            for i in list.rows { if i != current { rows.push(i) } }
+        }
+    }
+    move rows
+}
+
+// Logos
+
+fn live_logos(s: State) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if s.locked || s.prefs.child { return move paths }
+    let seen = Map.new<str, bool>()
+    let indices = if s.playing != "" { live_player_visible(s) } else { live_on_screen(s) }
+    for i in indices {
+        let url = s.hub.channels[i].logo
+        if url == "" || seen.contains(url) { continue }
+        seen.insert(url.clone(), true)
+        if s.hub.live.art.get_cloned(url) is .Some(path) { if path != "" { paths.push("chan|$path") } }
+    }
+    move paths
+}
+
+fn channel_logo(s: State, i: u64) -> ui.ImageId {
+    if s.hub.live.art.get_cloned(s.hub.channels[i].logo) is .Some(path) {
+        if path != "" { return poster_id(s.posters, "chan|$path") }
+    }
+    ui.ImageId.none()
+}

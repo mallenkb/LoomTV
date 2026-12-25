@@ -1,0 +1,54 @@
+namespace loom
+
+priv fn menu_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Transport(.Section(i)) => s.player.section = i
+        .Transport(.SelectTrack(subtitle, id)) => s.status = if subtitle { "sub $id" } else { "audio $id" }
+        .Captions(.Load(_, i)) => s.status = "file $i"
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+test "player tray scrolls long tracks independently of its fixed tabs and closes" {
+    let s = addon_fixture()
+    s.player.section = 1
+    s.player.running = true
+    for i in 0..30 {
+        s.player.audio.push(PlaybackTrack { id: i + 8, selected: i == 2, name: "An extremely long audio track name that should stay inside the tray $i" })
+        s.player.subtitles.push(PlaybackTrack { id: i + 40, selected: false, name: "Subtitle $i", language: "eng" })
+    }
+    let root = ui.key("settings").child("tray")
+    let header = root.child("header")
+    let close = header.child("heading").child("close")
+    let audio = root.child("body-1-false").child("tracks").child("list").child("track-8")
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 360.0, 252.0)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, player_settings)
+    let .Some(initial) = scene.rect_of(audio) else { assert false; return }
+    let .Some(start) = scene.rect_of(close) else { assert false; return }
+    scene.input_with(mut s, .Wheel { x: 170.0, y: 220.0, dy: initial.y - 146.0 }, player_settings, menu_probe)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, player_settings)
+    let .Some(after) = scene.rect_of(close) else { assert false; return }
+    assert start.y == after.y && scene.scroll_of(root.child("body-1-false")) > 0.0
+    let .Some(row) = scene.rect_of(audio) else { assert false; return }
+    assert row.x >= 20.0 && row.x + row.w <= 340.5 && row.y < 252.0
+    scene.input_with(mut s, .Activate { id: audio }, player_settings, menu_probe)
+    assert s.status == "audio 8"
+    scene.input_with(mut s, .Activate { id: header.child("tabs").child("video") }, player_settings, menu_probe)
+    assert s.player.section == 0
+    scene.input_with(mut s, .Activate { id: close }, player_settings, menu_probe)
+    assert s.player.section == PLAYER_BAR
+}
+
+test "video picture commands are bounded and child profiles keep playback restrictions" {
+    assert picture_command(.Aspect(2)).contains("16:9")
+    assert picture_command(.Crop(0)).contains("remove")
+    assert picture_command(.Crop(4)).contains("21/9")
+    assert picture_command(.Rotation(3)).contains("270")
+    assert picture_command(.Rotation(4)) == "" && picture_command(.Aspect(6)) == "" && picture_command(.Crop(6)) == ""
+    let s = addon_fixture()
+    s.prefs.child = true
+    assert !profile_permits(s, .Transport(.Picture(.Crop(2))))
+    assert !profile_permits(s, .Transport(.AudioOff))
+}

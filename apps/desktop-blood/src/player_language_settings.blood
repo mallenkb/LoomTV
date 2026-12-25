@@ -1,0 +1,81 @@
+namespace loom
+
+enum LanguageAction { Edit(bool), Query(str), Save, Automatic(bool), Off, Cancel }
+
+fn playback_language_label(pref: Option<PlaybackPreference>) -> str {
+    let .Some(track) = pref else { return "Automatic" }
+    if !track.enabled { return "Off" }
+    if track.language != "" && track.title != "" { return "${track.language} · ${track.title}" }
+    if track.language != "" { return track.language.clone() }
+    if track.title != "" { return track.title.clone() }
+    "Automatic"
+}
+
+fn change_playback_language(mut s: State, move choice: LanguageAction) -> bool {
+    if s.prefs.child || s.locked { return false }
+    let changed = false
+    match move choice {
+        .Edit(subtitle) => {
+            s.settings.language_edit = if subtitle { 2 } else { 1 }
+            s.settings.language_input = ""
+            if subtitle && s.prefs.subtitle_preference is .Some(pref) { s.settings.language_input = pref.language.clone() }
+            if !subtitle && s.prefs.audio_preference is .Some(pref) { s.settings.language_input = pref.language.clone() }
+            return false
+        }
+        .Query(text) => {
+            if text.len() <= 48 { s.settings.language_input = move text }
+            return false
+        }
+        .Save => {
+            if s.settings.language_edit == 0 { return false }
+            let input = s.settings.language_input.trim()
+            let code = language_code(input)
+            let valid = code.len() >= 2 && code.len() <= 3 && preference_field(input) != ""
+            for i in 0..code.len() { if code.byte(i) < 'a' || code.byte(i) > 'z' { valid = false } }
+            if !valid {
+                s.status = "Enter a language code such as en, eng or ja."
+                return false
+            }
+            let pref = PlaybackPreference { enabled: true, language: input.clone() }
+            if s.settings.language_edit == 2 { s.prefs.subtitle_preference = .Some(move pref) }
+            else { s.prefs.audio_preference = .Some(move pref) }
+            changed = true
+        }
+        .Automatic(subtitle) => {
+            if subtitle { s.prefs.subtitle_preference = .None } else { s.prefs.audio_preference = .None }
+            changed = true
+        }
+        .Off => { s.prefs.subtitle_preference = .Some(PlaybackPreference { enabled: false }); changed = true }
+        .Cancel => {}
+    }
+    s.settings.language_edit = 0
+    s.settings.language_input = ""
+    changed
+}
+
+fn playback_language_row(s: State, subtitle: bool, mut v: ui.View<Msg>) {
+    let kind: u64 = if subtitle { 2 } else { 1 }
+    let name = if subtitle { "Subtitles" } else { "Audio" }
+    let label = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    v.row(if subtitle { "caption-default" } else { "audio-default" }, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("label", name, label)
+        if s.settings.language_edit == kind {
+            text_input(mut v, "language", "Language code, e.g. en or ja", s.settings.language_input, .Fill, 40.0, .Form,
+                |move text| .Settings(.Language(.Query(move text))))
+            v.on_key(.Enter, ui.Mods {}, .Settings(.Language(.Save)))
+            v.on_key(.Escape, ui.Mods {}, .Settings(.Language(.Cancel)))
+            action(s, mut v, "save", "Save", true, .Settings(.Language(.Save)))
+            action(s, mut v, "cancel", "Cancel", false, .Settings(.Language(.Cancel)))
+        } else {
+            let title = if subtitle { playback_language_label(s.prefs.subtitle_preference) }
+                else { playback_language_label(s.prefs.audio_preference) }
+            v.text_box("preference", title, .Fill, .Fixed(20.0), soft)
+            action(s, mut v, "change", "Language", false, .Settings(.Language(.Edit(subtitle))))
+            if title != "Automatic" {
+                action(s, mut v, "reset", "Automatic", false, .Settings(.Language(.Automatic(subtitle))))
+            }
+            if subtitle && title != "Off" { action(s, mut v, "off", "Off", false, .Settings(.Language(.Off))) }
+        }
+    }
+}

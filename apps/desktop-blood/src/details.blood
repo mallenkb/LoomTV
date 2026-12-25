@@ -1,0 +1,908 @@
+namespace loom
+
+@derive(std.Json)
+struct DetailsMatch { title: str, year: str, id: str, summary: str = "", preview: str = "" }
+
+@derive(std.Json)
+struct DetailsMatches { matches: Vec<DetailsMatch> }
+
+@derive(std.Json)
+struct DetailsArtwork { path: str }
+
+@derive(std.Json)
+struct DetailsError { error: str }
+
+@derive(std.Json)
+struct DetailsRequest {
+    target: str = ""
+    tmdb: str = "", tvdb: str = "", imdb: str = ""
+    operation: str, kind: str, provider: str = "cinemeta", query: str = "", id: str = "", folder: str = "", portraits: bool = false, seasons: Vec<u64> = []
+}
+
+struct Details {
+    target: str = ""
+    draft: str = ""
+    manual: bool = false
+    running: bool = false
+    provider: str = "cinemeta"
+    tmdb_ready: bool = false
+    omdb_ready: bool = false
+    tvdb_ready: bool = false
+    key: str = ""
+    query: str = ""
+    id: str = ""
+    operation: str = ""
+    notice: str = ""
+    matches: Vec<DetailsMatch> = []
+}
+
+enum DetailsAction { Enrich(str), Candidates(str), Manual, Description(str), SaveDescription, ChooseImage, RefreshMissing, Open, Provider(str), Attribution, Query(str), Search, Select(u64, bool), Poster, Backdrop, Logo, Trailer, ToggleLock, Cancel }
+
+fn details_slot(operation: str) -> u64 {
+    if operation == "ratings" || operation == "poster" || operation == "backdrop" || operation == "logo" { SLOT_DETAILS_ART } else { SLOT_DETAILS }
+}
+
+priv fn provider_name(provider: str) -> str {
+    if provider == "fanart" || provider == "mdblist" { return provider_label(provider) }
+    if provider == "tvdb" { return "TheTVDB" }
+    if provider == "tmdb" { return "TMDB" }
+    if provider == "omdb" { return "OMDb" }
+    if provider == "tvmaze" { "TVmaze" } else { "Cinemeta" }
+}
+
+fn valid_tvmaze(id: str) -> bool {
+    if id == "" || id.len() > 10 || id.byte(0) == '0' { return false }
+    for n in 0..id.len() {
+        if id.byte(n) < '0' || id.byte(n) > '9' { return false }
+    }
+    true
+}
+
+priv fn details_provider(info: TitleInfo) -> str {
+    if info.metadata_source == "tvdb" && info.kind == "Series" { return "tvdb" }
+    if info.metadata_source == "tmdb" || info.metadata_source == "omdb" || info.metadata_source == "cinemeta" {
+        return info.metadata_source.clone()
+    }
+    if info.kind == "Series" && valid_tvmaze(info.tvmaze) { return "tvmaze" }
+    if info.imdb == "" && valid_tvmaze(info.tmdb) { return "tmdb" }
+    if info.kind == "Series" && info.imdb == "" && valid_tvmaze(info.tvdb) { return "tvdb" }
+    "cinemeta"
+}
+
+fn details_id(info: TitleInfo, provider: str) -> str {
+    if provider == "tvdb" && info.kind == "Series" && valid_tvmaze(info.tvdb) { return info.tvdb.clone() }
+    if provider == "tvmaze" && info.kind == "Series" && valid_tvmaze(info.tvmaze) { return info.tvmaze.clone() }
+    if provider == "tmdb" && valid_tvmaze(info.tmdb) { return info.tmdb.clone() }
+    if provider == "cinemeta" || provider == "omdb" { return info.imdb.clone() }
+    ""
+}
+
+fn details_source_ready(d: Details, series: bool, provider: str) -> bool {
+    provider == "cinemeta" || (provider == "tvmaze" && series) || (provider == "tvdb" && series && d.tvdb_ready) ||
+        (provider == "tmdb" && d.tmdb_ready) || (provider == "omdb" && d.omdb_ready)
+}
+
+fn change_provider(mut d: Details, series: bool, provider: str) {
+    if d.running || d.provider == provider || !details_source_ready(d, series, provider) { return }
+    // A provider change keeps the edited search, never the old selection.
+    d = Details { target: d.target.clone(), draft: d.draft.clone(), key: d.key.clone(), query: d.query.clone(), provider: provider.clone(), tmdb_ready: d.tmdb_ready, omdb_ready: d.omdb_ready, tvdb_ready: d.tvdb_ready }
+}
+
+fn details_match_id(info: TitleInfo, job: Details) -> bool {
+    job.id != "" && details_provider(info) == job.provider && details_id(info, job.provider) == job.id
+}
+
+fn same_title_match(info: TitleInfo, old: TitleInfo) -> bool {
+    if info.kind != old.kind { return false }
+    if valid_tvmaze(info.tvdb) && valid_tvmaze(old.tvdb) { return info.tvdb == old.tvdb }
+    if valid_tvmaze(info.tmdb) && valid_tvmaze(old.tmdb) { return info.tmdb == old.tmdb }
+    if valid_tvmaze(info.tvmaze) && valid_tvmaze(old.tvmaze) { return info.tvmaze == old.tvmaze }
+    if valid_tvmaze(info.mal) && valid_tvmaze(old.mal) { return info.mal == old.mal }
+    if valid_tvmaze(info.anilist) && valid_tvmaze(old.anilist) { return info.anilist == old.anilist }
+    info.imdb != "" && info.imdb == old.imdb
+}
+
+fn missing_artwork(info: TitleInfo, item: Media, operation: str) -> bool {
+    let provider = details_provider(info)
+    if details_id(info, provider) == "" || (provider == "omdb" && operation == "backdrop") { return false }
+    if operation == "logo" { return (provider == "tmdb" || provider == "tvdb") && item.logo == "" && info.logo == "" }
+    if operation == "backdrop" { return item.backdrop == "" && info.backdrop == "" }
+    operation == "poster" && item.poster == "" && info.poster == ""
+}
+
+// Recheck sidecars and the match after the worker returns. A scan or manual
+// edit may have supplied artwork while the request was in flight.
+fn attach_artwork(mut info: TitleInfo, item: Media, job: Details, folder: str, path: str) -> bool {
+    if job.provider == "fanart" {
+        if fanart_id(info) != job.id || !needs_fanart(info, item, job.operation) { return false }
+    } else if !details_match_id(info, job) || !missing_artwork(info, item, job.operation) { return false }
+    if !valid_artwork_download(job, folder, path) { return false }
+    if job.operation == "logo" { info.logo = path.clone() }
+    else if job.operation == "backdrop" { info.backdrop = path.clone() }
+    else { info.poster = path.clone() }
+    true
+}
+
+priv fn valid_artwork_download(job: Details, folder: str, path: str) -> bool {
+    if folder == "" || !is_local_media_path(path) || path.contains("\0") { return false }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.parent_in(flavor, path) ?? ""
+    if (std.path.parent_in(flavor, dir) ?? "") != folder || !media_name(dir).starts_with("${job.provider}-") { return false }
+    let name = media_name(path)
+    name == "${job.operation}.jpg" || name == "${job.operation}.png"
+}
+
+priv fn cancel_details(mut d: Details) needs { WorkerHost } {
+    if d.running { WorkerHost.cancel(details_slot(d.operation)) }
+    d = Details {}
+}
+
+priv fn request_details(mut s: State, i: u64, move request: DetailsRequest) needs { WorkerHost } {
+    let d = Details {
+        target: s.details.target.clone(), draft: s.details.draft.clone(), key: title_key(s.items[i]), query: s.details.query.clone(), id: request.id.clone(),
+        operation: request.operation.clone(), provider: request.provider.clone(),
+        tmdb_ready: s.details.tmdb_ready, omdb_ready: s.details.omdb_ready, tvdb_ready: s.details.tvdb_ready
+    }
+    let script = if d.provider == "fanart" || d.provider == "mdblist" { "enrich" } else { "details" }
+    d.running = WorkerHost.start(details_slot(d.operation), script, std.json.encode(request)) == 1i32
+    if !d.running {
+        if details_slot(d.operation) == SLOT_DETAILS_ART {
+            s.status = "Could not start the ${d.operation} download."
+            return
+        }
+        if d.target == "missing" {
+            s.status = "Could not refresh missing metadata."
+            s.details = Details {}
+            return
+        }
+        d.notice = "Could not start the ${provider_name(d.provider)} lookup. Try again."
+    }
+    s.details = move d
+}
+
+fn current_details(s: State) -> Option<u64> {
+    if s.locked || s.prefs.child || s.details.key == "" { return .None }
+    let .Some(i) = s.detail else { return .None }
+    if i >= s.items.len() || title_key(s.items[i]) != s.details.key { return .None }
+    .Some(i)
+}
+
+fn details_modal_open(s: State) -> bool {
+    let .Some(i) = current_details(s) else { return false }
+    if details_slot(s.details.operation) == SLOT_DETAILS_ART || s.importer.running || s.titles.version != 1 { return false }
+    if s.details.target == "missing" { return false }
+    if s.details.target == "summary" || image_target(s.details.target) { return true }
+    if title_for_item(s, i) is .Some(t) { return !s.titles.titles[t].locked }
+    true
+}
+
+fn details_query_id() -> ui.Id {
+    ui.key("loom").child("stage").child("metadata-overlay").child("center").child("dialog").child("search").child("query")
+}
+
+// Keep existing metadata intact if a disk write fails.
+priv fn save_details(mut s: State, move next: TitleBook) needs { std.sys.Fs, std.sys.Env } {
+    index_titles(mut next)
+    if !save_titles(next) { s.status = "Could not save title details."; return }
+    s.titles = move next
+    filter_items(mut s)
+}
+
+fn details_trailer(url: str) -> bool {
+    let prefix = "https://www.youtube.com/watch?v="
+    if !url.starts_with(prefix) || url.len() != prefix.len() + 11 { return false }
+    for i in prefix.len()..url.len() {
+        let c = url.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+fn details_action(mut s: State, move msg: DetailsAction)
+    needs { WorkerHost, Platform, SettingsHost, std.sys.Fs, std.sys.Env } {
+    if msg is .Cancel { cancel_details(mut s.details); return }
+    if msg is .Query(_) | .Search | .Select(_, _) | .Provider(_) | .Manual | .Description(_) | .SaveDescription | .ChooseImage {
+        if !details_modal_open(s) { return }
+    }
+    let .Some(i) = s.detail else { return }
+    if s.locked || s.prefs.child || i >= s.items.len() || s.titles.version != 1 || s.importer.running { return }
+    let kind = if s.items[i].kind == "Series" { "series" } else { "movie" }
+    let key = title_key(s.items[i])
+    let record = title_for_item(s, i)
+    if current_details(s) is .None { cancel_details(mut s.details) }
+    if s.details.running { return }
+    s.status = ""
+    let pick_image = msg is .ChooseImage
+    let target = if msg is .Candidates(value) { value.clone() } else { "" }
+    let backdrop = msg is .Backdrop
+    let logo = msg is .Logo
+    match move msg {
+        .Cancel => {}
+        .Manual => if s.details.target == "summary" { s.details.manual = true }
+        .Description(value) => if s.details.target == "summary" { s.details.draft = move value }
+        .SaveDescription | .ChooseImage => {
+            if pick_image && (!image_target(s.details.target) || !(std.os.target() is .MacOs)) { return }
+            if !pick_image && s.details.target != "summary" { return }
+            let value = if pick_image { choose_title_image() } else { s.details.draft.clone() }
+            if pick_image && value == "" { return }
+            let next = s.titles.clone()
+            if !apply_title_choice(mut next, s.items[i], s.details.target, value) {
+                s.details.notice = if pick_image { "Choose a local image." } else { "Enter a description." }
+                return
+            }
+            save_details(mut s, move next)
+            if s.status == "" { s.details = Details {} }
+        }
+        .RefreshMissing => {
+            if record is .Some(t) {
+                let info = s.titles.titles[t]
+                let provider = details_provider(info)
+                let id = details_id(info, provider)
+                if id != "" {
+                    let seasons = details_seasons(s, i, provider)
+                    s.details = Details { target: "missing" }
+                    request_details(mut s, i, DetailsRequest { kind, provider, operation: "metadata", id, seasons })
+                    return
+                }
+            }
+            lookup_action(mut s, .Title)
+            if !updating_title(s, i) { s.status = "Choose Update Metadata to match this title first." }
+        }
+        .Open | .Candidates(_) => {
+            if record is .Some(t) && s.titles.titles[t].locked && target == "" { s.status = "Unlock the match in Details before replacing it."; return }
+            let provider = if record is .Some(t) { details_provider(s.titles.titles[t]) } else { "cinemeta" }
+            s.details = Details {
+                target: move target, key: move key, query: s.items[i].title.clone(), provider,
+                tmdb_ready: metadata_key_ready("tmdb"), omdb_ready: metadata_key_ready("omdb"),
+                tvdb_ready: kind == "series" && metadata_key_ready("tvdb")
+            }
+            if s.details.target == "summary" {
+                s.details.draft = if record is .Some(t) { s.titles.titles[t].summary.clone() } else { s.items[i].description.clone() }
+            }
+            if !candidate_provider(s.details, kind == "series", s.details.provider) {
+                s.details.provider = if s.details.target == "logo" {
+                    if s.details.tmdb_ready { "tmdb" } else { "tvdb" }
+                } else { "cinemeta" }
+            }
+        }
+        .Provider(source) => change_provider(mut s.details, kind == "series", source)
+        .Attribution => {
+            let .Some(t) = record else { return }
+            let id = s.titles.titles[t].tvmaze
+            if valid_tvmaze(id) { WorkerHost.open("https://www.tvmaze.com/shows/$id") }
+        }
+        .Query(q) => {
+            s.details.notice = ""
+            s.details.query = move q
+            s.details.matches.clear()
+        }
+        .Search => {
+            if !candidate_provider(s.details, kind == "series", s.details.provider) { return }
+            if s.details.query.trim() == "" { s.details.notice = "Enter a movie or series title."; return }
+            if s.details.query.len() > 256 { s.details.notice = "Try a shorter title."; return }
+            let folder = if image_target(s.details.target) { artwork_folder() } else { "" }
+            let request = DetailsRequest { kind, target: s.details.target.clone(), folder, provider: s.details.provider.clone(), operation: "search", query: s.details.query.trim().clone() }
+            request_details(mut s, i, move request)
+        }
+        .Select(n, portraits) => {
+            if n >= s.details.matches.len() || !candidate_provider(s.details, kind == "series", s.details.provider) { return }
+            if portraits && s.details.provider == "omdb" { return }
+            let pick = s.details.matches[n]
+            if s.details.target == "summary" || image_target(s.details.target) {
+                let value = if s.details.target == "summary" { pick.summary.clone() } else { pick.preview.clone() }
+                let next = s.titles.clone()
+                if !apply_title_choice(mut next, s.items[i], s.details.target, value) { return }
+                save_details(mut s, move next)
+                if s.status == "" { s.details = Details {} }
+                return
+            }
+            if record is .Some(t) && s.details.target != "summary" {
+                if s.titles.titles[t].locked { return }
+                if SettingsHost.confirm("Replace saved title details?", "Use the details for ${pick.title} ${pick.year} across local profiles. This keeps file edits and local artwork.") != 1 { return }
+            }
+            let folder = if portraits { artwork_folder() } else { "" }
+            if portraits {
+                if folder == "" { s.details.notice = "The artwork folder is unavailable."; return }
+                if SettingsHost.confirm("Download cast photos?", "LoomTV will download up to 12 photos from ${provider_name(s.details.provider)}’s image providers and save them with this title’s details for all local profiles.") != 1 { return }
+            }
+            let seasons = details_seasons(s, i, s.details.provider)
+            let request = DetailsRequest { kind, provider: s.details.provider.clone(), operation: "metadata", id: pick.id.clone(), portraits, folder, seasons }
+            request_details(mut s, i, move request)
+        }
+        .Enrich(operation) => {
+            let .Some(t) = record else { return }
+            let info = s.titles.titles[t]
+            let rating = operation == "ratings"
+            if !rating && !needs_fanart(info, s.items[i], operation) { return }
+            let provider = if rating { "mdblist" } else { "fanart" }
+            let id = if rating { info.imdb.clone() } else { fanart_id(info) }
+            if id == "" { return }
+            let name = provider_label(provider)
+            if !metadata_key_ready(provider) { s.status = "Add a $name key under Settings → Metadata keys."; return }
+            let folder = if rating { "" } else { artwork_folder() }
+            if !rating && folder == "" { s.status = "The artwork folder is unavailable."; return }
+            if SettingsHost.confirm("Get $operation from $name?", "Send the title ID to $name and save the result locally for adult profiles?") != 1 { return }
+            let request = DetailsRequest { kind, operation, provider, id, folder,
+                imdb: info.imdb.clone(), tmdb: info.tmdb.clone(), tvdb: info.tvdb.clone() }
+            request_details(mut s, i, move request)
+        }
+        .Poster | .Backdrop | .Logo => {
+            let .Some(t) = record else { return }
+            let operation = if logo { "logo" } else if backdrop { "backdrop" } else { "poster" }
+            if !missing_artwork(s.titles.titles[t], s.items[i], operation) { return }
+            let provider = details_provider(s.titles.titles[t])
+            let id = details_id(s.titles.titles[t], provider)
+            let folder = artwork_folder()
+            if folder == "" { s.status = "The artwork folder is unavailable."; return }
+            if SettingsHost.confirm("Download a $operation?", "Send the title ID to ${provider_name(provider)} and download the $operation from its image provider. LoomTV saves the image in its artwork folder.") != 1 { return }
+            request_details(mut s, i, DetailsRequest { kind, operation, provider, id, folder })
+        }
+        .Trailer => {
+            let .Some(t) = record else { return }
+            let link = s.titles.titles[t].trailer
+            if details_trailer(link) { WorkerHost.open(link) }
+        }
+        .ToggleLock => {
+            let .Some(t) = record else { return }
+            let next = TitleBook { titles: s.titles.titles.clone() }
+            next.titles[t].locked = !next.titles[t].locked
+            next.titles[t].from_desktop = false
+            s.details = Details {}
+            save_details(mut s, move next)
+        }
+    }
+}
+
+fn details_seasons(s: State, i: u64, provider: str) -> Vec<u64> {
+    let seasons = Vec.new<u64>()
+    if s.items[i].kind == "Series" && (provider == "tmdb" || provider == "omdb" || provider == "tvdb") {
+        for group in series_groups(s, i) {
+            if group.number > 99 || seasons.len() >= 15 { break }
+            seasons.push(group.number)
+        }
+    }
+    move seasons
+}
+
+fn details_error(provider: str, reason: str) -> str {
+    let name = provider_name(provider)
+    if reason == "missing" { return "$name has no matching result for this title." }
+    if reason == "credentials" { return "Check your $name key in Settings and try again." }
+    if reason == "rate_limit" { return "$name has reached its request limit. Try again later." }
+    "$name is unavailable. Try again later."
+}
+
+fn merge_title_metadata(mut info: TitleInfo, old: TitleInfo) {
+    keep_title_choices(mut info, old)
+    info.added = old.added
+    if same_title_match(info, old) {
+        if info.poster == "" { info.poster = old.poster.clone() }
+        if info.backdrop == "" { info.backdrop = old.backdrop.clone() }
+        if info.logo == "" { info.logo = old.logo.clone() }
+        if info.tmdb == "" { info.tmdb = old.tmdb.clone() }
+        if info.imdb == "" { info.imdb = old.imdb.clone() }
+        if info.tvmaze == "" { info.tvmaze = old.tvmaze.clone() }
+        if info.tvdb == "" { info.tvdb = old.tvdb.clone() }
+        if info.anilist == "" { info.anilist = old.anilist.clone() }
+        if info.mal == "" { info.mal = old.mal.clone() }
+        if info.media.size == 0 { info.media = old.media.clone() }
+        if info.rating == 0 { info.rating = old.rating }
+        if info.content_rating == "" { info.content_rating = old.content_rating.clone() }
+        if info.runtime == "" { info.runtime = old.runtime.clone() }
+        if info.genres.len() == 0 { info.genres = old.genres.clone() }
+        if info.seasons.len() == 0 { info.seasons = old.seasons.clone() }
+        info.anime = info.anime || old.anime
+        if info.providers.len() == 0 { info.providers = old.providers.clone() }
+        if info.studios.len() == 0 { info.studios = old.studios.clone() }
+        if info.scores.len() == 0 { info.scores = old.scores.clone() }
+        if info.episodes.len() == 0 { info.episodes = old.episodes.clone() }
+        if info.cast.len() == 0 { info.cast = old.cast.clone() }
+        for person in mut info.cast {
+            if person.image != "" { continue }
+            for saved in old.cast {
+                if saved.name == person.name {
+                    person.image = saved.image.clone()
+                    break
+                }
+            }
+        }
+        if info.crew.len() == 0 { info.crew = old.crew.clone() }
+        if info.trailer == "" { info.trailer = old.trailer.clone() }
+        if info.summary == "" { info.summary = old.summary.clone() }
+    }
+}
+
+fn details_poll(mut s: State) -> bool needs { WorkerHost, std.sys.Fs, std.sys.Env } {
+    if s.details.key == "" { return false }
+    let .Some(i) = current_details(s) else { cancel_details(mut s.details); return true }
+    if s.importer.running { cancel_details(mut s.details); return true }
+    if !s.details.running { return false }
+    let response = worker_poll(details_slot(s.details.operation))
+    if response is .Running { return false }
+    s.details.running = false
+    let .Done(text) = move response else {
+        if details_slot(s.details.operation) == SLOT_DETAILS_ART || s.details.target == "missing" {
+            s.status = "Could not download the ${s.details.operation}. Check the connection and try again."
+            s.details = Details {}
+        } else {
+            s.details.notice = "Could not load details from ${provider_name(s.details.provider)}. Check the connection and search again."
+        }
+        return true
+    }
+    let issue = std.json.decode<DetailsError>(text) ?? DetailsError { error: "" }
+    if issue.error != "" {
+        let message = details_error(s.details.provider, issue.error)
+        if details_slot(s.details.operation) == SLOT_DETAILS_ART || s.details.target == "missing" {
+            s.status = message
+            s.details = Details {}
+        } else { s.details.notice = message }
+        return true
+    }
+    if s.details.operation == "search" {
+        let result = try { std.json.decode<DetailsMatches>(text)? } catch { _ => DetailsMatches { matches: [] } }
+        if image_target(s.details.target) {
+            let job = Details { provider: s.details.provider.clone(), operation: s.details.target.clone() }
+            let folder = artwork_folder()
+            result.matches.retain(|pick: DetailsMatch| -> bool { valid_artwork_download(job, folder, pick.preview) })
+        }
+        s.details.matches = move result.matches
+        if s.details.matches.len() == 0 { s.details.notice = "No matches found. Try a different title." }
+        return true
+    }
+    let job = std.mem.replace(mut s.details, Details {})
+    if s.titles.version != 1 { return true }
+    let record = title_for_item(s, i)
+    let next = TitleBook { titles: s.titles.titles.clone() }
+    if job.provider == "mdblist" && job.operation == "ratings" {
+        let .Some(t) = record else { return true }
+        let result = try { std.json.decode<ProviderRatings>(text)? } catch { _ => return true }
+        if !merge_ratings(mut next.titles[t], job.id, result) { return true }
+    } else if details_slot(job.operation) == SLOT_DETAILS_ART {
+        let result = try { std.json.decode<DetailsArtwork>(text)? } catch { _ => return true }
+        if result.path == "" {
+            s.status = "${provider_name(job.provider)} has no ${job.operation} for this title."
+            return true
+        }
+        if image_target(job.target) {
+            if job.operation != job.target || !valid_artwork_download(job, artwork_folder(), result.path) { return true }
+            index_titles(mut next)
+            if apply_title_choice(mut next, s.items[i], job.target, result.path) { save_details(mut s, move next) }
+            return true
+        }
+        let .Some(t) = record else { return true }
+        next.titles[t].from_desktop = false
+        if !attach_artwork(mut next.titles[t], s.items[i], job, artwork_folder(), result.path) { return true }
+    } else {
+        let info = try { std.json.decode<TitleInfo>(text)? }
+            catch { _ => { s.status = "${provider_name(job.provider)} returned incomplete details."; return true } }
+        info.metadata_source = job.provider.clone()
+        if !details_match_id(info, job) || info.kind != s.items[i].kind { return true }
+        if job.target == "summary" {
+            index_titles(mut next)
+            if apply_title_choice(mut next, s.items[i], job.target, info.summary) { save_details(mut s, move next) }
+            else { s.status = "This match has no description." }
+            return true
+        }
+        if job.target == "missing" {
+            let .Some(t) = record else { return true }
+            if !same_title_match(next.titles[t], info) { return true }
+            info.added = next.titles[t].added
+            merge_title_metadata(mut next.titles[t], info)
+            next.titles[t].from_desktop = false
+            save_details(mut s, move next)
+            if s.status == "" { s.status = "Missing metadata refreshed" }
+            return true
+        }
+        info.key = move job.key
+        info.locked = true
+        if record is .Some(t) {
+            let old = s.titles.titles[t]
+            if old.locked { return true }
+            merge_title_metadata(mut info, old)
+        }
+        index_titles(mut next)
+        put_title(mut next, move info)
+    }
+    save_details(mut s, move next)
+    true
+}
+
+priv fn detail_names(people: Vec<Person>) -> str {
+    let names = ""
+    for p in people {
+        if p.name == "" { continue }
+        if names != "" { names.push(", ") }
+        names.push(p.name)
+        if p.role != "" { names.push(" (${p.role})") }
+    }
+    move names
+}
+
+priv fn detail_list(values: Vec<str>) -> str {
+    let line = ""
+    for value in values {
+        if line != "" { line.push("  ·  ") }
+        line.push(value)
+    }
+    move line
+}
+
+priv fn cast_image_key(path: str) -> str {
+    if !is_local_media_path(path) || path.contains("\0") ||
+       path.starts_with("//") || path.starts_with("\\\\") { return "" }
+    "cast|$path"
+}
+
+priv fn portrait_key(person: Person) -> str {
+    if person.name == "" { return "" }
+    cast_image_key(if person.image != "" { person.image } else { person.actor_image })
+}
+
+fn visible_cast_posters(s: State, mut paths: Vec<str>) {
+    let .Some(i) = s.detail else { return }
+    let .Some(t) = title_for_item(s, i) else { return }
+    let people = s.titles.titles[t].cast
+    for n in 0..std.num.min<u64>(12, people.len()) {
+        let person = people[n]
+        if person.name == "" { continue }
+        if is_anime(s, i) {
+            let character = cast_image_key(person.image)
+            let voice = cast_image_key(person.actor_image)
+            if character != "" { paths.push(move character) }
+            if voice != "" { paths.push(move voice) }
+        } else {
+            let path = portrait_key(person)
+            if path != "" { paths.push(move path) }
+        }
+    }
+}
+
+priv fn detail_heading(key: str, text: str, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 18.0, ink(), true)
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.text("heading", text, heading)
+    }
+}
+
+priv fn summary_section(summary: str, mut v: ui.View<Msg>) {
+    if summary == "" { return }
+    let normal = type_style(mut v, 16.0, muted(), false)
+    v.col("summary", ui.Box { gap: 12.0, pad: ui.Insets { bottom: 32.0 } }) { mut v =>
+        detail_heading("title", "Summary", mut v)
+        v.col("body", ui.Box { min_h: 26.0, justify: .Center }) { mut v =>
+            v.text_box("text", summary, .Fill, .Hug, normal)
+        }
+    }
+}
+
+priv fn movie_tab(mut v: ui.View<Msg>) {
+    let text = type_style(mut v, 14.0, ink(), true)
+    let rule = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)) })
+    let active = v.style(ui.Style { bg: .Some(ink()) })
+    v.col("details-tab", ui.Box { pad: ui.Insets { top: 4.0, bottom: 24.0 } }) { mut v =>
+        // The desktop tab uses 0.16em tracking at 14 pt.
+        v.row("title", ui.Box { h: .Fixed(36.0), gap: 2.24, align: .Center, pad: ui.Insets { top: 4.0, bottom: 12.0 } }) { mut v =>
+            let label = "DETAILS"
+            for n in 0..label.len() { v.label_styled(label[n..n+1], text) }
+        }
+        v.row("divider", ui.Box { h: .Fixed(2.0), align: .End }) { mut v =>
+            v.rect("active", ui.Box { w: .Fixed(73.0), h: .Fixed(2.0), style: active })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+        }
+    }
+}
+
+priv fn credit_avatar(s: State, person: Person, actor: bool, mut v: ui.View<Msg>) {
+    let key = if actor { "voice" } else { "character" }
+    let path = cast_image_key(if actor { person.actor_image } else { person.image })
+    let photo = poster_id(s.posters, path)
+    let style = v.style(ui.Style { radius: 28.0, clip_children: true, bg: .Some(white_overlay(0.10)) })
+    v.row(key, ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), style, align: .Center, justify: .Center }) { mut v =>
+        if !photo.is_none() { v.image("photo", ui.Size { w: 56.0, h: 56.0 }, photo) }
+        else if actor { glyph(s, mut v, "actor", "user-round", 24.0) }
+        else if person.name != "" {
+            let end: u64 = 1
+            while end < person.name.len() && person.name.byte(end) >= 128 && person.name.byte(end) < 192 { end += 1 }
+            let label = type_style(mut v, 14.0, ink(), false)
+            v.text("initial", person.name[..end], label)
+        }
+    }
+}
+
+priv fn anime_credits(s: State, people: Vec<Person>, mut v: ui.View<Msg>) {
+    let columns: u64 = if v.width() >= 1280.0 { 3 } else { 2 }
+    let width = (catalog_width(s, mut v) - (columns-1).to_f32()*12.0) / columns.to_f32()
+    let compact = s.prefs.layout.compact_cast
+    let card = v.style(ui.Style { radius: 12.0, clip_children: true, bg: .Some(white_overlay(0.075)), border_w: 1.0, border: .Some(white_overlay(0.05)) })
+    let voice = v.style(ui.Style { bg: .Some(white_overlay(0.05)) })
+    let label = type_style(mut v, 16.0, ink(), true)
+    let actor = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(ink()), clip_children: true })
+    let secondary = type_style(mut v, 12.0, muted(), false)
+    let limit = std.num.min<u64>(people.len(), 12)
+    detail_heading("cast", "Cast", mut v)
+    v.spacer("cast-gap", .Fill, .Fixed(12.0))
+    for row in 0..((limit + columns-1)/columns) {
+        v.row_ix(row, ui.Box { gap: 12.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            for col in 0..columns {
+                let index = row*columns + col
+                if index >= limit { break }
+                let credit = people[index]
+                if credit.name == "" { continue }
+                let role = if credit.role == "" { "Character" } else { credit.role.clone() }
+                v.col_ix(index, ui.Box { w: .Fixed(width), style: card }) { mut v =>
+                    v.row("credit", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, if compact { 16.0 } else { 12.0 }) }) { mut v =>
+                        credit_avatar(s, credit, false, mut v)
+                        v.col("labels", ui.Box { w: .Fill }) { mut v =>
+                            v.text_box("name", credit.name, .Fill, .Hug, label)
+                            v.text_box("role", role, .Fill, .Hug, secondary)
+                            if compact && credit.actor != "" { v.text_box("actor", "(${credit.actor})", .Fill, .Hug, secondary) }
+                        }
+                        if compact { credit_avatar(s, credit, true, mut v) }
+                    }
+                    if !compact {
+                        v.row("performer", ui.Box { style: voice, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                            credit_avatar(s, credit, true, mut v)
+                            v.col("labels", ui.Box { w: .Fill }) { mut v =>
+                                v.text_box("name", if credit.actor == "" { "Voice actor not listed" } else { credit.actor }, .Fill, .Hug, actor)
+                                v.text("role", "Voice actor", secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cast_rail(s: State, people: Vec<Person>, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style { color: .Some(ink()), text_align: .Some(.Center), font: ui.Font.sized(12.0, ui.FACE_REGULAR), clip_children: true })
+    let role = v.style(ui.Style { color: .Some(muted()), text_align: .Some(.Center), font: ui.Font.sized(12.0, ui.FACE_REGULAR), clip_children: true })
+    let portrait = v.style(ui.Style { radius: 32.0, clip_children: true, bg: .Some(ui.Color.from_rgb(0x202022, 1.0)) })
+    let available = v.width() - sidebar_width(s) - 2.0 * frame_inset(s, mut v)
+    let cols = std.num.clamp<u64>(((available + 16.0)/96.0).to_u64(), 1, 12)
+    detail_heading("cast", "Cast", mut v)
+    v.spacer("cast-gap", .Fill, .Fixed(12.0))
+    for row in 0..((std.num.min<u64>(12, people.len()) + cols - 1) / cols) {
+        v.row_ix(row, ui.Box { gap: 16.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+            for n in 0..cols {
+                let i = row * cols + n
+                if i >= people.len() || i >= 12 { break }
+                let person = people[i]
+                if person.name == "" { continue }
+                let end: u64 = 1
+                while end < person.name.len() && person.name.byte(end) >= 128 && person.name.byte(end) < 192 { end += 1 }
+                v.col_ix(i, ui.Box { w: .Fixed(80.0), align: .Center }) { mut v =>
+                    v.row("portrait", ui.Box { w: .Fixed(64.0), h: .Fixed(64.0), style: portrait, align: .Center, justify: .Center }) { mut v =>
+                        let image = poster_id(s.posters, portrait_key(person))
+                        if image.is_none() { v.text("initial", person.name[..end], label) }
+                        else { v.image("photo", ui.Size { w: 64.0, h: 64.0 }, image) }
+                    }
+                    v.spacer("gap", .Fill, .Fixed(8.0))
+                    v.text_box("actor", person.name, .Fill, .Fixed(16.0), label)
+                    if person.actor != "" { v.text_box("voice", person.actor, .Fill, .Fixed(16.0), role) }
+                    else if person.role != "" { v.text_box("role", person.role, .Fill, .Fixed(16.0), role) }
+                }
+            }
+        }
+    }
+}
+
+priv fn describe_match(s: State, i: u64, info: TitleInfo, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 18.0, ink(), true)
+    let normal = type_style(mut v, 16.0, muted(), false)
+    let soft = type_style(mut v, 14.0, muted(), false)
+    if s.items[i].kind == "Series" { summary_section(info.summary, mut v) }
+    if info.status != "" { v.text("status", info.status, soft) }
+    if info.genres.len() > 2 { v.text("genres", detail_list(info.genres), soft) }
+    if info.scores.len() > 0 {
+        let scores = Vec.new<str>()
+        for score in info.scores { scores.push("${score.source}  ${score.value}") }
+        v.text("scores", detail_list(scores), soft)
+    }
+    if info.tagline != "" { v.text("tagline", info.tagline, soft) }
+    let item = s.items[i]
+    if item.kind == "Series" && item.episode != "" {
+        for ep in info.episodes {
+            if ep.order != item.episode_order { continue }
+            v.text("episode", "${item.episode}  ${ep.title}    ${ep.air_date}", heading)
+            if ep.summary != "" { v.text("episode-summary", ep.summary, normal) }
+            break
+        }
+    }
+    if item.kind == "Series" && info.cast.len() > 0 {
+        v.col("people", ui.Box {}) { mut v =>
+            if is_anime(s, i) { anime_credits(s, info.cast, mut v) }
+            else { cast_rail(s, info.cast, mut v) }
+        }
+    }
+    if info.crew.len() > 0 { v.text("crew", "Crew    ${detail_names(info.crew)}", soft) }
+    if info.studios.len() > 0 { v.text("studios", "Studios    ${detail_list(info.studios)}", soft) }
+    if info.providers.len() > 0 { v.text("providers", "Where to watch    ${detail_list(info.providers)}", soft) }
+}
+
+fn details_panel(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.detail else { return }
+    if s.locked || s.prefs.child || i >= s.items.len() { return }
+    let text = type_style(mut v, 13.0, muted(), false)
+    let record = title_for_item(s, i)
+    let active = current_details(s) is .Some(_)
+    v.col("cinemeta-details", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        if s.items[i].kind == "Movie" {
+            v.col("movie", ui.Box { pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+                movie_tab(mut v)
+                let item = s.items[i]
+                let local = if item.description != media_name(item.path) { item.description.clone() } else { "" }
+                if record is .Some(t) {
+                    let info = s.titles.titles[t]
+                    summary_section(if info.summary == "" { local } else { info.summary }, mut v)
+                    if info.cast.len() > 0 { cast_rail(s, info.cast, mut v) }
+                } else { summary_section(local, mut v) }
+            }
+        }
+        if record is .Some(t) { describe_match(s, i, s.titles.titles[t], mut v) }
+        if s.titles.version == 0 {
+            v.text("warning", "Saved title details are unreadable. Check titles.json.", text)
+        } else if s.importer.running {
+            v.text("busy", "Title details will be available after import.", text)
+        } else if active && details_slot(s.details.operation) == SLOT_DETAILS_ART {
+            v.row("progress", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("notice", "Downloading ${s.details.operation}…", text)
+                action(s, mut v, "cancel", "Cancel", false, .Details(.Cancel))
+            }
+        } else {
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                if record is .Some(t) {
+                    let info = s.titles.titles[t]
+                    if !info.locked { action(s, mut v, "match", "Change match", false, .Details(.Open)) }
+                    action(s, mut v, "lock", if info.locked { "Unlock match" } else { "Lock match" }, false, .Details(.ToggleLock))
+                    if details_provider(info) == "tvmaze" {
+                        action(s, mut v, "credit", "TVmaze · CC BY-SA", false, .Details(.Attribution))
+                    }
+                    if details_trailer(info.trailer) { action(s, mut v, "trailer", "Trailer on YouTube", false, .Details(.Trailer)) }
+                } else {
+                    action(s, mut v, "match", "Fix Match", false, .Details(.Open))
+                }
+            }
+            let protected = if record is .Some(t) { s.titles.titles[t].locked || s.titles.titles[t].from_desktop } else { false }
+            if !protected && lookup_allowed(s) && !s.scan.active && !s.organize.applying {
+                if updating_title(s, i) { v.text("refreshing", "Looking up details…", text) }
+                else if s.lookup.urgent == "" {
+                    v.row("lookup", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action(s, mut v, "update", "Fetch details online", false, .Lookup(.Title))
+                        v.text("note", "Shares this title, year and IDs with metadata providers.", text)
+                    }
+                }
+            }
+            if record is .Some(t) {
+                enrich_options(s, i, s.titles.titles[t], mut v)
+                let poster = missing_artwork(s.titles.titles[t], s.items[i], "poster")
+                let backdrop = missing_artwork(s.titles.titles[t], s.items[i], "backdrop")
+                let logo = missing_artwork(s.titles.titles[t], s.items[i], "logo")
+                if poster || backdrop || logo {
+                    v.row("artwork", ui.Box { gap: 8.0 }) { mut v =>
+                        if poster { action(s, mut v, "poster", "Download poster", false, .Details(.Poster)) }
+                        if logo { action(s, mut v, "logo", "Download logo", false, .Details(.Logo)) }
+                        if backdrop { action(s, mut v, "backdrop", "Download backdrop", false, .Details(.Backdrop)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn details_results(s: State, width: f32, mut v: ui.View<Msg>) {
+    if s.details.matches.len() == 0 { return }
+    if s.details.target != "" { scoped_choices(s, width, mut v); return }
+    let title = type_style(mut v, 15.0, ink(), true)
+    let meta = type_style(mut v, 13.0, muted(), false)
+    let rule = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
+    let narrow = width < 560.0
+    let row_h: f32 = if narrow { 113.0 } else { 67.0 }
+    let controls: f32 = if s.details.target == "" { 340.0 } else { 396.0 }
+    let height = std.num.min<f32>(s.details.matches.len().to_f32() * row_h, std.num.max<f32>(112.0, v.height() - controls))
+    v.scroll("matches", ui.Box { h: .Fixed(height) }) { mut v =>
+        for n in 0..s.details.matches.len() {
+            let pick = s.details.matches[n]
+            v.col_ix(n, ui.Box {}) { mut v =>
+                v.rect("rule", ui.Box { style: rule, h: .Fixed(1.0) })
+                v.row("result", ui.Box { gap: 12.0, h: .Fixed(66.0), align: .Center }) { mut v =>
+                    v.col("match", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.text_box("title", pick.title, .Fill, .Fixed(21.0), title)
+                        v.text("id", "${pick.year}    ${pick.id}", meta)
+                    }
+                    if !narrow { details_save_actions(s, n, mut v) }
+                }
+                if narrow {
+                    v.row("buttons", ui.Box { h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                        details_save_actions(s, n, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn details_save_actions(s: State, n: u64, mut v: ui.View<Msg>) {
+    action(s, mut v, "select", candidate_label(s.details.target), false, .Details(.Select(n, false)))
+    if s.details.target == "" && s.details.provider != "omdb" { action(s, mut v, "photos", "Save with cast photos", false, .Details(.Select(n, true))) }
+}
+
+fn details_modal(s: State, mut v: ui.View<Msg>) {
+    if !details_modal_open(s) { return }
+    let .Some(i) = s.detail else { return }
+    let provider = provider_name(s.details.provider)
+    let overlay = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.96)),
+        fade_enter: true, fade_exit: true, snap_children: true, transition: .Curve(ui.motion.LEAD.enter)
+    })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(panel()),
+        border_w: 1.0, border: .Some(white_overlay(0.05)), radius: 20.0
+    })
+    let title = type_style(mut v, 16.0, ink(), true)
+    let note = type_style(mut v, 14.0, muted(), false)
+    let width = std.num.min<f32>(896.0, v.width() - 32.0)
+    v.stack("metadata-overlay", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.Details(.Cancel))
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("dialog", ui.Box { w: .Fixed(width), style: card, gap: 16.0, pad: ui.Insets { top: 13.0, left: 17.0, right: 17.0, bottom: 17.0 } }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Details(.Cancel))
+                v.row("heading", ui.Box { align: .Center }) { mut v =>
+                    v.text_box("title", candidate_caption(s.details.target), .Fill, .Fixed(24.0), title)
+                    let close = control_style(mut v, "cancel", ui.Style { radius: 8.0, hover_bg: .Some(white_overlay(0.12)) })
+                    v.row("cancel", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: close, align: .Center, justify: .Center }) { mut v =>
+                        glyph(s, mut v, "icon", "x", 16.0)
+                    }
+                    v.on_click(.Details(.Cancel))
+                    v.describe(0u8, "Close metadata picker")
+                }
+                let rule = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
+                v.rect("rule", ui.Box { style: rule, h: .Fixed(1.0) })
+                if s.details.running {
+                    let label = if s.details.operation == "search" { "Searching $provider…" } else { "Loading title details…" }
+                    v.text("progress", label, note)
+                } else {
+                    let series = s.items[i].kind == "Series"
+                    if s.details.target == "logo" && !candidate_provider(s.details, series, s.details.provider) {
+                        v.text("keys", "Add a TMDB or TVDB key in Settings to search for logos. Only the logo will change.", note)
+                        edit_candidate(s, mut v)
+                        return
+                    }
+                    if series || s.details.tmdb_ready || s.details.omdb_ready {
+                        v.row("provider", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("label", "Source", note)
+                            for name in ["cinemeta", "tvmaze", "tmdb", "omdb", "tvdb"] {
+                                if candidate_provider(s.details, series, name) {
+                                    action(s, mut v, name, provider_name(name), s.details.provider == name, .Details(.Provider(name.clone())))
+                                }
+                            }
+                        }
+                    }
+                    let notice = if s.details.target == "summary" {
+                        "Choose a description returned by a metadata provider. Only the saved description will change. Search sends the title to $provider."
+                    } else if image_target(s.details.target) {
+                        let field = if s.details.target == "backdrop" { "background" } else { s.details.target.clone() }
+                        "Search sends the title to $provider and downloads image previews. Only the selected $field will change."
+                    } else if s.details.provider == "tvmaze" {
+                        "Search sends the title below to TVmaze. Saving a match updates all local profiles with TVmaze data licensed under CC BY-SA."
+                    } else if series && (s.details.provider == "tmdb" || s.details.provider == "omdb" || s.details.provider == "tvdb") {
+                        "Search sends the title to $provider. Saving sends season numbers for episode details and updates all local profiles."
+                    } else {
+                        "Search sends the title below and the media type to $provider. Saving a match updates details for all local profiles."
+                    }
+                    v.text_box("notice", notice, .Fill, .Hug, note)
+                    v.row("search", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        text_input(mut v, "query", "Movie or series title", s.details.query, .Fill, 40.0, .Form,
+                            |move q| .Details(.Query(move q)))
+                        v.on_key(.Enter, ui.Mods {}, .Details(.Search))
+                        action(s, mut v, "search", "Search", true, .Details(.Search))
+                    }
+                    if s.details.notice != "" { v.text_box("message", s.details.notice, .Fill, .Hug, note) }
+                    details_results(s, width, mut v)
+                    edit_candidate(s, mut v)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,140 @@
+namespace loom
+
+test "older profiles get independent skip settings that survive backup and switching" {
+    let p = std.json.decode<Preferences>(r#"{"version":1,"roots":[],"favorites":[],"history":[],"volume":80}"#)?
+    assert !p.skipping.analyze_specials && !p.skipping.suppress_first_intro
+    assert p.skipping.intro && p.skipping.recap && p.skipping.credits
+    toggle_skipping(mut p.skipping, .Specials)
+    toggle_skipping(mut p.skipping, .PromptCredits)
+    activate_profile(mut p, LocalProfile { profile: "Guest" })
+    let decoded = std.json.decode<Preferences>(std.json.encode(p))?
+    assert decoded.skipping.prompt_credits && !decoded.skipping.analyze_specials
+    assert !decoded.others[0].skipping.prompt_credits && decoded.others[0].skipping.analyze_specials
+}
+
+test "advanced skipping filters chapter prompts and preserves manual credit ranges" {
+    let s = addon_fixture()
+    s.items.push(describe_video("/Sample.S00E03.mkv", "Sample.S00E03.mkv", ""))
+    s.items.push(describe_video("/Sample.S01E01.mkv", "Sample.S01E01.mkv", ""))
+    s.items.push(describe_video("/Sample.S01E02.mkv", "Sample.S01E02.mkv", ""))
+    assert !analyze_episode(s, 0) && analyze_intro(s, 1)
+    s.player.duration = 1800
+    s.player.chapter_titles = ["Opening", "Episode", "End Credits"]
+    s.player.chapter_times = [0, 90, 1650]
+    s.detection.enabled = true
+    s.playing = s.items[0].path.clone()
+    assert current_skip(s) is .None
+    toggle_skipping(mut s.prefs.skipping, .Specials)
+    assert current_skip(s) is .Some(_)
+    s.playing = s.items[1].path.clone()
+    assert current_skip(s) is .Some(_)
+    toggle_skipping(mut s.prefs.skipping, .FirstIntro)
+    assert current_skip(s) is .None
+    assert analyze_intro(s, 2)
+    s.player.seconds = 1660
+    assert current_skip(s) is .Some(_)
+    toggle_skipping(mut s.prefs.skipping, .Credits)
+    assert current_skip(s) is .None
+    s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "credits", begin: 1650, until: 1790 })
+    assert current_skip(s) is .Some(_)
+    toggle_skipping(mut s.prefs.skipping, .PromptCredits)
+    assert current_skip(s) is .None
+    assert s.markers.ranges.len() == 1
+}
+
+test "playback settings render with advanced skipping collapsed and expanded" {
+    let s = addon_fixture()
+    s.page = .Settings
+    s.settings.tab = 1
+    check_layout(s, 920.0, 640.0)
+    s.settings.expanded = SKIPPING_GROUP
+    check_layout(s, 1280.0, 900.0)
+}
+
+test "recap preferences apply to cached detections without changing saved results" {
+    let s = addon_fixture()
+    s.playing = "/sample.mkv"
+    s.player.duration = 1800
+    s.detection.enabled = true
+    s.detection.generation = s.generation
+    s.detection.suggestions.push(DetectedRange { kind: "recap", begin: 0, until: 60 })
+    assert current_skip(s) is .Some(_)
+    toggle_skipping(mut s.prefs.skipping, .Recap)
+    assert current_skip(s) is .None
+    toggle_skipping(mut s.prefs.skipping, .Recap)
+    toggle_skipping(mut s.prefs.skipping, .PromptRecap)
+    assert current_skip(s) is .None
+    toggle_skipping(mut s.prefs.skipping, .PromptRecap)
+    assert current_skip(s) is .Some(_)
+}
+
+test "local exclusions filter folder boundaries, coverage peers and chapter suggestions but preserve manual markers" {
+    let s = addon_fixture()
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture" } else { "/fixture" }
+    add_root(mut s.prefs, root)
+    let folder = std.path.join(root, "Bonus")
+    let main = std.path.join(root, "Bonus Edition")
+    s.items.push(describe_video(std.path.join(main, "Show.S01E01.mkv"), "Show.S01E01.mkv", ""))
+    s.items.push(describe_video(std.path.join(folder, "Show.S01E02.mkv"), "Show.S01E02.mkv", ""))
+    s.items.push(describe_video(std.path.join(main, "Show.S01E03.mkv"), "Show.S01E03.mkv", ""))
+    coverage_sources(mut s.coverage, s.items)
+    assert detection_peer(s, 0, root) == s.items[1].path
+    s.settings.exclusion_input = "$folder/"
+    assert change_exclusion(mut s, .Add)
+    assert coverage_request(s, 1) is .None
+    let .Some(job) = coverage_request(s, 0) else { assert false; return }
+    assert job.peer == s.items[2].path
+    s.playing = s.items[1].path.clone()
+    s.player.duration = 1800
+    s.player.chapter_titles = ["Opening", "Episode"]
+    s.player.chapter_times = [0, 90]
+    s.detection.enabled = true
+    s.prefs.skipping.analyze_specials = true
+    assert current_skip(s) is .None
+    s.markers.ranges.push(SkipRange { path: s.playing.clone(), kind: "intro", begin: 0, until: 80 })
+    assert current_skip(s) is .Some(_)
+    let p = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    activate_profile(mut p, LocalProfile { profile: "Guest" })
+    assert p.skipping.exclusions.len() == 0 && p.others[0].skipping.exclusions[0] == folder
+    assert change_exclusion(mut s, .Remove(0))
+    assert detection_peer(s, 0, root) == s.items[1].path
+}
+
+priv fn exclusion_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Settings(.Exclusion(action)) => { let _ = change_exclusion(mut s, move action) }
+        _ => s.status = "unexpected"
+    }
+    cmds
+}
+
+// Present the actual editor inside the viewport so focus does not depend
+// on where the settings scroll area was left by the previous screen.
+priv fn exclusion_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("panel", ui.Box { h: .Fill }) { mut v => skip_exclusions(s, mut v) }
+}
+
+test "skip path editor handles Return and Escape locally and rejects URLs and relative paths" {
+    let s = addon_fixture()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.settings.expanded = SKIPPING_GROUP
+    for bad in ["../fixture", "https://example.invalid/fixture", ""] {
+        s.settings.exclusion_input = bad.clone()
+        assert !change_exclusion(mut s, .Add)
+        assert s.settings.exclusion_error != ""
+    }
+    s.settings.exclusion_input = if std.path.host_flavor() is .Windows { "C:\\fixture" } else { "/fixture" }
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, exclusion_draw)
+    let id = ui.key("panel").child("exclusions").child("entry").child("path")
+    scene.input_with(mut s, .Focus { id }, exclusion_draw, exclusion_probe)
+    assert scene.eph.focus == id
+    scene.input_with(mut s, .Key { key: .Enter }, exclusion_draw, exclusion_probe)
+    assert s.prefs.skipping.exclusions.len() == 1 && s.settings.exclusion_input == ""
+    scene.input_with(mut s, .Key { key: .Char { ch: 'x' } }, exclusion_draw, exclusion_probe)
+    assert s.settings.exclusion_input == "x"
+    scene.input_with(mut s, .Key { key: .Escape }, exclusion_draw, exclusion_probe)
+    assert s.settings.exclusion_input == "" && s.prefs.skipping.exclusions.len() == 1
+}

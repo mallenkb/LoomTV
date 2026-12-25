@@ -1,0 +1,157 @@
+namespace loom
+
+priv fn alignment_fixture() -> State {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.section = 2
+    s.playing = if std.path.host_flavor() is .Windows { "C:\\fixture\\episode.mkv" } else { "/fixture/episode.mkv" }
+    mpv_event(mut s.player, r#"{"event":"property-change","name":"track-list","data":[{"id":1,"type":"audio"},{"id":2,"type":"sub","codec":"hdmv_pgs_subtitle"},{"id":5,"type":"sub","codec":"subrip","external":true,"external-filename":"/fixture/source.srt","selected":true},{"id":7,"type":"sub","forced":true},{"id":9,"type":"sub","title":"Signs & Songs"},{"id":11,"type":"sub","title":"COMMENTARY"},{"id":20,"type":"sub","title":"English (Forced)"},{"id":99,"type":"sub","codec":"ass"}]}"#)
+    if std.path.host_flavor() is .Windows { s.player.subtitles[1].file = "C:\\fixture\\source.srt" }
+    s
+}
+
+test "alignment uses an embedded text stream ordinal and the selected external path" {
+    let s = alignment_fixture()
+    assert external_caption_selected(s)
+    let .Some(job) = alignment_request(s) else { assert false; return }
+    assert job.reference == 5 && job.operation == "align" && job.video == s.playing
+    assert job.source.ends_with("source.srt")
+    assert std.json.encode(job).contains(r#""operation":"align""#)
+    s.player.subtitles[6].codec = "dvd_subtitle"
+    assert alignment_request(s) is .None
+    s.player.subtitles[6].codec = "srt"
+    s.player.subtitles[1].codec = "dvbsub"
+    assert alignment_request(s) is .None
+    s.player.subtitles[1].codec = "webvtt"
+    s.player.subtitles[1].file = "https://example.invalid/file.vtt"
+    assert alignment_request(s) is .None
+}
+
+test "stale alignment cannot affect another file, profile or track" {
+    let s = alignment_fixture()
+    s.player.alignment.request = alignment_request(s)
+    s.player.alignment.track = 5
+    s.player.alignment.generation = s.generation
+    assert current_alignment(s)
+    s.generation += 1
+    assert !current_alignment(s)
+    s.generation -= 1
+    s.prefs.child = true
+    assert !current_alignment(s) && !profile_permits(s, .Captions(.Align))
+    s.prefs.child = false
+    s.locked = true
+    assert !current_alignment(s)
+    s.locked = false
+    s.player.subtitles[1].selected = false
+    assert !current_alignment(s) && !external_caption_selected(s)
+    s.player.subtitles[1].selected = true
+    s.player.subtitles[2].forced = false
+    assert !current_alignment(s)
+    s.player.subtitles[2].forced = true
+    assert current_alignment(s)
+    s.playing = "stream"
+    assert alignment_request(s) is .None && !current_alignment(s)
+}
+
+test "a delay belongs only to the external subtitle that was adjusted" {
+    let s = alignment_fixture()
+    s.player.alignment.saved_track = 5
+    s.player.alignment.saved_ms = -520
+    assert track_sub_delay(s.player) == -520
+    s.player.subtitles[1].selected = false
+    assert track_sub_delay(s.player) == 0
+    s.player.subtitles[6].selected = true
+    assert track_sub_delay(s.player) == 0
+    s.player.subtitles[6].selected = false
+    s.player.subtitles[1].selected = true
+    assert track_sub_delay(s.player) == -520
+}
+
+test "alignment accepts bounded centiseconds, distinguishes zero from no match and rejects malformed replies" {
+    let .Some(offset) = alignment_result(r#"{"matched":true,"ms":-10000}"#) else { assert false; return }
+    assert offset.ms == -10000 && offset.matched
+    let .Some(zero) = alignment_result(r#"{"matched":true,"ms":0}"#) else { assert false; return }
+    assert zero.matched && zero.ms == 0
+    let .Some(miss) = alignment_result(r#"{"matched":false,"ms":0}"#) else { assert false; return }
+    assert !miss.matched
+    assert alignment_result(r#"{"matched":true,"ms":10010}"#) is .None
+    assert alignment_result(r#"{"matched":true,"ms":5}"#) is .None
+    assert alignment_result(r#"{"matched":true}"#) is .None
+    assert alignment_result("bad") is .None
+}
+
+priv fn alignment_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Captions(.Align) { s.player.alignment.running = true }
+    cmds
+}
+
+test "auto-sync is clickable and disappears without a reference" {
+    let s = alignment_fixture()
+    s.player.subtitle_options = true
+    let scene = ui.Scene.open<Msg>(2048, 320.0, 1100.0)
+    scene.prefer(.Instant)
+    let host = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    let controls = ui.key("appearance").child("card").child("more").child("controls")
+    let key = controls.child("align")
+    assert scene.rect_of(controls.child("Timing").child("slider").child("action")) is .Some(_)
+    let .Some(b) = scene.rect_of(key) else { assert false; return }
+    let x = b.x + 15.0
+    let y = b.y + 12.0
+    scene.input_with(mut s, .Down { x, y }, player_subtitle_appearance, alignment_test_on)
+    scene.input_with(mut s, .Up { x, y }, player_subtitle_appearance, alignment_test_on)
+    assert s.player.alignment.running
+    s.player.subtitles[6].forced = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
+    assert scene.rect_of(key) is .None
+    assert scene.rect_of(controls.child("Timing").child("slider").child("action")) is .Some(_)
+}
+
+test "alignment prefers embedded text then an eligible loaded sibling then selected audio" {
+    let s = alignment_fixture()
+    let folder = std.path.parent(s.playing) ?? ""
+    let sibling = std.path.join(folder, "episode.en.srt")
+    s.player.audio[0].selected = true
+    s.player.subtitles.push(PlaybackTrack { id: 110, name: "Reference", file: sibling.clone(), external: true, selected: false })
+    let .Some(embedded) = alignment_request(s) else { assert false; return }
+    assert embedded.kind == "embedded" && embedded.reference == 5
+    s.player.subtitles[6].forced = true
+    let .Some(text) = alignment_request(s) else { assert false; return }
+    assert text.kind == "sidecar" && text.reference_file == sibling && text.reference_id == 110
+    s.player.alignment.request = .Some(move text)
+    s.player.alignment.generation = s.generation
+    s.player.alignment.track = 5
+    assert current_alignment(s)
+    s.player.subtitles[7].file = s.player.subtitles[1].file.clone()
+    assert !current_alignment(s)
+    let .Some(audio) = alignment_request(s) else { assert false; return }
+    assert audio.kind == "audio" && audio.reference == 0 && audio.reference_id == 1
+    s.player.alignment.request = .Some(move audio)
+    assert current_alignment(s)
+    s.player.audio_delay = 250
+    assert !current_alignment(s)
+    s.player.audio_delay = 0
+    s.prefs.child = true
+    assert !current_alignment(s) && alignment_request(s) is .None
+    s.prefs.child = false
+    s.player.audio[0].selected = false
+    assert !current_alignment(s) && alignment_request(s) is .None
+}
+
+test "audio alignment counts embedded audio tracks only and refuses unsafe sources" {
+    let s = alignment_fixture()
+    s.player.subtitles[6].forced = true
+    s.player.audio.push(PlaybackTrack { id: 8, name: "External", selected: false, external: true })
+    s.player.audio.push(PlaybackTrack { id: 14, name: "Audio", selected: true })
+    let .Some(audio) = alignment_request(s) else { assert false; return }
+    assert audio.kind == "audio" && audio.reference == 1 && audio.reference_id == 14
+    s.player.audio[2].title = "Director commentary"
+    assert alignment_request(s) is .None
+    s.player.audio[2].title = ""
+    s.player.audio[2].external = true
+    assert alignment_request(s) is .None
+    s.player.audio[2].external = false
+    s.player.subtitles[1].file = "https://example.invalid/remote.srt"
+    assert alignment_request(s) is .None
+}

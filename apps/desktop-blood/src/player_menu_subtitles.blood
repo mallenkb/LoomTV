@@ -1,0 +1,175 @@
+namespace loom
+
+fn subtitle_preview_key(s: State) -> str {
+    if s.locked || s.player.section != 2 || !is_local_media_path(s.playing) { return "" }
+    let .Some(i) = find_item(s, s.playing) else { return "" }
+    if s.prefs.child && !child_item(s, i) { return "" }
+    if s.items[i].kind == "Series" {
+        let still = still_key(episode_info(s, i).still)
+        if still != "" { return move still }
+    }
+    still_key(backdrop_path(s, i))
+}
+
+// Midpoints select the earlier preset, matching the tray's nearest-step rule.
+fn subtitle_step(value: u64, size: bool) -> u64 {
+    if size {
+        if value <= 28 { 24 } else if value <= 36 { 32 } else if value <= 44 { 40 } else { 48 }
+    } else if value >= 94 { 96 } else if value >= 89 { 92 } else { 86 }
+}
+
+priv fn subtitle_preview(s: State, mut v: ui.View<Msg>, style: SubtitleStyle) {
+    let image = poster_id(s.posters, subtitle_preview_key(s))
+    let background = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x373e49, 1.0)), radius: 8.0, clip_children: true })
+    let size = 14.0 * style.size.to_f32() * s.player.sub_scale.to_f32() / 3200.0
+    let boxed = style.preset != SUB_OUTLINE
+    let label = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(style.text_rgb, 1.0)), text_align: .Some(.Center),
+        font: ui.Font.sized(size, ui.FACE_SEMIBOLD)
+    })
+    let box = v.style(ui.Style { radius: 4.0,
+        bg: .Some(ui.Color.from_rgb(style.box_rgb, subtitle_opacity(style).to_f32() / 100.0)) })
+    let bottom: f32 = match subtitle_step(style.position, false) { 96 => 14.0, 92 => 30.0, _ => 46.0 }
+    let sample = if size <= 15.0 { "This is how your subtitles will look." } else { "This is how your\nsubtitles will look." }
+    v.stack("preview", ui.Box { h: .Fixed(112.0), w: .Fill, style: background }) { mut v =>
+        if !image.is_none() {
+            v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.image("still", ui.Size { w: 295.0, h: 166.0 }, image)
+            }
+        }
+        if !boxed && style.border_width > 0 {
+            let stroke = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(black()),
+                text_align: .Some(.Center) })
+            // StyledSubtitleText rounds the scaled shadow radius up, capped at four pixels.
+            let scaled = (style.border_width * 14 + 31) / 32
+            let radius = if scaled > 4 { 4u64 } else { scaled }
+            let diameter = radius * 2 + 1
+            for i in 0..(diameter * diameter) {
+                let dx = (i % diameter).to_f32() - radius.to_f32()
+                let dy = (i / diameter).to_f32() - radius.to_f32()
+                let distance = dx * dx + dy * dy
+                if distance == 0.0 || distance > (radius * radius + 1).to_f32() { continue }
+                let edge = ui.Insets { bottom: bottom + dy,
+                    left: if dx > 0.0 { dx * 2.0 } else { 0.0 }, right: if dx < 0.0 { -dx * 2.0 } else { 0.0 } }
+                v.row("outline-$i", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .Center, pad: edge }) { mut v =>
+                    v.decorative()
+                    v.text("sample", sample, stroke)
+                }
+            }
+        }
+        v.row("caption", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .Center, pad: ui.Insets { bottom } }) { mut v =>
+            if boxed {
+                v.row("background", ui.Box { w: .Hug, style: box, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                    v.text("sample", sample, label)
+                }
+            } else { v.text("sample", sample, label) }
+        }
+    }
+}
+
+priv fn subtitle_preset(s: State, mut v: ui.View<Msg>, id: u64, name: str) {
+    let active = id == s.player.subtitle_style.preset
+    let key = "preset-$id"
+    let bg = ui.Color.from_rgb(0x1b1b1b, 1.0)
+    let tile = if active { bg.mix_srgb(accent(s), 0.15) } else { ui.Color.from_rgb(0x292929, 1.0) }
+    let style = control_style(mut v, key, ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(if active { accent(s) } else { ui.Color.clear() }),
+        bg: .Some(tile), hover_bg: .Some(if active { tile } else { bg.mix_srgb(ink(), 0.10) })
+    })
+    let swatch = if id == SUB_OUTLINE { tile } else if id == SUB_SOFT { tile.mix_srgb(ui.Color.from_rgb(0, 1.0), 0.6) }
+        else { ui.Color.from_rgb(0, 1.0) }
+    let badge = v.style(ui.Style { radius: 6.0, bg: .Some(swatch) })
+    let sample = type_style(mut v, 16.0, ink(), true)
+    let caption = medium_text(mut v, 13.0, if active { ink() } else { tile.mix_srgb(ink(), 0.8) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(62.0), align: .Center, justify: .Center, gap: 4.0, style }) { mut v =>
+        v.row("badge", ui.Box { w: .Fixed(31.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: badge }) { mut v =>
+            v.text("sample", "Aa", sample)
+        }
+        v.text("label", name, caption)
+    }
+    v.on_click(.Transport(.Appearance(.Preset(id))))
+    v.describe(if active { ui.SELECTED } else { 0u8 }, name)
+}
+
+priv fn subtitle_segment(mut v: ui.View<Msg>, label: str, selected: u64, value: u64, size: bool) {
+    let active = value == selected
+    let style = control_style(mut v, label, ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), radius: 6.0, text_align: .Some(.Center),
+        color: .Some(if active { ink() } else { ui.Color.from_rgb(0x2d2d2d, 1.0).mix_srgb(ink(), 0.70) }),
+        bg: .Some(if active { ui.Color.from_rgb(0x575757, 1.0) } else { ui.Color.clear() }),
+        hover_bg: .Some(ui.Color.from_rgb(if active { 0x575757 } else { 0x3e3e3e }, 1.0))
+    })
+    let action: SubtitleEdit = if size { .Size(value) } else { .Position(value) }
+    v.button_box(label, label, .Fill, .Fixed(26.5), style, .Transport(.Appearance(action)))
+    v.describe(if active { ui.SELECTED } else { 0u8 }, if size { "Subtitle size $label" } else { "Subtitle position $label" })
+}
+
+priv fn subtitle_steps(mut v: ui.View<Msg>, value: u64, size: bool) {
+    let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d2d2d, 1.0)), radius: 8.0 })
+    let label = type_style(mut v, 14.0, white_overlay(0.80), false)
+    let title = if size { "Size" } else { "Position" }
+    let selected = subtitle_step(value, size)
+    v.row(title, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("label", title, .Fill, .Fixed(20.0), label)
+        v.row("steps", ui.Box { style: track, gap: 2.0, pad: ui.Insets.all(2.0), w: .Fixed(192.0), h: .Fixed(30.5) }) { mut v =>
+            if size {
+                subtitle_segment(mut v, "S", selected, 24, true)
+                subtitle_segment(mut v, "M", selected, 32, true)
+                subtitle_segment(mut v, "L", selected, 40, true)
+                subtitle_segment(mut v, "XL", selected, 48, true)
+            } else {
+                subtitle_segment(mut v, "Bottom", selected, 96, false)
+                subtitle_segment(mut v, "Raised", selected, 92, false)
+                subtitle_segment(mut v, "High", selected, 86, false)
+            }
+        }
+    }
+}
+
+fn player_subtitle_appearance(s: State, mut v: ui.View<Msg>) {
+    let style = s.player.subtitle_style
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1b1b1b, 1.0)), radius: 12.0 })
+    v.col("appearance", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            tray_heading(mut v, "Appearance")
+            let reset = control_style(mut v, "reset", ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                text_align: .Some(.Center), color: .Some(ink()), radius: 6.0, bg: .Some(ui.Color.from_rgb(0x292929, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x373737, 1.0)) })
+            v.button_box("reset", "Reset", .Fixed(53.0), .Fixed(24.0), reset, .Transport(.Appearance(.Reset)))
+            v.describe(0u8, "Reset subtitle appearance")
+        }
+        v.col("card", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
+            subtitle_preview(s, mut v, style)
+            v.row("presets", ui.Box { gap: 8.0 }) { mut v =>
+                subtitle_preset(s, mut v, SUB_OUTLINE, "Outline")
+                subtitle_preset(s, mut v, SUB_SOFT, "Soft box")
+                subtitle_preset(s, mut v, SUB_SOLID, "Solid box")
+            }
+            v.col("segments", ui.Box { gap: 10.0 }) { mut v =>
+                subtitle_steps(mut v, style.size, true)
+                subtitle_steps(mut v, style.position, false)
+            }
+            let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x292929, 1.0)), radius: 8.0, clip_children: true })
+            v.col("more", ui.Box { style: panel }) { mut v =>
+                let open = s.player.subtitle_options
+                let toggle = control_style(mut v, "toggle", ui.Style { hover_bg: .Some(white_overlay(0.06)) })
+                let label = medium_text(mut v, 14.0, ink())
+                v.row("toggle", ui.Box { style: toggle, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.text_box("label", "More options", .Fill, .Fixed(20.0), label)
+                    let chevron = v.style(ui.Style { opacity: 0.45 })
+                    v.row("arrow", ui.Box { style: chevron, w: .Fixed(16.0) }) { mut v =>
+                        glyph(s, mut v, "icon", if open { "chevron-up" } else { "chevron-down" }, 16.0)
+                    }
+                }
+                v.on_click(.Transport(.Appearance(.More)))
+                v.describe(if open { ui.SELECTED } else { 0u8 }, "More options")
+                if open { subtitle_fine_controls(s, mut v, style) }
+            }
+        }
+    }
+    if s.player.subtitle_options && !caption_browser_open(s) && !s.prefs.child && !s.locked {
+        v.row("local", ui.Box { gap: 8.0 }) { mut v =>
+            tray_action(mut v, "add", "Add subtitle file", .AddSubtitle)
+            if can_find_captions(s) { tray_action(mut v, "find", "Find local files", .Captions(.Find)) }
+        }
+    }
+}

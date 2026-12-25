@@ -1,0 +1,183 @@
+namespace loom
+
+// Synthetic fixtures only. Never touch the host filesystem or the Keychain.
+fn sample_preferences() -> Preferences {
+    Preferences { version: 1, roots: [], favorites: [], history: [], volume: 75 }
+}
+
+fn sample_state() -> State {
+    State {
+        prefs: sample_preferences(), posters: Posters {}, player: new_player(),
+        items: [Media { path: "/fiction/approved.mp4", title: "Approved" },
+                Media { path: "/fiction/private.mp4", title: "Private" }],
+        results: [],
+    }
+}
+
+test "single-profile backups decode with protection off and no grants" {
+    let data = "{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":70}"
+    let prefs = std.json.decode<Preferences>(data)?
+    assert prefs.volume == 70
+    assert prefs.profile == "Default"
+    assert !prefs.child && !prefs.pin_required && !prefs.autoplay
+    assert prefs.track_history && prefs.resume
+    assert prefs.allowed_paths.len() == 0 && prefs.others.len() == 0
+    assert prefs.playlists.len() == 0 && prefs.addons.len() == 0
+}
+
+test "a locked profile accepts only unlock or a child destination" {
+    let s = sample_state()
+    s.locked = true
+    s.prefs.pin_required = true
+    s.prefs.others.push(LocalProfile { profile: "Child", child: true })
+    s.prefs.others.push(LocalProfile { profile: "Other" })
+    assert profile_permits(s, .Settings(.Unlock))
+    assert profile_permits(s, .Settings(.SwitchProfile(0)))
+    assert !profile_permits(s, .Settings(.SwitchProfile(1)))
+    assert !profile_permits(s, .Settings(.SwitchProfile(2)))
+    assert !profile_permits(s, .Settings(.Export))
+    assert !profile_permits(s, .Settings(.ToggleLock))
+    assert !profile_permits(s, .Play(0))
+    assert !profile_permits(s, .Go(.Home))
+}
+
+test "child approvals gate library actions and cannot authorize arbitrary paths" {
+    let s = sample_state()
+    s.prefs.child = true
+    assert !profile_permits(s, .Detail(0))
+    s.prefs.allowed_paths.push("/fiction/approved.mp4")
+    assert profile_permits(s, .Detail(0))
+    assert profile_permits(s, .Play(0))
+    assert !profile_permits(s, .Restart(1))
+    assert !profile_permits(s, .Favorite(1))
+    assert !profile_permits(s, .Play(2))
+    assert !profile_permits(s, .PlayPath("/fiction/approved.mp4"))
+    assert !profile_permits(s, .RevealPath("/fiction/private.mp4"))
+    assert !profile_permits(s, .OpenFile)
+    assert !profile_permits(s, .AddSubtitle)
+    assert !profile_permits(s, .Connect)
+    assert !profile_permits(s, .Go(.Downloads))
+    assert !profile_permits(s, .Go(.Photos))
+    assert !profile_permits(s, .Go(.Live))
+    assert !profile_permits(s, .Go(.Server))
+    assert profile_permits(s, .Go(.Settings))
+    assert !profile_permits(s, .Settings(.Export))
+    assert !profile_permits(s, .Settings(.Import))
+    assert !profile_permits(s, .Import(.Choose))
+    assert !profile_permits(s, .Details(.Open))
+    assert !profile_permits(s, .Previews(.Hover(1)))
+    assert !profile_permits(s, .Captions(.Find))
+    assert !profile_permits(s, .Organize(.Apply))
+    assert !profile_permits(s, .Settings(.CreateProfile))
+    assert !profile_permits(s, .Settings(.Approve(1, 0)))
+    assert !profile_permits(s, .Settings(.ChangePin))
+}
+
+test "a child cannot switch to any adult without the guardian PIN" {
+    let p = sample_preferences()
+    p.child = true
+    p.others.push(LocalProfile { profile: "Adult" })
+    p.others.push(LocalProfile { profile: "Protected", pin_required: true })
+    p.others.push(LocalProfile { profile: "Sibling", child: true })
+    assert switch_requires_pin(p, 0)
+    assert switch_requires_pin(p, 1)
+    assert !switch_requires_pin(p, 2)
+    assert switch_requires_pin(p, 3)
+}
+
+test "profile switching isolates approved paths and persists only protection flags" {
+    let p = sample_preferences()
+    p.pin_required = true
+    p.roots.push("/fiction")
+    let child = LocalProfile { profile: "Child", child: true, allowed_paths: ["/fiction/approved.mp4"] }
+    activate_profile(mut p, move child)
+    assert p.child && !p.pin_required && p.roots.len() == 0
+    let data = std.json.encode(p)
+    let restored = std.json.decode<Preferences>(data)?
+    assert restored.child && has_guardian(restored)
+    assert allowed_media(restored, "/fiction/approved.mp4")
+    assert !allowed_media(restored, "/fiction/private.mp4")
+    assert restored.others[0].pin_required
+    assert restored.others[0].roots[0] == "/fiction"
+    assert restored.others[0].allowed_paths.len() == 0
+}
+
+test "backup reader accepts old files and retains lock settings after a round trip" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("legacy.json", "{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":60}")?
+        let legacy = read_backup("legacy.json")
+        assert legacy is .Some(_)
+        let p = sample_preferences()
+        p.pin_required = true
+        p.others.push(LocalProfile { profile: "Child", child: true })
+        std.sys.write_text("protected.json", std.json.encode(p))?
+        let restored = read_backup("protected.json")
+        assert restored is .Some(_)
+        if restored is .Some(profile) {
+            assert profile.pin_required
+            assert profile.others[0].child
+        }
+    }
+}
+
+test "restores reject child-only profiles and nonlocal playlist paths" {
+    provide { std.sys.MemFs } {
+        let p = sample_preferences()
+        p.child = true
+        std.sys.write_text("child.json", std.json.encode(p))?
+        assert read_backup("child.json") is .None
+        p.child = false
+        p.playlists.push("https://example.invalid/playlist.m3u")
+        std.sys.write_text("remote.json", std.json.encode(p))?
+        assert read_backup("remote.json") is .None
+    }
+}
+
+test "player intervals migrate and follow the selected profile" {
+    let p = std.json.decode<Preferences>("{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":80}")?
+    assert skip_interval(p, false) == 10 && skip_interval(p, true) == 15
+    assert rewind_interval(p) == 3
+    p.skip_back_seconds = 5
+    p.skip_forward_seconds = 45
+    p.rewind_seconds = 0
+    activate_profile(mut p, LocalProfile { profile: "Other" })
+    assert skip_interval(p, false) == 10 && skip_interval(p, true) == 15
+    assert rewind_interval(p) == 3
+    let saved = std.json.decode<Preferences>(std.json.encode(p))?
+    let first = saved.others.try_remove(0) ?? LocalProfile { profile: "Missing" }
+    activate_profile(mut saved, move first)
+    assert skip_interval(saved, false) == 5 && skip_interval(saved, true) == 45
+    assert rewind_interval(saved) == 0
+}
+
+test "rewind only applies on unpause and stays within the video" {
+    let p = new_player()
+    p.seconds = 2
+    p.loaded = true
+    p.paused = true
+    assert pause_rewind(p, 5) == 0
+    p.duration = 120
+    assert pause_rewind(p, 5) == 2
+    p.seconds = 45
+    assert pause_rewind(p, 5) == 5 && pause_rewind(p, 0) == 0
+    p.paused = false
+    assert pause_rewind(p, 5) == 0
+    p.paused = true
+    p.eof = true
+    assert pause_rewind(p, 5) == 0
+}
+
+test "imported custom skips display in playback settings with valid fallbacks" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.prefs.skip_back_seconds = 0
+    s.prefs.skip_forward_seconds = 3601
+    s.prefs.rewind_seconds = 33
+    assert skip_interval(s.prefs, false) == 10 && skip_interval(s.prefs, true) == 15
+    assert rewind_interval(s.prefs) == 3
+    s.prefs.skip_back_seconds = 12
+    s.prefs.skip_forward_seconds = 90
+    s.prefs.rewind_seconds = 7
+    check_layout(s, 920.0, 640.0)
+}

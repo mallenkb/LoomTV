@@ -1,0 +1,239 @@
+namespace loom
+
+struct PlaybackTrack {
+    id: u64
+    name: str
+    selected: bool
+    language: str = ""
+    title: str = ""
+    codec: str = ""
+    forced: bool = false
+    is_default: bool = false
+    external: bool = false
+    file: str = ""
+}
+
+// mpv ids are not list positions. Ignore stale selections after a sidecar
+// or a stream change replaces the available set. Only subtitles can be Off.
+fn track_valid(tracks: Vec<PlaybackTrack>, id: u64) -> bool {
+    for track in tracks { if track.id == id { return true } }
+    false
+}
+
+fn track_command(p: PlayerState, subtitle: bool, id: u64) -> str {
+    if subtitle && id == 0 { return "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n" }
+    if subtitle && !track_valid(p.subtitles, id) { return "" }
+    if !subtitle && !track_valid(p.audio, id) { return "" }
+    let property = if subtitle { "sid" } else { "aid" }
+    "{\"command\":[\"set_property\",\"$property\",$id]}\n"
+}
+
+fn caption_toggle(p: PlayerState) -> u64 {
+    for track in p.subtitles { if track.selected { return 0 } }
+    if track_valid(p.subtitles, p.last_caption) { return p.last_caption }
+    if p.subtitles.len() > 0 { return p.subtitles[0].id }
+    0
+}
+
+fn choose_player_track(mut s: State, subtitle: bool, id: u64) needs { Player, std.sys.Fs, std.sys.Env } {
+    if subtitle && s.prefs.child {
+        for track in s.player.subtitles { if track.id == id && track.external { return } }
+    }
+    let command = track_command(s.player, subtitle, id)
+    if command == "" || Player.write(command) != 1 {
+        s.status = "Could not switch tracks."
+        return
+    }
+    if subtitle { s.player.captions_applied = true } else { s.player.audio_applied = true }
+    let changed = if subtitle { remember_track(mut s.prefs, s.player.subtitles, true, id) }
+        else { remember_track(mut s.prefs, s.player.audio, false, id) }
+    if changed { persist(mut s) }
+    // Wait for mpv's track-list event before replacing the active label.
+    s.player.track_picker = false
+}
+
+fn open_tracks(mut p: PlayerState, page: u64) {
+    let count = if p.section == 2 { p.subtitles.len() } else { p.audio.len() }
+    if (p.section != 1 && p.section != 2) || page >= count { return }
+    p.track_picker = true
+    p.track_page = page
+}
+
+fn tray_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, detail: str, selected: bool, move msg: Msg) {
+    let tint = ui.Color.from_rgb(0x282828, 1.0).mix_srgb(accent(s), 0.25)
+    let style = control_style(mut v, key, ui.Style {
+        hover_bg: .Some(if selected { tint } else { white_overlay(0.10) }),
+        bg: .Some(if selected { tint } else { white_overlay(0.0) })
+    })
+    let dot = v.style(ui.Style { radius: 5.0, bg: .Some(if selected { accent(s) } else { white_overlay(0.60) }) })
+    let name = type_style(mut v, 12.0, ink(), false)
+    let note = type_style(mut v, 11.0, white_overlay(0.68), false)
+    let h: f32 = if detail == "" { 32.0 } else { 48.0 }
+    v.row(key, ui.Box { h: .Fixed(h), pad: ui.Insets.xy(12.0, 0.0), gap: 8.0, align: .Center, style }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
+        v.col("caption", ui.Box { w: .Fill, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+            v.text_box("name", label, .Fill, .Fixed(16.0), name)
+            if detail != "" { v.text_box("detail", detail, .Fill, .Fixed(16.0), note) }
+        }
+    }
+    v.on_click(move msg)
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
+}
+
+priv fn track_group(track: PlaybackTrack) -> str {
+    match language_code(track.language) {
+        "eng" => "English"
+        "fra" => "French"
+        "spa" => "Spanish"
+        "deu" => "German"
+        "jpn" => "Japanese"
+        "kor" => "Korean"
+        "zho" => "Chinese"
+        "hin" => "Hindi"
+        "tam" => "Tamil"
+        "mal" => "Malayalam"
+        "tel" => "Telugu"
+        "kan" => "Kannada"
+        "ara" => "Arabic"
+        "ben" => "Bengali"
+        "ita" => "Italian"
+        "por" => "Portuguese"
+        "pol" => "Polish"
+        "nld" => "Dutch"
+        "rus" => "Russian"
+        "tur" => "Turkish"
+        "ell" => "Greek"
+        "swe" => "Swedish"
+        "dan" => "Danish"
+        "fin" => "Finnish"
+        "nor" => "Norwegian"
+        "tha" => "Thai"
+        "urd" => "Urdu"
+        "vie" => "Vietnamese"
+        "ind" => "Indonesian"
+        "heb" => "Hebrew"
+        "" | "und" => "Other"
+        _ => track.language.clone()
+    }
+}
+
+fn secondary_track_command(p: PlayerState, id: u64, child: bool) -> str {
+    if id == 0 { return "{\"command\":[\"set_property\",\"secondary-sid\",\"no\"]}\n" }
+    for track in p.subtitles {
+        if track.id == id && !(child && track.external) {
+            return "{\"command\":[\"set_property\",\"secondary-sid\",$id]}\n"
+        }
+    }
+    ""
+}
+
+fn subtitle_track_label(track: PlaybackTrack, ordinal: u64) -> str {
+    let label = "#${ordinal + 1} "
+    if track.language != "" {
+        let language = track_group(track)
+        if language != "Other" && language != track.language { label.push("$language ") }
+        label.push("[${track.language}] ")
+    }
+    // The native title can be the absolute path of an added subtitle.
+    if track.title != "" && !track.title.contains("/") && !track.title.contains("\\") {
+        label.push("${track.title} ")
+    }
+    label.push(if track.codec != "" { track.codec } else { "subtitle" })
+    if track.is_default { label.push(", default") }
+    if track.forced { label.push(", forced") }
+    move label
+}
+
+priv fn subtitle_source(track: PlaybackTrack) -> str {
+    if !track.external { return "Embedded in video" }
+    if track.file.contains("loomtv-blood-subtitles-") { "OpenSubtitles download" } else { "Added subtitle file" }
+}
+
+priv fn subtitle_heading(mut v: ui.View<Msg>, name: str, value: str) {
+    let label = type_style(mut v, 10.0, white_overlay(0.70), false)
+    v.row("heading", ui.Box { h: .Fixed(16.0), align: .Center }) { mut v =>
+        tray_heading(mut v, name)
+        v.text("info", value, label)
+    }
+}
+
+fn secondary_caption_choices(s: State, mut v: ui.View<Msg>) {
+    let count = 0u64
+    for t in s.player.subtitles { if !s.prefs.child || !t.external { count += 1 } }
+    if count == 0 { return }
+    let active = s.player.secondary_caption
+    let card = tray_card(mut v)
+    let height = std.num.min<f32>(192.0, (count + 1).to_f32() * 32.0)
+    v.col("secondary", ui.Box { gap: 8.0 }) { mut v =>
+        subtitle_heading(mut v, "Secondary subtitle", "LIBMPV")
+        v.scroll("list", ui.Box { h: .Fixed(height), style: card }) { mut v =>
+            tray_choice(s, mut v, "off", "Off", "", active == 0, .Transport(.Appearance(.Secondary(0))))
+            for index in 0..s.player.subtitles.len() {
+                let t = s.player.subtitles[index]
+                if s.prefs.child && t.external { continue }
+                tray_choice(s, mut v, "track-${t.id}", subtitle_track_label(t, index), "", active == t.id, .Transport(.Appearance(.Secondary(t.id))))
+            }
+        }
+    }
+}
+
+fn player_track_choices(s: State, tracks: Vec<PlaybackTrack>, subtitle: bool, mut v: ui.View<Msg>) {
+    let groups: Vec<str> = []
+    let seen = Map.new<str, bool>()
+    let selected = false
+    for track in tracks {
+        if subtitle && s.prefs.child && track.external { continue }
+        if track.selected { selected = true }
+        let lang = if subtitle { track_group(track) } else { "" }
+        if !seen.contains(lang) { seen.insert(lang.clone(), true); groups.push(move lang) }
+    }
+    if subtitle {
+        groups.sort_by(|a: str, b: str| -> std.Ordering {
+            if a == "English" && b != "English" { return .Less }
+            if b == "English" && a != "English" { return .Greater }
+            a.cmp(b)
+        })
+    }
+    let card = tray_card(mut v)
+    let soft = type_style(mut v, 12.0, white_overlay(0.70), false)
+    v.col("tracks", ui.Box { gap: 8.0 }) { mut v =>
+        if subtitle {
+            let enabled = if s.prefs.subtitle_preference is .Some(pref) { pref.enabled } else { true }
+            subtitle_heading(mut v, "Subtitle track", if enabled { "DEFAULT ON" } else { "DEFAULT OFF" })
+        } else { tray_heading(mut v, "Audio track") }
+        v.col("list", ui.Box { style: card }) { mut v =>
+            if subtitle { tray_choice(s, mut v, "off", "Off", "", !selected, .Transport(.SelectTrack(true, 0))) }
+            else if !s.prefs.child { tray_choice(s, mut v, "off", "<None>", "", !selected, .Transport(.AudioOff)) }
+            if groups.len() == 0 && (subtitle || s.prefs.child) {
+                v.row("empty", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 2.0 } }) { mut v =>
+                    v.text("message", if subtitle { "No subtitle tracks found" } else { "No audio tracks found" }, soft)
+                }
+            }
+            for i in 0..groups.len() {
+                if subtitle {
+                    settings_line(mut v, "line-$i")
+                    v.row("group-$i", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text_box("language", groups[i], .Fill, .Fixed(16.0), soft)
+                    }
+                }
+                for index in 0..tracks.len() {
+                    let t = tracks[index]
+                    if subtitle {
+                        if (s.prefs.child && t.external) || track_group(t) != groups[i] { continue }
+                        tray_choice(s, mut v, "track-${t.id}", subtitle_track_label(t, index), subtitle_source(t), t.selected, .Transport(.SelectTrack(true, t.id)))
+                        continue
+                    }
+                    let detail = if t.forced { "Forced  ${t.codec}" } else { t.codec.clone() }
+                    let label = if t.language != "" && t.title != "" { "${t.name} · ${t.language}" } else { t.name.clone() }
+                    let title = if detail != "" { "$label · $detail" } else { label.clone() }
+                    tray_choice(s, mut v, "track-${t.id}", title, "", t.selected, .Transport(.SelectTrack(false, t.id)))
+                }
+            }
+        }
+    }
+}
+
+fn frame_command(forward: bool) -> str {
+    let step = if forward { "frame-step" } else { "frame-back-step" }
+    "{\"command\":[\"set_property\",\"pause\",true]}\n{\"command\":[\"${step}\"]}\n"
+}

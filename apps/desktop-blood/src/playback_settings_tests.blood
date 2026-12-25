@@ -1,0 +1,52 @@
+namespace loom
+
+test "playback selectors describe their units and open within supported windows" {
+    assert interval_value(.Back, 15) == "15 sec"
+    assert interval_value(.Rewind, 0) == "Off"
+    assert interval_value(.Display, 90) == "1.5 hours"
+    assert interval_value(.Display, 0) == "Always"
+    assert interval_action(.Forward, 30) is .SkipForward(30)
+    assert interval_action(.Back, 5) is .SkipBack(5)
+    assert interval_action(.Rewind, 0) is .ResumeRewind(0)
+    assert interval_action(.Display, 60) is .DisplayAwake(60)
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    s.settings.tab = 1
+    for code in 1..5 {
+        s.settings.interval = code
+        check_layout(s, 920.0, 640.0)
+        check_layout(s, 1280.0, 900.0)
+    }
+}
+
+test "window and analysis preferences remain local to an adult profile" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    s.prefs.classic_controls = true
+    s.prefs.fit_video = true
+    s.prefs.display_awake_minutes = 45
+    s.prefs.analyze_new_media = true
+    activate_profile(mut s.prefs, LocalProfile { profile: "Guest", child: true })
+    let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert !saved.classic_controls && saved.others[0].classic_controls
+    assert !saved.fit_video && saved.display_awake_minutes == 0 && !saved.analyze_new_media
+    assert saved.others[0].fit_video && saved.others[0].display_awake_minutes == 45 && saved.others[0].analyze_new_media
+    assert !profile_permits(s, .CoverageScan) && !profile_permits(s, .CoverageAuto)
+    s.locked = true
+    s.prefs.child = false
+    assert !profile_permits(s, .CoverageScan) && !profile_permits(s, .CoverageAuto)
+}
+
+test "duration edits allow an empty draft, validate a pair and commit on Return" {
+    let s = addon_fixture()
+    s.prefs.detect_skips = true
+    assert !change_limit(mut s, .Input("intro", true, ""))
+    assert !change_limit(mut s, .Save)
+    assert s.settings.limit_edit.error != ""
+    assert !change_limit(mut s, .Input("intro", true, "3"))
+    assert s.prefs.skipping.limits.intro.maximum == 180
+    assert !change_limit(mut s, .Input("intro", true, "30"))
+    assert change_limit(mut s, .Save)
+    assert s.prefs.skipping.limits.intro.maximum == 30
+    assert !change_limit(mut s, .Input("intro", true, "40"))
+    assert !change_limit(mut s, .Cancel)
+    assert s.prefs.skipping.limits.intro.maximum == 30
+}

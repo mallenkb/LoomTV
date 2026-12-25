@@ -1,0 +1,394 @@
+namespace loom
+
+test "library settings distinguish nested folders, movies, series and mixed folders" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Settings,
+        items: [describe_video("/sample/film/a.mkv", "Orbit.2025.mkv", ""),
+                describe_video("/sample/films/one.mkv", "Signal.S01E01.mkv", ""),
+                describe_video("/sample/films/two.mkv", "Signal.S01E02.mkv", "")],
+        results: []
+    }
+    s.prefs.roots = ["/sample/film", "/sample/films", "/sample/other"]
+    let groups = summarize_libraries(s)
+    assert groups[0].count == 1 && groups[0].folders.len() == 1 && groups[0].folders[0] == 0
+    assert groups[1].count == 1 && groups[1].folders.len() == 1 && groups[1].folders[0] == 1
+    assert groups[2].count == 0 && groups[2].folders.len() == 0
+    assert groups[3].folders.len() == 1 && groups[3].folders[0] == 2
+}
+
+test "settings search finds controls and remains unavailable in child profiles" {
+    assert settings_matches(0, "Electron import")
+    assert settings_matches(0, "automatic quick sync interval schedule hours")
+    assert settings_matches(0, "compare editions")
+    assert settings_matches(1, "subtitle")
+    assert settings_matches(6, "Server")
+    assert !settings_matches(0, "Channels")
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    s.prefs.child = true
+    assert !profile_permits(s, .Settings(.OpenSearch))
+    assert !profile_permits(s, .Settings(.Tab(1)))
+}
+
+test "modern settings tabs and search render at supported sizes" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    for width in [920.0f32, 1280.0, 1920.0] {
+        let v = ui.View.new<Msg>(4096, width, 900.0)
+        v.row("desktop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("rail", .Fixed(80.0), .Fill)
+            settings_panel(s, mut v)
+        }
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, width, 900.0, ui.TestText.default_fractional(), mut laid)
+        for box in laid.target {
+            if box.y >= 24.0 && box.y < 70.0 { assert box.x + box.w <= width + 0.5 }
+        }
+    }
+    for i in 0..9 {
+        s.settings.tab = i
+        check_layout(s, 920.0, 640.0)
+    }
+    s.settings.searching = true
+    check_layout(s, 920.0, 640.0)
+}
+
+test "library reviews distinguish releases and episodes, and keep private files hidden" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Settings,
+        items: [Media { path: "/sample/one.mkv", title: "Orbit", year: "2024" },
+                Media { path: "/sample/two.mkv", title: "Orbit", year: "2024" },
+                Media { path: "/sample/three.mkv", title: "Orbit", year: "2025" },
+                Media { path: "/sample/four.mkv", title: "Signal", kind: "Series", episode: "S01E01" },
+                Media { path: "/sample/five.mkv", title: "Signal", kind: "Series", episode: "S01E02" }],
+        results: []
+    }
+    let editions = review_items(s, EDITIONS)
+    assert editions.len() == 2 && editions[0] == 0 && editions[1] == 1
+    assert review_items(s, UNMATCHED).len() == 4
+    assert review_items(s, RENAME_FILES).len() == 5
+    for kind in [HOME_SHORTCUTS, FILE_TASKS, EDITIONS, UNMATCHED, RENAME_FILES] {
+        s.settings.expanded = kind
+        check_layout(s, 920.0, 640.0)
+    }
+    s.locked = true
+    assert review_items(s, UNMATCHED).len() == 0
+    assert !profile_permits(s, .Settings(.RefreshMetadata))
+    s.locked = false
+    s.prefs.child = true
+    assert review_items(s, EDITIONS).len() == 0
+    assert !profile_permits(s, .Settings(.RefreshMetadata))
+}
+
+test "Home rows and player keys follow their profile and survive backup" {
+    let p = std.json.decode<Preferences>("{\"version\":1,\"roots\":[],\"favorites\":[],\"history\":[],\"volume\":80}")?
+    assert valid_desktop_layout(p.layout)
+    assert p.layout.keys == "kjlfr,."
+    p.layout.home_order = [4, 0, 1, 2, 3, 5]
+    p.layout.poster_scale = 120
+    p.layout.grid_spacing = 50
+    p.layout.hidden_rows = 4
+    p.layout.keys = "bjlfr,."
+    activate_profile(mut p, LocalProfile { profile: "Other" })
+    let restored = std.json.decode<Preferences>(std.json.encode(p))?
+    assert restored.layout.keys == DEFAULT_PLAYER_KEYS
+    assert restored.layout.poster_scale == 100 && restored.layout.grid_spacing == 100
+    assert home_order(restored.layout)[0] == 5 && home_row_visible(restored.layout, 2)
+    let old = restored.others[0].layout
+    assert home_order(old)[0] == 4 && !home_row_visible(old, 2)
+    assert old.poster_scale == 120 && old.grid_spacing == 50 && old.keys == "bjlfr,."
+    provide { std.sys.MemFs } {
+        p.others[0].layout.home_order = [0, 1, 2, 3, 3]
+        std.sys.write_text("bad-layout.json", std.json.encode(p))?
+        assert read_backup("bad-layout.json") is .None
+    }
+}
+
+test "Home editor reorders and hides shelves and rejects reserved or duplicate playback keys" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    s.settings.expanded = HOME_SHORTCUTS
+    assert !edit_layout(mut s, .Move(0, false))
+    assert !edit_layout(mut s, .Move(5, true))
+    assert edit_layout(mut s, .Move(2, false))
+    assert home_order(s.prefs.layout)[1] == 1
+    assert edit_layout(mut s, .Toggle(1))
+    assert !home_row_visible(s.prefs.layout, 1)
+    assert edit_layout(mut s, .Scale(80)) && edit_layout(mut s, .Spacing(150))
+    assert poster_scale(s) == 0.8f32 && grid_spacing(s) == 1.5f32
+    assert !edit_layout(mut s, .Listen(1))
+    assert !edit_layout(mut s, .Assign(0))
+    assert !edit_layout(mut s, .Assign(9))
+    assert s.settings.binding == 1
+    check_layout(s, 920.0, 640.0)
+    assert edit_layout(mut s, .Assign(1))
+    assert s.prefs.layout.keys == "bjlfr,." && s.settings.binding == 0
+    assert edit_layout(mut s, .Reset)
+    assert s.prefs.layout.keys == "bjlfr,." && home_row_visible(s.prefs.layout, 1)
+    assert edit_layout(mut s, .ResetKeys)
+    assert s.prefs.layout.keys == DEFAULT_PLAYER_KEYS
+    s.prefs.child = true
+    assert !profile_permits(s, .Settings(.Layout(.Toggle(0))))
+    assert !edit_layout(mut s, .Spacing(50))
+}
+
+test "pinning is newest first, follows local file moves and respects profile access" {
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), results: [],
+        items: [Media { title: "Orbit", path: "/sample/orbit.mkv" },
+                Media { title: "Signal", path: "/sample/signal.mkv" }]
+    }
+    assert toggle_pin(mut s, 0) && toggle_pin(mut s, 1)
+    assert s.prefs.layout.pins[0] == s.items[1].path && s.prefs.layout.pins[1] == s.items[0].path
+    filter_items(mut s)
+    assert s.browse.pinned.len() == 2 && s.browse.pinned[0] == 1 && s.browse.pinned[1] == 0
+    s.page = .Pinned
+    filter_items(mut s)
+    assert s.results.len() == 2 && s.results[0] == 1
+    assert toggle_pin(mut s, 1)
+    filter_items(mut s)
+    assert s.results.len() == 1 && s.results[0] == 0
+    assert !is_pinned(s.prefs.layout, s.items[1].path)
+    assert edit_layout(mut s, .Reset)
+    assert is_pinned(s.prefs.layout, s.items[0].path)
+    activate_profile(mut s.prefs, LocalProfile { profile: "Child", child: true, allowed_paths: ["/sample/orbit.mkv"] })
+    assert s.prefs.layout.pins.len() == 0
+    assert profile_permits(s, .Settings(.TogglePin(0))) && toggle_pin(mut s, 0)
+    assert !profile_permits(s, .Settings(.TogglePin(1))) && !toggle_pin(mut s, 1)
+    assert !profile_permits(s, .Settings(.TogglePin(5))) && !toggle_pin(mut s, 5)
+    filter_items(mut s)
+    assert s.results.len() == 1 && s.results[0] == 0
+    s.locked = true
+    assert !profile_permits(s, .Settings(.TogglePin(0))) && !toggle_pin(mut s, 0)
+    s.prefs.others[0].layout.pins.push("/sample/renamed.mkv")
+    move_preference_paths(mut s.prefs, "/sample/orbit.mkv", "/sample/renamed.mkv")
+    assert s.prefs.layout.pins[0] == "/sample/renamed.mkv"
+    assert s.prefs.others[0].layout.pins.len() == 1 && s.prefs.others[0].layout.pins[0] == "/sample/renamed.mkv"
+}
+
+test "legacy five-shelf backups add Pinned first and preserve hidden rows and scale" {
+    provide { std.sys.MemFs } {
+        let p = initial_preferences(1)
+        p.layout.home_order = [4, 3, 2, 0, 1]
+        p.layout.hidden_rows = 16
+        p.layout.poster_scale = 120
+        p.others.push(LocalProfile { profile: "Other", layout: DesktopLayout { home_order: [1, 0, 2, 4, 3] } })
+        std.sys.write_text("five.json", std.json.encode(p))?
+        let restored = read_backup("five.json")
+        assert restored is .Some(_)
+        if restored is .Some(profile) {
+            assert profile.layout.home_order.len() == 6
+            assert profile.layout.home_order[0] == 5 && profile.layout.home_order[1] == 4
+            assert !home_row_visible(profile.layout, 4) && home_row_visible(profile.layout, 5)
+            assert profile.layout.pins.len() == 0 && profile.layout.poster_scale == 120
+            assert profile.others[0].layout.home_order[0] == 5 && profile.others[0].layout.home_order[1] == 1
+        }
+        p.layout.pins = ["https://example.invalid/video"]
+        std.sys.write_text("remote.json", std.json.encode(p))?
+        assert read_backup("remote.json") is .None
+        p.layout.pins = ["/sample/one.mkv", "/sample/one.mkv"]
+        std.sys.write_text("duplicate.json", std.json.encode(p))?
+        assert read_backup("duplicate.json") is .None
+    }
+}
+
+test "settings results reveal the relevant library and playback controls" {
+    let view = SettingsView { searching: true, query: "Desktop database" }
+    assert settings_matches(0, view.query)
+    reveal_setting(mut view, 0)
+    assert view.expanded == NEW_LIBRARY && view.advanced
+    view.query = "Quick sync schedule"
+    reveal_setting(mut view, 0)
+    assert view.expanded == SYNC_OPTIONS
+    view.query = "Advanced skipping"
+    assert settings_matches(1, view.query)
+    reveal_setting(mut view, 1)
+    assert view.expanded == SKIPPING_GROUP
+    assert settings_matches(1, "Keep display awake")
+    assert settings_matches(7, "Home banner")
+    view.searching = false
+    view.query = "Compare editions"
+    reveal_setting(mut view, 0)
+    assert view.expanded == SKIPPING_GROUP
+}
+
+test "settings palette ranks title prefixes ahead of related controls" {
+    let s = sample_state()
+    s.prefs.detect_skips = true
+    s.settings = SettingsView { searching: true, query: "skip" }
+    let hits = settings_hits(s)
+    assert hits.len() == 5
+    assert hits[0].title == "Skip back" && hits[1].title == "Skip forward"
+    assert hits[2].title == "Use SkipDB" && hits[2].path == "advanced-skipping/Use SkipDB"
+    assert hits[3].title == "Detect intros and outros" && hits[4].title == "Exclusions"
+    open_setting_hit(mut s, hits[2])
+    reveal_setting(mut s.settings, 1)
+    assert s.settings.expanded == SKIPPING_GROUP
+    s.settings.query = "playback"
+    assert settings_hits(s).len() == 12
+    s.settings.query = "appearance Cobalt"
+    let colors = settings_hits(s)
+    assert colors.len() == 1 && colors[0].path == "theme/body/accent"
+    s.settings.query = "cast-card"
+    let cast = settings_hits(s)
+    assert cast.len() == 1 && cast[0].path == "anime/cast"
+}
+
+test "Appearance shares player controls without opening a player or changing saved playback" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.prefs.volume = 43
+    s.items[0].backdrop = "movie.jpg"
+    s.items[1].kind = "Series"
+    s.items[1].backdrop = "series.jpg"
+    assert preview_backdrop_key(s) == "hero|series.jpg"
+    assert control_message(false, .Fullscreen) is .Fullscreen
+    assert control_message(true, .Fullscreen) is .Settings(.Sample(.Ignore))
+    assert control_message(true, .Transport(.Section(0))) is .Settings(.Sample(.Ignore))
+    assert control_message(true, .Pause) is .Settings(.Sample(.Pause))
+    edit_control_sample(mut s.settings.sample, .Skip(true))
+    edit_control_sample(mut s.settings.sample, .Pause)
+    edit_control_sample(mut s.settings.sample, .Time)
+    edit_control_sample(mut s.settings.sample, .Range(.Edit(Scrub { volume: true, value: 90 })))
+    let preview = control_sample_state(s, 900.0)
+    assert preview.player.seconds == 613 && preview.player.paused && preview.player.remaining_time
+    assert preview.prefs.volume == 90 && preview.player.duration == 1470
+    assert s.prefs.volume == 43 && !s.player.paused && !s.player.running
+    edit_control_sample(mut s.settings.sample, .Position(1500))
+    assert s.settings.sample.position == SAMPLE_DURATION
+    check_layout(s, 1280.0, 900.0)
+    s.prefs.layout.classic_home = true
+    s.prefs.layout.compact_cast = true
+    s.prefs.classic_controls = true
+    check_layout(s, 920.0, 640.0)
+    s.prefs.child = true
+    assert preview_backdrop_key(s) == ""
+}
+
+priv fn settings_preview_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Settings(.Sample(action)) => edit_control_sample(mut s.settings.sample, move action)
+        _ => s.status = "unexpected action"
+    }
+    cmds
+}
+
+test "a click on the shared play button stays in Appearance for either control style" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    let root = settings_root_id().child("section-7-false").child("controls").child("body").child("preview").child("sample")
+    let toggle = root.child("bar").child("controls").child("transport").child("play").child("toggle").child("target")
+    for classic in [false, true] {
+        s.prefs.classic_controls = classic
+        s.settings.sample = ControlSample {}
+        let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+        scene.prefer(.Instant)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        let .Some(frame) = scene.rect_of(root) else { assert false; return }
+        let .Some(button) = scene.rect_of(toggle) else { assert false; return }
+        assert frame.h == 320.0 && button.y > frame.y && button.y + button.h <= frame.y + frame.h
+        let x = button.x + button.w * 0.5
+        let y = button.y + button.h * 0.5
+        scene.input_with(mut s, .Down { x, y }, draw, settings_preview_probe)
+        scene.input_with(mut s, .Up { x, y }, draw, settings_preview_probe)
+        assert s.settings.sample.paused && s.status == "" && !s.player.running
+    }
+}
+
+test "Appearance loader choices are valid layout preferences and respect reduced motion" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.settings.interval = 5
+    s.posters.motion.reduced = true
+    for index in 0..3 {
+        s.prefs.layout.loader = index
+        assert valid_desktop_layout(s.prefs.layout)
+        check_layout(s, 920.0, 640.0)
+    }
+    s.prefs.layout.loader = 3
+    assert !valid_desktop_layout(s.prefs.layout)
+}
+
+priv fn settings_selector_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.status = match msg {
+        .Organize(.Mode(mode)) => "rename $mode"
+        .Organize(.CleanupMode(mode)) => "cleanup $mode"
+        .Settings(.Loader(index)) => "loading $index"
+        _ => ""
+    }
+    cmds
+}
+
+test "file and loader selectors route keyboard choices to the right preference" {
+    let s = sample_state()
+    s.page = .Settings
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let sync = settings_root_id().child("section-0-false").child("sync").child("sync")
+    for key in ["rename", "cleanup", "loader"] {
+        if key == "loader" { s.settings.tab = 7 }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+        let id = if key == "loader" {
+            settings_root_id().child("section-7-false").child("theme").child("body").child("loader").child("style")
+        } else { sync.child(key).child("mode").child("select") }
+        scene.input_with(mut s, .Focus { id }, draw, settings_selector_probe)
+        scene.input_with(mut s, .Key { key: .End }, draw, settings_selector_probe)
+        assert s.status == (if key == "rename" { "rename 2" } else if key == "cleanup" { "cleanup 1" } else { "loading 2" })
+    }
+}
+
+test "coverage shows real progress and hides stop during cache maintenance" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 1
+    s.prefs.detect_skips = true
+    s.coverage = Coverage { running: true, completed: 2, total: 5 }
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 1120.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    let row = settings_root_id().child("section-1-false").child("skipping").child("body").child("coverage")
+    let bar = row.child("bar")
+    let .Some(track) = scene.rect_of(bar) else { assert false; return }
+    let .Some(fill) = scene.rect_of(bar.child("done")) else { assert false; return }
+    assert fill.w > track.w * 0.39 && fill.w < track.w * 0.41
+    assert scene.rect_of(row.child("row").child("stop")) is .Some(_)
+    s.coverage.maintenance = "stats"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert scene.rect_of(bar) is .None && scene.rect_of(row.child("row").child("stop")) is .None
+}
+
+test "Classic light theme preserves the sample player, swatches and Modern dark mode" {
+    let s = sample_state()
+    s.page = .Settings
+    s.settings.tab = 7
+    s.prefs.layout.light_mode = true
+    let layout = std.json.decode<DesktopLayout>(std.json.encode(s.prefs.layout))?
+    assert layout.light_mode
+    let body = ui.key("loom").child("stage").child("desktop").child("body")
+    let section = settings_root_id().child("section-7-false")
+    let theme = section.child("theme").child("body")
+    let sample = section.child("controls").child("body").child("preview").child("sample")
+    for classic in [false, true] {
+        s.prefs.layout.classic_home = classic
+        let v = ui.View.new<Msg>(4096, 1280.0, 1120.0)
+        draw(s, mut v)
+        let .Some(root) = v.decl.find(body) else { assert false; return }
+        let .Some(card) = v.decl.find(theme) else { assert false; return }
+        let .Some(label) = v.decl.find(theme.child("mode").child("labels").child("title")) else { assert false; return }
+        let .Some(dot) = v.decl.find(theme.child("accent").child("swatches").child("Cobalt").child("sample")) else { assert false; return }
+        let .Some(player) = v.decl.find(sample) else { assert false; return }
+        let .Some(surface) = v.decl.style_of(card.to_u64()).bg else { assert false; return }
+        let .Some(text) = v.decl.style_of(label.to_u64()).color else { assert false; return }
+        assert v.decl.style_of(dot.to_u64()).bg == .Some(ui.Color.from_rgb(0x0367fc, 1.0))
+        assert v.decl.style_of(player.to_u64()).bg == .Some(ui.Color.from_rgb(0, 1.0))
+        if classic {
+            assert v.decl.style_of(root.to_u64()).bg == .Some(ui.Color.from_rgb(0xf5f5f5, 1.0))
+            assert surface.g > 0.8 && text.g < 0.05
+        } else { assert surface.g < 0.05 && text.g > 0.8 }
+    }
+}

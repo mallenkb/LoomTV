@@ -1,0 +1,239 @@
+namespace loom
+
+// The palette keeps only a bounded set of matches. Querying a file never
+// opens it, and selecting a title goes through the normal detail route.
+@derive(Copy)
+enum PalettePick {
+    Navigate(Page), Video, Folder, Refresh, Connect, Playlist, Stream, Download, Photos
+    Search, Title(u64), Recent
+}
+
+struct PaletteRow {
+    label: str
+    hint: str
+    pick: PalettePick
+    path: str = ""
+}
+
+struct Commands {
+    active: bool = false
+    query: str = ""
+    rows: Vec<PaletteRow> = []
+    selected: u64 = 0
+}
+
+enum CommandAction {
+    Open, Close, Find, FindHeader, Change(str), Previous, Next, Accept, Choose(u64), Play, Reveal
+}
+
+fn reset_commands(mut s: State) {
+    s.commands = Commands {}
+}
+
+// Blood maps the primary modifier to ui.Mods.cmd on all three desktops.
+fn command_modifier() -> str {
+    if std.os.target() is .MacOs { "⌘" } else { "Ctrl+" }
+}
+
+fn palette_add(mut rows: Vec<PaletteRow>, q: str, label: str, hint: str, pick: PalettePick) {
+    if q != "" && !std.text.lower("$label $hint").contains(q) { return }
+    rows.push(PaletteRow { label: label.clone(), hint: hint.clone(), pick })
+}
+
+fn palette_rows(s: State, query: str) -> Vec<PaletteRow> {
+    if s.locked || s.prefs.child { return [] }
+    let q = search_fold(query)
+    let episodes = SearchEpisodes {}
+    let rows = Vec.new<PaletteRow>()
+    let cmd = command_modifier()
+    let add_folder = if std.os.target() is .MacOs { "⇧⌘O" } else { "Ctrl+Shift+O" }
+    palette_add(mut rows, q, "Open video file", "${cmd}O", .Video)
+    palette_add(mut rows, q, "Add folder", add_folder, .Folder)
+    palette_add(mut rows, q, "Search library", "${cmd}F", .Search)
+    palette_add(mut rows, q, "Refresh library", "${cmd}R", .Refresh)
+    palette_add(mut rows, q, "Connect to server", "Sign in", .Connect)
+    palette_add(mut rows, q, "Open playlist", "M3U or M3U8", .Playlist)
+    palette_add(mut rows, q, "Play stream", "HTTPS link", .Stream)
+    palette_add(mut rows, q, "Download video", "HTTPS link", .Download)
+    palette_add(mut rows, q, "Choose photo folder", "Photos", .Photos)
+    let pages: [Page; 15] = [.Home, .Movies, .Series, .Favorites, .History, .Discover, .Live, .Downloads, .Folders, .Server, .Photos, .Lists, .Anime, .Settings, .Pinned]
+    for n in 0..pages.len() {
+        let hint = if n < 9 { "${cmd}${n + 1}" } else if pages[n] == .Settings { "${cmd}," } else { "Go to" }
+        palette_add(mut rows, q, title_for(pages[n]), hint, .Navigate(pages[n]))
+    }
+    for path in s.prefs.recent_files {
+        let name = media_name(path)
+        if q == "" || search_fold(name).contains(q) {
+            rows.push(PaletteRow { label: move name, hint: "Recent file", pick: .Recent, path: path.clone() })
+        }
+    }
+    if q == "" { return move rows }
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if search_text(s, i, mut episodes).contains(q) {
+            let duplicate = false
+            for path in s.prefs.recent_files { if path == item.path { duplicate = true; break } }
+            if duplicate { continue }
+            rows.push(PaletteRow { label: item.title.clone(), hint: metadata(item), pick: .Title(i), path: item.path.clone() })
+            if rows.len() >= 100 { break }
+        }
+    }
+    move rows
+}
+
+fn palette_select(mut s: State, index: u64, play: bool, reveal: bool, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.commands.rows.len() { return }
+    let pick = s.commands.rows[index].pick
+    let path = s.commands.rows[index].path.clone()
+    if (play || reveal) && path == "" { return }
+    reset_commands(mut s)
+    cmds.focus(ui.Id.none())
+    if reveal { cmds.send(.RevealPath(move path)); return }
+    if play { cmds.send(.PlayPath(move path)); return }
+    match pick {
+        .Navigate(page) => cmds.send(.Go(page))
+        .Video => cmds.send(.OpenFile)
+        .Folder => cmds.send(.AddFolder)
+        .Refresh => cmds.send(.Refresh)
+        .Connect => cmds.send(.Server(.Remote))
+        .Playlist => { cmds.send(.Go(.Live)); cmds.send(.MediaOp(.Local)) }
+        .Stream => cmds.send(.MediaOp(.Direct))
+        .Download => cmds.send(.MediaOp(.Download))
+        .Photos => { cmds.send(.Go(.Photos)); cmds.send(.MediaOp(.Photos)) }
+        .Search => cmds.send(.Commands(.Find))
+        .Recent => cmds.send(.PlayPath(move path))
+        .Title(i) => {
+            if i >= s.items.len() || s.items[i].path != path { return }
+            if !has_catalog(s.page) { cmds.send(.Go(.Home)) }
+            cmds.send(.Detail(i))
+        }
+    }
+}
+
+fn command_action(mut s: State, move op: CommandAction, mut cmds: ui.Cmds<Msg>) {
+    let header = op is .FindHeader
+    let count = s.commands.rows.len()
+    let selected = s.commands.selected
+    match move op {
+        .Open => {
+            let rows = palette_rows(s, "")
+            s.commands = Commands { active: true, rows: move rows }
+            cmds.focus(ui.key("commands").child("panel").child("query"))
+        }
+        .Close => {
+            reset_commands(mut s)
+            cmds.focus(ui.Id.none())
+        }
+        .Find | .FindHeader => {
+            reset_commands(mut s)
+            if !s.prefs.child && s.page == .Settings && s.detail is .None {
+                cmds.send(.Settings(.OpenSearch))
+            } else {
+                start_search(mut s, mut cmds)
+                s.search.from_header = header
+            }
+        }
+        .Change(value) => {
+            if !s.commands.active { return }
+            let rows = palette_rows(s, value)
+            s.commands = Commands { active: true, query: move value, rows: move rows }
+        }
+        .Previous => if count > 0 { s.commands.selected = if selected == 0 { count - 1 } else { selected - 1 } }
+        .Next => if count > 0 { s.commands.selected = (selected + 1) % count }
+        .Choose(i) => palette_select(mut s, i, false, false, mut cmds)
+        .Accept => palette_select(mut s, selected, false, false, mut cmds)
+        .Play => palette_select(mut s, selected, true, false, mut cmds)
+        .Reveal => palette_select(mut s, selected, false, true, mut cmds)
+    }
+}
+
+fn desktop_shortcuts(s: State, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'k' }, cmd, .Commands(.Open))
+    if s.page == .Settings { v.key(.Char { ch: 'f' }, cmd, .Settings(.OpenSearch)) }
+    else { v.key(.Char { ch: 'f' }, cmd, .Commands(.Find)) }
+    v.key(.Char { ch: 'o' }, cmd, .OpenFile)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .AddFolder)
+    v.key(.Char { ch: 'r' }, cmd, .Refresh)
+    v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
+    v.key(.Char { ch: '1' }, cmd, .Go(.Home))
+    v.key(.Char { ch: '2' }, cmd, .Go(.Movies))
+    v.key(.Char { ch: '3' }, cmd, .Go(.Series))
+    v.key(.Char { ch: '4' }, cmd, .Go(.Favorites))
+    v.key(.Char { ch: '5' }, cmd, .Go(.History))
+    v.key(.Char { ch: '6' }, cmd, .Go(.Discover))
+    v.key(.Char { ch: '7' }, cmd, .Go(.Live))
+    v.key(.Char { ch: '8' }, cmd, .Go(.Downloads))
+    v.key(.Char { ch: '9' }, cmd, .Go(.Folders))
+}
+
+fn palette_entry(s: State, i: u64, mut v: ui.View<Msg>) {
+    let entry = s.commands.rows[i]
+    let selected = s.commands.selected == i
+    let fill = if selected { ui.Color.from_rgb(0x2b2a28, 1.0) } else { ui.Color.clear() }
+    let text = type_style(mut v, 13.0, ink(), false)
+    let soft = type_style(mut v, 12.0, muted(), false)
+    let st = v.style(ui.Style {
+        radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(fill)
+        hover_bg: .Some(if selected { fill } else { white_overlay(0.11) })
+    })
+    v.row_ix(i, ui.Box { style: st, align: .Center, gap: 12.0, h: .Fixed(42.0) }) { mut v =>
+        v.text_box("label", entry.label, .Fill, .Fixed(21.0), text)
+        v.text("hint", entry.hint, soft)
+    }
+    v.on_click(.Commands(.Choose(i)))
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, entry.label)
+}
+
+fn command_palette(s: State, mut v: ui.View<Msg>) {
+    let backdrop = v.style(ui.Style { bg: .Some(black()) })
+    // This palette replaces the library scene. Use the resolved panel color
+    // over the solid backdrop instead of sampling an empty blur layer.
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)), radius: 16.0, pad: ui.Insets.all(20.0)
+        border: .Some(white_overlay(0.065)), border_w: 1.0,
+        shadow_alpha: 0.48, shadow_blur: 72.0, shadow_dy: 24.0
+    })
+    let title = type_style(mut v, 18.0, ink(), true)
+    let subtle = type_style(mut v, 12.0, muted(), false)
+    let start = s.commands.selected / 7 * 7
+    let total = s.commands.rows.len()
+    v.col("commands", ui.Box { style: backdrop, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Commands(.Close))
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Commands(.Close))
+        v.key(.Up, ui.Mods {}, .Commands(.Previous))
+        v.key(.Down, ui.Mods {}, .Commands(.Next))
+        let width = std.num.min<f32>(640.0, v.width() - 32.0)
+        v.col("panel", ui.Box { style: frame, w: .Fixed(width), gap: 12.0 }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                v.text("heading", "Search commands and files", title)
+                v.space()
+                action(s, mut v, "close", "Close  Esc", false, .Commands(.Close))
+            }
+            text_input(mut v, "query", "Search commands and files", s.commands.query, .Fill, 42.0, .Form,
+                |move q| .Commands(.Change(move q)))
+            v.on_key(.Enter, ui.Mods {}, .Commands(.Accept))
+            v.on_key(.Enter, ui.Mods { cmd: true }, .Commands(.Play))
+            v.on_key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Commands(.Reveal))
+            v.col("results", ui.Box { gap: 3.0, h: .Fixed(312.0) }) { mut v =>
+                if total == 0 { v.text("empty", "No commands or files match your search.", subtle) }
+                for i in start..start + 7 {
+                    if i >= total { break }
+                    palette_entry(s, i, mut v)
+                }
+            }
+            v.row("help", ui.Box { align: .Center }) { mut v =>
+                let enter = if std.os.target() is .MacOs { "Return" } else { "Enter" }
+                v.text("arrows", "↑ ↓  Select      $enter  Open", subtle)
+                if total > 0 {
+                    if s.commands.rows[s.commands.selected].path != "" {
+                        let cmd = command_modifier()
+                        v.text("media", "      ${cmd}${enter}  Play      ${cmd}R  Reveal", subtle)
+                    }
+                    v.space()
+                    v.text("count", "${s.commands.selected + 1} of $total", subtle)
+                }
+            }
+        }
+    }
+}

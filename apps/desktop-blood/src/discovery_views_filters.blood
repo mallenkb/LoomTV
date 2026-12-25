@@ -1,0 +1,208 @@
+namespace loom
+
+fn discover_genres(obj: std.json.Value) -> Vec<str> {
+    let genres = Vec.new<str>()
+    let .Some(items) = obj.get_view("genres") else { return move genres }
+    if !items.is_array() { return move genres }
+    for i in 0..items.len() {
+        if i == 32 { break }
+        let .Some(item) = items.at_view(i) else { continue }
+        let name = item.as_str() ?? ""
+        if name != "" && name.len() < 64 { genres.push(move name) }
+    }
+    move genres
+}
+
+fn discover_year(s: State, i: u64, remote: bool) -> str {
+    if remote {
+        let value = s.hub.catalog[i].year
+        if digit_end(value, 0) >= 4 { return value[0..4].clone() }
+        return ""
+    }
+    if s.items[i].year != "" { return s.items[i].year.clone() }
+    if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].year.clone() }
+    ""
+}
+
+fn discover_rating(s: State, i: u64, remote: bool) -> u64 {
+    if !remote {
+        if title_for_item(s, i) is .Some(t) { return s.titles.titles[t].rating }
+        return 0
+    }
+    let score = s.hub.catalog[i].rating
+    let end = digit_end(score, 0)
+    if end == 0 || end > 2 { return 0 }
+    let value = (std.num.parse_u64(score[0..end]) ?? 0) * 10
+    if score.len() == end + 2 && score.byte(end) == '.' && digit_end(score, end + 1) == score.len() {
+        value += std.num.parse_u64(score[end + 1..]) ?? 0
+    } else if score.len() != end { return 0 }
+    if value > 100 { 0 } else { value }
+}
+
+fn discover_kind_matches(s: State, i: u64) -> bool {
+    if s.hub.discover_kind == "anime" { return is_anime(s, i) }
+    if s.hub.discover_kind == "series" { return s.items[i].kind == "Series" }
+    s.items[i].kind == "Movie"
+}
+
+fn discover_matches(s: State, i: u64, remote: bool) -> bool {
+    if s.hub.discover_year != "" && s.hub.discover_year != discover_year(s, i, remote) { return false }
+    if s.hub.discover_genre == "" { return true }
+    if remote {
+        for genre in s.hub.catalog[i].genres { if genre == s.hub.discover_genre { return true } }
+    } else if title_for_item(s, i) is .Some(t) {
+        for genre in s.titles.titles[t].genres { if genre == s.hub.discover_genre { return true } }
+    }
+    false
+}
+
+fn discover_sort(s: State, mut items: Vec<u64>, remote: bool) {
+    // Keep the original library or provider order for Popular.
+    if s.hub.discover_sort == "Popular" || s.hub.discover_sort == "Trending" { return }
+    items.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if s.hub.discover_sort == "Latest" {
+            return discover_year(s, b, remote).cmp(discover_year(s, a, remote)).then(a.cmp(b))
+        }
+        discover_rating(s, b, remote).cmp(discover_rating(s, a, remote)).then(a.cmp(b))
+    })
+}
+
+// Keep original provider indices for selection and poster requests even when
+// the displayed result order no longer matches the network response.
+fn remote_indices(s: State) -> Vec<u64> {
+    let indices = Vec.new<u64>()
+    for i in 0..s.hub.catalog.len() {
+        if discover_matches(s, i, true) { indices.push(i) }
+    }
+    discover_sort(s, mut indices, true)
+    move indices
+}
+
+fn add_discover_option(mut values: Vec<str>, mut seen: Map<str, bool>, name: str) {
+    if name == "" || seen.contains(name) || name.len() > 64 { return }
+    seen.insert(name.clone(), true)
+    values.push(name.clone())
+}
+
+fn discover_options(s: State, menu: u64) -> Vec<str> {
+    let values = Vec.new<str>()
+    if menu == 1 {
+        values.push("Popular")
+        if s.hub.provider.online { values.push("Trending") }
+        values.push("Top Rated")
+        values.push("Latest")
+        return move values
+    }
+    let seen = Map.new<str, bool>()
+    let remote = s.hub.catalog.len() > 0
+    let count = if remote { s.hub.catalog.len() } else { s.items.len() }
+    for i in 0..count {
+        if !remote && !discover_kind_matches(s, i) { continue }
+        if menu == 3 {
+            add_discover_option(mut values, mut seen, discover_year(s, i, remote))
+        } else if remote {
+            for genre in s.hub.catalog[i].genres { add_discover_option(mut values, mut seen, genre) }
+        } else if title_for_item(s, i) is .Some(t) {
+            for genre in s.titles.titles[t].genres { add_discover_option(mut values, mut seen, genre) }
+        }
+    }
+    values.sort_by(|a: str, b: str| -> std.Ordering { if menu == 3 { b.cmp(a) } else { a.cmp(b) } })
+    values.insert(0, "") ?? ()
+    move values
+}
+
+fn choose_discover_filter(mut s: State, menu: u64, value: str) {
+    s.hub.provider.covers_pending = true
+    s.hub.provider.refresh = s.hub.provider.online
+    s.hub.discover_menu = 0
+    s.hub.discover_page = 0
+    s.hub.catalog_page = 0
+    if menu == 1 { s.hub.discover_sort = value.clone() }
+    if menu == 2 { s.hub.discover_genre = value.clone() }
+    if menu == 3 { s.hub.discover_year = value.clone() }
+}
+
+fn reset_discover_filters(mut s: State) {
+    choose_discover_filter(mut s, 1, "Popular")
+    s.hub.discover_genre = ""
+    s.hub.discover_year = ""
+}
+
+fn discover_filter_label(menu: u64, value: str) -> str {
+    if value != "" { return value.clone() }
+    if menu == 2 { "All genres" } else { "All years" }
+}
+
+fn discover_picker(s: State, mut v: ui.View<Msg>, menu: u64, value: str, w: f32) {
+    let active = s.hub.discover_menu == menu
+    let frame = v.style(ui.Style {
+        radius: 16.0, bg: .Some(ui.Color.from_rgb(if active { 0x202022 } else { 0x0c0c0c }, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x212123, 1.0)), border_w: 1.0,
+        hover_bg: .Some(ui.Color.from_rgb(0x18181a, 1.0))
+    })
+    let label = type_style(mut v, 14.0, ink(), false)
+    v.row_ix(menu, ui.Box { style: frame, w: .Fixed(w), h: .Fixed(32.0), gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
+        v.text_box("label", discover_filter_label(menu, value), .Fill, .Fixed(18.0), label)
+        glyph(s, mut v, "down", "chevron-down", 14.0)
+    }
+    v.on_click(.MediaOp(.DiscoverMenu(menu)))
+}
+
+fn discover_cover_toggle(s: State, mut v: ui.View<Msg>) {
+    let label = if s.hub.covers_loading { "Cancel posters" } else if s.hub.covers.len() > 0 { "Hide posters" } else { "Load online posters" }
+    action(s, mut v, "load", label, false, .MediaOp(.Covers))
+}
+
+fn discover_filters(s: State, mut v: ui.View<Msg>) {
+    let width = catalog_width(s, mut v)
+    let w = std.num.min<f32>(160.0, (width - 24.0) / 3.0)
+    let menu = s.hub.discover_menu
+    let kind = s.hub.discover_kind
+    let available = false
+    if s.hub.catalog.len() > 0 {
+        let indices = remote_indices(s)
+        let offset = s.hub.catalog_page
+        for i in offset..media_end(offset, indices.len(), 20) {
+            if s.hub.catalog[indices[i]].poster != "" { available = true; break }
+        }
+    }
+    v.row("filters", ui.Box { h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+        discover_picker(s, mut v, 1, s.hub.discover_sort, w)
+        discover_picker(s, mut v, 2, s.hub.discover_genre, w)
+        discover_picker(s, mut v, 3, s.hub.discover_year, w)
+        if available && width >= 680.0 { v.space(); discover_cover_toggle(s, mut v) }
+    }
+    if available && width < 680.0 { discover_cover_toggle(s, mut v) }
+    if menu == 0 { return }
+    let options = discover_options(s, menu)
+    let pad = (menu - 1).to_f32() * (w + 12.0)
+    let panel_style = v.style(ui.Style { bg: .Some(panel()), radius: 16.0, clip_children: true })
+    let current = if menu == 1 { s.hub.discover_sort } else if menu == 2 { s.hub.discover_genre } else { s.hub.discover_year }
+    v.row("selection", ui.Box { pad: ui.Insets { left: pad } }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(w), style: panel_style, pad: ui.Insets.all(6.0), gap: 6.0 }) { mut v =>
+            let h = std.num.min<f32>(224.0, options.len().to_f32() * 32.0)
+            v.scroll("choices", ui.Box { h: .Fixed(h) }) { mut v =>
+                for i in 0..options.len() {
+                    let value = options[i]
+                    let row = v.style(ui.Style {
+                        radius: 10.0, bg: if value == current { .Some(white_overlay(0.12)) } else { .None },
+                        hover_bg: .Some(white_overlay(0.18))
+                    })
+                    let text = type_style(mut v, 13.0, ink(), value == current)
+                    v.row_ix(i, ui.Box { h: .Fixed(32.0), style: row, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.text_box("choice", discover_filter_label(menu, value), .Fill, .Fixed(18.0), text)
+                    }
+                    v.on_click(.MediaOp(.DiscoverFilter(menu, value.clone())))
+                }
+            }
+            if menu == 1 {
+                let heading = type_style(mut v, 12.0, muted(), true)
+                v.text("source", "Browse", heading)
+                action(s, mut v, "library", "Your library", false, .MediaOp(.Addon(.Library)))
+                action(s, mut v, "movies", "Online catalog", false, .MediaOp(.Catalog(kind.clone())))
+                action(s, mut v, "archive", "Archive.org", false, .MediaOp(.Archive(.Open)))
+                action(s, mut v, "manager", "Add-ons", s.hub.provider.manager, .MediaOp(.Addon(.Manage)))
+            }
+        }
+    }
+}

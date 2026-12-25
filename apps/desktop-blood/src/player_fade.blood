@@ -1,0 +1,58 @@
+namespace loom
+
+// The desktop fades sRGB pixels. Metal multiplies linear RGB and alpha by
+// the parent's opacity. Adjust only the foreground RGB so a white control
+// fades at the intended rate without changing how much video it covers.
+fn player_fade_luma(phase: f32) -> f32 {
+    if phase <= 0.0 { return 0.0 }
+    if phase >= 1.0 { return 1.0 }
+    ui.Color.from_rgb(0, 1.0).mix_srgb(ink(), phase).r
+}
+
+fn player_fade_gain(phase: f32) -> f32 {
+    if phase <= 0.0 { return 0.0 }
+    ui.clamp01(player_fade_luma(phase) / phase)
+}
+
+fn player_fade_color(color: ui.Color, phase: f32) -> ui.Color {
+    let gain = player_fade_gain(phase)
+    ui.Color { r: color.r * gain, g: color.g * gain, b: color.b * gain, a: color.a }
+}
+
+// The surface and its shadow fade at normal opacity. Tab text must
+// composite independently of the white background underneath it.
+fn player_tray_phase(s: State) -> f32 {
+    if s.posters.motion.reduced { 1.0 } else { tray_progress(s.player) }
+}
+
+fn player_tray_surface(mut v: ui.View<Msg>, phase: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111111, phase)), clip_children: true })
+}
+
+fn player_tray_border(mut v: ui.View<Msg>, phase: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(white_overlay(0.10)), opacity: phase })
+}
+
+// Image quads have no RGB tint. Reuse the cached dark and light icon masks
+// during a fade. Source-over coverage is light + dark * (1 - light).
+fn player_mask_weights(phase: f32) -> (f32, f32) {
+    let gain = player_fade_gain(phase)
+    if phase <= 0.0 || gain >= 1.0 { return (0.0, gain) }
+    (ui.clamp01((1.0 - gain) / (1.0 - phase * gain)), gain)
+}
+
+fn player_fade_glyph(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32, phase: f32) {
+    let dark = glyph_index(name) + ICON_COUNT
+    if phase <= 0.0 || phase >= 1.0 || dark >= s.posters.icons.len() || s.posters.icons[dark].is_none() {
+        glyph(s, mut v, key, name, size)
+        return
+    }
+    let (base, light) = player_mask_weights(phase)
+    let bounds = ui.Size { w: size, h: size }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        let shade = v.style(ui.Style { opacity: base })
+        let white = v.style(ui.Style { opacity: light })
+        v.image_styled("dark", bounds, s.posters.icons[dark], shade)
+        v.image_styled("light", bounds, icon(s, name), white)
+    }
+}

@@ -1,0 +1,447 @@
+namespace loom
+
+// Blood's gradients have two stops. Join two runs at the CSS middle
+// stop rather than interpolating straight from transparent to black.
+priv fn player_gradient(mut v: ui.View<Msg>, key: str, height: f32, start: f32, end: f32) {
+    let style = v.style(ui.Style { gradient: .Some(ui.Gradient {
+        from: ui.Color.from_rgb(0, start), to: ui.Color.from_rgb(0, end), vertical: true
+    }) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(height), style })
+}
+
+fn player_control_gradients(s: State, mut v: ui.View<Msg>) {
+    let sample = s.settings.sample_width > 0.0
+    let layer = v.style(ui.Style { overlay: !sample, blocks_input: false })
+    let top = s.player.visuals.top
+    let bar = s.player.visuals.bar
+    v.col("control-fades", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.decorative()
+        if !sample && !s.prefs.classic_controls {
+            let cap = player_header_height(s) - 110.0
+            if cap > 0.0 { player_gradient(mut v, "cap", cap, 0.55 * top, 0.55 * top) }
+            player_gradient(mut v, "top", 55.0, 0.55 * top, 0.20 * top)
+            player_gradient(mut v, "top-edge", 55.0, 0.20 * top, 0.0)
+        }
+        v.space()
+        let half = player_transport_height(s) * 0.5
+        let middle = if s.prefs.classic_controls { 0.55 * bar } else { 0.20 * bar }
+        let bottom = if s.prefs.classic_controls { 0.95 * bar } else { 0.55 * bar }
+        player_gradient(mut v, "bottom-edge", half, 0.0, middle)
+        player_gradient(mut v, "bottom", half, middle, bottom)
+    }
+}
+
+fn player_bar_style(s: State, mut v: ui.View<Msg>, opacity: f32) -> ui.StyleId {
+    if !s.player.embedded { return v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }
+    v.style(ui.Style { opacity })
+}
+
+fn player_pill(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: 20.0, clip_children: true, frost: 1.0, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
+}
+
+fn player_transport_height(s: State) -> f32 {
+    if s.prefs.classic_controls { 140.0 } else { 110.0 }
+}
+
+fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32, active: bool, move msg: Msg) {
+    let classic = s.prefs.classic_controls
+    let sound = icon == "volume-x" || icon == "volume-2"
+    let play = icon == "play" || icon == "pause"
+    let key = if sound { "sound" } else if play { "toggle" } else { label }
+    let group = sound || icon == "subtitles" || icon == "sliders-horizontal" || icon == "maximize" || icon == "minimize"
+    let sample = s.settings.sample_width > 0.0
+    let wide = icon == "list-ordered" && (if sample { s.settings.sample_width } else { v.width() }) > 900.0
+    let side: f32 = if !classic { 40.0 } else if play { 56.0 } else { 44.0 }
+    let w = if wide { 106.0 } else { side }
+    let radius: f32 = if group && !classic { 0.0 } else if !classic || play || !s.prefs.layout.classic_home { side * 0.5 } else { 12.0 }
+    // Play and the grouped controls already sit on a 50% black pill.
+    // Another 30% over play yields the same 65% tint as standalone buttons.
+    let selected = classic && active
+    let hover = if selected { ui.Color.from_rgb(0, 0.55) } else if classic { white_overlay(0.10) }
+        else { ui.Color.from_rgb(0, if group { 0.25 } else if play { 0.30 } else { 0.65 }) }
+    let base = if classic || group || play { ui.Color.clear() } else { ui.Color.from_rgb(0, 0.50) }
+    let hot = active || v.hover_within(v.scope_id().child(key))
+    let amount = player_transition(mut v, "hover-$key", if hot { 1.0 } else { 0.0 }, 0.15, false)
+    let style = v.style(ui.Style {
+        radius, clip_children: true, frost: if selected || (!classic && !group && !play) { 1.0 } else { 0.0 },
+        bg: .Some(base.mix_srgb(hover, amount)), pressed_bg: .Some(hover),
+        border_w: if selected { 1.0 } else { 0.0 }, border: .Some(white_overlay(0.20 * amount)),
+        shadow_alpha: if selected { 0.10 } else { 0.0 }, shadow_dy: 10.0, shadow_blur: 15.0
+    })
+    let symbol = if icon == "play" && !classic { "play-outline" }
+        else if icon == "pause" && classic { "pause-fill" } else { icon }
+    let glyph_size = if classic && play { 32.0 } else { size }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(side), style }) { mut v =>
+        let fg = v.style(ui.Style { opacity: if play { 1.0 } else { 0.85 + 0.15 * amount } })
+        let shift: f32 = if !classic && icon == "play" { 2.0 } else { 0.0 }
+        v.row("icon", ui.Box { style: fg, align: .Center, justify: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: shift } }) { mut v =>
+            if classic && play && amount > 0.0 {
+                player_accent_glyph(s, mut v, symbol, glyph_size, amount)
+            } else { player_fade_glyph(s, mut v, "glyph", symbol, glyph_size, s.player.visuals.bar) }
+            if wide {
+                let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(player_fade_color(ink(), s.player.visuals.bar)) })
+                v.text("name", if label == "Channel list" { "Channels" } else { "Episodes" }, text)
+            }
+        }
+        // During the idle fade the icon remains visible, but a click
+        // already belongs to the video underneath it.
+        if !s.player.controls_hidden {
+            let target = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), pressed_bg: .Some(white_overlay(0.10)) })
+            v.button_box("target", "", .Fill, .Fill, target, control_message(sample, move msg))
+            v.describe(if active { ui.SELECTED } else { 0u8 }, label)
+            if sound {
+                v.on_input(|move ev| {
+                    if ev.kind is .Focus { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, true))))) }
+                    if ev.kind is .Blur { return .Send(control_message(sample, .Transport(.Scrub(.Focus(true, false))))) }
+                    .Pass
+                })
+            }
+        }
+    }
+}
+
+fn live_playback(s: State) -> bool {
+    s.playing == "stream" && s.player.duration == 0 && (s.page == .Live || s.player.loaded)
+}
+
+fn current_player_channel(s: State) -> Option<u64> {
+    if s.prefs.child || s.page != .Live || s.playing != "stream" { return .None }
+    if s.hub.guide.lineup.len() > 0 {
+        if s.hub.guide.player_generation != s.generation { return .None }
+        return lineup_station(s.hub.guide)
+    }
+    let found: Option<u64> = .None
+    for i in 0..s.hub.channels.len() {
+        if s.hub.channels[i].name != s.playing_title { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+fn nearby_episode(s: State, index: u64, forward: bool) -> Option<u64> {
+    if index >= s.items.len() || s.items[index].kind != "Series" || s.items[index].episode == "" { return .None }
+    let current = s.items[index]
+    let i = index
+    while true {
+        if forward {
+            i += 1
+            if i >= s.items.len() { break }
+        } else {
+            if i == 0 { break }
+            i -= 1
+        }
+        let candidate = s.items[i]
+        if candidate.title != current.title { break }
+        if candidate.kind != "Series" || candidate.year != current.year || candidate.episode == "" { continue }
+        if forward && candidate.episode_order <= current.episode_order { continue }
+        if !forward && candidate.episode_order >= current.episode_order { continue }
+        if !s.prefs.child || child_item(s, i) { return .Some(i) }
+    }
+    .None
+}
+
+fn player_header(s: State, mut v: ui.View<Msg>) {
+    let bg = player_bar_style(s, mut v, s.player.visuals.top)
+    let height = player_header_height(s)
+    let edge = ui.Insets { top: player_header_top(s), left: 24.0, right: 24.0 }
+    v.stack("player-header", ui.Box { h: .Fixed(height), style: bg, pad: edge }) { mut v =>
+        // The title stays on the window centerline even though Back is wider
+        // than Close. Its width is capped before the text reaches either.
+        v.row("center", ui.Box { h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+            player_header_title(s, mut v)
+        }
+        v.row("controls", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
+            let back = player_header_button(mut v, "back")
+            let label = type_style(mut v, 14.0, player_fade_color(ink(), s.player.visuals.top), false)
+            v.row("back", ui.Box { style: back, w: .Hug, h: .Fill, pad: ui.Insets.xy(12.0, 0.0), gap: 8.0, align: .Center }) { mut v =>
+                player_fade_glyph(s, mut v, "icon", "chevron-left", 16.0, s.player.visuals.top)
+                v.text("label", "Back", label)
+            }
+            if !s.player.controls_hidden {
+                v.on_click(.Stop)
+                v.describe(0u8, "Back")
+            }
+            v.space()
+            let close = player_header_button(mut v, "close")
+            v.row("close", ui.Box { style: close, w: .Fixed(40.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                player_fade_glyph(s, mut v, "icon", "x", 16.0, s.player.visuals.top)
+            }
+            if !s.player.controls_hidden {
+                v.on_click(.Stop)
+                v.describe(0u8, "Close player")
+            }
+        }
+    }
+}
+
+fn player_time(p: PlayerState) -> str {
+    let position = if dragging(p, false) { p.scrub.value } else { p.seconds }
+    if p.paused && p.stepping && !p.remaining_time && !dragging(p, false) {
+        let ms = p.millis
+        let decimal = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+        return "${clock_text(p.seconds)}.$decimal"
+    }
+    if !p.remaining_time { return clock_text(position) }
+    let left = if p.duration > position { p.duration - position } else { 0u64 }
+    "-${clock_text(left)}"
+}
+
+fn player_time_display(s: State, mut v: ui.View<Msg>) {
+    let classic = s.prefs.classic_controls
+    let now = player_time(s.player)
+    let total = clock_text(s.player.duration)
+    let length = now.len() + total.len()
+    let size: f32 = if !classic { 12.0 } else if length <= 11 { 16.0 } else if length <= 14 { 13.0 } else { 10.0 }
+    let font = ui.Font.sized(size, ui.FACE_MEDIUM)
+    let phase = s.player.visuals.bar
+    let text = v.style(ui.Style { font, color: .Some(player_fade_color(ink(), phase)), text_align: .Some(.Center) })
+    let soft = v.style(ui.Style { font, color: .Some(player_fade_color(white_overlay(0.60), phase)), text_align: .Some(.Center) })
+    let slash = v.style(ui.Style { font, color: .Some(player_fade_color(white_overlay(0.45), phase)) })
+    let hover = player_hover(mut v, "time", 0.15)
+    let base = if classic { white_overlay(0.10 * hover) } else { ui.Color.from_rgb(0, 0.50 + 0.15 * hover) }
+    let frame = v.style(ui.Style {
+        radius: if classic { 4.0 } else { 20.0 }, frost: if classic { 0.0 } else { 1.0 }, bg: .Some(base)
+    })
+    // Tabular clock widths keep adjacent controls still when digits change.
+    let left = player_clock_width(now, size)
+    let right = player_clock_width(total, size)
+    let w = if classic { 119.0 } else { 46.0 + left + right }
+    let h: f32 = if classic { 24.0 } else { 40.0 }
+    v.row("time", ui.Box { style: frame, w: .Fixed(w), h: .Fixed(h), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        if classic { v.text("time", now, text) } else { v.text_box("time", now, .Fixed(left), .Fixed(18.0), text) }
+        v.text("divider", "/", slash)
+        if classic { v.text("duration", total, soft) } else { v.text_box("duration", total, .Fixed(right), .Fixed(18.0), soft) }
+    }
+    if !s.player.controls_hidden {
+        v.on_click(control_message(s.settings.sample_width > 0.0, .Transport(.TimeDisplay)))
+        v.describe(0u8, if s.player.remaining_time { "Show elapsed time" } else { "Show remaining time" })
+    }
+}
+
+priv fn player_clock_width(value: str, size: f32) -> f32 {
+    let width: f32 = 0.0
+    for i in 0..value.len() {
+        width += if std.text.is_ascii_digit(value.byte(i)) { size * 0.625 } else { size * 0.333 }
+    }
+    std.f32.round(width)
+}
+
+fn player_timeline(s: State, mut v: ui.View<Msg>) {
+    if live_playback(s) {
+        let text = type_style(mut v, 14.0, player_fade_color(ink(), s.player.visuals.bar), true)
+        let label = s.playing_title.clone()
+        if current_player_channel(s) is .Some(i) {
+            if s.hub.guide.schedule is .Some(schedule) {
+                let info = current_program(schedule, s.hub.channels[i], s.hub.guide.now)
+                if info != "" { label = move info }
+            }
+        }
+        v.text_box("now", label, .Fill, .Fixed(24.0), text)
+    } else if s.player.duration > 0 {
+        let width = if s.settings.sample_width > 0.0 { s.settings.sample_width } else { v.width() }
+        if s.prefs.classic_controls {
+            v.row("timeline", ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
+                player_time_display(s, mut v)
+                player_range(s, mut v, false, width - 179.0)
+            }
+        } else { player_range(s, mut v, false, width - 24.0) }
+    } else {
+        let text = type_style(mut v, 13.0, muted(), false)
+        v.text_box("status", if s.player.loaded { "No timeline available" } else { "Loading…" }, .Fill, .Fixed(24.0), text)
+    }
+}
+
+fn player_volume_controls(s: State, mut v: ui.View<Msg>) {
+    let muted = s.player.muted || s.prefs.volume == 0
+    let classic = s.prefs.classic_controls
+    let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
+    v.row("volume", ui.Box { w: .Hug, h: .Fixed(if classic { 44.0 } else { 40.0 }), align: .Center, style: pill }) { mut v =>
+        let scope = v.scope_id()
+        let hover = !s.player.controls_hidden && (v.hover_within(scope) || dragging(s.player, true) || s.player.scrub.focus == .Some(true))
+        let goal: f32 = if hover { 1.0 } else { 0.0 }
+        let phase = if classic { 1.0 } else { player_transition(mut v, "volume-open", goal, 0.18, true) }
+        let alpha = if classic { 1.0 } else { player_transition(mut v, "volume-alpha", goal, 0.12, true) }
+        if s.prefs.volume == 0 {
+            player_button(s, mut v, "Raise volume", "volume-x", 20.0, false, volume_change(5))
+        } else {
+            player_button(s, mut v, if muted { "Unmute" } else { "Mute" }, if muted { "volume-x" } else { "volume-2" }, 20.0, false, .Mute)
+        }
+        if phase > 0.02 {
+            let reveal = v.style(ui.Style { opacity: alpha })
+            v.row("level", ui.Box { w: .Hug, pad: ui.Insets { left: if classic { 8.0 } else { 4.0 * phase }, right: if classic { 0.0 } else { 14.0 * phase } }, align: .Center, style: reveal }) { mut v =>
+                player_range(s, mut v, true, if classic { 112.0 } else { 65.0 * phase })
+            }
+        }
+    }
+}
+
+priv fn transport_divider(s: State, mut v: ui.View<Msg>) {
+    let classic = s.prefs.classic_controls
+    let color = if classic { white_overlay(0.20) } else { ui.Color.from_rgb(0, 0.65) }
+    let style = v.style(ui.Style { bg: .Some(color), radius: 1.0 })
+    let pad: f32 = if classic { 4.0 } else { 2.0 }
+    v.row("divider", ui.Box { w: .Hug, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { style, w: .Fixed(if classic { 1.0 } else { 2.0 }), h: .Fixed(if classic { 28.0 } else { 26.0 }) })
+    }
+}
+
+fn player_neighbors(s: State, mut v: ui.View<Msg>) {
+    if current_player_channel(s) is .Some(_) {
+        let guide = s.hub.guide
+        if adjacent_channel(guide, false) is .Some(i) {
+            player_button(s, mut v, "Previous channel", "chevron-left", 20.0, false, .MediaOp(.Channel(i)))
+        }
+        if adjacent_channel(guide, true) is .Some(i) {
+            player_button(s, mut v, "Next channel", "chevron-right", 20.0, false, .MediaOp(.Channel(i)))
+        }
+        if previous_channel(guide) is .Some(i) {
+            player_button(s, mut v, "Last watched channel", "history", 20.0, false, .MediaOp(.Channel(i)))
+        }
+        transport_divider(s, mut v)
+        player_button(s, mut v, "Channel list", "list-ordered", 20.0, s.player.section == 9, .Transport(.Section(9)))
+        player_button(s, mut v, "Guide", "layout-grid", 20.0, s.player.section == 10, .Transport(.Section(10)))
+    } else if s.settings.sample_width > 0.0 || playing_series(s) {
+        if s.settings.sample_width > 0.0 {
+            player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, .SeekTo(0))
+            player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, .SeekTo(0))
+        } else if find_item(s, s.playing) is .Some(i) {
+            // Both arrows stay in place at either end of the series.
+            let previous: Msg = if nearby_episode(s, i, false) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }
+            let next: Msg = if nearby_episode(s, i, true) is .Some(n) { .Play(n) } else { .Transport(.Section(s.player.section)) }
+            player_button(s, mut v, "Previous episode", "chevron-left", 20.0, false, move previous)
+            player_button(s, mut v, "Next episode", "chevron-right", 20.0, false, move next)
+        }
+        transport_divider(s, mut v)
+        player_button(s, mut v, "Episode list", "list-ordered", 20.0, s.player.section == 8, .Transport(.Section(8)))
+    } else { transport_divider(s, mut v) }
+}
+
+fn player_settings(s: State, mut v: ui.View<Msg>) {
+    let section = s.player.section
+    let phase = player_tray_phase(s)
+    let bg = player_tray_surface(mut v, phase)
+    let border = player_tray_border(mut v, phase)
+    v.row("settings", ui.Box { style: bg, w: .Fixed(player_panel_width(s.player, v.width())), h: .Fill }) { mut v =>
+        v.rect("border", ui.Box { style: border, w: .Fixed(1.0), h: .Fill })
+        let content = v.style(ui.Style { opacity: player_fade_luma(phase) })
+        v.col("tray", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            player_menu_header(s, mut v, phase)
+            v.rect("line", ui.Box { style: border, w: .Fill, h: .Fixed(1.0) })
+            let files = section == 2 && caption_browser_open(s)
+            v.scroll("body-$section-$files", ui.Box { style: content, w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                transport_options(s, mut v)
+            }
+        }
+    }
+}
+
+fn playing_series(s: State) -> bool {
+    if !is_local_media_path(s.playing) { return false }
+    let .Some(i) = find_item(s, s.playing) else { return false }
+    child_item(s, i) && s.items[i].kind == "Series"
+}
+
+fn player_tray(s: State, mut v: ui.View<Msg>) {
+    let phase = player_tray_phase(s)
+    let width = if s.posters.motion.reduced { player_panel_width(s.player, v.width()) } else { tray_visible_width(s.player, v.width()) }
+    let panel = v.style(ui.Style { shadow_alpha: 0.25 * phase, shadow_dy: 25.0, shadow_blur: 50.0 })
+    v.stack("panel", ui.Box { w: .Fixed(width), h: .Fill, style: panel }) { mut v =>
+        if s.player.section > PLAYER_BAR { player_navigation(s, mut v) }
+        else { player_settings(s, mut v) }
+        if player_panel_resizable(s.player) { player_resize_handle(s, mut v) }
+    }
+}
+
+fn transport_strip(s: State, mut v: ui.View<Msg>) {
+    if !s.player.embedded { player_header(s, mut v) }
+    let section = s.player.section
+    let expanded = section != PLAYER_BAR
+    let live = live_playback(s)
+    let paused = s.player.paused
+    let fill = player_bar_style(s, mut v, s.player.visuals.bar)
+    let classic = s.prefs.classic_controls
+    let pill = if classic { v.style(ui.Style {}) } else { player_pill(mut v) }
+    let side: f32 = if classic { 24.0 } else { 12.0 }
+    let play_size: f32 = if classic { 56.0 } else { 40.0 }
+    if expanded && !s.player.embedded {
+        v.row("external-panel", ui.Box { h: .Fixed(252.0), justify: .End }) { mut v => player_tray(s, mut v) }
+    }
+    let pad = ui.Insets { left: side, right: side, top: if classic { 40.0 } else { 32.0 }, bottom: 12.0 }
+    v.col("controls", ui.Box { gap: if classic { 8.0 } else { 2.0 }, h: .Fixed(player_transport_height(s)), pad, style: fill }) { mut v =>
+        player_timeline(s, mut v)
+        v.row("transport", ui.Box { h: .Fixed(play_size), align: .Center, gap: 8.0 }) { mut v =>
+            v.row("play", ui.Box { style: pill, w: .Hug, h: .Fixed(play_size) }) { mut v =>
+                player_button(s, mut v, if paused { "Play" } else { "Pause" }, if paused { "play" } else { "pause" }, 23.0, false, .Pause)
+            }
+            if !live {
+                if !classic { player_time_display(s, mut v) }
+                player_button(s, mut v, "Skip back ${skip_interval(s.prefs, false)} s", "rotate-ccw", 20.0, false, .Seek(false))
+                player_button(s, mut v, "Skip forward ${skip_interval(s.prefs, true)} s", "rotate-cw", 20.0, false, .Seek(true))
+            }
+            player_volume_controls(s, mut v)
+            v.space()
+            if !live && !s.player.embedded { skip_action(s, mut v) }
+            player_neighbors(s, mut v)
+            v.row("options", ui.Box { style: pill, w: .Hug, h: .Fixed(if classic { 44.0 } else { 40.0 }) }) { mut v =>
+                if !live {
+                    player_button(s, mut v, "Subtitles", "subtitles", 20.0, section == 2,
+                        .Transport(.Section(if section == 2 { PLAYER_BAR } else { 2 })))
+                }
+                player_button(s, mut v, "Playback settings", "sliders-horizontal", 20.0, section < PLAYER_BAR && section != 2,
+                    .Transport(.Section(if expanded && section != 2 { PLAYER_BAR } else { 0 })))
+                player_button(s, mut v, if s.player.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, if s.player.fullscreen { "minimize" } else { "maximize" }, 20.0, false, .Fullscreen)
+            }
+        }
+    }
+}
+
+
+// The classic Play and Pause buttons alone change from white to the profile
+// accent. Keep their original antialiased masks and replace just these textures.
+@derive(Copy)
+struct PlayerAccent {
+    rgb: u32 = 0
+    play: ui.ImageId = ui.ImageId.none()
+    pause: ui.ImageId = ui.ImageId.none()
+}
+
+fn player_accent_pixels(name: str, rgb: u32, mut pixels: [u8]) -> bool {
+    if !glyph_pixels(glyph_mask(glyph_index(name)), false, mut pixels) { return false }
+    let bytes = ui.rgb_bytes(rgb)
+    for i in 0..2304 {
+        pixels[i*4] = bytes[0]
+        pixels[i*4+1] = bytes[1]
+        pixels[i*4+2] = bytes[2]
+    }
+    true
+}
+
+fn sync_player_accent(mut cache: PlayerAccent, rgb: u32, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    if cache.rgb == rgb && !cache.play.is_none() && !cache.pause.is_none() { return false }
+    if !cache.play.is_none() { window.release_image(cache.play) }
+    if !cache.pause.is_none() { window.release_image(cache.pause) }
+    cache = PlayerAccent { rgb }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
+        if player_accent_pixels("play", rgb, mut pixels) { cache.play = window.upload_image(pixels, 48, 48) }
+        if player_accent_pixels("pause-fill", rgb, mut pixels) { cache.pause = window.upload_image(pixels, 48, 48) }
+    }
+    true
+}
+
+priv fn player_accent_glyph(s: State, mut v: ui.View<Msg>, symbol: str, size: f32, amount: f32) {
+    let cache = s.posters.player_accent
+    let tinted = if symbol == "play" { cache.play } else { cache.pause }
+    if cache.rgb != s.prefs.accent_rgb || tinted.is_none() {
+        glyph(s, mut v, "glyph", symbol, size)
+        return
+    }
+    let bounds = ui.Size { w: size, h: size }
+    v.stack("glyph", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        if amount < 1.0 { glyph(s, mut v, "white", symbol, size) }
+        let style = v.style(ui.Style { opacity: amount })
+        v.image_styled("accent", bounds, tinted, style)
+    }
+}

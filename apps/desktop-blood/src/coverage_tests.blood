@@ -1,0 +1,52 @@
+namespace loom
+
+priv fn local_coverage_sample() -> State {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    let root = if std.path.host_flavor() is .Windows { "C:\\fixture" } else { "/fixture" }
+    add_root(mut s.prefs, root)
+    for n in 1..4 {
+        let name = "Test.S01E0$n.mkv"
+        s.items.push(describe_video(std.path.join(root, name), name, ""))
+    }
+    s.items.push(describe_video(std.path.join("${root}-other", "Test.S01E04.mkv"), "Test.S01E04.mkv", ""))
+    coverage_sources(mut s.coverage, s.items)
+    // A later desktop DB merge can name files under the root, but the scan
+    // never saw them. They cannot become a target or comparison episode.
+    s.items.push(describe_video(std.path.join(root, "Test.S01E05.mkv"), "Test.S01E05.mkv", ""))
+    move s
+}
+
+test "skip coverage only includes selected local folder files and respects active permissions" {
+    let s = local_coverage_sample()
+    assert coverage_allowed(s, false) && !coverage_allowed(s, true)
+    s.prefs.analyze_new_media = true
+    assert coverage_allowed(s, true)
+    let .Some(job) = coverage_request(s, 0) else { assert false; return }
+    assert job.intro && job.credits && job.peer == s.items[1].path
+    assert coverage_request(s, 3) is .None && coverage_request(s, 4) is .None
+    s.prefs.pin_required = true
+    assert !coverage_allowed(s, true) && coverage_request(s, 0) is .None
+    s.prefs.pin_required = false
+    s.prefs.child = true
+    assert !coverage_allowed(s, false) && coverage_request(s, 0) is .None
+    s.prefs.child = false
+    s.locked = true
+    assert !coverage_allowed(s, false) && coverage_request(s, 0) is .None
+    s.locked = false
+    s.prefs.roots.clear()
+    assert coverage_request(s, 0) is .None
+}
+
+test "manual and unfinished markers suppress analysis and never change during a scan" {
+    let s = local_coverage_sample()
+    s.markers.ranges.push(SkipRange { path: s.items[1].path.clone(), kind: "intro", begin: 55, until: 130 })
+    s.markers.ranges.push(SkipRange { path: s.items[1].path.clone(), kind: "credits", begin: 800, until: 0 })
+    let .Some(job) = coverage_request(s, 1) else { assert false; return }
+    assert !job.intro && !job.credits && job.recap && job.opening == 55
+    s.prefs.skipping.recap = false
+    assert coverage_request(s, 1) is .None
+    assert s.markers.ranges.len() == 2 && s.markers.ranges[1].until == 0
+    s.prefs.skipping.suppress_first_intro = true
+    let .Some(first) = coverage_request(s, 0) else { assert false; return }
+    assert !first.intro && first.credits
+}

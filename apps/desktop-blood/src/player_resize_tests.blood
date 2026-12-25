@@ -1,0 +1,98 @@
+namespace loom
+
+priv fn panel_drag_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Transport(.ResizePanel(edit)) => resize_player_panel(mut s.player, edit)
+        .Transport(.Section(_)) => s.status = "dismissed"
+        _ => s.status = "unexpected player action"
+    }
+    move cmds
+}
+
+test "settings and episode panels resize from their border and remember their own width" {
+    let s = addon_fixture()
+    s.playing = "/fixture/item.mkv"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.loaded = true
+    s.player.duration = 3600
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let host = ui.FakeShell {}
+    let panel = ui.key("movie").child("panels").child("panel")
+    scene.prefer(.Instant)
+    for section in [2u64, 8] {
+        s.player.section = section
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let .Some(edge) = scene.rect_of(panel.child("edge").child("resize")) else { assert false; return }
+        assert edge.x == 914.0 && edge.w == 12.0 && edge.h == 900.0
+        let x: f32 = if section == 2 { 915.0 } else { 925.0 }
+        let y: f32 = 451.0
+        scene.input_with(mut s, .Move { x: 920.0, y }, player_controls, panel_drag_probe)
+        assert player_resize_cursor(scene)
+        scene.input_with(mut s, .Move { x, y }, player_controls, panel_drag_probe)
+        assert player_resize_cursor(scene)
+        scene.input_with(mut s, .Down { x, y }, player_controls, panel_drag_probe)
+        assert s.player.panels.dragging == section
+        scene.input_with(mut s, .Move { x: x - 60.0, y }, player_controls, panel_drag_probe)
+        assert player_resize_cursor(scene)
+        assert player_panel_width(s.player, 1280.0) == 420.0
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let .Some(wider) = scene.rect_of(panel) else { assert false; return }
+        assert wider.x == 860.0 && wider.w == 420.0
+        let distance: f32 = if section == 2 { 220.0 } else { 100.0 }
+        scene.input_with(mut s, .Move { x: x - distance, y }, player_controls, panel_drag_probe)
+        scene.input_with(mut s, .Up { x: x - distance, y }, player_controls, panel_drag_probe)
+        assert s.player.panels.dragging == PLAYER_BAR && s.status == ""
+        assert s.player.panels.media == 512.0
+    }
+    assert s.player.panels.episodes == 460.0
+    s.player.section = 1
+    assert player_panel_width(s.player, 1280.0) == 512.0
+    assert player_panel_width(s.player, 1001.0) == 400.0
+    assert player_panel_width(s.player, 800.0) == 320.0
+    assert player_panel_width(s.player, 1280.0) == 512.0
+}
+
+test "capped trays slide with their full content width and channel panels have no grip" {
+    let s = addon_fixture()
+    s.playing = "/fixture/item.mkv"
+    s.player.running = true
+    s.player.embedded = true
+    s.player.loaded = true
+    s.player.panels.episodes = 480.0
+    let scene = ui.Scene.open<Msg>(4096, 800.0, 680.0)
+    let host = ui.FakeShell {}
+    let panel = ui.key("movie").child("panels").child("panel")
+    let _ = advance_player_motion(mut s, 100)
+    for section in [0u64, 8, 9, 10] {
+        s.player.section = section
+        let _ = advance_player_motion(mut s, 120)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_controls)
+        let .Some(body) = scene.rect_of(panel.child(if section == 0 { "settings" } else { "navigation" })) else { assert false; return }
+        assert body.x == 508.0 && body.w == 320.0 && tray_visible_width(s.player, 800.0) == 292.0
+        let grip = scene.rect_of(panel.child("edge").child("resize"))
+        if section >= 9 {
+            assert grip is .None && player_panel_width(s.player, 1600.0) == 360.0
+        } else { assert grip is .Some(_) }
+    }
+    assert advance_player_motion(mut s, 340) && tray_visible_width(s.player, 800.0) == 320.0
+}
+
+test "resize stops on cancellation and clicking a temporarily capped border preserves its width" {
+    let p = new_player()
+    p.embedded = true
+    p.section = 0
+    p.panels.media = 504.0
+    let start = PanelResize { section: 0, viewport: 800.0, kind: .Start, dx: 0.0 }
+    resize_player_panel(mut p, start)
+    resize_player_panel(mut p, PanelResize { kind: .End, ..start })
+    assert p.panels.media == 504.0
+    resize_player_panel(mut p, start)
+    resize_player_panel(mut p, PanelResize { kind: .Move, viewport: 1280.0, dx: 300.0, ..start })
+    assert p.panels.media == 360.0
+    resize_player_panel(mut p, PanelResize { kind: .Cancel, ..start })
+    resize_player_panel(mut p, PanelResize { kind: .Move, viewport: 1280.0, dx: -60.0, ..start })
+    assert p.panels.media == 360.0 && p.panels.dragging == PLAYER_BAR
+}

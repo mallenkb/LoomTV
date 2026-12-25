@@ -1,0 +1,42 @@
+namespace loom
+
+test "title matches distinguish remakes and ambiguous yearless video files" {
+    let book = TitleBook {}
+    let original = describe_video("/sample.mkv", "Signal.1985.mkv", "")
+    let remake = describe_video("/new.mkv", "Signal.2024.mkv", "")
+    let undated = describe_video("/unknown.mkv", "Signal.mkv", "")
+    put_title(mut book, TitleInfo { key: title_key(original), title: "Signal", year: "1985" })
+    index_titles(mut book)
+    assert find_title(book, original) is .Some(_)
+    assert find_title(book, undated) is .Some(_)
+    assert find_title(book, remake) is .None
+    put_title(mut book, TitleInfo { key: title_key(remake), title: "Signal", year: "2024" })
+    index_titles(mut book)
+    assert find_title(book, undated) is .None
+    assert find_title(book, remake) is .Some(_)
+    assert title_key_parts("Movie", "Rock & Roll!", "1999") == title_key_parts("Movie", "Rock-and-Roll", "1999")
+}
+
+test "catalog artwork, episodes and people respect profile access" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\fixture\\poster.jpg" } else { "/fixture/poster.jpg" }
+    let s = State {
+        prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Anime,
+        items: [describe_video("/a.mkv", "Orbit.2024.S01E01.mkv", ""),
+                describe_video("/b.mkv", "Orbit.2024.S01E02.mkv", "")], results: []
+    }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), kind: "Series", title: "Orbit",
+        year: "2024", anime: true, poster: path.clone(), cast: [Person { name: "Sample Actor" }],
+        genres: ["Adventure"], episodes: [EpisodeInfo { order: 1001, title: "Liftoff" }] })
+    index_titles(mut s.titles)
+    filter_items(mut s)
+    assert s.results.len() == 1
+    assert catalog_matches(s, 0, "orbit liftoff actor")
+    assert !catalog_matches(s, 1, "liftoff")
+    assert poster_path(s, 1) == path
+    s.items[1].poster = "local.jpg"
+    assert poster_path(s, 1) == "local.jpg"
+    s.prefs.child = true
+    assert poster_path(s, 0) == ""
+    assert !catalog_matches(s, 0, "actor")
+    assert !is_anime(s, 0)
+}

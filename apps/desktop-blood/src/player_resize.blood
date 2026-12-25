@@ -1,0 +1,82 @@
+namespace loom
+
+// Settings tabs share a width. Episodes keep a separate width, while the
+// channel list and guide use only their fixed width and the viewport cap.
+const PLAYER_PANEL_MIN: f32 = 360.0
+
+struct PlayerPanelWidths {
+    media: f32 = PLAYER_PANEL_MIN
+    episodes: f32 = PLAYER_PANEL_MIN
+    dragging: u64 = PLAYER_BAR
+    start: f32 = 0.0
+}
+
+@derive(Copy)
+struct PanelResize {
+    section: u64
+    viewport: f32
+    kind: ui.DragKind
+    dx: f32
+}
+
+fn player_panel_resizable(p: PlayerState) -> bool {
+    p.embedded && !p.controls_hidden && (p.section < PLAYER_BAR || p.section == 8)
+}
+
+priv fn panel_preference(p: PlayerState) -> f32 {
+    if p.section == 8 { p.panels.episodes }
+    else if p.section < PLAYER_BAR { p.panels.media }
+    else { PLAYER_PANEL_MIN }
+}
+
+priv fn clamp_panel_width(requested: f32, viewport: f32) -> f32 {
+    let cap = std.f32.floor(viewport * 0.4)
+    std.num.max<f32>(PLAYER_PANEL_MIN, std.num.min<f32>(requested, cap))
+}
+
+fn player_panel_width(p: PlayerState, viewport: f32) -> f32 {
+    if !p.embedded { return PLAYER_PANEL_MIN }
+    let requested = panel_preference(p)
+    if viewport <= 0.0 { return requested }
+    // CSS max-width still applies when 40vw falls below the drag minimum.
+    std.num.min<f32>(viewport * 0.4, clamp_panel_width(requested, viewport))
+}
+
+fn resize_player_panel(mut p: PlayerState, edit: PanelResize) {
+    if edit.section != p.section || !player_panel_resizable(p) { return }
+    if edit.kind is .Start {
+        p.panels.start = panel_preference(p)
+        p.panels.dragging = p.section
+        return
+    }
+    if p.panels.dragging != p.section { return }
+    // Only movement updates the preference. Clicking a capped border must
+    // not discard the wider size remembered before a window resize.
+    if edit.kind is .End | .Cancel { p.panels.dragging = PLAYER_BAR; return }
+    if !std.f32.is_finite(edit.dx) || !std.f32.is_finite(edit.viewport) || edit.viewport <= 0.0 { return }
+    let width = clamp_panel_width(p.panels.start - edit.dx, edit.viewport)
+    if p.section == 8 { p.panels.episodes = width }
+    else { p.panels.media = width }
+}
+
+fn player_resize_cursor(scene: ui.Scene<Msg>) -> bool {
+    let id = ui.key("movie").child("panels").child("panel").child("edge").child("resize")
+    scene.hovered() == id || scene.drag_id() == id
+}
+
+fn player_resize_handle(s: State, mut v: ui.View<Msg>) {
+    let section = s.player.section
+    let viewport = v.width()
+    // Center a twelve-point hit area across the panel's left border.
+    v.col("edge", ui.Box { w: .Fixed(0.0), h: .Fill, align: .Center }) { mut v =>
+        let alpha = player_hover(mut v, "resize", 0.15)
+        let accent = v.style(ui.Style { corners: .Capsule, bg: .Some(accent(s).with_alpha(0.70 * alpha)) })
+        v.row("resize", ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.rect("grip", ui.Box { w: .Fixed(4.0), h: .Fixed(48.0), style: accent })
+        }
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            .Some(.Transport(.ResizePanel(PanelResize { section, viewport, kind: ev.kind, dx: ev.dx })))
+        })
+        v.describe(0u8, "Drag to resize")
+    }
+}

@@ -1,0 +1,400 @@
+namespace loom
+
+struct Cover {
+    viewport_width: u64 = 0
+    aspect: u64 = 0
+    path: str
+    image: ui.ImageId
+    used: ui.Size = ui.Size { w: 672.0, h: 216.0 }
+}
+
+struct Heading {
+    label: str = ""
+    rgb: u32 = 0
+    width: u64 = 0
+    image: Option<ui.ImageId> = .None
+}
+
+struct Posters {
+    rail: f32 = 80.0
+    viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    pending_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    resize_after: u64 = 0
+    motion: LibraryMotion = LibraryMotion {}
+    route: RouteMotion = RouteMotion {}
+    heading: Heading = Heading {}
+    entries: Vec<Cover> = []
+    previews: Vec<PreviewTile> = []
+    icons: Vec<ui.ImageId> = []
+    brand: SidebarBrand = SidebarBrand {}
+    player_accent: PlayerAccent = PlayerAccent {}
+}
+
+fn poster_id(cache: Posters, path: str) -> ui.ImageId {
+    for entry in cache.entries {
+        if entry.path == path { return entry.image }
+    }
+    ui.ImageId.none()
+}
+
+// Keep the existing GPU image during a resize gesture. Only the two
+// backdrop crops depend on the viewport, never the poster or rail textures.
+fn poster_viewport(mut cache: Posters, w: f32, h: f32, now: u64) {
+    if w <= 80.0 || h <= 0.0 { return }
+    if w == cache.viewport.w && h == cache.viewport.h { cache.resize_after = 0; return }
+    if cache.viewport.w != 0.0 {
+        if cache.resize_after == 0 || cache.pending_size.w != w || cache.pending_size.h != h {
+            cache.pending_size = ui.Size { w, h }
+            cache.resize_after = now + 100
+        }
+        if now < cache.resize_after { return }
+    }
+    cache.viewport = ui.Size { w, h }
+    cache.resize_after = 0
+}
+
+fn cover_aspect(size: ui.Size, path: str, rail: f32 = 80.0) -> u64 {
+    if size.w <= rail || size.h <= 0.0 || !(path.starts_with("hero|") || path.starts_with("info|")) { return 0 }
+    let height = hero_frame_height(size.h, path.starts_with("info|"))
+    (std.num.clamp<f32>(hero_art_width(size.w, rail) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
+}
+
+// Logos sit in the lower left of a fixed texture. The player scales them by
+// their own shape, so note how much of the texture the picture covers.
+fn logo_extent(pixels: [u8], width: u64, height: u64) -> ui.Size {
+    let right: u64 = 0
+    let top = height
+    for y in 0..height {
+        for x in 0..width {
+            if pixels[(y * width + x) * 4 + 3] < 8 { continue }
+            if top == height { top = y }
+            if x >= right { right = x + 1 }
+        }
+    }
+    if right == 0 { return ui.Size { w: width.to_f32(), h: height.to_f32() } }
+    ui.Size { w: right.to_f32(), h: (height - top).to_f32() }
+}
+
+fn logo_size(cache: Posters, path: str) -> ui.Size {
+    for entry in cache.entries { if entry.path == path { return entry.used } }
+    ui.Size { w: 672.0, h: 216.0 }
+}
+
+// Equal-aspect resizes can still cross the compact layout breakpoint.
+fn cover_viewport_width(size: ui.Size, aspect: u64) -> u64 {
+    if aspect == 0 { return 0 }
+    (std.num.min<f32>(size.w, 32768.0) + 0.5).to_u64()
+}
+
+priv fn load_cover(mut window: ui.Window, path: str, aspect: u64, viewport_width: u64, mut used: ui.Size) -> ui.ImageId needs { Platform, ui.WindowHost, MediaHost } {
+    if path.starts_with("chan|") {
+        provide { std.mem.Arena } {
+            let pixels: [u8] = std.slice.new<u8>(128 * 128 * 4, 0u8)
+            if MediaHost.picture(path[5..], 128, 0, mut pixels) == 0 { return ui.ImageId.none() }
+            return window.upload_image(pixels, 128, 128)
+        }
+    }
+    let mode: u64 = if path.starts_with("logo|") { 5 } else if path.starts_with("info|") { 4 } else if path.starts_with("cast|") { 3 }
+        else if path.starts_with("hero|") { 2 } else if path.starts_with("wide|") { 1 } else { 0 }
+    let file = if mode == 0 { path.clone() } else { path[5..].clone() }
+    let width: u64 = if mode == 5 { 672 } else if mode == 3 { 128 } else if mode == 2 || mode == 4 { 1200 } else if mode == 1 { 480 } else { 320 }
+    let height: u64 = if mode == 5 { 216 } else if mode == 3 { 128 } else if mode == 4 { 600 } else if mode == 2 { 684 } else if mode == 1 { 270 } else { 480 }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(width * height * 4, 0u8)
+        // Low byte selects the texture, followed by the 16-bit crop ratio
+        // in thousandths and the viewport width used for CSS pixel lengths.
+        if Platform.artwork(mode + aspect * 256 + (viewport_width << 24), file, mut pixels) == 0 { return ui.ImageId.none() }
+        if mode == 5 { used = logo_extent(pixels, width, height) }
+        window.upload_image(pixels, width, height)
+    }
+}
+
+// Only keep textures for the current page. Failed decodes stay cached until
+// the card leaves the page so a broken file never stalls every frame.
+priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>) -> bool
+    needs { Platform, ui.WindowHost, MediaHost } {
+    let changed = false
+    let i = cache.entries.len()
+    while i > 0 {
+        i -= 1
+        let keep = false
+        for path in paths {
+            if path == cache.entries[i].path {
+                let aspect = cover_aspect(cache.viewport, path, cache.rail)
+                keep = cache.entries[i].aspect == aspect && cache.entries[i].viewport_width == cover_viewport_width(cache.viewport, aspect)
+                break
+            }
+        }
+        if !keep {
+            window.release_image(cache.entries[i].image)
+            let _ = cache.entries.try_remove(i)
+            changed = true
+        }
+    }
+    let loaded: u64 = 0
+    for path in paths {
+        if path == "" { continue }
+        let found = false
+        for entry in cache.entries {
+            if entry.path == path { found = true; break }
+        }
+        if found { continue }
+        let aspect = cover_aspect(cache.viewport, path, cache.rail)
+        let used = ui.Size { w: 672.0, h: 216.0 }
+        let viewport_width = cover_viewport_width(cache.viewport, aspect)
+        let image = load_cover(mut window, path, aspect, viewport_width, mut used)
+        cache.entries.push(Cover { path: path.clone(), image, aspect, viewport_width, used })
+        changed = true
+        loaded += 1
+        if loaded == 3 { break }
+    }
+    changed
+}
+
+// Only rasterize a new title when its text or profile accent changes.
+priv fn sync_heading(mut cache: Heading, mut window: ui.Window, label: str, rgb: u32) -> bool
+    needs { Platform, ui.WindowHost } {
+    if cache.label == label && cache.rgb == rgb { return false }
+    if cache.image is .Some(image) { window.release_image(image) }
+    cache = Heading { label: label.clone(), rgb }
+    if label == "" || label.len() > 512 || !(std.os.target() is .MacOs) { return true }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(2048 * 144 * 4, 0u8)
+        let width = Platform.heading(rgb.to_u64(), label, mut pixels)
+        if width > 0 && width <= 2048 {
+            let image = window.upload_image(pixels[..width*144*4], width, 144)
+            if !image.is_none() { cache.image = .Some(image); cache.width = width }
+        }
+    }
+    true
+}
+
+fn jobs_running(s: State) -> bool {
+    s.coverage.running || s.desktop.running || s.importer.running || s.details.running || s.organize.running || s.captions.running || s.previews.running || s.player.alignment.running
+}
+
+fn run_desktop(move s: State) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost, SubtitlePicker } {
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    let tray_blurred = false
+    let sizing_panel = false
+    s.posters.motion.reduced = Platform.reduced_motion() != 0
+    runner.set_idle_wait_ms(12)
+    defer runner.close()
+    defer SubtitlePicker.close()
+    defer DetectionHost.cancel()
+    defer worker_shutdown()
+    defer lookup_close(mut s)
+    defer organize_finish(mut s)
+    defer close_monitor()
+    defer server_shutdown()
+    defer MediaHost.shutdown()
+    defer finish(mut s)
+    let previous_generation = s.generation
+    while runner.next(mut s,
+        |state, mut shell| {
+            shell.window_with(ui.app.MAIN, "LoomTV", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1280.0, h: 800.0 }
+                    min: .Some(ui.app.Size { w: 1180.0, h: 768.0 })
+                }
+                motion: if state.posters.motion.reduced { .Instant } else { .Full }
+                capacity: 4096
+            })
+        },
+        |_, state, mut v| { draw(state, mut v) },
+        |mut state, move msg, mut cmds| { on(mut state, move msg, mut cmds) }
+    ) {
+        if runner.open_error_count() > 0 { return 2u8 }
+        reveal_search_result(mut s, mut runner)
+        if previous_generation != s.generation {
+            if !s.player.alignment.running { WorkerHost.cancel(SLOT_ALIGNMENT) }
+            previous_generation = s.generation
+        }
+        let unrestricted = !s.locked && !s.prefs.child
+        if unrestricted && !s.organize.applying { monitor_library(mut s) }
+        let clock_ms = Platform.monotonic_ms()
+        poll_sync_schedule(mut s, clock_ms)
+        let detection_changed = poll_detection(mut s)
+        let controls_changed = sync_player_controls(mut s)
+        if advance_player_motion(mut s, clock_ms) { controls_changed = true }
+        if subtitle_picker_poll(mut s) { controls_changed = true }
+        if expire_feedback(mut s.player, clock_ms) { controls_changed = true }
+        let server_changed = unrestricted && !s.organize.applying && server_poll(mut s)
+        let media_changed = unrestricted && media_poll(mut s)
+        let jobs_changed = alignment_poll(mut s)
+        if unrestricted {
+            if live_poll(mut s) { jobs_changed = true }
+            if discover_poll(mut s) { jobs_changed = true }
+            if desktop_poll(mut s) { jobs_changed = true }
+            if s.coverage.pending && !s.lookup.running && !s.lookup.pending && !jobs_running(s) && !s.scan.active && s.playing == "" && !s.organize.applying {
+                coverage_scan(mut s, true)
+                jobs_changed = true
+            }
+            if coverage_poll(mut s) { jobs_changed = true }
+            if lookup_poll(mut s, clock_ms) { jobs_changed = true }
+            if import_poll(mut s) { jobs_changed = true }
+            if details_poll(mut s) { jobs_changed = true }
+            if organize_poll(mut s) { jobs_changed = true }
+            if organize_advance(mut s, clock_ms) { jobs_changed = true }
+            if jobs_changed { s.health.stale = true }
+            if refresh_health(mut s) { jobs_changed = true }
+            if captions_poll(mut s) { jobs_changed = true }
+            if previews_poll(mut s) { jobs_changed = true }
+        }
+        let scanning = s.scan.active
+        if scanning {
+            if s.lookup.running { lookup_stop(mut s) }
+            advance_scan(mut s)
+            if !s.scan.active { frames_reset(mut s) }
+        }
+        let refresh = scanning && !s.scan.active
+        let now: u64 = 0
+        let reduced = Platform.reduced_motion() != 0
+        let preference_changed = reduced != s.posters.motion.reduced
+        s.posters.motion.reduced = reduced
+        let radius = if reduced { 0.0 } else { tray_blur_radius(s.player) }
+        if radius > 0.0 || tray_blurred {
+            let width = if runner.window(ui.app.MAIN) is .Some(info) { info.w } else { s.posters.viewport.w }
+            Player.tray_blur((tray_visible_width(s.player, width)*1000.0).to_u64(), (radius*1000.0).to_u64())
+            tray_blurred = radius > 0.0
+        }
+        let focused = if runner.window(ui.app.MAIN) is .Some(info) {
+            poster_viewport(mut s.posters, info.w, info.h, clock_ms)
+            if s.detail is .Some(_) || (unrestricted && s.page == .Live) {
+                if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+                    if runner.take_slot(ix) is .Some(slot) {
+                        let list = ui.key("loom").child("stage").child("desktop").child("body").child("surface").child(page_scroll_key(s))
+                        let scroll = slot.session.scene.scroll_of(list)
+                        if detail_scroll(mut s, slot.session.scene) { jobs_changed = true }
+                        runner.restore_slot(ix, move slot)
+                        if unrestricted && s.page == .Live && live_viewport(mut s, scroll, info.w, info.h) { jobs_changed = true }
+                    }
+                }
+            }
+            info.focused
+        } else { false }
+        if !reduced && s.browse.heroes.len() > 1 && focused && is_shelf_view(s) && s.detail is .None {
+            if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+                if runner.take_slot(ix) is .Some(slot) {
+                    let engaged = hero_engaged(s, slot.session.scene)
+                    runner.restore_slot(ix, move slot)
+                    if !engaged { now = Platform.hero_time() }
+                }
+            }
+        }
+        let resizing = false
+        if s.player.running && s.player.embedded && s.player.loaded {
+            if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+                if runner.take_slot(ix) is .Some(slot) {
+                    resizing = player_resize_cursor(slot.session.scene)
+                    let shapes = player_backdrops(s, slot.session.scene)
+                    runner.restore_slot(ix, move slot)
+                    send_backdrops(mut s.player, move shapes)
+                }
+            }
+        }
+        let rotated = advance_hero(mut s, now)
+        let home = is_shelf_view(s) && s.detail is .None && !s.locked && !s.prefs.child
+        let hero = if home { hero_key(s) } else { "" }
+        let animate = home && focused && !scanning && s.playing == ""
+        let routed = advance_route(mut s, clock_ms, focused)
+        let moving = advance_home_motion(mut s, hero, clock_ms, animate)
+        let wanted = Vec.new<str>()
+        let paths = split_frames(visible_posters(s), mut wanted)
+        if s.playing != "" && s.player.section == 2 {
+            let key = subtitle_preview_key(s)
+            if key != "" { paths.push(move key) }
+        }
+        if unrestricted && s.page == .Settings && s.settings.tab == 7 {
+            let key = preview_backdrop_key(s)
+            if key != "" { paths.push(move key) }
+        }
+        if unrestricted && s.page == .Live {
+            for path in live_logos(s) { paths.push(path.clone()) }
+        }
+        if frames_poll(mut s, wanted) { jobs_changed = true }
+        if s.posters.motion.outgoing != "" { paths.push(s.posters.motion.outgoing.clone()) }
+        let changed = false
+        let _ = runner.with_window(ui.app.MAIN, |mut window| {
+            if sizing_panel != resizing {
+                let _ = window.set_cursor(if resizing { .ResizeEW } else { .Default })
+                sizing_panel = resizing
+            }
+            if refresh {
+                for entry in s.posters.entries { window.release_image(entry.image) }
+                s.posters.entries.clear()
+            }
+            s.posters.rail = sidebar_width(s)
+            changed = sync_posters(mut s.posters, mut window, paths)
+            if sync_icons(mut s.posters.icons, s.player.embedded || (s.prefs.layout.classic_home && s.prefs.layout.light_mode), mut window) { changed = true }
+            if s.prefs.layout.classic_home && sync_brand(mut s.posters.brand, s.prefs.accent_rgb, s.prefs.layout.light_mode, mut window) { changed = true }
+            if s.prefs.classic_controls && sync_player_accent(mut s.posters.player_accent, s.prefs.accent_rgb, mut window) { changed = true }
+            let label = current_heading(s)
+            if sync_heading(mut s.posters.heading, mut window, label, s.prefs.accent_rgb) { changed = true }
+            if sync_preview(mut s.previews, mut s.posters.previews, s.generation, s.playing != "", mut window) { changed = true }
+        })
+        let loading = focused && !reduced && (s.hub.pending != 0 || discover_busy(s))
+        if routed || preference_changed || loading || moving || controls_changed || rotated || scanning || changed || server_changed || detection_changed || media_changed || jobs_changed { runner.invalidate(ui.app.MAIN) }
+        let route_wait = route_wait_ms(s.posters.route, clock_ms)
+        let wait = motion_wait_ms(s.posters.motion, clock_ms)
+        // Wake within one 120 Hz refresh while the controls are moving.
+        if player_motion_running(s.player) && (wait == 0 || wait > 8) { wait = 8 }
+        if loading && (wait == 0 || wait > 32) { wait = 32 }
+        if route_wait != 0 && (wait == 0 || route_wait < wait) { wait = route_wait }
+        if s.posters.resize_after > clock_ms {
+            let resize_wait = s.posters.resize_after - clock_ms
+            if wait == 0 || resize_wait < wait { wait = resize_wait }
+        }
+        runner.set_idle_wait_ms(if wait != 0 { wait } else if scanning || changed { 12u64 } else if s.player.running && s.player.embedded { 80u64 } else if s.hub.pending != 0 || s.hub.downloading || s.hub.covers_loading || jobs_running(s) || s.lookup.running || s.frames.running || live_working(s) || discover_busy(s) { 150u64 } else { 1000u64 })
+    }
+    0u8
+}
+
+// Use a landscape sidecar when available. A local poster is the fallback for
+// titles that have no fanart. Texture keys distinguish each crop of a file.
+fn backdrop_path(s: State, i: u64) -> str {
+    if s.locked || i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.custom_backdrop && is_local_media_path(info.backdrop) { return info.backdrop.clone() }
+    }
+    if s.items[i].backdrop != "" { return s.items[i].backdrop.clone() }
+    if title_for_item(s, i) is .Some(t) {
+        let image = s.titles.titles[t].backdrop
+        if is_local_media_path(image) { return image.clone() }
+    }
+    cover_path(s, i)
+}
+
+fn logo_key(s: State, i: u64) -> str {
+    if s.locked || i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return "" }
+    if title_for_item(s, i) is .Some(t) {
+        let info = s.titles.titles[t]
+        if info.custom_logo && is_local_media_path(info.logo) { return "logo|${info.logo}" }
+    }
+    if s.items[i].logo != "" { return "logo|${s.items[i].logo}" }
+    if title_for_item(s, i) is .Some(t) {
+        let image = s.titles.titles[t].logo
+        if is_local_media_path(image) { return "logo|$image" }
+    }
+    ""
+}
+
+fn hero_key(s: State) -> str {
+    let target: Option<u64> = if s.detail is .Some(_) { s.detail }
+        else if is_shelf_view(s) && !s.prefs.layout.classic_home { s.browse.featured } else { .None }
+    let .Some(i) = target else { return "" }
+    let path = backdrop_path(s, i)
+    if path == "" { return "" }
+    if s.detail is .Some(_) { "info|$path" } else { "hero|$path" }
+}
+
+fn hero_image(s: State) -> ui.ImageId {
+    poster_id(s.posters, hero_key(s))
+}
+
+fn landscape_id(s: State, i: u64) -> ui.ImageId {
+    let path = backdrop_path(s, i)
+    poster_id(s.posters, "wide|$path")
+}

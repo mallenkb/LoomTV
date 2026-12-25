@@ -1,0 +1,102 @@
+namespace loom
+
+test "modern library columns and widths follow the desktop virtual grid" {
+    assert poster_grid(1066.88, 1.0, 1.0).columns == 5
+    assert poster_grid(1066.88, 1.0, 1.0).cell > 194.1 && poster_grid(1066.88, 1.0, 1.0).cell < 194.2
+    assert poster_grid(776.0, 1.0, 1.0).columns == 4
+    assert poster_grid(776.0, 1.0, 1.0).cell == 176.0
+    assert poster_grid(1440.0, 1.0, 1.0).columns == 7
+    assert poster_grid(620.0, 1.0, 1.0).columns == 5
+    assert poster_grid(620.0, 1.0, 1.0).cell > 112.7 && poster_grid(620.0, 1.0, 1.0).cell < 112.9
+}
+
+test "home rail navigation keeps the current poster and landscape windows bounded" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    for n in 0..18 {
+        s.items.push(Media { title: "Film $n", path: "/fixture/$n.mkv", poster: "/fixture/$n.jpg" })
+        s.browse.movies.push(n)
+        s.browse.continuing.push(n)
+    }
+    move_rail(mut s, .Movies, 5)
+    move_rail(mut s, .History, 3)
+    move_rail(mut s, .Movies, 99)
+    assert s.rail.movies == 5 && s.rail.watching == 3
+    let posters = Vec.new<str>()
+    visible_rail_posters(s, mut posters)
+    assert posters.len() == 7 && posters[0] == "/fixture/5.jpg"
+    let landscapes = visible_landscapes(s)
+    assert landscapes.len() == 5 && landscapes[0] == 3
+    s.locked = true
+    assert visible_landscapes(s).len() == 0
+}
+
+test "series cards count unique seasons without mixing releases" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), page: .Series, results: [],
+        items: [describe_video("/a.mkv", "Signal.1999.S01E01.mkv", ""),
+                describe_video("/b.mkv", "Signal.1999.S01E02.mkv", ""),
+                describe_video("/c.mkv", "Signal.1999.S02E01.mkv", ""),
+                describe_video("/d.mkv", "Signal.2024.S01E01.mkv", "")] }
+    filter_items(mut s)
+    assert poster_meta(s, 0) == "1999 · 2 Seasons"
+    assert poster_meta(s, 3) == "2024 · 1 Season"
+}
+
+test "overflowing rails preserve the desktop card size and 16 point gap" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [] }
+    for n in 0..12 {
+        s.items.push(Media { title: "Film $n", path: "/fixture/$n.mkv" })
+        s.browse.continuing.push(n)
+    }
+    let v = ui.View.new<Msg>(1024, 1280.0, 900.0)
+    shelf(s, "Continue Watching", s.browse.continuing, .History, 0, mut v)
+    let laid = ui.engine.Laid.new(1024)
+    ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+    let row = ui.Id.root().child("Continue Watching").child("titles")
+    let matches: u64 = 0
+    for n in 0..v.decl.len() {
+        if v.decl.id[n] == row.index(matches) {
+            assert laid.target[n].w == 280.0 && laid.target[n].h == 157.5
+            assert laid.target[n].x == matches.to_f32() * 296.0
+            matches += 1
+        }
+    }
+    assert matches == 4
+}
+
+test "Library grid honors per-profile sizing and hidden shelves release their textures" {
+    let compact = poster_grid(1066.88, 0.8, 0.5)
+    let roomy = poster_grid(1066.88, 1.2, 1.5)
+    assert compact.columns == 7 && compact.gap == 12.0
+    assert roomy.columns == 4 && roomy.cell <= 240.0
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(),
+        items: [Media { title: "Film", path: "/fixture/film.mkv", poster: "/fixture/film.jpg" }], results: [0] }
+    s.prefs.layout.hidden_rows = 17
+    s.browse.movies.push(0)
+    s.browse.continuing.push(0)
+    let paths = Vec.new<str>()
+    visible_rail_posters(s, mut paths)
+    assert paths.len() == 0 && visible_landscapes(s).len() == 0
+    s.profile_menu = true
+    check_layout(s, 920.0, 640.0)
+    assert profile_permits(s, .ManageProfiles)
+    s.prefs.child = true
+    assert profile_permits(s, .ProfileMenu) && !profile_permits(s, .ManageProfiles)
+    assert !profile_permits(s, .Settings(.QuickSync))
+}
+
+test "Hiding poster scores keeps age certifications and watched controls" {
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), results: [],
+        items: [describe_video("/fixture/coast.mkv", "Coast.2024.mkv", "")] }
+    put_title(mut s.titles, TitleInfo { key: title_key(s.items[0]), title: "Coast", kind: "Movie", rating: 83, content_rating: "PG" })
+    index_titles(mut s.titles)
+    for visible in [true, false] {
+        s.prefs.layout.show_ratings = visible
+        let v = ui.View.new<Msg>(256, 920.0, 640.0)
+        v.col("results", ui.Box {}) { mut v => tile(s, 0, 200.0, mut v) }
+        let card = ui.key("results").index(0)
+        let badges = card.child("frame").child("badges")
+        assert v.decl.find(badges.child("watched")) is .Some(_)
+        assert v.decl.find(card.child("caption").child("line").child("badge")) is .Some(_)
+        assert (v.decl.find(badges.child("rating")) is .Some(_)) == visible
+    }
+}

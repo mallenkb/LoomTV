@@ -1,0 +1,195 @@
+namespace loom
+
+test "shared catalog snapshots expose playback without edits or linked file sync" {
+    let s = addon_fixture()
+    s.page = .Server
+    let sample = r#"{"scope":"sample","label":"Shared library","shared":true,"rows":[{"id":"film","title":"Example","info":"Movie","available":true,"favorite":false,"listed":false,"completed":false,"position":0,"duration":0}]}"#
+    s.server_catalog.library = std.json.decode<ServerLibrary>(sample)?
+    for shared in [true, false] {
+        s.server_catalog.library.shared = shared
+        let v = ui.View.new<Msg>(512, 920.0, 640.0)
+        v.col("catalog", ui.Box { h: .Fill }) { mut v => catalog_panel(s, mut v) }
+        let row = ui.key("catalog").index(0)
+        assert v.decl.find(row.child("entry").child("play")) is .Some(_)
+        if shared {
+            assert v.decl.find(row.child("entry").child("star")) is .None
+            assert v.decl.find(row.child("entry").child("list")) is .None
+            assert v.decl.find(row.child("state")) is .None
+        } else {
+            assert v.decl.find(row.child("entry").child("star")) is .Some(_)
+            assert v.decl.find(row.child("state").child("link")) is .Some(_)
+        }
+    }
+    let old = std.json.decode<ServerLibrary>(r#"{"scope":"fixture","label":"User","rows":[]}"#)?
+    assert !old.shared
+    let stale = std.json.decode<ServerLibrary>(r#"{"issue":5}"#)?
+    assert stale.scope == "" && stale.rows.len() == 0 && catalog_issue(stale.issue).contains("profile")
+}
+
+priv fn linked_fixture() -> State {
+    let s = addon_fixture()
+    s.server_catalog.library = ServerLibrary { scope: "selection", rows: [
+        ServerTitle { id: "title", title: "Movie", info: "2025", available: true, favorite: false, listed: false, completed: false, position: 0, duration: 0 }
+    ] }
+    s.server_catalog.links.push(MatchedVideo { id: "title", path: "/fixture/movie.mkv" })
+    s
+}
+
+test "Automatic syncing requires a linked title and explicit consent in an unlocked private session" {
+    let s = linked_fixture()
+    assert !link_refresh_due(mut s, 1)
+    s.server_catalog.library.shared = true
+    toggle_link_sync(mut s, 0)
+    assert !s.server_catalog.links[0].sync.enabled
+    s.server_catalog.library.shared = false
+    s.prefs.child = true
+    toggle_link_sync(mut s, 0)
+    assert !s.server_catalog.links[0].sync.enabled
+    s.prefs.child = false
+    s.locked = true
+    toggle_link_sync(mut s, 0)
+    assert !s.server_catalog.links[0].sync.enabled
+    s.locked = false
+    toggle_link_sync(mut s, 0)
+    assert link_refresh_due(mut s, 10)
+    s.server_catalog.schedule.refresh_at = 60010
+    assert !link_refresh_due(mut s, 3000)
+    toggle_favorite(mut s.prefs, "/fixture/movie.mkv")
+    assert !link_refresh_due(mut s, 3100)
+    assert link_refresh_due(mut s, 5100)
+    toggle_link_sync(mut s, 0)
+    assert !link_refresh_due(mut s, 61000)
+}
+
+test "Enabling preserves preexisting differences and applies subsequent remote changes to only the chosen path" {
+    let s = linked_fixture()
+    record_watch(mut s.prefs, "/fixture/movie.mkv", 50, 1000)
+    record_watch(mut s.prefs, "/fixture/other.mkv", 90, 1000)
+    s.server_catalog.library.rows[0].position = 120
+    s.server_catalog.library.rows[0].duration = 1000
+    toggle_link_sync(mut s, 0)
+    let first = reconcile_links(mut s)
+    assert !first.changed && first.op == 0i32
+    assert saved_position(s.prefs, "/fixture/movie.mkv") == 50
+    s.server_catalog.library.rows[0].position = 230
+    s.server_catalog.library.rows[0].favorite = true
+    let second = reconcile_links(mut s)
+    assert second.changed && second.op == 0i32
+    assert is_favorite(s.prefs, "/fixture/movie.mkv")
+    assert saved_position(s.prefs, "/fixture/movie.mkv") == 230
+    assert saved_position(s.prefs, "/fixture/other.mkv") == 90
+    let stable = reconcile_links(mut s)
+    assert !stable.changed && stable.op == 0i32
+}
+
+test "Independent edits merge without disclosing local file paths or unrequested fields" {
+    let s = linked_fixture()
+    toggle_link_sync(mut s, 0)
+    toggle_favorite(mut s.prefs, "/fixture/movie.mkv")
+    s.server_catalog.library.rows[0].position = 123
+    s.server_catalog.library.rows[0].duration = 600
+    let batch = reconcile_links(mut s)
+    assert batch.op == 1i32 && batch.changed
+    assert saved_position(s.prefs, "/fixture/movie.mkv") == 123
+    let request = link_request("selection", "title", batch.values, batch.op)
+    assert request.value && !request.history && request.position == 0 && request.duration == 0
+    assert !std.json.encode(request).contains("fixture")
+    // A busy client must leave this edit pending.
+    assert reconcile_links(mut s).op == 1i32
+    s.server_catalog.links[0].sync.sent = batch.op
+    s.server_catalog.links[0].sync.expected = batch.values
+    s.server_catalog.library.rows[0].favorite = true
+    assert reconcile_links(mut s).op == 0i32
+    record_watch(mut s.prefs, "/fixture/movie.mkv", 303, 600)
+    let progress = reconcile_links(mut s)
+    assert progress.op == 3i32 && !progress.changed
+    let out = link_request("selection", "title", progress.values, progress.op)
+    assert out.history && out.position == 303 && !out.value
+}
+
+test "Playback and tracking preferences protect local progress and distinct edits pause the link" {
+    let s = linked_fixture()
+    toggle_link_sync(mut s, 0)
+    s.playing = "/fixture/movie.mkv"
+    record_watch(mut s.prefs, s.playing, 100, 1000)
+    s.server_catalog.library.rows[0].position = 300
+    s.server_catalog.library.rows[0].duration = 1000
+    assert !link_refresh_due(mut s, 100)
+    let held = reconcile_links(mut s)
+    assert held.op == 0i32 && !held.changed
+    s.playing = ""
+    let paused = reconcile_links(mut s)
+    assert paused.op == 0i32 && !paused.changed
+    assert s.server_catalog.links[0].sync.conflict && !s.server_catalog.links[0].sync.enabled
+    assert saved_position(s.prefs, "/fixture/movie.mkv") == 100
+    toggle_link_sync(mut s, 0)
+    assert !s.server_catalog.links[0].sync.enabled
+    resolve_link_conflict(mut s.server_catalog, "title")
+    s.prefs.track_history = false
+    toggle_link_sync(mut s, 0)
+    s.server_catalog.library.rows[0].position = 400
+    toggle_favorite(mut s.prefs, "/fixture/movie.mkv")
+    let star = reconcile_links(mut s)
+    assert star.op == 1i32 && !star.changed
+    assert star.values.position == 0 && star.values.duration == 0
+    assert saved_position(s.prefs, "/fixture/movie.mkv") == 100
+}
+
+test "Pending updates compare against acknowledgements without losing newer edits" {
+    let s = linked_fixture()
+    toggle_link_sync(mut s, 0)
+    record_watch(mut s.prefs, "/fixture/movie.mkv", 200, 1000)
+    toggle_favorite(mut s.prefs, "/fixture/movie.mkv")
+    let first = reconcile_links(mut s)
+    assert first.op == 5i32 && first.values.position == 200
+    s.server_catalog.links[0].sync.sent = first.op
+    s.server_catalog.links[0].sync.expected = first.values
+    record_watch(mut s.prefs, "/fixture/movie.mkv", 560, 1000)
+    s.server_catalog.library.rows[0].position = 200
+    s.server_catalog.library.rows[0].duration = 1000
+    s.server_catalog.library.rows[0].favorite = true
+    let next = reconcile_links(mut s)
+    assert next.op == 3i32 && next.values.position == 560
+    assert !s.server_catalog.links[0].sync.conflict
+    s.server_catalog.library.rows.clear()
+    assert reconcile_links(mut s).op == 0i32
+    assert !s.server_catalog.links[0].sync.enabled
+}
+
+test "The one-request queue retains later edits and respects cancellation before sending them" {
+    let s = linked_fixture()
+    s.server_catalog.library.rows.push(ServerTitle {
+        id: "other", title: "Second", info: "2026", available: true,
+        favorite: false, listed: false, completed: false, position: 0, duration: 0
+    })
+    s.server_catalog.links.push(MatchedVideo { id: "other", path: "/fixture/other.mkv" })
+    toggle_link_sync(mut s, 0)
+    toggle_link_sync(mut s, 1)
+    toggle_favorite(mut s.prefs, "/fixture/movie.mkv")
+    record_watch(mut s.prefs, "/fixture/other.mkv", 60, 120)
+    let first = reconcile_links(mut s)
+    assert first.op == 1i32 && first.index == 0
+    s.server_catalog.library.rows[0].favorite = true
+    let queued = reconcile_links(mut s)
+    assert queued.op == 3i32 && queued.index == 1
+    toggle_link_sync(mut s, 1)
+    assert reconcile_links(mut s).op == 0i32
+    s.server_catalog.schedule.refresh_at = 60000
+    assert !link_refresh_due(mut s, 100)
+}
+
+test "Linked titles retain the opt-out control during a background refresh at minimum width" {
+    let s = linked_fixture()
+    s.page = .Server
+    toggle_link_sync(mut s, 0)
+    s.server_catalog.schedule.background = true
+    s.server_catalog.loading = true
+    check_layout(s, 920.0, 640.0)
+    let v = ui.View.new<Msg>(512, 920.0, 640.0)
+    v.col("catalog", ui.Box { h: .Fill }) { mut v => catalog_panel(s, mut v) }
+    let row = ui.key("catalog").index(0).child("state")
+    assert v.decl.find(row.child("automatic")) is .Some(_)
+    assert v.decl.find(row.child("unlink")) is .Some(_)
+    toggle_link_sync(mut s, 0)
+    assert !s.server_catalog.links[0].sync.enabled
+}

@@ -1,0 +1,174 @@
+namespace loom
+
+// Frames above the seek bar, like the desktop's SeekPreviewCache: one decode
+// at a time, on a two second grid, then the neighbors of the frame in view.
+// Pixels stay in memory and never enter the poster cache or profile backups.
+const PREVIEW_STEP: u64 = 2
+const PREVIEW_LIMIT: u64 = 12
+const PREVIEW_WIDTH: u64 = 320
+const PREVIEW_HEIGHT: u64 = 180
+
+struct Previews {
+    active: bool = false
+    generation: u64 = 0
+    selected: u64 = 0
+    requested: u64 = 0
+    running: bool = false
+    failed: Vec<u64> = []
+    pixels: str = ""
+}
+
+struct PreviewTile { generation: u64, at: u64, image: ui.ImageId }
+
+@derive(std.Json)
+struct PreviewRequest { path: str, seconds: u64 }
+
+@derive(std.Json)
+struct PreviewFrame { pixels: str }
+
+enum PreviewAction { Hover(u64), Leave }
+
+fn preview_allowed(s: State) -> bool {
+    !s.locked && !s.prefs.child && s.player.running && s.player.duration > 0 && is_local_media_path(s.playing)
+}
+
+fn preview_open(s: State) -> bool {
+    s.previews.active && s.previews.generation == s.generation && preview_allowed(s)
+}
+
+fn preview_time(seconds: u64, duration: u64) -> u64 {
+    if duration == 0 { return 0 }
+    if seconds >= duration { return duration - 1 }
+    seconds
+}
+
+fn preview_slot(seconds: u64) -> u64 { seconds / PREVIEW_STEP * PREVIEW_STEP }
+
+priv fn preview_missing(s: State, at: u64) -> bool {
+    if at >= s.player.duration { return false }
+    for old in s.previews.failed { if old == at { return false } }
+    for tile in s.posters.previews { if tile.generation == s.generation && tile.at == at { return false } }
+    true
+}
+
+// The frame under the pointer comes first, then the ones beside it.
+fn next_preview(s: State) -> Option<u64> {
+    if !preview_open(s) { return .None }
+    let at = preview_slot(s.previews.selected)
+    if preview_missing(s, at) { return .Some(at) }
+    if preview_missing(s, at + PREVIEW_STEP) { return .Some(at + PREVIEW_STEP) }
+    if at >= PREVIEW_STEP && preview_missing(s, at - PREVIEW_STEP) { return .Some(at - PREVIEW_STEP) }
+    .None
+}
+
+fn nearest_preview(s: State, seconds: u64) -> ui.ImageId {
+    let best = PREVIEW_STEP * 2 + 1
+    let image = ui.ImageId.none()
+    for tile in s.posters.previews {
+        if tile.generation != s.generation { continue }
+        let gap = if tile.at > seconds { tile.at - seconds } else { seconds - tile.at }
+        if gap < best { best = gap; image = tile.image }
+    }
+    image
+}
+
+priv fn request_preview(mut s: State) needs { WorkerHost } {
+    if s.previews.running || s.previews.pixels != "" { return }
+    let .Some(at) = next_preview(s) else { return }
+    let input = PreviewRequest { path: s.playing.clone(), seconds: at }
+    s.previews.requested = at
+    s.previews.running = WorkerHost.start(SLOT_PREVIEWS, "previews", std.json.encode(input)) == 1i32
+    if !s.previews.running { s.previews.failed.push(at) }
+}
+
+fn leave_preview(mut s: State) needs { WorkerHost } {
+    if s.previews.running { WorkerHost.cancel(SLOT_PREVIEWS) }
+    s.previews = Previews {}
+}
+
+fn previews_action(mut s: State, move msg: PreviewAction) needs { WorkerHost } {
+    let .Hover(seconds) = msg else { leave_preview(mut s); return }
+    if !preview_allowed(s) || !s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR { return }
+    if !preview_open(s) {
+        leave_preview(mut s)
+        s.previews.active = true
+        s.previews.generation = s.generation
+    }
+    s.previews.selected = preview_time(seconds, s.player.duration)
+    // A dragged picture follows the video itself, so only the time shows.
+    if !dragging(s.player, false) { request_preview(mut s) }
+}
+
+fn previews_poll(mut s: State) -> bool needs { WorkerHost, Platform, Player } {
+    if dragging(s.player, false) && preview_allowed(s) { refresh_scrub(mut s.player, Platform.monotonic_ms()) }
+    if !s.previews.active { return false }
+    if !preview_open(s) || !s.player.embedded || s.player.controls_hidden || s.player.section != PLAYER_BAR {
+        leave_preview(mut s)
+        return true
+    }
+    if s.previews.running {
+        let result = worker_poll(SLOT_PREVIEWS)
+        if result is .Running { return false }
+        s.previews.running = false
+        let ok = false
+        if result is .Done(payload) {
+            let frame = try { std.json.decode<PreviewFrame>(payload)? } catch { _ => PreviewFrame { pixels: "" } }
+            if frame.pixels.len() == PREVIEW_WIDTH * PREVIEW_HEIGHT * 8 {
+                s.previews.pixels = frame.pixels.clone()
+                ok = true
+            }
+        }
+        if !ok { s.previews.failed.push(s.previews.requested) }
+        return true
+    }
+    if !dragging(s.player, false) { request_preview(mut s) }
+    false
+}
+
+priv fn preview_digit(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    255u8
+}
+
+fn preview_pixels(hex: str, mut pixels: [u8]) -> bool {
+    if hex.len() != pixels.len() * 2 { return false }
+    for i in 0..pixels.len() {
+        let high = preview_digit(hex.byte(i * 2))
+        let low = preview_digit(hex.byte(i * 2 + 1))
+        if high > 15 || low > 15 { return false }
+        pixels[i] = high * 16 + low
+    }
+    true
+}
+
+// Uploads a finished frame and drops the oldest ones past the limit. Tiles of
+// another video go first, so stopping playback frees every texture.
+fn sync_preview(mut p: Previews, mut tiles: Vec<PreviewTile>, generation: u64, playing: bool, mut window: ui.Window) -> bool
+    needs { ui.WindowHost } {
+    let changed = false
+    let i = tiles.len()
+    while i > 0 {
+        i -= 1
+        if playing && tiles[i].generation == generation { continue }
+        window.release_image(tiles[i].image)
+        let _ = tiles.try_remove(i)
+        changed = true
+    }
+    if p.pixels == "" { return changed }
+    if !playing || p.generation != generation { p.pixels = ""; return changed }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(PREVIEW_WIDTH * PREVIEW_HEIGHT * 4, 0u8)
+        let image = if preview_pixels(p.pixels, mut pixels) {
+            window.upload_image(pixels, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        } else { ui.ImageId.none() }
+        p.pixels = ""
+        if image.is_none() { p.failed.push(p.requested) }
+        else { tiles.push(PreviewTile { generation, at: p.requested, image }) }
+    }
+    if tiles.len() > PREVIEW_LIMIT {
+        window.release_image(tiles[0].image)
+        let _ = tiles.try_remove(0)
+    }
+    true
+}

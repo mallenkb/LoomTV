@@ -1,0 +1,368 @@
+namespace loom
+
+struct Guide {
+    now: u64 = 0
+    schedule: Option<Schedule> = .None
+    groups: Vec<str> = []
+    group: str = ""
+    group_page: u64 = 0
+    showing: bool = false
+    remote: bool = false
+    remote_key: u64 = 0
+    sort: u64 = 0
+    order: Vec<u64> = []
+    lineup: Vec<u64> = []
+    position: u64 = 0
+    last_channel: Option<u64> = .None
+    player_generation: u64 = 0
+    menu: GuideMenu = .Closed
+    recent_only: bool = false
+    geo: u64 = 0
+    subcategory: str = ""
+    subcategories: Vec<str> = []
+    group_search: str = ""
+}
+
+@derive(Eq, Copy)
+enum GuideMenu { Closed, Group, Subcategory, Collection, Availability, Sort }
+
+enum GuideOp {
+    ScheduleFile, ScheduleUrl, ClearSchedule, Open(u64), Remove(u64), Manage,
+    Menu(GuideMenu), Groups(u64), Search(str), Select(u64)
+}
+
+fn channel_blocked(line: str, name: str) -> bool {
+    let title = std.text.lower(name).replace(" ", "")
+    if title.contains("[geo-blocked]") || title.contains("[geoblocked]") { return true }
+    for field in ["geo-blocked", "geoblocked", "label"] {
+        let flag = std.text.lower(guide_attribute(line, field).trim())
+        if flag != "" { return flag == "1" || flag == "true" || flag == "yes" || flag == "geo-blocked" || flag == "geo blocked" }
+    }
+    false
+}
+
+const CHANNEL_HISTORY_LIMIT: u64 = 100
+
+// Persist a numeric identity, never a playback URL or playlist path. A TVG
+// identifier survives renames and rotating stream tokens. Some feeds omit it.
+fn channel_key(s: State, i: u64) -> u64 { station_key(s.hub, s.prefs, i) }
+
+priv fn station_identity(entry: HubEntry, source: u64) -> u64 {
+    if entry.station != "" { return std.hash.wyhash(entry.station, source) }
+    if entry.id != "" { return std.hash.wyhash(entry.id, source) }
+    std.hash.wyhash(std.text.lower(entry.name.trim()), std.hash.wyhash(entry.info, source))
+}
+
+fn station_key(hub: MediaHub, prefs: Preferences, i: u64) -> u64 {
+    let entry = hub.channels[i]
+    if hub.guide.remote { return station_identity(entry, hub.guide.remote_key) }
+    if hub.live.source != "" {
+        // Both URL and file sources have permanent IDs. The worker key
+        // distinguishes duplicate TVG IDs and stations sharing a guide.
+        let source = std.hash.wyhash(hub.live.source, 3)
+        if entry.key != "" { return std.hash.wyhash(entry.key, source) }
+        return station_identity(entry, source)
+    }
+    station_identity(entry, std.hash.wyhash(prefs.playlist, 2))
+}
+
+// Transfer a legacy mark once, to the first loaded list with one unambiguous
+// match. Older imports stored bare names, a file path hash, or a shared URL
+// scope. Never treat a display name as a station key in the current list.
+fn migrate_channel_marks(mut s: State) -> bool {
+    if s.prefs.channel_favorites.len() == 0 && s.prefs.recent_channels.len() == 0 { return false }
+    let old: Option<u64> = if s.hub.guide.remote { .Some(1u64) }
+        else if live_index(s.prefs, s.hub.live.source) is .Some(index) && s.prefs.live_sources[index].path != "" {
+            .Some(std.hash.wyhash(s.prefs.live_sources[index].path, 2))
+        } else { .None }
+    let bare = false
+    for mark in s.prefs.channel_favorites {
+        if !mark.starts_with("station:") { bare = true; break }
+    }
+    if !bare && old is .None { return false }
+    let names = Map.new<str, u64>()
+    let keys = Map.new<u64, u64>()
+    let count = s.hub.channels.len()
+    for i in 0..count {
+        let entry = s.hub.channels[i]
+        if bare && !entry.name.starts_with("station:") {
+            let ambiguous = names.contains(entry.name)
+            names.insert(entry.name.clone(), if ambiguous { count } else { i })
+        }
+        if old is .Some(seed) {
+            let key = station_identity(entry, seed)
+            let ambiguous = keys.contains(key)
+            keys.insert(key, if ambiguous { count } else { i })
+        }
+    }
+    let changed = false
+    for pos in 0..s.prefs.channel_favorites.len() {
+        let mark = s.prefs.channel_favorites[pos].clone()
+        let i = if mark.starts_with("station:") {
+            let key = std.num.parse_u64(mark[8..]) ?? 0
+            if mark == "station:$key" { keys.get_cloned(key) ?? count } else { count }
+        } else { names.get_cloned(mark) ?? count }
+        if i < count {
+            let scoped = channel_star(s, i)
+            s.prefs.channel_favorites[pos] = move scoped
+            changed = true
+        }
+    }
+    for pos in 0..s.prefs.recent_channels.len() {
+        let i = keys.get_cloned(s.prefs.recent_channels[pos]) ?? count
+        if i < count {
+            let scoped = channel_key(s, i)
+            s.prefs.recent_channels[pos] = scoped
+            changed = true
+        }
+    }
+    changed
+}
+
+fn channel_star(s: State, i: u64) -> str { "station:${channel_key(s, i)}" }
+
+fn toggle_channel_star(mut s: State, i: u64) {
+    let key = channel_star(s, i)
+    let before = s.prefs.channel_favorites.len()
+    s.prefs.channel_favorites.retain(|x: str| -> bool { x != key })
+    if s.prefs.channel_favorites.len() == before { s.prefs.channel_favorites.push(move key) }
+    if s.hub.favorites && s.hub.channel_page >= 20 {
+        let remaining = matching_channels(s)
+        if remaining.len() <= s.hub.channel_page { s.hub.channel_page -= 20 }
+    }
+}
+
+// Keep the order seen on entry. Playing from Recently watched moves a station
+// to the top of the saved history without rearranging the player's controls.
+fn note_live_channel(mut s: State, i: u64, stepping: bool) {
+    let previous = lineup_station(s.hub.guide)
+    if !stepping { s.hub.guide.lineup = matching_channels(s) }
+    s.hub.guide.position = s.hub.guide.lineup.len()
+    for pos in 0..s.hub.guide.lineup.len() {
+        if i == s.hub.guide.lineup[pos] { s.hub.guide.position = pos }
+    }
+    if previous != .Some(i) { s.hub.guide.last_channel = previous }
+    s.hub.guide.player_generation = s.generation
+}
+
+fn lineup_station(guide: Guide) -> Option<u64> {
+    if guide.position < guide.lineup.len() { .Some(guide.lineup[guide.position]) } else { .None }
+}
+
+fn adjacent_channel(guide: Guide, forward: bool) -> Option<u64> {
+    let count = guide.lineup.len()
+    if count < 2 || guide.position >= count { return .None }
+    let distance = if forward { 1u64 } else { count - 1 }
+    .Some(guide.lineup[(guide.position + distance) % count])
+}
+
+fn previous_channel(guide: Guide) -> Option<u64> {
+    if guide.last_channel is .Some(i) {
+        for index in guide.lineup {
+            if i == index && lineup_station(guide) != .Some(i) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn record_channel(mut s: State, i: u64) {
+    if !s.prefs.track_history || s.locked || s.prefs.child || i >= s.hub.channels.len() { return }
+    let key = channel_key(s, i)
+    s.prefs.recent_channels.retain(|item: u64| -> bool { item != key })
+    s.prefs.recent_channels.insert(0, key) ?? ()
+    if s.prefs.recent_channels.len() > CHANNEL_HISTORY_LIMIT { s.prefs.recent_channels.truncate(CHANNEL_HISTORY_LIMIT) }
+}
+
+fn channel_category(info: str) -> str {
+    let end = info.find(";") ?? info.len()
+    let first = info[..end].trim()
+    if first == "" { "Other" } else { first.clone() }
+}
+
+fn channel_group_key(name: str) -> str {
+    let key = ""
+    for word in std.text.split_whitespace(name) { key.push(word) }
+    std.text.lower(key)
+}
+
+fn channel_in_group(info: str, target: str) -> bool {
+    if target == "" || info == target { return true }
+    let key = channel_group_key(target)
+    for part in std.text.split(info, ";") {
+        if channel_group_key(part) == key { return true }
+    }
+    false
+}
+
+// Keep channel indices stable for playback, recents and favorites when sorting.
+fn order_channels(mut hub: MediaHub) {
+    let order = hub.guide.sort
+    let channels = hub.channels
+    let names = Vec.new<str>()
+    let groups = Vec.new<str>()
+    for channel in channels {
+        names.push(std.text.lower(channel.name))
+        groups.push(std.text.lower(channel.info))
+    }
+    hub.guide.order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if order == 0 {
+            if groups[a] == "" && groups[b] != "" { return .Greater }
+            if groups[b] == "" && groups[a] != "" { return .Less }
+            return groups[a].cmp(groups[b]).then(names[a].cmp(names[b])).then(a.cmp(b))
+        }
+        if order == 1 { names[a].cmp(names[b]).then(a.cmp(b)) } else { names[b].cmp(names[a]).then(a.cmp(b)) }
+    })
+}
+
+fn channel_groups(channels: Vec<HubEntry>, target: str) -> Vec<str> {
+    let groups = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    let selected = channel_group_key(target)
+    for item in channels {
+        if !channel_in_group(item.info, target) { continue }
+        for part in std.text.split(item.info, ";") {
+            let tag = part.trim()
+            let key = channel_group_key(tag)
+            if key != "" && key != selected && !seen.contains(key) {
+                seen.insert(move key, true)
+                groups.push(tag.clone())
+            }
+        }
+    }
+    groups.sort_by(|a: str, b: str| -> std.Ordering { std.text.lower(a).cmp(std.text.lower(b)) })
+    move groups
+}
+
+fn index_channels(mut hub: MediaHub) {
+    hub.guide.groups = channel_groups(hub.channels, "")
+    for i in 0..hub.channels.len() { hub.guide.order.push(i) }
+    order_channels(mut hub)
+}
+
+fn choose_channel_option(mut hub: MediaHub, option: u64) {
+    match hub.guide.menu {
+        .Closed => return
+        .Collection => { hub.favorites = option == 1; hub.guide.recent_only = option == 2 }
+        .Availability => hub.guide.geo = option
+        .Sort => { hub.guide.sort = option; order_channels(mut hub) }
+        .Group => {
+            hub.guide.group = if option == 0 || option > hub.guide.groups.len() { "" } else { hub.guide.groups[option - 1].clone() }
+            hub.guide.subcategory = ""
+            hub.guide.subcategories = if hub.guide.group == "" { [] } else { channel_groups(hub.channels, hub.guide.group) }
+        }
+        .Subcategory => {
+            hub.guide.subcategory = if option == 0 || option > hub.guide.subcategories.len() { "" } else { hub.guide.subcategories[option - 1].clone() }
+        }
+    }
+    hub.guide.menu = .Closed
+    hub.channel_page = 0
+}
+
+fn guide_attribute(line: str, field: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) <= 32 || line.byte(i) == ',') { i += 1 }
+        let start = i
+        while i < n && line.byte(i) > 32 && line.byte(i) != '=' && line.byte(i) != ',' { i += 1 }
+        let end = i
+        while i < n && line.byte(i) <= 32 { i += 1 }
+        if i >= n || line.byte(i) != '=' { continue }
+        i += 1
+        while i < n && line.byte(i) <= 32 { i += 1 }
+        if i >= n { break }
+        let quote: u8 = if line.byte(i) == 34 || line.byte(i) == 39 { line.byte(i) } else { 0 }
+        if quote != 0 { i += 1 }
+        let from = i
+        if quote == 0 {
+            while i < n && line.byte(i) > 32 && line.byte(i) != ',' { i += 1 }
+        } else {
+            while i < n && line.byte(i) != quote { i += 1 }
+            if i >= n { return "" }
+        }
+        if std.text.ascii_lower_str(line[start..end].clone()) == field { return line[from..i].trim().clone() }
+        if quote != 0 { i += 1 }
+    }
+    ""
+}
+
+fn remember_playlist(mut s: State, path: str) {
+    if s.prefs.playlist != "" {
+        let old = s.prefs.playlist.clone()
+        s.prefs.playlists.retain(|p: str| -> bool { p != old })
+        s.prefs.playlists.push(move old)
+    }
+    s.prefs.playlists.retain(|p: str| -> bool { p != path })
+    s.prefs.playlists.push(path.clone())
+    if s.prefs.playlists.len() > 12 { let _ = s.prefs.playlists.try_remove(0) }
+    s.prefs.playlist = path.clone()
+}
+
+fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env, MediaHost } {
+    match op {
+        .ScheduleFile => {
+            let path = media_input(8)
+            if path == "" { return }
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
+            let text = media_text(2, path)
+            if text == "" { s.status = "Choose a readable XMLTV file up to 4 MB."; return }
+            import_schedule(mut s, text)
+        }
+        .ScheduleUrl => {
+            let url = media_input(7)
+            if url != "" { request_feed(mut s, url, 6) }
+        }
+        .ClearSchedule => {
+            if s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
+            s.hub.guide.schedule = .None
+        }
+        .Manage => {
+            s.hub.guide.showing = !s.hub.guide.showing
+            s.hub.guide.menu = .Closed
+        }
+        .Menu(menu) => {
+            s.hub.guide.menu = if s.hub.guide.menu == menu { .Closed } else { menu }
+            s.hub.guide.showing = false
+            s.hub.guide.group_page = 0
+            s.hub.guide.group_search = ""
+        }
+        .Search(query) => { s.hub.guide.group_search = move query; s.hub.guide.group_page = 0 }
+        .Select(i) => choose_channel_option(mut s.hub, i)
+        .Groups(n) => s.hub.guide.group_page = n
+        .Open(i) => if i < s.prefs.playlists.len() {
+            if s.hub.pending == 1 || s.hub.pending == 6 { MediaHost.cancel(0); s.hub.pending = 0; s.hub.playlist_request = "" }
+            let path = s.prefs.playlists[i].clone()
+            let text = media_text(2, path)
+            import_channels(mut s, text)
+            if s.status == "" { s.prefs.playlist = move path; let _ = migrate_channel_marks(mut s); persist(mut s) }
+        }
+        .Remove(i) => if i < s.prefs.playlists.len() {
+            if s.prefs.playlists[i] == s.prefs.playlist {
+                s.prefs.playlist = ""
+                s.hub.guide = Guide {}
+                s.hub.channels.clear()
+            }
+            let _ = s.prefs.playlists.try_remove(i)
+            persist(mut s)
+        }
+
+    }
+}
+
+fn guide_panel(s: State, mut v: ui.View<Msg>) {
+    let soft = type_style(mut v, 13.0, muted(), false)
+    if s.hub.guide.showing {
+        v.col("playlists", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("title", "Local playlists", soft)
+            if s.prefs.playlists.len() == 0 { v.text("empty", "Open a local M3U playlist to remember it here.", soft) }
+            for i in 0..s.prefs.playlists.len() {
+                let path = s.prefs.playlists[i]
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("name", media_name(path), .Fill, .Fixed(20.0), soft)
+                    action(s, mut v, "open", "Load", false, .MediaOp(.Guide(.Open(i))))
+                    action(s, mut v, "remove", "Forget", false, .MediaOp(.Guide(.Remove(i))))
+                }
+            }
+        }
+    }
+}

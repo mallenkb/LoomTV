@@ -1,0 +1,213 @@
+namespace loom
+
+test "Electron preview merges chosen roots once and preserves existing watch positions" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\media\\a.mp4" } else { "/media/a.mp4" }
+    let root = if std.path.host_flavor() is .Windows { "C:\\media" } else { "/media" }
+    let data = ElectronData {
+        roots: [root.clone()], favorites: [path.clone()], watchlist: [path.clone()],
+        history: [Watch { path: path.clone(), position_seconds: 20, duration_seconds: 100, completed: false }]
+    }
+    let p = initial_preferences(1)
+    record_watch(mut p, path, 35, 100)
+    merge_electron(mut p, data, [])
+    assert p.roots.len() == 0
+    let selected: Vec<str> = [root.clone()]
+    merge_electron(mut p, data, selected)
+    assert p.roots.len() == 1
+    assert p.favorites.len() == 1 && p.lists.len() == 1 && p.lists[0].paths.len() == 1
+    assert p.history.len() == 1 && p.history[0].position_seconds == 35
+    let child = initial_preferences(1)
+    child.child = true
+    merge_electron(mut child, data, selected)
+    assert child.roots.len() == 0 && child.favorites.len() == 0 && child.history.len() == 0
+}
+
+test "Electron imports respect disabled history and preserve local title details" {
+    let data = std.json.decode<ElectronData>(r#"{"history":[{"path":"/sample.mp4","position_seconds":50,"duration_seconds":60,"completed":false}],"titles":[{"title":"Sample","kind":"Movie","year":"2024","anime":true,"summary":"First"}]}"#)?
+    let p = initial_preferences(1)
+    p.track_history = false
+    merge_electron(mut p, data, [])
+    assert p.history.len() == 0
+    let book = TitleBook {}
+    merge_electron_titles(mut book, data.titles)
+    assert book.titles.len() == 1 && book.titles[0].anime
+    book.titles[0].summary = "Custom"
+    merge_electron_titles(mut book, data.titles)
+    assert book.titles.len() == 1 && book.titles[0].summary == "Custom"
+}
+
+test "Electron settings are opt-in by group and preserve explicit zero and false values" {
+    let data = std.json.decode<ElectronData>(r#"{"settings":{"color":"orange","featured":false,"autoplay":false,"skip_back_seconds":8,"skip_forward_seconds":17,"rewind_seconds":0}}"#)?
+    let s = State { prefs: initial_preferences(1), posters: Posters {}, player: new_player(), items: [], results: [], page: .Settings }
+    s.prefs.autoplay = true
+    s.prefs.featured_mode = true
+    s.prefs.track_history = false
+    s.prefs.layout.hidden_rows = 5
+    s.settings.advanced = true
+    s.importer.preview = .Some(data.clone())
+    check_layout(s, 920.0, 640.0)
+    assert !s.importer.appearance && !s.importer.playback
+    merge_electron_settings(mut s.prefs, data.settings, s.importer.appearance, s.importer.playback)
+    assert s.prefs.autoplay && s.prefs.featured_mode && s.prefs.accent_rgb == 0xfc9c03
+    assert electron_appearance(data.settings).contains("Tide") && electron_playback(data.settings).contains("0s")
+    merge_electron_settings(mut s.prefs, data.settings, true, false)
+    assert !s.prefs.featured_mode && s.prefs.accent_rgb == 0x05d3eb
+    assert s.prefs.autoplay && s.prefs.rewind_seconds == 3
+    merge_electron_settings(mut s.prefs, data.settings, false, true)
+    assert !s.prefs.autoplay && s.prefs.skip_back_seconds == 8
+    assert s.prefs.skip_forward_seconds == 17 && s.prefs.rewind_seconds == 0
+    assert !s.prefs.track_history && s.prefs.layout.hidden_rows == 5
+}
+
+test "Electron settings respect protected profiles and skip invalid or absent preferences" {
+    let p = initial_preferences(1)
+    let unsupported = ElectronSettings {
+        color: "invalid", skip_back_seconds: .Some(0), skip_forward_seconds: .Some(3601), rewind_seconds: .Some(31)
+    }
+    assert electron_appearance(unsupported) == "" && electron_playback(unsupported) == ""
+    merge_electron_settings(mut p, unsupported, true, true)
+    assert p.skip_back_seconds == 10 && p.skip_forward_seconds == 15 && p.rewind_seconds == 3
+    let preferences = ElectronSettings { color: "blue", autoplay: .Some(true), featured: .Some(true) }
+    p.child = true
+    merge_electron_settings(mut p, preferences, true, true)
+    assert !p.autoplay && !p.featured_mode && p.accent_rgb == 0xfc9c03
+    p.child = false
+    p.version = 0
+    merge_electron_settings(mut p, preferences, true, true)
+    assert !p.autoplay && !p.featured_mode && p.accent_rgb == 0xfc9c03
+}
+
+test "Electron roots retain selected library kinds without overwriting existing assignments" {
+    let root = if std.path.host_flavor() is .Windows { "C:\\media" } else { "/media" }
+    let extra = if std.path.host_flavor() is .Windows { "C:\\extra" } else { "/extra" }
+    let data = ElectronData { roots: [extra.clone(), root.clone()], root_kinds: ["tvShows", "anime"] }
+    let p = initial_preferences(1)
+    merge_electron(mut p, data, [root.clone()])
+    assert p.roots.len() == 1 && configured_folder_kind(p, root) == "anime"
+    assert configured_folder_kind(p, extra) == ""
+    assert set_folder_kind(mut p, root, "movies")
+    merge_electron(mut p, data, [root.clone(), extra.clone()])
+    assert p.roots.len() == 2 && configured_folder_kind(p, root) == "movies"
+    assert configured_folder_kind(p, extra) == "tvShows"
+}
+
+test "Electron metadata enriches older imports without overwriting local edits or locked records" {
+    let book = TitleBook {}
+    let first = std.json.decode<ElectronData>(r#"{"titles":[{"kind":"Series","title":"Sample","year":"2024","summary":"My summary"}]}"#)?
+    merge_electron_titles(mut book, first.titles)
+    let rich = std.json.decode<ElectronData>(r#"{"titles":[{"kind":"Series","title":"Sample","year":"2024","key":"ignore","summary":"External","poster":"/cache/poster.jpg","logo":"/cache/logo.png","backdrop":"/cache/background.webp","genres":["Drama"],"imdb":"tt0000001","cast":[{"name":"Actor","role":"Lead","image":"/cache/portrait.jpg"}],"episodes":[{"order":1002,"title":"Episode Two","still":"/cache/still.jpg"}]}]}"#)?
+    merge_electron_titles(mut book, rich.titles)
+    let item = Media { kind: "Series", title: "Sample", year: "2024", path: "/Sample.S01E02.mkv" }
+    let .Some(t) = find_title(book, item) else { assert false; return }
+    assert book.titles.len() == 1 && book.titles[t].summary == "My summary"
+    assert book.titles[t].cast[0].role == "Lead" && book.titles[t].episodes[0].order == 1002
+    assert book.titles[t].logo == "/cache/logo.png" && book.titles[t].poster == "/cache/poster.jpg"
+    book.titles[t].locked = true
+    book.titles[t].poster = ""
+    merge_electron_titles(mut book, rich.titles)
+    assert book.titles[t].poster == ""
+}
+
+test "Live TV backup import is separate and never serializes addresses into preferences" {
+    let request = std.json.encode(ImportSources { path: "fixture.db" })
+    assert request.contains("\"sourcesOnly\":true")
+    let response = std.json.decode<SourcePreview>(r#"{"sources":[{"name":"Demo","playlist":"https://sample.invalid/list","guide":"","icon":"news"}]}"#)?
+    assert response.sources.len() == 1 && response.sources[0].name == "Demo"
+    let s = addon_fixture()
+    s.importer.preview = .Some(ElectronData { live_count: 1 })
+    assert !s.importer.sources_only && s.prefs.live_sources.len() == 0
+    assert !std.json.encode(s.prefs).contains("sample.invalid")
+}
+
+test "desktop appearance imports respect the preview choice and retain missing fields" {
+    let p = initial_preferences(1)
+    let settings = ElectronSettings { light_mode: .Some(true), classic_home: .Some(true), show_ratings: .Some(false), loader: .Some(2) }
+    assert electron_appearance(settings).contains("Classic Home")
+    merge_electron_settings(mut p, settings, false, true)
+    assert !p.layout.classic_home && p.layout.show_ratings && p.layout.loader == 0
+    merge_electron_settings(mut p, settings, true, false)
+    assert p.layout.light_mode && p.layout.classic_home && !p.layout.show_ratings && p.layout.loader == 2
+    merge_electron_settings(mut p, ElectronSettings { loader: .Some(3) }, true, false)
+    assert p.layout.light_mode && p.layout.classic_home && !p.layout.show_ratings && p.layout.loader == 2
+}
+
+test "shelf order, pins, sidebar, spacing and shortcuts import independently" {
+    let path = if std.path.host_flavor() is .Windows { "C:\\media\\one.mkv" } else { "/media/one.mkv" }
+    let settings = ElectronSettings {
+        home_order: .Some([4, 5, 0, 1, 3, 2]), hidden_rows: .Some(12),
+        grid_spacing: .Some(50), poster_scale: .Some(120), pins: [path.clone(), path.clone(), "relative.mkv"],
+        sidebar_order: .Some(["tv", "movies"]), hidden_sidebar: .Some(["movies"]), keys: "xjlfr,."
+    }
+    let p = initial_preferences(1)
+    merge_electron_settings(mut p, settings, false, true)
+    assert p.layout.keys == "xjlfr,." && p.layout.hidden_rows == 0 && p.layout.pins.len() == 0
+    assert electron_playback(settings).contains("Player shortcuts")
+    merge_electron_settings(mut p, settings, true, false)
+    merge_electron_settings(mut p, settings, true, false)
+    assert p.layout.pins.len() == 1 && p.layout.pins[0] == path
+    assert p.layout.home_order[0] == 4 && p.layout.hidden_rows == 12
+    assert p.layout.sidebar_order[0] == "tv" && p.layout.hidden_sidebar[0] == "movies"
+    assert p.layout.grid_spacing == 50 && p.layout.poster_scale == 120
+    assert valid_desktop_layout(p.layout)
+    assert electron_appearance(settings).contains("Home shelves")
+    let invalid = ElectronSettings { home_order: .Some([5, 5, 4, 3, 2, 1]), hidden_rows: .Some(64),
+        grid_spacing: .Some(121), poster_scale: .Some(0), keys: "xxlfr,." }
+    merge_electron_settings(mut p, invalid, true, true)
+    assert p.layout.keys == "xjlfr,." && p.layout.hidden_rows == 12 && p.layout.home_order[0] == 4
+    assert p.layout.grid_spacing == 50 && p.layout.poster_scale == 120
+    merge_electron_settings(mut p, ElectronSettings { hidden_rows: .Some(0), hidden_sidebar: .Some([]) }, true, false)
+    assert p.layout.hidden_sidebar.len() == 0 && p.layout.hidden_rows == 0 && p.layout.pins.len() == 1
+}
+
+test "settings-only previews decode optional layout arrays and retain old profile defaults" {
+    let data = std.json.decode<ElectronData>("{\"settings\":{\"home_order\":[4,5,0,1,2,3],\"hidden_rows\":0,\"sidebar_order\":[\"movies\",\"tv\"],\"hidden_sidebar\":[],\"keys\":\"xjlfr,.\"}}")?
+    let p = initial_preferences(1)
+    p.layout.hidden_sidebar.push("tv")
+    merge_electron_settings(mut p, data.settings, true, true)
+    assert p.layout.home_order[0] == 4 && p.layout.sidebar_order[0] == "movies"
+    assert p.layout.hidden_sidebar.len() == 0 && p.layout.keys == "xjlfr,."
+    let prior = std.json.decode<ElectronData>("{\"settings\":{\"autoplay\":true}}")?
+    merge_electron_settings(mut p, prior.settings, true, true)
+    assert p.autoplay && p.layout.home_order[0] == 4 && p.layout.keys == "xjlfr,."
+}
+
+test "only a fresh desktop connection seeds layout and player keys" {
+    let s = sample_state()
+    s.prefs.desktop_library = true
+    assert seed_desktop_settings(s.prefs)
+    let data = sample_desktop_data()
+    data.settings.keys = "xjlfr,."
+    data.settings.hidden_rows = .Some(17)
+    data.settings.pins = [data.catalog[0].path.clone()]
+    desktop_update(mut s, move data)
+    assert !seed_desktop_settings(s.prefs)
+    assert s.prefs.layout.keys == "xjlfr,." && s.prefs.layout.hidden_rows == 17 && s.prefs.layout.pins.len() == 1
+    s.prefs.layout = DesktopLayout {}
+    let second = sample_desktop_data()
+    second.settings.hidden_rows = .Some(17)
+    second.settings.keys = "xjlfr,."
+    desktop_update(mut s, move second)
+    assert s.prefs.layout.keys == DEFAULT_PLAYER_KEYS && s.prefs.layout.hidden_rows == 0
+}
+
+test "sidebar edits keep unavailable sources and protect home, settings and child profiles" {
+    let s = sample_state()
+    s.prefs.layout.sidebar_order = ["my-list","live:offline","discover","divider"]
+    let items = sidebar_items(s)
+    assert items[0] == "my-list" && items.contains("discover")
+    assert !edit_layout(mut s, .MoveSidebar("my-list", false))
+    assert !edit_layout(mut s, .ToggleSidebar("home"))
+    assert !edit_layout(mut s, .ToggleSidebar("settings"))
+    assert edit_layout(mut s, .MoveSidebar("my-list", true))
+    let moved = sidebar_items(s)
+    assert moved[1] == "my-list" && s.prefs.layout.sidebar_order.contains("live:offline")
+    assert edit_layout(mut s, .ToggleSidebar("my-list"))
+    assert sidebar_hidden(s.prefs.layout, "my-list")
+    assert edit_layout(mut s, .ToggleSidebar("my-list"))
+    assert !sidebar_hidden(s.prefs.layout, "my-list")
+    s.prefs.child = true
+    assert !edit_layout(mut s, .ResetSidebar)
+    s.prefs.child = false
+    assert edit_layout(mut s, .ResetSidebar)
+    assert s.prefs.layout.sidebar_order.len() == 0 && s.prefs.layout.hidden_sidebar.len() == 0
+}

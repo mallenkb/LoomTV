@@ -1,0 +1,715 @@
+namespace loom
+
+pub extern service SettingsHost {
+    fn key(mode: u64, provider: [u8]) -> u64 = "loom_settings_key"
+    fn updates() = "loom_settings_updates"
+    fn pin(mode: u64) -> u64 = "loom_settings_pin"
+    fn prompt(kind: u64, seed: [u8], mut output: [u8]) -> u64 = "loom_settings_prompt"
+    fn confirm(title: [u8], message: [u8]) -> u64 = "loom_settings_confirm"
+}
+
+struct SettingsView {
+    skip: SkipPanel = SkipPanel {}
+    sample: ControlSample = ControlSample {}
+    sample_item: Option<u64> = .None
+    sample_width: f32 = 0.0
+    ready_providers: Vec<str> = []
+    file_providers: Vec<str> = []
+    key_notice: str = ""
+    limit_edit: LimitDraft = LimitDraft {}
+    interval: u64 = 0
+    tab: u64 = 0
+    expanded: u64 = 0
+    language_edit: u64 = 0
+    language_input: str = ""
+    exclusion_input: str = ""
+    exclusion_error: str = ""
+    folder_edit: str = ""
+    review_offset: u64 = 0
+    binding: u64 = 0
+    hide_empty: bool = false
+    advanced: bool = false
+    searching: bool = false
+    highlighted: u64 = 0
+    locate: str = ""
+    query: str = ""
+}
+
+enum SettingsAction {
+    Sample(SampleAction), Loader(u64), LightMode(bool), HomeStyle(bool), ShowRatings, CastStyle(bool)
+    ProviderKey(str, bool)
+    Skipping(SkipSetting), SkipEdit(SkipEdit)
+    Exclusion(ExclusionAction)
+    FitVideo, DisplayAwake(u64), Interval(u64)
+    Language(LanguageAction)
+    Layout(LayoutAction), TogglePin(u64)
+    Tab(u64), OpenSearch, CloseSearch, Search(str), Highlight(u64), ChooseSetting(u64), Expand(u64), ReviewOffset(u64), HideEmpty, Advanced, RefreshMetadata
+    EditFolder(str), LibraryKind(str, u64)
+    QuickSync, SyncInterval(u64), CheckUpdates, SkipBack(u64), SkipForward(u64), ResumeRewind(u64)
+    LockNow, Unlock, ToggleLock, ChangePin, RecoverPin, CreateChild, Approve(u64, u64), ClearApproved(u64)
+    CreateProfile, RenameProfile, SwitchProfile(u64), RemoveProfile(u64)
+    ControlStyle(bool), FeaturedMode, ToggleResume, ToggleTracking, ToggleAutoplay, Accent(u32), ClearHistory, Forget(u64), ForgetRecent(u64)
+    CreateList, CreateFor(u64), RenameList(u64), DeleteList(u64)
+    SelectList(u64), ChangeList(u64, u64), Export, Import
+}
+
+fn child_item(s: State, i: u64) -> bool {
+    i < s.items.len() && allowed_media(s.prefs, s.items[i].path)
+}
+
+// Gate all dispatch paths, including keyboard shortcuts and queued messages.
+// Child access is opt-in. New actions remain unavailable until reviewed.
+fn profile_permits(s: State, msg: Msg) -> bool {
+    if msg is .Settings(.RecoverPin) { return std.os.target() is .MacOs }
+    if s.locked {
+        return match msg {
+            .Settings(.Unlock) => true
+            .Settings(.SwitchProfile(i)) => i < s.prefs.others.len() && s.prefs.others[i].child
+            _ => false
+        }
+    }
+    if !s.prefs.child { return true }
+    match msg {
+        .Go(page) => page is .Home | .Pinned | .Movies | .Series | .Favorites | .History | .Settings
+        .ProfileMenu | .TitleActions(_) | .Settings(.SwitchProfile(_)) => true
+        .LocalSearch(_) => s.searching
+        .Settings(.TogglePin(i)) => child_item(s, i)
+        .Hero(i) => child_item(s, i)
+        .Rail(_, _) | .ToggleFilters | .WatchMode(_) | .OrderBy(_) | .Commands(.Find) | .Commands(.FindHeader) => true
+        .Play(i) => child_item(s, i)
+        .Restart(i) => child_item(s, i)
+        .Detail(i) => child_item(s, i)
+        .SeriesOp(op) => {
+            if s.detail is .Some(i) && child_item(s, i) { op is .Season(_) | .Page(_) | .Menu(_) } else { false }
+        }
+        .Favorite(i) | .Bookmark(i) => child_item(s, i)
+        .Watched(i) => child_item(s, i)
+        .Transport(op) => op is .Appearance(_) | .Sound(_) | .NavPage(_) | .Scrub(_) | .Tracks(_) | .SelectTrack(_, _) | .ToggleCaptions | .TimeDisplay | .Surface | .Nudge(_) | .Section(_) | .Frame(_) | .Speed(_) | .Chapter(_) | .CaptionSize(_) | .CaptionDelay(_) | .AudioDelay(_)
+        .Query(_) | .Clear | .Next | .Previous | .Back | .Sort | .Filter | .Dismiss => true
+        .Prompt(_, _) | .Tick(_) | .Pause | .Seek(_) | .SeekTo(_) | .Stop | .Volume(_) | .Mute | .Audio | .Subtitles | .Fullscreen => true
+        _ => false
+    }
+}
+
+fn switch_requires_pin(p: Preferences, index: u64) -> bool {
+    if index >= p.others.len() { return true }
+    let destination = p.others[index]
+    destination.pin_required || (p.child && !destination.child)
+}
+
+fn authorize(mut s: State, mode: u64) -> bool needs { SettingsHost } {
+    if SettingsHost.pin(mode) == 1 { return true }
+    s.status = "Check your PIN and access to the system credential store."
+    false
+}
+
+fn prompt_setting(kind: u64, seed: str) -> str needs { SettingsHost } {
+    provide { std.mem.Arena } {
+        let output: [u8] = std.slice.new<u8>(4096, 0u8)
+        let count = SettingsHost.prompt(kind, seed, mut output)
+        if count == 0 || count > output.len() { return "" }
+        std.text.from_utf8_slice(output[..count]) ?? ""
+    }
+}
+
+fn profile_name(mut s: State, seed: str) -> str needs { SettingsHost } {
+    let name = prompt_setting(0, seed)
+    if name == "" || name == seed { return "" }
+    if name == s.prefs.profile {
+        s.status = "A profile with that name already exists."
+        return ""
+    }
+    for other in s.prefs.others {
+        if other.profile == name {
+            s.status = "A profile with that name already exists."
+            return ""
+        }
+    }
+    move name
+}
+
+fn request_list(mut s: State, item: Option<u64>) needs { SettingsHost } {
+    let name = prompt_setting(1, "")
+    if name == "" { return }
+    for list in s.prefs.lists {
+        if list.name == name { s.status = "A list with that name already exists."; return }
+    }
+    let list = MediaList { name: move name }
+    if item is .Some(i) {
+        if i >= s.items.len() { return }
+        list.paths.push(s.items[i].path.clone())
+    }
+    s.prefs.selected_list = s.prefs.lists.len()
+    s.prefs.lists.push(move list)
+    s.offset = 0
+    s.query = ""
+}
+
+fn export_backup(mut s: State) needs { std.sys.Fs, SettingsHost } {
+    if s.prefs.version != 1 { s.status = "Preferences are unavailable."; return }
+    if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+    let path = prompt_setting(2, "")
+    if path == "" { return }
+    try {
+        let data = std.json.encode(s.prefs)
+        if data.len > 33554432 { s.status = "Backup exceeds the 32 MB import limit."; return }
+        std.sys.write_text(path, data)?
+        s.status = "Exported all profiles."
+    } catch { _ => s.status = "Could not write the backup. Choose another location." }
+}
+
+fn import_backup(mut s: State) needs { std.sys.Fs, std.sys.Env, Player, SettingsHost } {
+    if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+    let path = prompt_setting(3, "")
+    if path == "" { return }
+    let imported = read_backup(path)
+    match move imported {
+        .None => s.status = "Choose a valid LoomTV profiles backup up to 32 MB."
+        .Some(p) => {
+            if has_guardian(p) && !has_guardian(s.prefs) && !authorize(mut s, 1) { return }
+            if SettingsHost.confirm("Replace all profiles?", "This replaces local preferences, folders, lists and history. LoomTV will scan the folders in the backup. Media files stay on disk.") == 0 { return }
+            finish(mut s)
+            // Moves already taken in must not be applied to these paths again.
+            p.organize_seen = s.prefs.organize_seen
+            if !save_preferences(p) { s.status = "Could not save the imported profiles."; return }
+            s.prefs = move p
+            s.profile_generation += 1
+            s.locked = s.prefs.pin_required
+            s.page = .Home
+            s.status = "Restored all profiles."
+        }
+    }
+}
+
+fn settings_action(mut s: State, move choice: SettingsAction)
+    needs { std.sys.Fs, std.sys.Env, Platform, Player, SettingsHost } {
+    s.status = ""
+    if !(choice is .SkipEdit(_)) { s.settings.limit_edit = LimitDraft {} }
+    if !(choice is .Interval(_)) { s.settings.interval = 0 }
+    if !(choice is .Layout(_)) { s.settings.binding = 0 }
+    if !(choice is .Language(_)) { s.settings.language_edit = 0; s.settings.language_input = "" }
+    match move choice {
+        .Sample(action) => { edit_control_sample(mut s.settings.sample, move action); return }
+        .Exclusion(action) => {
+            if change_exclusion(mut s, move action) { persist(mut s) }
+            return
+        }
+        .SkipEdit(edit) => {
+            if change_limit(mut s, move edit) { persist(mut s) }
+            return
+        }
+        .Skipping(option) => {
+            if s.locked || s.prefs.child || !s.prefs.detect_skips { return }
+            toggle_skipping(mut s.prefs.skipping, move option)
+            persist(mut s)
+            return
+        }
+        .Language(edit) => {
+            if change_playback_language(mut s, move edit) { persist(mut s) }
+            return
+        }
+        .TogglePin(i) => if !toggle_pin(mut s, i) { return }
+        .Layout(change) => {
+            if edit_layout(mut s, move change) { persist(mut s) }
+            return
+        }
+        .ProviderKey(provider, remove) => { change_provider_key(mut s, provider, remove); return }
+        .Tab(i) => { s.settings.locate = ""; select_settings_tab(mut s, i); return }
+        .ChooseSetting(i) => {
+            if !settings_search_open(s) { return }
+            let items = settings_hits(s)
+            if i >= items.len() { return }
+            open_setting_hit(mut s, items[i])
+            select_settings_tab(mut s, items[i].tab)
+            return
+        }
+        .OpenSearch => { s.settings.searching = true; s.settings.highlighted = 0; s.settings.locate = ""; return }
+        .CloseSearch => { s.settings.searching = false; s.settings.query = ""; s.settings.locate = ""; return }
+        .Search(text) => { s.settings.query = move text; s.settings.highlighted = 0; s.settings.locate = ""; return }
+        .Highlight(i) => { s.settings.highlighted = i; s.settings.locate = "result"; return }
+        .EditFolder(path) => {
+            if !s.prefs.roots.contains(path) { return }
+            s.settings.folder_edit = if s.settings.folder_edit == path { "" } else { move path }
+            return
+        }
+        .LibraryKind(path, kind) => { choose_library_kind(mut s, path, kind); return }
+        .Expand(i) => {
+            s.settings.folder_edit = ""
+            s.settings.expanded = if s.settings.expanded == i { 0u64 } else { i }
+            s.settings.review_offset = 0
+            return
+        }
+        .ReviewOffset(i) => { s.settings.review_offset = i; return }
+        .QuickSync => { quick_sync(mut s); return }
+        .SyncInterval(hours) => {
+            if s.locked || s.prefs.child || !valid_sync_interval(hours) { return }
+            s.settings.expanded = 0
+            let previous = s.prefs.sync_hours
+            if hours == previous { return }
+            s.prefs.sync_hours = hours
+            if !save_preferences(s.prefs) {
+                s.prefs.sync_hours = previous
+                s.status = "LoomTV could not save the sync schedule. Check access to the preferences folder."
+            } else {
+                s.sync_schedule = SyncSchedule {}
+            }
+            return
+        }
+        .RefreshMetadata => {
+            if jobs_running(s) || s.scan.active { s.status = "Wait for the current library task to finish."; return }
+            // Reload saved matches and overrides without sending titles to a provider.
+            let metadata = load_metadata()
+            let titles = load_titles()
+            if metadata.saved.version != 1 || titles.version != 1 {
+                s.status = "Could not read saved metadata. Your current matches are unchanged."
+                return
+            }
+            s.metadata.saved = move metadata.saved
+            s.titles = move titles
+            s.desktop.pending = desktop_allowed(s)
+            reload(mut s)
+            return
+        }
+        .HideEmpty => { s.settings.hide_empty = !s.settings.hide_empty; return }
+        .Advanced => { s.settings.advanced = !s.settings.advanced; return }
+        .RecoverPin => {
+            if SettingsHost.pin(5) != 1 { return }
+            if SettingsHost.confirm("Reset guardian PIN?", "Authenticate with macOS to set a new PIN. Locked profiles will stay locked.") != 1 { return }
+            if SettingsHost.pin(4) == 1 { s.status = "Guardian PIN reset. Use the new PIN to unlock." }
+            else { s.status = "The PIN could not be reset." }
+            return
+        }
+        .Unlock => {
+            if !s.locked || !authorize(mut s, 0) { return }
+            s.locked = false
+            s.page = .Home
+        }
+        .LockNow => {
+            if !s.prefs.pin_required { return }
+            finish(mut s)
+            s.locked = true
+            s.page = .Home
+            s.scan = Scan {}
+            s.query = ""
+            s.detail = .None
+            s.items = Vec.new<Media>()
+            s.results = Vec.new<u64>()
+            s.browse = Browse {}
+            return
+        }
+        .ToggleLock => {
+            if s.prefs.version != 1 { s.status = "Restore your preferences before changing the lock."; return }
+            if s.prefs.pin_required {
+                if !authorize(mut s, 0) { return }
+                s.prefs.pin_required = false
+            } else {
+                if !authorize(mut s, 1) { return }
+                s.prefs.pin_required = true
+            }
+        }
+        .ChangePin => {
+            if authorize(mut s, 2) { s.status = "Guardian PIN changed on this device." }
+            return
+        }
+        .CreateChild => {
+            if s.prefs.version != 1 { s.status = "Restore your preferences before adding child profiles."; return }
+            let name = profile_name(mut s, "")
+            if name == "" { return }
+            let mode = if has_guardian(s.prefs) { 0u64 } else { 1u64 }
+            if !authorize(mut s, mode) { return }
+            s.prefs.pin_required = true
+            s.prefs.others.push(LocalProfile { profile: move name, child: true })
+            s.status = "Open a title and approve it for the child profile."
+        }
+        .Approve(i, profile) => {
+            if i >= s.items.len() || profile >= s.prefs.others.len() || !s.prefs.others[profile].child { return }
+            if !s.prefs.pin_required && !authorize(mut s, 0) { return }
+            let path = std.sys.Fs.resolve(s.items[i].path) ?? ""
+            if !local_path(path) || !video_file(path) { s.status = "Choose a local video."; return }
+            if approved(s.prefs.others[profile].allowed_paths, path) {
+                s.prefs.others[profile].allowed_paths.retain(|item: str| -> bool { item != path })
+                s.prefs.others[profile].bookmarks.retain(|item: str| -> bool { item != path })
+                s.prefs.others[profile].layout.pins.retain(|item: str| -> bool { item != path })
+            } else {
+                s.prefs.others[profile].allowed_paths.push(move path)
+            }
+        }
+        .ClearApproved(i) => {
+            if i >= s.prefs.others.len() || !s.prefs.others[i].child || !authorize(mut s, 0) { return }
+            if SettingsHost.confirm("Remove all approved titles?", "This child profile will have an empty library. Media files stay on disk.") == 0 { return }
+            s.prefs.others[i].allowed_paths = Vec.new<str>()
+            s.prefs.others[i].bookmarks = Vec.new<str>()
+            s.prefs.others[i].layout.pins = Vec.new<str>()
+        }
+        .CreateProfile => {
+            let name = profile_name(mut s, "")
+            if name == "" { return }
+            finish(mut s)
+            activate_profile(mut s.prefs, LocalProfile { profile: move name })
+            s.profile_generation += 1
+        }
+        .RenameProfile => {
+            let current = s.prefs.profile.clone()
+            let name = profile_name(mut s, current)
+            if name == "" { return }
+            s.prefs.profile = move name
+        }
+        .SwitchProfile(i) => {
+            if i >= s.prefs.others.len() { return }
+            let protect = switch_requires_pin(s.prefs, i)
+            if protect && !authorize(mut s, 0) { return }
+            finish(mut s)
+            let .Some(next) = s.prefs.others.try_remove(i) else { return }
+            s.locked = false
+            s.page = .Home
+            activate_profile(mut s.prefs, move next)
+            s.profile_generation += 1
+        }
+        .RemoveProfile(i) => {
+            if i >= s.prefs.others.len() { return }
+            if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+            if SettingsHost.confirm("Remove ${s.prefs.others[i].profile}?", "This deletes the profile's preferences, lists and history. Media files stay on disk.") == 0 { return }
+            let _ = s.prefs.others.try_remove(i)
+        }
+        .Interval(n) => {
+            if n <= 7 { s.settings.interval = n }
+            return
+        }
+        .FitVideo => s.prefs.fit_video = !s.prefs.fit_video
+        .DisplayAwake(minutes) => if minutes <= 480 { s.prefs.display_awake_minutes = minutes }
+        .SkipBack(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_back_seconds = seconds }
+        .SkipForward(seconds) => if seconds > 0 && seconds <= 3600 { s.prefs.skip_forward_seconds = seconds }
+        .ResumeRewind(seconds) => if seconds <= 30 { s.prefs.rewind_seconds = seconds }
+        .ToggleResume => s.prefs.resume = !s.prefs.resume
+        .ToggleAutoplay => s.prefs.autoplay = !s.prefs.autoplay
+        .Loader(index) => if index <= 2 { s.prefs.layout.loader = index }
+        .LightMode(light) => if s.prefs.layout.classic_home { s.prefs.layout.light_mode = light }
+        .HomeStyle(classic) => { s.prefs.layout.classic_home = classic; select_heroes(mut s) }
+        .ShowRatings => s.prefs.layout.show_ratings = !s.prefs.layout.show_ratings
+        .CastStyle(compact) => s.prefs.layout.compact_cast = compact
+        .ControlStyle(classic) => s.prefs.classic_controls = classic
+        .FeaturedMode => s.prefs.featured_mode = !s.prefs.featured_mode
+        .Accent(rgb) => if valid_accent(rgb) { s.prefs.accent_rgb = rgb }
+        .ToggleTracking => s.prefs.track_history = !s.prefs.track_history
+        .ClearHistory => {
+            if SettingsHost.confirm("Clear watch history?", "This removes recent files and channels, watched marks and saved positions for this profile. Your files stay on disk.") == 0 { return }
+            finish(mut s)
+            s.prefs.history = Vec.new<Watch>()
+            s.prefs.recent_files = Vec.new<str>()
+            s.prefs.recent_channels = Vec.new<u64>()
+            if s.hub.guide.recent_only { s.hub.channel_page = 0 }
+        }
+        .Forget(i) => {
+            if i >= s.items.len() { return }
+            let path = s.items[i].path.clone()
+            if path == s.playing { finish(mut s) }
+            forget_file(mut s.prefs, path)
+        }
+        .ForgetRecent(i) => {
+            if i >= s.prefs.recent_files.len() { return }
+            let path = s.prefs.recent_files[i].clone()
+            if path == s.playing { finish(mut s) }
+            forget_file(mut s.prefs, path)
+        }
+        .CreateList => request_list(mut s, .None)
+        .CreateFor(i) => request_list(mut s, .Some(i))
+        .RenameList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            let name = prompt_setting(1, s.prefs.lists[i].name)
+            if name == "" { return }
+            for list in s.prefs.lists {
+                if list.name == name { s.status = "A list with that name already exists."; return }
+            }
+            s.prefs.lists[i].name = move name
+        }
+        .DeleteList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            if SettingsHost.confirm("Delete ${s.prefs.lists[i].name}?", "This removes the list. Your videos stay in the library.") == 0 { return }
+            let _ = s.prefs.lists.try_remove(i)
+            if s.prefs.selected_list == i { s.prefs.selected_list = 0 }
+            if s.prefs.selected_list > i { s.prefs.selected_list -= 1 }
+            s.offset = 0
+        }
+        .SelectList(i) => {
+            if i >= s.prefs.lists.len() { return }
+            s.prefs.selected_list = i
+            s.offset = 0
+            s.query = ""
+        }
+        .ChangeList(i, index) => {
+            if i >= s.items.len() || index >= s.prefs.lists.len() { return }
+            toggle_membership(mut s.prefs.lists[index], s.items[i].path)
+        }
+        .CheckUpdates => { SettingsHost.updates(); return }
+        .Export => { export_backup(mut s); return }
+        .Import => { import_backup(mut s); return }
+    }
+    filter_items(mut s)
+    persist(mut s)
+}
+
+fn profile_choices(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 15.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    for i in 0..s.prefs.others.len() {
+        let other = s.prefs.others[i]
+        if s.locked && !other.child { continue }
+        v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("profile", other.profile, .Fill, .Fixed(24.0), label)
+            let kind_label = if other.child { "Child" } else { "PIN required" }
+            v.text("kind", kind_label, soft)
+            action(s, mut v, "switch", "Switch", false, .Settings(.SwitchProfile(i)))
+        }
+    }
+}
+
+fn locked_panel(s: State, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(black()), pad: ui.Insets.all(64.0) })
+    let heading = type_style(mut v, 25.0, ink(), true)
+    let hint = type_style(mut v, 14.0, muted(), false)
+    v.scroll("locked", ui.Box { style, gap: 20.0, h: .Fill }) { mut v =>
+        v.text("title", "LoomTV is locked", heading)
+        v.text("name", s.prefs.profile, hint)
+        action(s, mut v, "unlock", "Unlock with guardian PIN", true, .Settings(.Unlock))
+        if std.os.target() is .MacOs {
+            action(s, mut v, "recover", "Reset PIN with macOS", false, .Settings(.RecoverPin))
+        }
+        if s.status != "" { v.text("notice", s.status, hint) }
+        profile_choices(s, mut v)
+    }
+}
+
+fn settings_profiles(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let label = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
+    if s.prefs.child {
+        v.col("switch", ui.Box { style: card, gap: 14.0 }) { mut v =>
+            v.text("heading", "Switch profile", heading)
+            v.text("hint", "A guardian PIN is required to leave child profiles.", soft)
+            profile_choices(s, mut v)
+            if std.os.target() is .MacOs {
+                action(s, mut v, "recover", "Reset PIN with macOS", false, .Settings(.RecoverPin))
+            }
+        }
+        return
+    }
+    v.col("profiles", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.row("current", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("profile", s.prefs.profile, .Fill, .Fixed(30.0), heading)
+            action(s, mut v, "rename", "Rename", false, .Settings(.RenameProfile))
+            action(s, mut v, "new", "New profile", true, .Settings(.CreateProfile))
+        }
+        v.text("folders", "Each profile has its own folders, lists and history on this device.", soft)
+        v.text("access", "A guardian PIN protects entry in LoomTV. It does not encrypt files on disk.", soft)
+        v.row("guard", ui.Box { gap: 8.0 }) { mut v =>
+            action(s, mut v, "protect", if s.prefs.pin_required { "Turn off lock" } else { "Require PIN" }, false, .Settings(.ToggleLock))
+            if s.prefs.pin_required { action(s, mut v, "lock", "Lock now", false, .Settings(.LockNow)) }
+            if has_guardian(s.prefs) { action(s, mut v, "change", "Change PIN", false, .Settings(.ChangePin)) }
+            action(s, mut v, "child", "New child profile", false, .Settings(.CreateChild))
+        }
+        if std.os.target() is .MacOs {
+            action(s, mut v, "recover", "Reset PIN with macOS", false, .Settings(.RecoverPin))
+        }
+        v.text("children", "Child profiles can play only the local videos you approve on each title page.", soft)
+        for i in 0..s.prefs.others.len() {
+            v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("profile", s.prefs.others[i].profile, .Fill, .Fixed(24.0), label)
+                if s.prefs.others[i].child {
+                    v.text("child", "Child · ${s.prefs.others[i].allowed_paths.len()} approved", soft)
+                    if s.prefs.others[i].allowed_paths.len() > 0 {
+                        action(s, mut v, "reset", "Clear approvals", false, .Settings(.ClearApproved(i)))
+                    }
+                } else if s.prefs.others[i].pin_required { v.text("lock", "PIN required", soft) }
+                action(s, mut v, "switch", "Switch", false, .Settings(.SwitchProfile(i)))
+                action(s, mut v, "remove", "Remove", false, .Settings(.RemoveProfile(i)))
+            }
+        }
+    }
+}
+
+fn settings_playback(s: State, mut v: ui.View<Msg>) {
+    playback_options(s, mut v)
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let label = type_style(mut v, 14.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
+    v.col("playback", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("heading", "Playback", heading)
+        v.row("volume", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("level", "Volume   ${s.prefs.volume}%", .Fill, .Fixed(24.0), label)
+            let down = if s.prefs.volume < 10 { 0u64 } else { s.prefs.volume - 10 }
+            let up = if s.prefs.volume > 90 { 100u64 } else { s.prefs.volume + 10 }
+            action(s, mut v, "lower", "Lower", false, .Volume(down))
+            action(s, mut v, "higher", "Raise", false, .Volume(up))
+        }
+        v.row("resume", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Resume from saved positions", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.resume { "On" } else { "Off" }, s.prefs.resume, .Settings(.ToggleResume))
+        }
+        v.row("autoplay", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Play the next episode automatically", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.autoplay { "On" } else { "Off" }, s.prefs.autoplay, .Settings(.ToggleAutoplay))
+        }
+        v.row("speed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let speed = s.prefs.playback_speed
+            v.text_box("label", "Playback speed", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "half", "0.5×", speed == 50, .Transport(.Speed(50)))
+            action(s, mut v, "slow", "0.75×", speed == 75, .Transport(.Speed(75)))
+            action(s, mut v, "normal", "1×", speed == 100, .Transport(.Speed(100)))
+            action(s, mut v, "quick", "1.25×", speed == 125, .Transport(.Speed(125)))
+            action(s, mut v, "fast", "1.5×", speed == 150, .Transport(.Speed(150)))
+            action(s, mut v, "double", "2×", speed == 200, .Transport(.Speed(200)))
+        }
+        v.row("subtitles", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let scale = s.prefs.subtitle_scale
+            v.text_box("label", "Subtitle size   ${scale}%", .Fill, .Fixed(24.0), label)
+            if scale > 50 {
+                action(s, mut v, "smaller", "Smaller", false, .Transport(.CaptionSize(if scale < 60 { 50u64 } else { scale - 10 })))
+            }
+            action(s, mut v, "normal", "Reset", false, .Transport(.CaptionSize(100)))
+            if scale < 250 {
+                action(s, mut v, "larger", "Larger", false, .Transport(.CaptionSize(if scale > 240 { 250u64 } else { scale + 10 })))
+            }
+        }
+        playback_language_row(s, false, mut v)
+        playback_language_row(s, true, mut v)
+        v.text_box("remember", "This profile remembers playback speed, subtitle size and track choices for future videos.", .Fill, .Hug, soft)
+        v.row("history", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("label", "Save playback history", .Fill, .Fixed(24.0), label)
+            action(s, mut v, "toggle", if s.prefs.track_history { "On" } else { "Off" }, s.prefs.track_history, .Settings(.ToggleTracking))
+            if s.prefs.history.len() > 0 || s.prefs.recent_files.len() > 0 || s.prefs.recent_channels.len() > 0 {
+                action(s, mut v, "clear", "Clear history", false, .Settings(.ClearHistory))
+            }
+        }
+    }
+}
+
+fn settings_backup(s: State, mut v: ui.View<Msg>) {
+    let heading = type_style(mut v, 17.0, ink(), true)
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
+    import_panel(s, mut v)
+    v.col("backups", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("heading", "Profile backups", heading)
+        v.text("help", "Backups contain all profiles, paths, lists and history in plain text.", soft)
+        v.text("secrets", "The guardian PIN stays in the system credential store. Videos stay on disk.", soft)
+        v.row("files", ui.Box { gap: 10.0 }) { mut v =>
+            action(s, mut v, "export", "Export backup", false, .Settings(.Export))
+            action(s, mut v, "restore", "Restore backup", false, .Settings(.Import))
+        }
+    }
+}
+
+fn settings_about(s: State, mut v: ui.View<Msg>) {
+    let soft = type_style(mut v, 13.0, muted(), false)
+    let card = settings_card(mut v, 16.0)
+    v.row("updates", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
+        let hint = if std.os.target() is .MacOs { "Signed releases can download and install updates here." }
+            else { "View LoomTV releases on GitHub in your browser." }
+        v.text_box("hint", hint, .Fill, .Fixed(24.0), soft)
+        action(s, mut v, "releases", "Check for updates", false, .Settings(.CheckUpdates))
+    }
+}
+
+fn list_panel(s: State, mut v: ui.View<Msg>) {
+    let label = type_style(mut v, 14.0, muted(), false)
+    v.row("create", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text_box("hint", "Open a title to add it to a list.", .Fill, .Fixed(22.0), label)
+        action(s, mut v, "new", "New list", true, .Settings(.CreateList))
+    }
+    v.col("lists", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..s.prefs.lists.len() {
+            let list = s.prefs.lists[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action(s, mut v, "show", list.name, s.prefs.selected_list == i, .Settings(.SelectList(i)))
+                v.text_box("count", "${list.paths.len()}", .Fill, .Fixed(22.0), label)
+                action(s, mut v, "rename", "Rename", false, .Settings(.RenameList(i)))
+                action(s, mut v, "delete", "Delete", false, .Settings(.DeleteList(i)))
+            }
+        }
+    }
+}
+
+fn list_actions(s: State, i: u64, mut v: ui.View<Msg>) {
+    if s.prefs.child || i >= s.items.len() { return }
+    let heading = type_style(mut v, 18.0, ink(), true)
+    let label = type_style(mut v, 15.0, ink(), false)
+    let path = s.items[i].path
+    v.col("approvals", ui.Box { gap: 10.0 }) { mut v =>
+        for j in 0..s.prefs.others.len() {
+            let profile = s.prefs.others[j]
+            if !profile.child { continue }
+            let permitted = approved(profile.allowed_paths, path)
+            v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("child", "Child profile · ${profile.profile}", .Fill, .Fixed(24.0), label)
+                action(s, mut v, "approve", if permitted { "Revoke access" } else { "Approve video" }, false, .Settings(.Approve(i, j)))
+            }
+        }
+    }
+    v.col("lists", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("manage", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("heading", "Lists", .Fill, .Fixed(28.0), heading)
+            for watch in s.prefs.history {
+                if watch.path == path {
+                    action(s, mut v, "forget", "Remove from history", false, .Settings(.Forget(i)))
+                    break
+                }
+            }
+            action(s, mut v, "create", "Add to new list", false, .Settings(.CreateFor(i)))
+        }
+        for j in 0..s.prefs.lists.len() {
+            let list = s.prefs.lists[j]
+            let saved = list_has(list, path)
+            v.row_ix(j, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("name", list.name, .Fill, .Fixed(24.0), label)
+                action(s, mut v, "change", if saved { "Remove" } else { "Add" }, false, .Settings(.ChangeList(i, j)))
+            }
+        }
+    }
+}
+
+fn recent_panel(s: State, mut v: ui.View<Msg>) {
+    if s.prefs.child || s.offset != 0 || s.prefs.recent_files.len() == 0 { return }
+    let title = type_style(mut v, 19.0, ink(), true)
+    let label = type_style(mut v, 15.0, ink(), true)
+    let secondary = type_style(mut v, 13.0, muted(), false)
+    let query = std.text.lower(s.query.trim())
+    let rows = Vec.new<u64>()
+    for i in 0..s.prefs.recent_files.len() {
+        let path = s.prefs.recent_files[i]
+        if query != "" && !std.text.lower(path).contains(query) { continue }
+        if s.watch_filter != 0 {
+            let progress = if watched(s.prefs, path) { 3u64 }
+                else if saved_position(s.prefs, path) > 0 { 2u64 } else { 1u64 }
+            if s.watch_filter != progress { continue }
+        }
+        rows.push(i)
+    }
+    if rows.len() == 0 {
+        if s.results.len() == 0 { v.text("recentEmpty", "No recent files match your search or filter.", secondary) }
+        return
+    }
+    let card = v.style(ui.Style { radius: 14.0, bg: .Some(panel()), pad: ui.Insets.all(16.0) })
+    v.col("recentFiles", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.text("recent", "Recently opened files", title)
+        for i in rows {
+            let path = s.prefs.recent_files[i]
+            let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+            let resume = resume_seconds(s.prefs, path)
+            let play = if resume > 0 { "Resume at ${clock_text(resume)}" }
+                else if watched(s.prefs, path) { "Play again" } else { "Play" }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text_box("name", name, .Fill, .Fixed(22.0), label)
+                    v.text_box("path", path, .Fill, .Fixed(19.0), secondary)
+                }
+                action(s, mut v, "play", play, false, .PlayPath(path.clone()))
+                action(s, mut v, "reveal", "Show in folder", false, .RevealPath(path.clone()))
+                action(s, mut v, "forget", "Remove", false, .Settings(.ForgetRecent(i)))
+            }
+        }
+    }
+    if s.results.len() > 0 { v.text("libraryHistory", "Library history", title) }
+}

@@ -1,0 +1,70 @@
+namespace loom
+
+test "classic sidebar preserves order across hidden and temporarily absent items" {
+    let s = addon_fixture()
+    s.browse.has_movies = true
+    s.browse.has_series = true
+    s.browse.has_anime = true
+    s.prefs.layout.sidebar_order = ["my-list", "live:missing", "movies", "movies", "divider"]
+    s.prefs.layout.hidden_sidebar = ["movies", "home", "settings"]
+    let order = sidebar_items(s)
+    assert order[0] == "discover" && order[1] == "my-list" && order[2] == "anime"
+    assert order[3] == "tv" && order[4] == "movies" && order[5] == "divider"
+    assert sidebar_hidden(s.prefs.layout, "movies") && !sidebar_hidden(s.prefs.layout, "home")
+    assert !sidebar_hidden(s.prefs.layout, "settings") && !order.contains("live:missing")
+    s.prefs.child = true
+    let child = sidebar_items(s)
+    assert child.contains("history") && !child.contains("discover") && !child.contains("anime")
+}
+
+test "classic light rail and the catalog use one width, Modern keeps the icon rail" {
+    let s = addon_fixture()
+    s.prefs.layout.light_mode = true
+    let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+    let w = catalog_width(s, mut v)
+    assert sidebar_width(s) == 80.0 && !classic_light(s)
+    s.prefs.layout.classic_home = true
+    assert sidebar_width(s) == 192.0 && classic_light(s)
+    assert catalog_width(s, mut v) == w - 112.0
+    assert cover_aspect(ui.Size { w: 1280.0, h: 900.0 }, "info|movie", sidebar_width(s)) == 1813
+    navigate(s, mut v)
+    let node = ui.key("sidebar")
+    assert v.decl.find(node.child("brand")) is .Some(_)
+    let home = node.child("nav").child("links").child("Home")
+    assert v.decl.find(home.child("label")) is .Some(_)
+    let .Some(rail) = v.decl.find(node) else { assert false; return }
+    assert v.decl.style_of(rail.to_u64()).bg == .Some(ui.Color.from_rgb(0xf5f5f5, 1.0))
+    s.playing = "/fixture/video.mkv"
+    assert !classic_light(s)
+}
+
+test "wordmark keeps accent and switches foreground without losing edge coverage" {
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(58880, 0u8)
+        assert brand_pixels(0x123456, true, mut pixels)
+        let mark = false
+        let letters = false
+        for i in 0..14720u64 {
+            if pixels[i*4 + 3] == 0 { continue }
+            if i % 230 < 64 { mark = true; assert pixels[i*4] == 18 }
+            else { letters = true; assert pixels[i*4] == 23 }
+        }
+        assert mark && letters && brand_pixels(0x123456, false, mut pixels)
+        assert pixels[4*100] == 250
+    }
+}
+
+test "Classic catalog pages keep the search field and the filter without a second navigation bar" {
+    let s = addon_fixture()
+    s.prefs.layout.classic_home = true
+    s.prefs.layout.light_mode = true
+    for page in [Page.Home, .Movies, .Series, .Anime, .Favorites] {
+        s.page = page
+        let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+        library_header(s, mut v)
+        let header = ui.key("header")
+        assert v.decl.find(header.child("Search library").child("placeholder")) is .Some(_)
+        assert v.decl.find(header.child("Filter library")) is .Some(_)
+        assert v.decl.find(header.child("nav-shadow")) is .None
+    }
+}

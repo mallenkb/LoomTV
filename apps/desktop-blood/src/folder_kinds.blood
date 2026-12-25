@@ -1,0 +1,100 @@
+namespace loom
+
+// Keep old roots as strings. Only explicit classifications are persisted,
+// so older mixed libraries keep using filename and title metadata detection.
+@derive(std.Json)
+pub struct FolderKind {
+    root: str
+    kind: str
+}
+
+const NEW_LIBRARY: u64 = 11
+
+fn video_folder_kind(i: u64) -> str {
+    match i { 0 => "movies", 1 => "tvShows", 2 => "anime", 3 => "others", _ => "" }
+}
+
+fn folder_kind_name(i: u64) -> str {
+    match i { 0 => "Movies", 1 => "TV Shows", 2 => "Anime", 3 => "Other folders", _ => "Automatic" }
+}
+
+fn folder_kind_index(kind: str) -> u64 {
+    match kind { "movies" => 0, "tvShows" => 1, "anime" => 2, "others" => 3, _ => 4 }
+}
+
+fn configured_folder_kind(p: Preferences, root: str) -> str {
+    for entry in p.folder_kinds {
+        if entry.root == root { return entry.kind.clone() }
+    }
+    ""
+}
+
+fn valid_folder_kinds(roots: Vec<str>, kinds: Vec<FolderKind>) -> bool {
+    if kinds.len() > roots.len() { return false }
+    let seen = Map.new<str, bool>()
+    for entry in kinds {
+        if folder_kind_index(entry.kind) >= 4 || !roots.contains(entry.root) || seen.contains(entry.root) { return false }
+        seen.insert(entry.root.clone(), true)
+    }
+    true
+}
+
+fn set_folder_kind(mut p: Preferences, path: str, kind: str) -> bool {
+    if folder_kind_index(kind) >= 4 || !p.roots.contains(path) { return false }
+    p.folder_kinds.retain(|entry: FolderKind| -> bool { entry.root != path })
+    p.folder_kinds.push(FolderKind { root: path.clone(), kind: kind.clone() })
+    true
+}
+
+fn folder_contains(root: str, path: str) -> bool {
+    if root == "" || path.len() <= root.len() || !path.starts_with(root) { return false }
+    let sep = path.byte(root.len())
+    sep == '/' || sep == '\\' || root.ends_with("/") || root.ends_with("\\")
+}
+
+// Nested roots take priority over their parents, including roots explicitly
+// returned to automatic detection. Keep anime film vs episode metadata intact.
+fn classify_folders(mut items: Vec<Media>, prefs: Preferences) {
+    if prefs.folder_kinds.len() == 0 { return }
+    for item in mut items {
+        let longest: u64 = 0
+        for root in prefs.roots {
+            if root.len() > longest && folder_contains(root, item.path) {
+                longest = root.len()
+                item.folder_kind = configured_folder_kind(prefs, root)
+            }
+        }
+        if item.folder_kind == "movies" {
+            item.kind = "Movie"
+            item.episode = ""
+            item.episode_order = 0
+            item.episode_title = ""
+        } else if item.folder_kind == "tvShows" {
+            item.kind = "Series"
+        }
+    }
+}
+
+fn choose_library_kind(mut s: State, root: str, index: u64)
+    needs { Platform, std.sys.Fs, std.sys.Env } {
+    if s.locked || s.prefs.child || index >= 4 { return }
+    if jobs_running(s) || s.organize.applying {
+        s.status = "Wait for the current library task to finish."
+        return
+    }
+    let path = if root == "" { choose_folder() } else { root.clone() }
+    if path == "" { return }
+    let existing = s.prefs.roots.contains(path)
+    if root != "" && !existing { return }
+    let previous = s.prefs.folder_kinds.clone()
+    if !existing { add_root(mut s.prefs, path) }
+    if !set_folder_kind(mut s.prefs, path, video_folder_kind(index)) || !save_preferences(s.prefs) {
+        if !existing { remove_root(mut s.prefs, path) }
+        s.prefs.folder_kinds = move previous
+        s.status = "Could not save the library type. Check access to the preferences folder."
+        return
+    }
+    s.settings.folder_edit = ""
+    s.settings.expanded = index + 1
+    reload(mut s)
+}
