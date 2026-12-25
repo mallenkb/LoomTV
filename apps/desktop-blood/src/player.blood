@@ -31,6 +31,7 @@ pub struct PlayerState {
     end_marker: u64 = 0,
     scrub: Scrub = Scrub {},
     visuals: PlayerMotion = PlayerMotion {},
+    panels: PlayerPanelWidths = PlayerPanelWidths {},
     embedded: bool = false,
     controls_hidden: bool = false,
     feedback: PlayerFeedback = PlayerFeedback {},

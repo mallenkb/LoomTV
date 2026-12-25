@@ -210,7 +210,7 @@ fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
     let soft = type_style(mut v, 12.0, muted(), false)
     let meta = poster_meta(s, i)
     let content = if title_for_item(s, i) is .Some(t) { s.titles.titles[t].content_rating.clone() } else { "" }
-    v.col_ix(i, ui.Box { w: .Fixed(width), gap: 7.0 }) { mut v =>
+    v.col_ix(i, ui.Box { w: .Fixed(width), gap: 8.0 }) { mut v =>
         let scope = v.scope_id()
         let hover = v.hover_within(scope)
         let strength = v.spring("zoom", if hover { 1.0 } else { 0.0 }, ui.motion.SWIFT)
@@ -229,17 +229,25 @@ fn tile(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.col("caption", ui.Box { gap: 5.0, pad: ui.Insets { left: 0.25, bottom: 2.0 } }) { mut v =>
+        // MediaPosterCard uses a 1.25 line height for the 14 pt title.
+        // The rating's two border pixels increase the metadata row height.
+        v.col("caption", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.25 } }) { mut v =>
             v.row("name", ui.Box { pad: ui.Insets { left: 0.25 } }) { mut v =>
-                v.text_box("title", display_title(s, i), .Fill, .Fixed(18.0), title)
+                v.text_box("title", display_title(s, i), .Fill, .Fixed(17.5), title)
             }
             if meta != "" || content != "" {
-                v.row("line", ui.Box { gap: 6.0, align: .Center, h: .Fixed(18.0) }) { mut v =>
-                    if meta != "" { v.text("meta", meta, soft) }
+                let line: f32 = if content == "" { 16.0 } else { 18.0 }
+                v.row("line", ui.Box { gap: 6.0, align: .Center, h: .Fixed(line) }) { mut v =>
+                    if meta != "" && content == "" { v.text("meta", meta, soft) }
+                    else if meta != "" {
+                        v.row("description", ui.Box { w: .Hug, pad: ui.Insets { bottom: 1.0 } }) { mut v =>
+                            v.text("meta", meta, soft)
+                        }
+                    }
                     if content != "" {
                         let badge = v.style(ui.Style {
                             bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 6.0,
-                            border: .Some(muted()), border_w: 1.0, pad: ui.Insets.xy(4.0, 0.0)
+                            border: .Some(ui.Color.from_rgb(0x8f8f90, 1.0)), border_w: 1.0, pad: ui.Insets.xy(5.0, 0.0)
                         })
                         let code = medium_text(mut v, 11.0, ink())
                         v.row("badge", ui.Box { w: .Hug, h: .Fixed(18.0), style: badge, align: .Center }) { mut v =>
@@ -258,8 +266,10 @@ priv fn watching_card(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
     let frame = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), radius: 16.0, clip_children: true
     })
+    // Two black ramps in linear light approximate the desktop's sRGB
+    // 70% scrim. The fade begins halfway down the image at every card size.
     let shade = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000, 0.0), to: ui.Color.from_rgb(0x000000, 0.84), vertical: true })
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.71), vertical: true })
     })
     let text = type_style(mut v, 14.0, ink(), true)
     let image = landscape_id(s, i)
@@ -273,8 +283,13 @@ priv fn watching_card(s: State, i: u64, width: f32, mut v: ui.View<Msg>) {
                 v.image("backdrop", ui.Size { w: width*scale, h: height*scale }, image)
             }
         }
+        v.col("shade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.stack("fade", ui.Box { h: .Fixed(height * 0.5), style: shade }) { mut v =>
+                v.rect("ramp", ui.Box { h: .Fill, style: shade })
+            }
+        }
         v.col("caption", ui.Box { h: .Fill, justify: .End }) { mut v =>
-            v.col("fade", ui.Box { h: .Fixed(79.0), style: shade, justify: .End, pad: ui.Insets { left: 12.25, right: 12.0, bottom: 12.0 } }) { mut v =>
+            v.col("fade", ui.Box { justify: .End, pad: ui.Insets { left: 12.25, right: 12.0, bottom: 12.0 } }) { mut v =>
                 v.text_box("title", display_title(s, i), .Fill, .Fixed(20.0), text)
             }
             progress_bar(s, s.items[i].path, width, mut v)

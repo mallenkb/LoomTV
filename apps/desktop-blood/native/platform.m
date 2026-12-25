@@ -107,8 +107,8 @@ static void straightAlpha(uint8_t *out, size_t bytes) {
 // Blood owns the destination bytes and the window's GPU image handles.
 uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t *out, size_t capacity) {
     @autoreleasepool {
-        uint64_t ratio;
-        if (!loom_art_request(mode, &mode, &ratio)) return 0;
+        uint64_t ratio, viewport;
+        if (!loom_art_request(mode, &mode, &ratio, &viewport)) return 0;
         const size_t width = loom_art_sizes[mode].width, height = loom_art_sizes[mode].height;
         if (!length || capacity != width * height * 4) return 0;
         NSString *file = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
@@ -149,7 +149,7 @@ uint64_t loom_artwork(uint64_t mode, const uint8_t *path, size_t length, uint8_t
         CGContextRelease(ctx);
         CGImageRelease(image);
         if (mode == 5) straightAlpha(out, capacity);
-        if (mode == 2 || mode == 4) loom_shade_backdrop(out, mode == 4);
+        if (mode == 2 || mode == 4) loom_shade_backdrop(out, mode == 4, ratio, viewport);
         return 1;
     }
 }

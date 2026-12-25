@@ -99,7 +99,7 @@ priv fn sound_toggle(s: State, mut v: ui.View<Msg>, key: str, label: str, checke
 fn player_audio_options(s: State, mut v: ui.View<Msg>) {
     let note = type_style(mut v, 12.0, white_overlay(0.70), false)
     let card = tray_card(mut v)
-    v.col("sound", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+    v.col("sound", ui.Box { gap: 12.0, pad: ui.Insets { top: 11.0, bottom: 13.0, left: 12.0, right: 12.0 }, style: card }) { mut v =>
         sound_toggle(s, mut v, "dialogue", "Dialogue emphasis", s.player.sound.dialogue, .Dialogue)
         sound_toggle(s, mut v, "normalize", "Normalize volume", s.player.sound.normalize, .Normalize)
         let message = if s.player.sound.key == "" && !local_path(s.playing) { "Applies to this playback session." }

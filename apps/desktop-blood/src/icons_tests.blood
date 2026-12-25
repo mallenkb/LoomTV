@@ -1,17 +1,35 @@
 namespace loom
 
-test "every desktop icon mask fills one 48 by 48 image" {
+test "every desktop icon mask fills its own texture" {
     provide { std.mem.Arena } {
-        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
         for i in 0..ICON_COUNT {
+            let side = glyph_side(i)
+            assert side == 32 || side == 40 || side == 48
+            let pixels: [u8] = std.slice.new<u8>(side * side * 4, 0u8)
             assert glyph_pixels(glyph_mask(i), false, mut pixels)
             let visible = false
-            for pos in 0..2304 {
+            for pos in 0..side*side {
                 if pixels[pos * 4 + 3] > 0 { visible = true }
             }
             assert visible
         }
-        assert !glyph_pixels("", true, mut pixels)
-        assert !glyph_pixels("~~~~", true, mut pixels)
+        let buffer: [u8] = std.slice.new<u8>(4, 0u8)
+        assert !glyph_pixels("", true, mut buffer)
+        assert !glyph_pixels("~~~~", true, mut buffer)
+    }
+}
+
+test "compact icons use two texels per point and preserve solid areas" {
+    assert glyph_side(glyph_index("refresh-cw")) == 32
+    assert glyph_side(glyph_index("arrow-left")) == 40
+    assert glyph_side(glyph_index("house")) == 48
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(4*4*4, 255u8)
+        pixels[3] = 0u8
+        pixels[7] = 0u8
+        white_glyph_edges(4, mut pixels)
+        assert pixels[3] == 0 && pixels[7] == 0
+        assert pixels[19] == 143 && pixels[23] == 143
+        assert pixels[11] == 255 && pixels[63] == 255 && pixels[18] == 255
     }
 }

@@ -416,3 +416,108 @@ test "hovering classic play and pause preserves the original mask in the profile
         }
     }
 }
+
+// Use a stationary pointer target so changes to the volume slider's width
+// cannot move the hit area during these timing checks.
+priv fn player_hover_probe(_s: State, mut v: ui.View<Msg>) {
+    v.col("probe", ui.Box.fill()) { mut v =>
+        let hover = player_hover(mut v, "button", 0.15)
+        let hot = v.hover_within(v.scope_id().child("button"))
+        let goal: f32 = if hot { 1.0 } else { 0.0 }
+        let reveal = player_transition(mut v, "open", goal, 0.18, true)
+        let alpha = player_transition(mut v, "alpha", goal, 0.12, true)
+        v.button_box("button", "Volume", .Fixed(40.0), .Fixed(40.0), ui.StyleId.none(), .Mute)
+        v.spacer("tint", .Fixed(500.0 * hover), .Fixed(10.0))
+        v.spacer("width", .Fixed(500.0 * reveal), .Fixed(10.0))
+        v.spacer("opacity", .Fixed(500.0 * alpha), .Fixed(10.0))
+    }
+}
+
+priv fn player_hover_frame(mut scene: ui.Scene<Msg>, mut s: State, at: u64, hot: bool) -> (f32, f32, f32) {
+    let host = ui.FakeShell {}
+    scene.input_with(mut s, .Tick { now_ns: at * 1000000 }, player_hover_probe, motion_input)
+    scene.input_with(mut s, .Move { x: if hot { 20.0 } else { 100.0 }, y: 20.0 }, player_hover_probe, motion_input)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_hover_probe)
+    let root = ui.key("probe")
+    let .Some(tint) = scene.rect_of(root.child("tint")) else { assert false; return (0.0, 0.0, 0.0) }
+    let .Some(width) = scene.rect_of(root.child("width")) else { assert false; return (0.0, 0.0, 0.0) }
+    let .Some(alpha) = scene.rect_of(root.child("opacity")) else { assert false; return (0.0, 0.0, 0.0) }
+    (tint.w / 500.0, width.w / 500.0, alpha.w / 500.0)
+}
+
+test "player hover and volume reverse twice without jumping or restarting a full transition" {
+    let scene = ui.Scene.open<Msg>(64, 550.0, 100.0)
+    let s = addon_fixture()
+    let _ = player_hover_frame(mut scene, mut s, 10, false)
+    let _ = player_hover_frame(mut scene, mut s, 20, true)
+    let (a, w, o) = player_hover_frame(mut scene, mut s, 80, true)
+    assert (a - player_fade(0.4)).abs() < 0.002
+    assert (w - player_ease_out(1.0 / 3.0)).abs() < 0.002
+    assert (o - player_ease_out(0.5)).abs() < 0.002
+    assert player_hover_frame(mut scene, mut s, 80, false) == (a, w, o)
+    let (b, x, p) = player_hover_frame(mut scene, mut s, 100, false)
+    assert b < a && x < w && p < o && x > 0.0 && p > 0.0 && b > 0.0
+    assert (b - a * (1.0 - player_fade(20.0 / (150.0 * a)))).abs() < 0.004
+    assert player_hover_frame(mut scene, mut s, 100, true) == (b, x, p)
+    let (c, y, q) = player_hover_frame(mut scene, mut s, 120, true)
+    assert c > b && y > x && q > p
+    assert player_hover_frame(mut scene, mut s, 249, true) == (1.0, 1.0, 1.0)
+}
+
+test "reduced motion snaps player hover and volume even during a reversal" {
+    let scene = ui.Scene.open<Msg>(64, 550.0, 100.0)
+    let s = addon_fixture()
+    let _ = player_hover_frame(mut scene, mut s, 10, false)
+    let _ = player_hover_frame(mut scene, mut s, 20, true)
+    let (a, _, _) = player_hover_frame(mut scene, mut s, 75, false)
+    assert a > 0.0 && a < 1.0
+    scene.prefer(.Reduced)
+    assert player_hover_frame(mut scene, mut s, 80, false) == (0.0, 0.0, 0.0)
+    assert player_hover_frame(mut scene, mut s, 82, true) == (1.0, 1.0, 1.0)
+    scene.prefer(.Instant)
+    assert player_hover_frame(mut scene, mut s, 85, false) == (0.0, 0.0, 0.0)
+}
+
+test "reversing player chrome and feedback shortens each fade independently" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.embedded = true
+    let _ = advance_player_motion(mut s, 100)
+    s.player.controls_hidden = true
+    show_volume(mut s.player, 64)
+    assert advance_player_motion(mut s, 200)
+    assert advance_player_motion(mut s, 260)
+    let old = s.player.visuals
+    s.player.controls_hidden = false
+    s.player.feedback = PlayerFeedback {}
+    assert advance_player_motion(mut s, 260)
+    assert s.player.visuals.top == old.top && s.player.visuals.bar == old.bar
+    assert s.player.visuals.next == old.next && s.player.visuals.feedback_alpha == old.feedback_alpha
+    assert advance_player_motion(mut s, 304)
+    assert s.player.visuals.bar == 1.0 && s.player.visuals.top < 1.0 && s.player.visuals.top > old.top
+    assert s.player.visuals.next < 1.0 && s.player.visuals.next > old.next
+    assert s.player.visuals.feedback_alpha > 0.0 && s.player.visuals.feedback_alpha < old.feedback_alpha
+    assert advance_player_motion(mut s, 360)
+    assert s.player.visuals.top == 1.0 && s.player.visuals.next == 1.0
+    assert s.player.visuals.feedback_alpha == 0.0 && !player_motion_running(s.player)
+}
+
+test "the tray samples every 11 ms frame without repeating a timestamp" {
+    let s = addon_fixture()
+    s.player.running = true
+    s.player.embedded = true
+    let _ = advance_player_motion(mut s, 100)
+    s.player.section = 2
+    assert advance_player_motion(mut s, 120)
+    for elapsed in [11u64, 22, 33, 44, 55, 63, 71] {
+        let now = 120 + elapsed
+        assert advance_player_motion(mut s, now)
+        let expected = player_panel_ease(elapsed.to_f32() / 220.0)
+        assert tray_progress(s.player) == expected
+        assert tray_blur_radius(s.player) == 8.0 * (1.0 - expected)
+        assert tray_visible_width(s.player) == 360.0 - 28.0 * (1.0 - expected)
+        assert !advance_player_motion(mut s, now)
+    }
+    assert advance_player_motion(mut s, 340)
+    assert tray_progress(s.player) == 1.0 && !advance_player_motion(mut s, 341)
+}

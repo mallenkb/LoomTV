@@ -119,12 +119,12 @@ fn artwork_menu(s: State, mut v: ui.View<Msg>) {
     let icons = ["refresh-cw", "file-text", "image", "panels-top-left", "type", "refresh-cw", "folder-open"]
     let overlay = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true, enter_dy: -2.0, transition: .Curve(ui.motion.LEAD.enter) })
     let card = v.style(ui.Style {
-        overlay: true, blocks_input: false, frost: 1.0, radius: 12.0, clip_children: true,
-        bg: .Some(ui.Color.from_rgb(0x0e1619, 0.90))
+        overlay: true, blocks_input: false, frost: 0.60, radius: 12.0, clip_children: true,
+        bg: .Some(ui.Color.from_rgb(0x111a1e, 0.90))
     })
     let label = type_style(mut v, 14.0, ink(), false)
     // Metal combines shadow and frost only when they occupy separate layers.
-    let cast = v.style(ui.Style { radius: 12.0, shadow_blur: 38.0, shadow_dy: 25.0, shadow_alpha: 0.31 })
+    let cast = v.style(ui.Style { radius: 12.0, shadow_blur: 42.0, shadow_dy: 25.0, shadow_alpha: 0.32 })
     let divider = v.style(ui.Style { bg: .Some(white_overlay(0.12)) })
     v.stack("artwork", ui.Box { style: overlay, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, .HeroMore)

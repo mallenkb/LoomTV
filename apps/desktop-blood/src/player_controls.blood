@@ -78,9 +78,9 @@ fn player_button(s: State, mut v: ui.View<Msg>, label: str, icon: str, size: f32
         v.row("icon", ui.Box { style: fg, align: .Center, justify: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: shift } }) { mut v =>
             if classic && play && amount > 0.0 {
                 player_accent_glyph(s, mut v, symbol, glyph_size, amount)
-            } else { glyph(s, mut v, "glyph", symbol, glyph_size) }
+            } else { player_fade_glyph(s, mut v, "glyph", symbol, glyph_size, s.player.visuals.bar) }
             if wide {
-                let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(ink()) })
+                let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(player_fade_color(ink(), s.player.visuals.bar)) })
                 v.text("name", if label == "Channel list" { "Channels" } else { "Episodes" }, text)
             }
         }
@@ -154,9 +154,9 @@ fn player_header(s: State, mut v: ui.View<Msg>) {
         }
         v.row("controls", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
             let back = player_header_button(mut v, "back")
-            let label = type_style(mut v, 14.0, ink(), false)
+            let label = type_style(mut v, 14.0, player_fade_color(ink(), s.player.visuals.top), false)
             v.row("back", ui.Box { style: back, w: .Hug, h: .Fill, pad: ui.Insets.xy(12.0, 0.0), gap: 8.0, align: .Center }) { mut v =>
-                glyph(s, mut v, "icon", "chevron-left", 16.0)
+                player_fade_glyph(s, mut v, "icon", "chevron-left", 16.0, s.player.visuals.top)
                 v.text("label", "Back", label)
             }
             if !s.player.controls_hidden {
@@ -166,7 +166,7 @@ fn player_header(s: State, mut v: ui.View<Msg>) {
             v.space()
             let close = player_header_button(mut v, "close")
             v.row("close", ui.Box { style: close, w: .Fixed(40.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                glyph(s, mut v, "icon", "x", 16.0)
+                player_fade_glyph(s, mut v, "icon", "x", 16.0, s.player.visuals.top)
             }
             if !s.player.controls_hidden {
                 v.on_click(.Stop)
@@ -195,9 +195,10 @@ fn player_time_display(s: State, mut v: ui.View<Msg>) {
     let length = now.len() + total.len()
     let size: f32 = if !classic { 12.0 } else if length <= 11 { 16.0 } else if length <= 14 { 13.0 } else { 10.0 }
     let font = ui.Font.sized(size, ui.FACE_MEDIUM)
-    let text = v.style(ui.Style { font, color: .Some(ink()), text_align: .Some(.Center) })
-    let soft = v.style(ui.Style { font, color: .Some(white_overlay(0.60)), text_align: .Some(.Center) })
-    let slash = v.style(ui.Style { font, color: .Some(white_overlay(0.45)) })
+    let phase = s.player.visuals.bar
+    let text = v.style(ui.Style { font, color: .Some(player_fade_color(ink(), phase)), text_align: .Some(.Center) })
+    let soft = v.style(ui.Style { font, color: .Some(player_fade_color(white_overlay(0.60), phase)), text_align: .Some(.Center) })
+    let slash = v.style(ui.Style { font, color: .Some(player_fade_color(white_overlay(0.45), phase)) })
     let hover = player_hover(mut v, "time", 0.15)
     let base = if classic { white_overlay(0.10 * hover) } else { ui.Color.from_rgb(0, 0.50 + 0.15 * hover) }
     let frame = v.style(ui.Style {
@@ -229,7 +230,7 @@ priv fn player_clock_width(value: str, size: f32) -> f32 {
 
 fn player_timeline(s: State, mut v: ui.View<Msg>) {
     if live_playback(s) {
-        let text = type_style(mut v, 14.0, ink(), true)
+        let text = type_style(mut v, 14.0, player_fade_color(ink(), s.player.visuals.bar), true)
         let label = s.playing_title.clone()
         if current_player_channel(s) is .Some(i) {
             if s.hub.guide.schedule is .Some(schedule) {
@@ -319,15 +320,17 @@ fn player_neighbors(s: State, mut v: ui.View<Msg>) {
 
 fn player_settings(s: State, mut v: ui.View<Msg>) {
     let section = s.player.section
-    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), clip_children: true })
-    let border = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
-    v.row("settings", ui.Box { style: bg, w: .Fixed(360.0), h: .Fill }) { mut v =>
+    let phase = player_tray_phase(s)
+    let bg = player_tray_surface(mut v, phase)
+    let border = player_tray_border(mut v, phase)
+    v.row("settings", ui.Box { style: bg, w: .Fixed(player_panel_width(s.player, v.width())), h: .Fill }) { mut v =>
         v.rect("border", ui.Box { style: border, w: .Fixed(1.0), h: .Fill })
+        let content = v.style(ui.Style { opacity: player_fade_luma(phase) })
         v.col("tray", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            player_menu_header(s, mut v)
+            player_menu_header(s, mut v, phase)
             v.rect("line", ui.Box { style: border, w: .Fill, h: .Fixed(1.0) })
             let files = section == 2 && caption_browser_open(s)
-            v.scroll("body-$section-$files", ui.Box { w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            v.scroll("body-$section-$files", ui.Box { style: content, w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.all(20.0) }) { mut v =>
                 transport_options(s, mut v)
             }
         }
@@ -341,12 +344,13 @@ fn playing_series(s: State) -> bool {
 }
 
 fn player_tray(s: State, mut v: ui.View<Msg>) {
-    let phase: f32 = if s.posters.motion.reduced { 1.0 } else { tray_progress(s.player) }
-    let width = if s.posters.motion.reduced { 360.0 } else { tray_visible_width(s.player) }
-    let panel = v.style(ui.Style { opacity: phase, shadow_alpha: 0.25, shadow_dy: 25.0, shadow_blur: 50.0 })
-    v.col("panel", ui.Box { w: .Fixed(width), h: .Fill, style: panel }) { mut v =>
+    let phase = player_tray_phase(s)
+    let width = if s.posters.motion.reduced { player_panel_width(s.player, v.width()) } else { tray_visible_width(s.player, v.width()) }
+    let panel = v.style(ui.Style { shadow_alpha: 0.25 * phase, shadow_dy: 25.0, shadow_blur: 50.0 })
+    v.stack("panel", ui.Box { w: .Fixed(width), h: .Fill, style: panel }) { mut v =>
         if s.player.section > PLAYER_BAR { player_navigation(s, mut v) }
         else { player_settings(s, mut v) }
+        if player_panel_resizable(s.player) { player_resize_handle(s, mut v) }
     }
 }
 

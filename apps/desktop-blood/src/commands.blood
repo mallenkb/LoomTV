@@ -170,25 +170,32 @@ fn desktop_shortcuts(s: State, mut v: ui.View<Msg>) {
 fn palette_entry(s: State, i: u64, mut v: ui.View<Msg>) {
     let entry = s.commands.rows[i]
     let selected = s.commands.selected == i
-    let fill = if selected { accent(s) } else { panel() }
-    let text = type_style(mut v, 14.0, if selected { black() } else { ink() }, true)
-    let soft = type_style(mut v, 12.0, if selected { black() } else { muted() }, false)
+    let fill = if selected { ui.Color.from_rgb(0x2b2a28, 1.0) } else { ui.Color.clear() }
+    let text = type_style(mut v, 13.0, ink(), false)
+    let soft = type_style(mut v, 12.0, muted(), false)
     let st = v.style(ui.Style {
-        radius: 9.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(fill)
-        hover_bg: .Some(if selected { accent(s) } else { ui.Color.from_rgb(0x29292e, 1.0) })
+        radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(fill)
+        hover_bg: .Some(if selected { fill } else { white_overlay(0.11) })
     })
     v.row_ix(i, ui.Box { style: st, align: .Center, gap: 12.0, h: .Fixed(42.0) }) { mut v =>
         v.text_box("label", entry.label, .Fill, .Fixed(21.0), text)
         v.text("hint", entry.hint, soft)
     }
     v.on_click(.Commands(.Choose(i)))
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, entry.label)
 }
 
 fn command_palette(s: State, mut v: ui.View<Msg>) {
     let backdrop = v.style(ui.Style { bg: .Some(black()) })
-    let frame = v.style(ui.Style { bg: .Some(panel()), radius: 17.0, pad: ui.Insets.all(20.0), fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SWIFT.enter) })
+    // This palette replaces the library scene. Use the resolved panel color
+    // over the solid backdrop instead of sampling an empty blur layer.
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)), radius: 16.0, pad: ui.Insets.all(20.0)
+        border: .Some(white_overlay(0.065)), border_w: 1.0,
+        shadow_alpha: 0.48, shadow_blur: 72.0, shadow_dy: 24.0
+    })
     let title = type_style(mut v, 18.0, ink(), true)
-    let subtle = type_style(mut v, 13.0, muted(), false)
+    let subtle = type_style(mut v, 12.0, muted(), false)
     let start = s.commands.selected / 7 * 7
     let total = s.commands.rows.len()
     v.col("commands", ui.Box { style: backdrop, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -196,7 +203,8 @@ fn command_palette(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Commands(.Close))
         v.key(.Up, ui.Mods {}, .Commands(.Previous))
         v.key(.Down, ui.Mods {}, .Commands(.Next))
-        v.col("panel", ui.Box { style: frame, w: .Fixed(640.0), gap: 12.0 }) { mut v =>
+        let width = std.num.min<f32>(640.0, v.width() - 32.0)
+        v.col("panel", ui.Box { style: frame, w: .Fixed(width), gap: 12.0 }) { mut v =>
             v.row("top", ui.Box { align: .Center }) { mut v =>
                 v.text("heading", "Search commands and files", title)
                 v.space()

@@ -6,6 +6,11 @@ fn hero_frame_height(viewport: f32, detail: bool) -> f32 {
     std.num.clamp<f32>(viewport * 0.76, 608.0, 691.2)
 }
 
+// The desktop allows 10% of the 1440px content frame on either side.
+fn hero_art_width(viewport: f32) -> f32 {
+    std.num.min<f32>(1728.0, viewport - 80.0)
+}
+
 fn hero_height(mut v: ui.View<Msg>) -> f32 { hero_frame_height(v.height(), false) }
 
 // Continue watching takes priority. Otherwise Modern Home chooses up to six
@@ -327,7 +332,13 @@ priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
         v.on_click(.Play(i))
         v.describe(0u8, "$label ${display_title(s, i)}")
         if duration > resume {
-            let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.20)) })
+            // The desktop darkens the accent by 20% in sRGB. Convert that
+            // ratio to a linear-light overlay so hover still shows through.
+            let peak = std.num.max<f32>(bg.r, std.num.max<f32>(bg.g, bg.b))
+            let dim = bg.mix_srgb(ui.Color.from_rgb(0, 1.0), 0.20)
+            let target = std.num.max<f32>(dim.r, std.num.max<f32>(dim.g, dim.b))
+            let opacity: f32 = if peak > 0.0 { 1.0 - target / peak } else { 0.20 }
+            let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, opacity)) })
             let progress = width * resume.to_f32() / duration.to_f32()
             v.rect("played", ui.Box { w: .Fixed(progress), h: .Fill, style: fill })
         }
@@ -501,13 +512,14 @@ priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
 
 fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return }
-    let width = v.width() - 80.0
+    let width = hero_art_width(v.width())
     let height = hero_frame_height(v.height(), detail)
     let inset = frame_inset(mut v)
     let image = hero_image(s)
     let ground = v.style(ui.Style {
         clip_children: true
-        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x19202e, 1.0), to: black(), vertical: true })
+        bg: .Some(black())
+        gradient: if image.is_none() { .Some(ui.Gradient { from: ui.Color.from_rgb(0x19202e, 1.0), to: black(), vertical: true }) } else { .None }
     })
     v.stack("hero", ui.Box { w: .Fill, h: .Fixed(height), style: ground }) { mut v =>
         let motion = s.posters.motion
@@ -520,7 +532,7 @@ fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
             let old = poster_id(s.posters, previous)
             if !old.is_none() {
                 let fade = v.style(ui.Style { opacity: if pending { 1.0 } else { 1.0 - motion.artwork } })
-                v.row("outgoing", ui.Box { h: .Fill, style: fade }) { mut v =>
+                v.row("outgoing", ui.Box { h: .Fill, justify: .Center, style: fade }) { mut v =>
                     v.image("previous-art", ui.Size { w: width, h: height }, old)
                 }
             }

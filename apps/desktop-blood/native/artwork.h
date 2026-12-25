@@ -11,11 +11,12 @@ static const struct { size_t width, height; } loom_art_sizes[] = {
 };
 
 // Preserve the six original texture identifiers. Only backdrops carry an
-// optional display aspect ratio (width / height in thousandths). Older
-// callers omit it and the upload dimensions remain the crop target.
-static int loom_art_request(uint64_t mode, uint64_t *kind, uint64_t *ratio) {
+// optional aspect ratio in thousandths and viewport width in CSS pixels.
+static int loom_art_request(uint64_t mode, uint64_t *kind, uint64_t *ratio, uint64_t *viewport) {
     *kind = mode & 255;
-    *ratio = mode >> 8;
+    *ratio = (mode >> 8) & 65535;
+    *viewport = mode >> 24;
+    if (*viewport && (!*ratio || *viewport <= 80 || *viewport > 32768)) return 0;
     if (*kind >= sizeof(loom_art_sizes)/sizeof(loom_art_sizes[0])) return 0;
     return !*ratio || ((*kind == 2 || *kind == 4) && *ratio >= 500 && *ratio <= 8000);
 }
@@ -79,7 +80,7 @@ static void loom_blur_ground(const uint8_t *rgba, LoomBlur pixels, LoomBlur scra
     loom_blur_pass(scratch, pixels, 0);
 }
 
-static void loom_shade_backdrop(uint8_t *rgba, int detail) {
+static void loom_shade_backdrop(uint8_t *rgba, int detail, uint64_t ratio, uint64_t viewport) {
     static const LoomStop horizontal[] = {
         {0,1},{.02f,.96f},{.035f,.84f},{.05f,.70f},{.065f,.57f},{.08f,.45f},
         {.10f,.34f},{.12f,.25f},{.145f,.18f},{.17f,.125f},{.20f,.08f},{.23f,.048f},
@@ -92,7 +93,7 @@ static void loom_shade_backdrop(uint8_t *rgba, int detail) {
         {.28f,.22f},{.34f,.11f},{.40f,.04f},{.46f,0}
     };
     static const LoomStop right[] = {
-        {0,0},{.32f,.14f},{.56f,.42f},{.76f,.72f},{.90f,.91f},{.918f,1}
+        {0,0},{.32f,.14f},{.56f,.42f},{.76f,.72f},{.90f,.91f}
     };
     // The detail cover has symmetric edges and two vertical fades. The
     // second fade is confined to the body frame where it overlaps the cover.
@@ -113,29 +114,46 @@ static void loom_shade_backdrop(uint8_t *rgba, int detail) {
         {.74f,.19f},{.83f,.08f},{.91f,.02f},{.97f,0}
     };
     static const unsigned background[] = {5,6,8};
+    // Compute pixel lengths in the desktop frame, then sample them at the
+    // texture's pixel centres. Only the image extends past the content frame.
     const int rows = detail ? DetailHeight : HomeHeight;
+    const float window = viewport ? (float)viewport : 1280.f;
+    const float art = fminf(1728, window-80);
+    const float origin = (window+80-art)/2;
+    const float cover = viewport ? art*1000/ratio : rows;
+    const float inset = fminf(56, fmaxf(32, .026f*window));
+    const float frame = fmaxf(2*inset, (window-80-1440)/2);
+    const float bleed = fminf(24, fmaxf(12, .0125f*window));
+    const float reach = fminf(208, fmaxf(112, .14f*window));
+    const float overlap_px = fmaxf(128, reach);
     float edge[HeroWidth];
 #define SAMPLE(stops,t) loom_opacity(stops, sizeof(stops)/sizeof(LoomStop), t)
     for (int x = 0; x < HeroWidth; ++x) {
+        const float px = (x+.5f)*art/HeroWidth;
         if (detail) {
-            int distance = x < HeroWidth/2 ? x : HeroWidth-1-x;
-            edge[x] = 1 - SAMPLE(detail_edge, distance/(HeroWidth-1.f));
+            edge[x] = 1 - SAMPLE(detail_edge, fminf(px, art-px)/art);
         } else {
-            // The Home vignette bleeds 16px past the cover on both sides.
-            edge[x] = 1 - SAMPLE(horizontal, (x+16)/(HeroWidth+31.f));
-            if (x >= HeroWidth-180) edge[x] *= 1 - SAMPLE(right, (x-HeroWidth+180)/196.f);
+            const float step = art/HeroWidth;
+            edge[x] = 1 - SAMPLE(horizontal, (x*step+bleed)/(art+2*bleed-step));
+            if (px > art-reach) {
+                const float t = (px-art+reach)/(reach+bleed);
+                const float end = reach/(reach+bleed);
+                edge[x] *= t <= .9f ? 1 - SAMPLE(right, t) : .09f*(end-t)/(end-.9f);
+            }
         }
     }
+    const float start = (frame - (origin-80))*HeroWidth/art;
     for (int y = 0; y < rows; ++y) {
-        const float at = y / (rows-1.f);
-        const float lower = detail ? 1 : 1 - SAMPLE(bottom, 1-at);
-        const int to_bottom = rows-1-y;
-        const float fade = detail ? 1 - SAMPLE(detail_fade, at) : 1;
-        const float body = detail && to_bottom < 179 ? 1 - SAMPLE(overlap, 1-to_bottom/179.f) : 1;
+        const float at = (y+.5f)/rows;
+        // Pin the last Home texel to the page color before the shelf begins.
+        const float lower = detail ? 1 : 1 - SAMPLE(bottom, (rows-1-y)/(rows-1.f));
+        const float to_bottom = (1-at)*cover;
+        // The detail fade extends 1px below the cover to hide its bottom seam.
+        const float fade = detail ? 1 - SAMPLE(detail_fade, at*cover/(cover+1)) : 1;
+        const float body = detail && to_bottom < overlap_px ? 1 - SAMPLE(overlap, 1-to_bottom/overlap_px) : 1;
         uint8_t *p = rgba + y*HeroWidth*4;
         for (int x = 0; x < HeroWidth; ++x, p += 4) {
-            // Detail fades to the black canvas over the page-colour edges.
-            const float canvas = fade * (x >= 67 && x < HeroWidth-67 ? body : 1);
+            const float canvas = fade * (x+.5f >= start && x+.5f < HeroWidth-start ? body : 1);
             const float image = edge[x] * lower;
             for (int k = 0; k < 3; ++k)
                 p[k] = (uint8_t)((p[k]*image + background[k]*(1-image))*canvas + .5f);
@@ -143,31 +161,40 @@ static void loom_shade_backdrop(uint8_t *rgba, int detail) {
         }
     }
 
-    // Measured CSS anchor bounds, including 5rem horizontal and 1rem vertical
-    // reach. The radial gradient starts at the page edge, 80px before the art.
-    const int width = detail ? 959 : 1153;
-    const int height = detail ? 175 : 358;
+    // Follow the copy anchor plus 5rem horizontal and 1rem vertical reach.
+    // At the compact breakpoint the actions move below the detail title.
+    const int compact = window <= 1100;
+    const float width = roundf(detail ? window-frame-(compact ? 24 : 334)+80
+        : fminf(window-frame, 80+frame-inset+960)+80);
+    const float stats = 1.5f*fminf(19.2f, fmaxf(15.2f, .012f*window));
+    const float title = .9f*fminf(60, fmaxf(36, .042f*window));
+    const float lines = 2.9f*fminf(24.8f, fmaxf(16, .0135f*window));
+    const float height = roundf(detail ? (compact ? 208 : 152)+stats : 236+title+lines+stats);
+    const int band = (int)fminf(FrostHeight*4, roundf(height*rows/cover));
     LoomBlur *blur = malloc(2 * sizeof(LoomBlur));
     if (blur) loom_blur_ground(rgba + (rows-FrostHeight*4)*HeroWidth*4, blur[0], blur[1]);
-    for (int y = rows-height; y < rows; ++y) {
-        const float dy = (rows-1-y) / (1.16f * height);
+    for (int y = rows-band; y < rows; ++y) {
+        const float dy = (rows-1-y)*cover / (rows * 1.16f * height);
         const float v = FrostHeight - (rows-y)/4.f - .375f;
         const int y0 = (int)v, y1 = y0 < FrostHeight-1 ? y0+1 : y0;
         const float fy = v-y0;
-        for (int x = 0; x < width-80; ++x) {
-            const float dx = (x + 80 - .26f*width) / (.88f * width);
+        for (int x = 0; x < HeroWidth; ++x) {
+            const float px = origin + x*art/HeroWidth;
+            if (px >= width) break;
+            const float dx = (px - .26f*width) / (.88f * width);
             const float mix = SAMPLE(ground, sqrtf(dx*dx + dy*dy));
             if (mix <= 0) continue;
             const float u = x < 2 ? 0 : x/4.f - .375f;
             const int x0 = (int)u;
+            const int next = x0 < FrostWidth-1 ? 1 : 0;
             const float fx = u-x0;
             uint8_t *p = rgba + (y*HeroWidth+x)*4;
             for (int k = 0; k < 3; ++k) {
                 float frost = p[k];
                 if (blur) {
                     const LoomSample *a = &blur[0][y0][x0], *b = &blur[0][y1][x0];
-                    const float top = a[0].rgb[k]*(1-fx) + a[1].rgb[k]*fx;
-                    const float below = b[0].rgb[k]*(1-fx) + b[1].rgb[k]*fx;
+                    const float top = a[0].rgb[k]*(1-fx) + a[next].rgb[k]*fx;
+                    const float below = b[0].rgb[k]*(1-fx) + b[next].rgb[k]*fx;
                     frost = top*(1-fy) + below*fy;
                 }
                 // The same mask controls both the filter and 56% black tint.

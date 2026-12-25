@@ -32,6 +32,14 @@ const names = [...Object.keys(vectors),
   'file-text', 'image', 'panels-top-left', 'type', 'folder-open',
 ];
 
+// Keep the toolbar and menu textures at twice their usual layout size. A
+// 48px texture painted at 16px samples only the middle of each 3px span.
+const compact = new Set(['refresh-cw', 'file-text', 'image', 'panels-top-left', 'type',
+  'folder-open', 'x', 'tv', 'clapperboard', 'scan-search', 'scan-search-black']);
+const medium = new Set(['arrow-left', 'ellipsis', 'volume-2', 'volume-x', 'rotate-ccw',
+  'rotate-cw', 'subtitles', 'maximize', 'minimize', 'sliders-horizontal', 'list-ordered', 'layout-grid']);
+const sides = names.map(name => compact.has(name) ? 32 : medium.has(name) ? 40 : 48);
+
 function svg(name) {
   if (name === 'television-placeholder') {
     const tile = readFileSync(join(desktop, 'src/components/TelevisionPlaceholder.tsx'), 'utf8');
@@ -60,14 +68,15 @@ function svg(name) {
 
 // One printable byte describes up to 31 transparent or opaque pixels, or one
 // antialiased edge sample. Four bits of coverage per edge at 2x nominal size.
-async function mask(name) {
-  const scaled = sharp(Buffer.from(svg(name)), { density: 216 }).resize(48, 48);
+async function mask(name, index) {
+  const side = sides[index];
+  const scaled = sharp(Buffer.from(svg(name)), { density: 216 }).resize(side, side);
   // Preserve the grey screen and frame in the single-channel atlas.
   const pixels = name === 'television-placeholder'
     ? await scaled.flatten({ background: '#000' }).extractChannel('blue').linear(0.8).raw().toBuffer()
     : await scaled.ensureAlpha().extractChannel('alpha').raw().toBuffer();
   const alpha = pixels.map(a => Math.round(a / 17));
-  if (alpha.length !== 48 * 48 || !alpha.some(Boolean)) throw new Error('Empty icon ' + name);
+  if (alpha.length !== side * side || !alpha.some(Boolean)) throw new Error('Empty icon ' + name);
   let runs = '';
   for (let i = 0; i < alpha.length;) {
     const value = alpha[i++];
@@ -89,6 +98,9 @@ const output = [
   'fn glyph_index(name: str) -> u64 {', '    match name {',
   ...names.map((name, i) => '        "' + name + '" => ' + i),
   '        _ => ICON_COUNT', '    }', '}', '',
+  'fn glyph_side(index: u64) -> u64 {', '    match index {',
+  ...sides.flatMap((v, i) => v === 48 ? [] : ['        ' + i + ' => ' + v]),
+  '        _ => 48', '    }', '}', '',
   'fn glyph_mask(index: u64) -> str {', '    match index {',
   ...masks.map((run, i) => '        ' + i + ' => r#"' + run + '"#'),
   '        _ => ""', '    }', '}', '',

@@ -54,6 +54,8 @@ test "secondary captions accept track ids, reject stale choices and keep externa
 
 priv fn appearance_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
+        .AddSubtitle => s.status = "add"
+        .Captions(.Find) => s.status = "find"
         .Transport(.Appearance(.More)) => s.player.subtitle_options = !s.player.subtitle_options
         .Transport(.Appearance(.Picker(id))) => s.player.subtitle_edit = id
         .Transport(.Appearance(.Secondary(id))) => s.player.secondary_caption = id
@@ -78,8 +80,15 @@ test "subtitle tray controls dispatch edits with keyboard and pointer input" {
     let controls = more.child("controls")
     let .Some(preview) = scene.rect_of(card.child("preview")) else { assert false; return }
     assert preview.w == 295.0 && preview.h == 112.0
+    let segments = card.child("segments")
+    let .Some(size) = scene.rect_of(segments.child("Size")) else { assert false; return }
+    let .Some(position) = scene.rect_of(segments.child("Position")) else { assert false; return }
+    assert position.y == size.y + size.h + 10.0
+    let sample = card.child("preview").child("caption").child("sample")
+    let .Some(caption) = scene.rect_of(sample) else { assert false; return }
+    assert caption.y + caption.h == preview.y + preview.h - 14.0
     scene.input_with(mut s, .Activate { id: card.child("presets").child("preset-1") }, player_subtitle_appearance, appearance_probe)
-    scene.input_with(mut s, .Activate { id: card.child("Size").child("steps").child("XL") }, player_subtitle_appearance, appearance_probe)
+    scene.input_with(mut s, .Activate { id: segments.child("Size").child("steps").child("XL") }, player_subtitle_appearance, appearance_probe)
     scene.input_with(mut s, .Activate { id: more.child("toggle") }, player_subtitle_appearance, appearance_probe)
     assert s.player.subtitle_style.preset == SUB_SOFT && s.player.subtitle_style.size == 48 && s.player.subtitle_options
     let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_subtitle_appearance)
@@ -120,6 +129,10 @@ test "subtitle track numbers survive language grouping and secondary selection" 
     let secondary = body.child("secondary").child("list").child("track-11")
     scene.input_with(mut s, .Activate { id: secondary }, player_settings, appearance_probe)
     assert s.player.secondary_caption == 11 && s.player.subtitles[1].selected
+    assert scene.rect_of(body.child("local")) is .None
+    let toggle = body.child("appearance").child("card").child("more").child("toggle")
+    scene.input_with(mut s, .Activate { id: toggle }, player_settings, appearance_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_settings)
     let .Some(extra) = scene.rect_of(body.child("local")) else { assert false; return }
     let .Some(panel) = scene.rect_of(body.child("appearance")) else { assert false; return }
     assert extra.y >= panel.y + panel.h
@@ -130,6 +143,31 @@ test "subtitle track numbers survive language grouping and secondary selection" 
     assert restricted.rect_of(secondary) is .None
     assert restricted.rect_of(tracks.child("track-11")) is .None
     assert restricted.rect_of(body.child("local")) is .None
+}
+
+test "More options offers local subtitle files without a selected track or metadata" {
+    let s = addon_fixture()
+    s.playing = "/fixture/unmatched.mkv"
+    s.player.running = true
+    s.player.section = 2
+    let host = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 360.0, 1400.0)
+    scene.prefer(.Instant)
+    let body = ui.key("settings").child("tray").child("body-2-false")
+    let toggle = body.child("appearance").child("card").child("more").child("toggle")
+    let local = body.child("local")
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_settings)
+    assert scene.rect_of(local) is .None
+    scene.input_with(mut s, .Activate { id: toggle }, player_settings, appearance_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, player_settings)
+    scene.input_with(mut s, .Activate { id: local.child("add") }, player_settings, appearance_probe)
+    assert s.status == "add"
+    scene.input_with(mut s, .Activate { id: local.child("find") }, player_settings, appearance_probe)
+    assert s.status == "find"
+    s.locked = true
+    let locked = ui.Scene.open<Msg>(4096, 360.0, 1400.0)
+    let _ = locked.step_with(s, mut host, ui.OutlineText {}, player_settings)
+    assert locked.rect_of(local) is .None
 }
 
 test "the timing reset remains available between quarter second marks" {

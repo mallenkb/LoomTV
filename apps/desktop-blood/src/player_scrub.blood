@@ -131,7 +131,8 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
     let playhead_ms = if active { s.player.scrub.position_ms ?? (value * 1000) } else { player_position_ms(s.player) }
     let ratio = if volume || sample { ui.clamp01(value.to_f32() / limit.to_f32()) }
         else { ui.clamp01(playhead_ms.to_f32() / duration_ms.to_f32()) }
-    let color = accent(s)
+    let phase = s.player.visuals.bar
+    let color = player_fade_color(accent(s), phase)
     let focused = s.player.scrub.focus == .Some(volume)
     let label = if volume { "Volume" } else { "Playback position" }
     let key = if volume { "range" } else { "position" }
@@ -199,7 +200,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
             v.row("line", ui.Box { h: .Fill, w: .Fill, align: .Center }) { mut v =>
                 let rail: f32 = if !classic { 5.0 } else if volume { 10.0 } else { 6.0 + 4.0 * alpha }
                 let track = v.style(ui.Style {
-                    corners: .Capsule, bg: .Some(white_overlay(if classic { 0.15 } else { 0.40 })),
+                    corners: .Capsule, bg: .Some(player_fade_color(white_overlay(if classic { 0.15 } else { 0.40 }), phase)),
                     shadow_alpha: if volume { 0.0 } else { 0.60 }, shadow_dy: 1.0, shadow_blur: 2.0, clip_children: true
                 })
                 v.stack("track", ui.Box { h: .Fixed(rail), w: .Fill, style: track }) { mut v =>
@@ -218,7 +219,7 @@ fn player_range(s: State, mut v: ui.View<Msg>, volume: bool, width: f32) {
             }
             v.row("grip", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
                 let thumb = v.style(ui.Style {
-                    corners: .Capsule, bg: .Some(if volume { ink() } else { color }), opacity: alpha, focus_for: owner,
+                    corners: .Capsule, bg: .Some(if volume { player_fade_color(ink(), phase) } else { color }), opacity: alpha, focus_for: owner,
                     shadow_dy: 1.0, shadow_blur: 3.0, shadow_alpha: if classic && !volume { 0.5 } else { 0.0 }
                 })
                 v.col("thumb", ui.Box { h: .Fixed(if classic { 16.0 } else { diameter }), w: .Fixed(diameter), style: thumb }) { mut _v => }

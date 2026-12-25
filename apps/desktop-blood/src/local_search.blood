@@ -237,15 +237,18 @@ fn search_divider(mut v: ui.View<Msg>, key: str) {
 
 priv fn search_filter(s: State, mut v: ui.View<Msg>, title: str, kind: u64) {
     let active = kind == s.search.kind
-    let capsule = control_style(mut v, title, ui.Style {
-        radius: 16.0, hover_bg: .Some(white_overlay(0.12))
-    })
+    let hot = v.hover_within(v.scope_id().child(title)) && !active
+    let hover = v.spring("hover-$title", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let capsule = v.style(control_motion(ui.Style { radius: 16.0, bg: .Some(white_overlay(0.12 * hover)) }))
     let weight = v.spring("selected-$title", if active { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-    let color = muted().mix_srgb(black(), weight)
-    let text = type_style(mut v, 12.0, color, true)
+    let color = muted().mix_srgb(ink(), hover).mix_srgb(black(), weight)
+    // At 12 pt the native bold face matches the browser's semibold stems.
+    // It adds about 0.75 pt to each label, split between the two insets.
+    let text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_BOLD), color: .Some(color) })
+    let pad: f32 = if v.width() < 640.0 { 11.625 } else { 15.625 }
     v.stack(title, ui.Box { w: .Hug, h: .Fixed(32.0), style: capsule }) { mut v =>
         if active { selection_capsule(mut v, "search-type", 16.0) }
-        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(16.0, 0.0), align: .Center }) { mut v =>
+        v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: pad, right: pad, bottom: 2.0 }, align: .Center }) { mut v =>
             v.text("title", title, text)
         }
     }
@@ -361,11 +364,11 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
     // during its parent's entrance, even on the first transparent frame.
     let overlay = v.style(ui.Style {
         overlay: true, blocks_input: true, fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter)
-        bg: .Some(ui.Color.from_rgb(0, 0.960))
+        bg: .Some(ui.Color.from_rgb(0, 0.955))
     })
     let surface = v.style(ui.Style {
         overlay: true, blocks_input: true, frost: 1.0, radius: 16.0, clip_children: true,
-        border_w: 1.0, border: .Some(white_overlay(0.09)), bg: .Some(ui.Color.from_rgb(0x2a2a2a, 0.45)),
+        border_w: 1.0, border: .Some(white_overlay(0.07)), bg: .Some(ui.Color.from_rgb(0x2a2b2b, 0.45)),
     })
     let soft = type_style(mut v, 14.0, muted(), false)
     let note = type_style(mut v, 12.0, muted(), false)
@@ -375,16 +378,24 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
     let end = std.num.min<u64>(total, start + PAGE_SIZE)
     let footer: f32 = if total > PAGE_SIZE { 46.0 } else { 32.0 }
     let rows = (end - start + grid.columns - 1) / grid.columns
-    let content = std.num.min<f32>(v.height() * 0.80 - 100.0 - footer, rows.to_f32() * (grid.height + grid.gap) - grid.gap + 40.0)
+    let height = if start < end { rows.to_f32() * (grid.height + grid.gap) - grid.gap + 40.0 } else { 108.0 }
+    let content = std.num.min<f32>(v.height() * 0.80 - 100.0 - footer, height)
+    let shadow = v.style(ui.Style { radius: 16.0, shadow_alpha: 0.23, shadow_blur: 72.0, shadow_dy: 24.0 })
     v.stack("library-search", ui.Box { h: .Fill, style: overlay }) { mut v =>
         v.rect("outside", ui.Box { h: .Fill })
         v.on_click(.LocalSearch(.Close))
+        // Use a separate cast shadow so Metal can still sample the backdrop
+        // for the frosted panel. The input, tabs and rules occupy 100 pt.
+        v.col("shadow", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
+            v.rect("cast", ui.Box { w: .Fixed(width), h: .Fixed(content + 100.0 + footer), style: shadow })
+            v.decorative()
+        }
         v.col("position", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
             v.col("dialog", ui.Box { style: surface, w: .Fixed(width), pad: ui.Insets.all(1.0) }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .LocalSearch(.Close))
                 v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .LocalSearch(.Focus(local_input_id())))
-                v.row("input", ui.Box { h: .Fixed(47.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-                    let icon_style = v.style(ui.Style { opacity: 0.38 })
+                v.row("input", ui.Box { h: .Fixed(47.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 2.0 } }) { mut v =>
+                    let icon_style = v.style(ui.Style { opacity: 0.48 })
                     v.row("icon", ui.Box { style: icon_style, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
                         glyph(s, mut v, "search", "search", 16.0)
                     }
@@ -394,7 +405,7 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
                     v.on_key(.Down, ui.Mods {}, .LocalSearch(.Result(start, grid.columns)))
                     v.on_key(.Enter, ui.Mods {}, .LocalSearch(.OpenFirst))
                 }
-                search_divider(mut v, "input-line")
+                search_divider(mut v, "query-line")
                 v.row("kinds", ui.Box { h: .Fixed(48.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
                     search_filter(s, mut v, "All", 0)
                     if !s.prefs.child { search_filter(s, mut v, "Anime", 3) }
@@ -407,7 +418,7 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
                 } else {
                     let prompt = if s.search.draft.trim() == "" { "Type a title to search." }
                         else if s.scan.active { "Loading your library..." } else { "No local matches found." }
-                    v.row("blank", ui.Box { h: .Fixed(108.0), align: .Center, justify: .Center }) { mut v =>
+                    v.row("blank", ui.Box { h: .Fixed(content), align: .Center, justify: .Center }) { mut v =>
                         v.text("message", prompt, soft)
                     }
                 }
@@ -415,7 +426,7 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
                 // The hero controls occupy a separate native overlay. Keep the
                 // shortcut legend opaque so they cannot show through the text.
                 let legend = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)) })
-                v.row("help", ui.Box { style: legend, h: .Fixed(footer), align: .Center, pad: ui.Insets.xy(20.0, 0.0), gap: 10.0 }) { mut v =>
+                v.row("help", ui.Box { style: legend, h: .Fixed(footer), align: .Center, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 2.0 }, gap: 10.0 }) { mut v =>
                     v.text("help", "Arrow keys navigate · Return opens · Esc closes", note)
                     if total > PAGE_SIZE {
                         v.space()

@@ -1,7 +1,7 @@
 namespace loom
 
 fn tray_heading(mut v: ui.View<Msg>, label: str) {
-    let text = type_style(mut v, 12.0, ink(), true)
+    let text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ink()), pad: ui.Insets { bottom: 2.0 } })
     v.text_box("title", label, .Fill, .Fixed(16.0), text)
 }
 
@@ -9,12 +9,17 @@ fn tray_card(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x282828, 1.0)), radius: 12.0, clip_children: true })
 }
 
-fn tray_option(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+fn tray_option(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg, phase: f32 = 1.0) {
+    let fill = ink().with_alpha(player_fade_luma(phase))
+    let muted = ui.Color.from_rgb(0x242424, 1.0).mix_srgb(ink(), 0.70)
+    let label_color = if active { black().with_alpha(1.0 - player_fade_luma(1.0 - phase)) }
+        else { muted.with_alpha(player_fade_luma(phase)) }
     let style = control_style(mut v, key, ui.Style {
-        radius: 6.0, text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        bg: .Some(if active { ink() } else { white_overlay(0.0) }),
-        color: .Some(if active { black() } else { white_overlay(0.83) }),
-        hover_bg: .Some(if active { ink() } else { white_overlay(0.12) })
+        radius: 6.0, text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(0.0, 6.0),
+        bg: .Some(if active { fill } else { ui.Color.clear() }),
+        color: .Some(label_color),
+        hover_bg: .Some(if active { fill } else { white_overlay(0.12 * phase) })
     })
     v.button_box(key, label, .Fill, .Fixed(32.0), style, move msg)
     if active { v.describe(ui.SELECTED, label) }
@@ -28,36 +33,37 @@ fn tray_action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     v.button_box(key, label, .Fill, .Fixed(34.0), style, move msg)
 }
 
-fn tray_segments(mut v: ui.View<Msg>) -> ui.Box {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x242424, 1.0)), radius: 8.0 })
+fn tray_segments(mut v: ui.View<Msg>, phase: f32 = 1.0) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x242424, player_fade_luma(phase))), radius: 8.0 })
     ui.Box { style, gap: 2.0, pad: ui.Insets.all(2.0), h: .Fixed(36.0) }
 }
 
-fn player_menu_header(s: State, mut v: ui.View<Msg>) {
+fn player_menu_header(s: State, mut v: ui.View<Msg>, phase: f32) {
     let section = s.player.section
     let title = if section == 2 { "Subtitles" } else { "Playback settings" }
-    let heading = type_style(mut v, 16.0, ink(), true)
+    let heading = type_style(mut v, 15.5, ink(), true)
     v.col("header", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
-        v.row("heading", ui.Box { h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
+        let fade = v.style(ui.Style { opacity: player_fade_luma(phase) })
+        v.row("heading", ui.Box { style: fade, h: .Fixed(28.0), align: .Center, gap: 12.0 }) { mut v =>
             v.text_box("title", title, .Fill, .Fixed(22.0), heading)
-            let close = control_style(mut v, "close", ui.Style { radius: 14.0, opacity: 0.65, hover_opacity: .Some(1.0), hover_bg: .Some(white_overlay(0.10)) })
+            let close = control_style(mut v, "close", ui.Style { radius: 14.0, opacity: 0.45, hover_opacity: .Some(1.0), hover_bg: .Some(white_overlay(0.10)) })
             v.row("close", ui.Box { style: close, w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                 glyph(s, mut v, "x", "x", 16.0)
             }
             v.on_click(.Transport(.Section(PLAYER_BAR)))
             v.describe(0u8, "Close $title")
         }
-        let tabs = tray_segments(mut v)
+        let tabs = tray_segments(mut v, phase)
         if section != 2 {
             v.row("tabs", tabs) { mut v =>
-                tray_option(mut v, "audio", "Audio", section == 1, .Transport(.Section(1)))
-                tray_option(mut v, "video", "Video", section != 1, .Transport(.Section(0)))
+                tray_option(mut v, "audio", "Audio", section == 1, .Transport(.Section(1)), phase)
+                tray_option(mut v, "video", "Video", section != 1, .Transport(.Section(0)), phase)
             }
         } else if can_search_subtitles(s) {
             let files = caption_browser_open(s) && s.captions.online
             v.row("tabs", tabs) { mut v =>
-                tray_option(mut v, "tracks", "Subtitles", !files, .Captions(.Cancel))
-                tray_option(mut v, "files", "Open Subtitles", files, .Captions(.Online))
+                tray_option(mut v, "tracks", "Subtitles", !files, .Captions(.Cancel), phase)
+                tray_option(mut v, "files", "Open Subtitles", files, .Captions(.Online), phase)
             }
         }
     }

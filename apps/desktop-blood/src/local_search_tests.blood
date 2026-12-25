@@ -86,6 +86,50 @@ priv fn search_probe(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
     move cmds
 }
 
+test "the library search shadow follows the empty and populated dialog bounds" {
+    let s = search_fixture()
+    s.searching = true
+    for draft in ["", "signal"] {
+        s.search.draft = draft.clone()
+        refresh_search(mut s)
+        let v = ui.View.new<Msg>(4096, 1280.0, 900.0)
+        local_search_dialog(s, mut v)
+        let laid = ui.engine.Laid.new(4096)
+        ui.engine.place(v.decl, 1280.0, 900.0, ui.TestText.default_fractional(), mut laid)
+        let root = ui.Id.root().child("library-search")
+        let height: f32 = 0.0
+        let found: u64 = 0
+        for i in 0..v.decl.len() {
+            if v.decl.id[i] == root.child("shadow").child("cast") {
+                height = laid.target[i].h
+                assert laid.target[i].w == 1040.0
+                found += 1
+            }
+            if v.decl.id[i] == root.child("position").child("dialog") {
+                assert height > 0.0 && height == laid.target[i].h
+                assert laid.target[i].w == 1040.0
+                found += 1
+            }
+        }
+        assert found == 2
+    }
+}
+
+test "the command palette preserves the query focus and selection at narrow widths" {
+    let s = search_fixture()
+    let scene = ui.Scene.open<Msg>(4096, 600.0, 720.0)
+    scene.prefer(.Instant)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, search_probe)
+    let _ = scene.step_with(s, mut host, ui.OutlineText {}, draw)
+    assert s.commands.active && scene.eph.focus == ui.key("commands").child("panel").child("query")
+    scene.input_with(mut s, .Key { key: .Down }, draw, search_probe)
+    assert s.commands.selected == 1
+    scene.input_with(mut s, .Key { key: .Escape }, draw, search_probe)
+    assert !s.commands.active
+}
+
 test "search keyboard shortcut, entry, poster arrows, return and escape stay in the dialog" {
     let s = search_fixture()
     let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)

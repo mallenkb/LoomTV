@@ -71,7 +71,7 @@ fn tray_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, detail: str,
     let h: f32 = if detail == "" { 32.0 } else { 48.0 }
     v.row(key, ui.Box { h: .Fixed(h), pad: ui.Insets.xy(12.0, 0.0), gap: 8.0, align: .Center, style }) { mut v =>
         v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
-        v.col("caption", ui.Box { w: .Fill }) { mut v =>
+        v.col("caption", ui.Box { w: .Fill, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
             v.text_box("name", label, .Fill, .Fixed(16.0), name)
             if detail != "" { v.text_box("detail", detail, .Fill, .Fixed(16.0), note) }
         }
@@ -205,7 +205,7 @@ fn player_track_choices(s: State, tracks: Vec<PlaybackTrack>, subtitle: bool, mu
             if subtitle { tray_choice(s, mut v, "off", "Off", "", !selected, .Transport(.SelectTrack(true, 0))) }
             else if !s.prefs.child { tray_choice(s, mut v, "off", "<None>", "", !selected, .Transport(.AudioOff)) }
             if groups.len() == 0 && (subtitle || s.prefs.child) {
-                v.row("empty", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.row("empty", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 2.0 } }) { mut v =>
                     v.text("message", if subtitle { "No subtitle tracks found" } else { "No audio tracks found" }, soft)
                 }
             }

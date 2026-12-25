@@ -10,7 +10,7 @@ priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selec
         hover_bg: .Some(if selected { white_overlay(0.0) } else { fill }),
         pressed_bg: .Some(white_overlay(0.20)), radius: 24.0
     })
-    let size: f32 = if symbol.starts_with("discover") { 26.0 } else if symbol.starts_with("radio") { 28.0 } else { 24.0 }
+    let size: f32 = if symbol.starts_with("discover") || symbol.starts_with("radio") { 28.0 } else { 24.0 }
     let hot = v.hover_within(v.scope_id().child(label))
     let weight = v.spring("icon-$label", if hot || selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
     let tint = v.style(ui.Style { opacity: 0.33 + 0.67*weight })

@@ -7,7 +7,7 @@ fn player_curve(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     if x >= 1.0 { return 1.0 }
     let a: f32 = 0.0
     let b: f32 = 1.0
-    for _ in 0..14 {
+    for _ in 0..22 {
         let t = (a + b) * 0.5
         let u = 1.0 - t
         if t * (3.0*x1*u*u + 3.0*x2*u*t + t*t) < x { a = t } else { b = t }
@@ -54,7 +54,9 @@ fn tray_progress(p: PlayerState) -> f32 {
     if p.visuals.expanded { p.visuals.tray } else { 0.0 }
 }
 
-fn tray_visible_width(p: PlayerState) -> f32 { 360.0 - 28.0 * (1.0 - tray_progress(p)) }
+fn tray_visible_width(p: PlayerState, viewport: f32 = 0.0) -> f32 {
+    std.num.max<f32>(0.0, player_panel_width(p, viewport) - 28.0 * (1.0 - tray_progress(p)))
+}
 
 fn tray_blur_radius(p: PlayerState) -> f32 {
     if p.controls_hidden || !p.running { return 0.0 }
@@ -62,6 +64,16 @@ fn tray_blur_radius(p: PlayerState) -> f32 {
 }
 
 fn feedback_visible(f: PlayerFeedback) -> bool { f.seconds != 0 || f.volume is .Some(_) }
+
+// The player clock and the view's named clocks both interpolate between two
+// endpoints. Reversing a CSS transition shortens its duration by the remaining
+// fraction, independently for each property.
+priv fn player_css_value(start: f32, end: f32, elapsed: f32, full_ms: f32, ease_out: bool) -> f32 {
+    let span = full_ms * (end - start).abs()
+    if elapsed >= span { return end }
+    let phase = if ease_out { player_ease_out(elapsed / span) } else { player_fade(elapsed / span) }
+    start + (end - start) * phase
+}
 
 fn advance_player_motion(mut s: State, now: u64) -> bool {
     if !s.player.running || !s.player.embedded { return false }
@@ -79,7 +91,10 @@ fn advance_player_motion(mut s: State, now: u64) -> bool {
         return changed || m.changed != 0 || m.opened != 0 || m.feedback_at != 0 || m.paused_at != 0
     }
     if showing { s.player.visuals.feedback = feedback }
-    if !changed && (m.changed == 0 && m.opened == 0 && m.feedback_at == 0 && m.paused_at == 0 || now - m.frame < 12) { return false }
+    // The runner paces frames. Sample every new timestamp, including the
+    // shorter intervals on high refresh rate displays.
+    let idle = m.changed == 0 && m.opened == 0 && m.feedback_at == 0 && m.paused_at == 0
+    if !changed && (idle || now == m.frame) { return false }
     m.frame = now
     if m.hidden != hidden {
         m.hidden = hidden
@@ -90,10 +105,10 @@ fn advance_player_motion(mut s: State, now: u64) -> bool {
     }
     if m.changed != 0 {
         let elapsed = (now - m.changed).to_f32()
-        m.top = m.top_start + (target - m.top_start) * player_fade(elapsed / 200.0)
-        m.bar = m.bar_start + (target - m.bar_start) * player_fade(elapsed / 300.0)
-        m.next = m.next_start + (target - m.next_start) * player_ease_out(elapsed / 300.0)
-        if elapsed >= 300.0 { m.changed = 0 }
+        m.top = player_css_value(m.top_start, target, elapsed, 200.0, false)
+        m.bar = player_css_value(m.bar_start, target, elapsed, 300.0, false)
+        m.next = player_css_value(m.next_start, target, elapsed, 300.0, true)
+        if m.top == target && m.bar == target && m.next == target { m.changed = 0 }
     }
     if m.expanded != expanded {
         m.expanded = expanded
@@ -111,10 +126,9 @@ fn advance_player_motion(mut s: State, now: u64) -> bool {
     }
     if showing { m.feedback = feedback }
     if m.feedback_at != 0 {
-        let progress = player_fade((now - m.feedback_at).to_f32() / 150.0)
         let end: f32 = if showing { 1.0 } else { 0.0 }
-        m.feedback_alpha = m.feedback_start + (end - m.feedback_start)*progress
-        if now - m.feedback_at >= 150 { m.feedback_at = 0; m.feedback = feedback }
+        m.feedback_alpha = player_css_value(m.feedback_start, end, (now - m.feedback_at).to_f32(), 150.0, false)
+        if m.feedback_alpha == end { m.feedback_at = 0; m.feedback = feedback }
     }
     if m.paused != paused {
         m.paused = paused
@@ -131,24 +145,33 @@ fn advance_player_motion(mut s: State, now: u64) -> bool {
     true
 }
 
-// Blood exposes springs in the view and snaps them for reduced motion. A critically damped
-// spring has response 1-(1+t)*exp(-t), so recover the elapsed fraction and
-// sample the specified CSS easing instead of using the spring as a visual curve.
-fn player_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32, ease_out: bool) -> f32 {
-    let spring = ui.motion.Spring { duration: seconds, bounce: 0.0 }
-    let level = ui.clamp01(v.spring(name, goal, ui.motion.Token { enter: spring, exit: spring }))
-    if level == 0.0 || level == 1.0 { return level }
-    let progress = if goal > 0.0 { level } else { 1.0 - level }
-    let a: f32 = 0.0
-    let b: f32 = 1.0
-    for _ in 0..10 {
-        let t = (a + b) * 0.5
-        let x = 6.2831855 * t
-        if 1.0 - (1.0+x)*std.f32.exp(-x) < progress { a = t } else { b = t }
-    }
-    let time = (a + b)*0.5
+// The linear track records the start of this leg and drives frame scheduling.
+// Sample its original value at time zero, even after a change of direction.
+priv fn player_transition_value(track: ui.motion.Track, now: u64, ease_out: bool) -> f32 {
+    let end = track.target()
+    if !track.is_active(now) { return end }
+    let start = track.sample(0).x
+    if start == end { return end }
+    let time = ui.clamp01((track.sample(now).x - start) / (end - start))
     let phase = if ease_out { player_ease_out(time) } else { player_fade(time) }
-    if goal > 0.0 { phase } else { 1.0 - phase }
+    start + (end - start) * phase
+}
+
+fn player_transition(mut v: ui.View<Msg>, name: str, goal: f32, seconds: f32, ease_out: bool) -> f32 {
+    // Register with the view so scoping, redraws and rollback work like other
+    // named tracks. The view's cursor advances past the slot just requested.
+    let level = v.spring(name, goal, ui.motion.SWIFT)
+    if !(v.springs.pref is .Full) { return level }
+    let index = v.springs.next - 1
+    let track = v.springs.items[index].track
+    if !v.springs.probing && v.springs.items[index].before is .Some(before) && before.target() != goal {
+        // CSS shortens a reversal in proportion to the distance back to
+        // the endpoint. Start from the eased value, never the linear clock.
+        let start = player_transition_value(before, v.now_ns, ease_out)
+        track.start_from(ui.motion.Pose { x: start, v: 0.0 }, goal, .Rate(1.0 / seconds), v.now_ns)
+        v.springs.items[index].track = track
+    }
+    player_transition_value(track, v.now_ns, ease_out)
 }
 
 fn player_hover(mut v: ui.View<Msg>, key: str, seconds: f32) -> f32 {

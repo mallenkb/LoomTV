@@ -7,7 +7,7 @@ enum TransportAction {
     VideoTrack(u64), EndMarker(u64)
     Sound(SoundOption), Appearance(SubtitleEdit)
     Tracks(u64), SelectTrack(bool, u64), ToggleCaptions, AudioOff, Picture(PictureChoice)
-    NavPage(u64), TimeDisplay, Surface, Nudge(i64), Scrub(RangeAction)
+    ResizePanel(PanelResize), NavPage(u64), TimeDisplay, Surface, Nudge(i64), Scrub(RangeAction)
     Marker(MarkerAction), Detection, Frame(bool), Section(u64), Speed(u64), Chapter(u64), CaptionSize(u64), CaptionDelay(i64), AudioDelay(i64)
 }
 
@@ -115,6 +115,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             }
         }
         .TimeDisplay => s.player.remaining_time = !s.player.remaining_time
+        .ResizePanel(edit) => resize_player_panel(mut s.player, edit)
         .NavPage(n) => if s.player.section >= 8 && n <= 100000 { s.player.nav_page = n }
         .Section(page) => {
             if page > 10 || (page >= 9 && (s.prefs.child || current_player_channel(s) is .None)) { return }
@@ -133,6 +134,7 @@ fn transport(mut s: State, move action: TransportAction) needs { Player, WorkerH
             s.player.subtitle_edit = 0
             s.player.nav_page = 0
             s.player.end_marker = 0
+            s.player.panels.dragging = PLAYER_BAR
             s.player.section = page
         }
         .Frame(forward) => {
@@ -260,7 +262,9 @@ fn player_controls(s: State, mut v: ui.View<Msg>) {
                 transport_strip(s, mut v)
             }
             if s.player.section != PLAYER_BAR {
-                let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.22)), color: .Some(white_overlay(0.0)) })
+                // The desktop dismisses on an outside click without dimming the movie.
+                let shade = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()),
+                    pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
                 // The modal scope isolates text fields from movie shortcuts.
                 // Register only the keys that dismiss the open panel here.
                 let layer = v.style(ui.Style { overlay: true })

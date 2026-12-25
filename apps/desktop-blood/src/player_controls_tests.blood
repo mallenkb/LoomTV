@@ -565,3 +565,22 @@ test "the video receives taps on fading header, controls and ranges as soon as i
         assert player_tap(mut scene, mut s, close.x + 20.0, close.y + 20.0) == "close"
     }
 }
+
+test "control fades preserve video coverage while matching sRGB brightness" {
+    let white = ink()
+    assert player_fade_color(white, 1.0).r == 1.0
+    assert player_fade_color(white, 0.0).r == 0.0
+    let top = 1.0 - player_fade(0.5)
+    let bar = 1.0 - player_fade(1.0 / 3.0)
+    let head = player_fade_color(white, top)
+    let foot = player_fade_color(white, bar)
+    assert head.r * top > 0.040 && head.r * top < 0.043
+    assert foot.r * bar > 0.254 && foot.r * bar < 0.258
+    let phases: [f32] = [0.0, 0.01, top, bar, 0.99, 1.0]
+    for phase in phases {
+        let (dark, light) = player_mask_weights(phase)
+        let coverage = phase * light + phase * dark * (1.0 - phase * light)
+        assert coverage >= phase - 0.00001 && coverage <= phase + 0.00001
+        assert player_fade_color(white.with_alpha(0.7), phase).a == 0.7
+    }
+}

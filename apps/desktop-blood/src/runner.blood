@@ -1,6 +1,7 @@
 namespace loom
 
 struct Cover {
+    viewport_width: u64 = 0
     aspect: u64 = 0
     path: str
     image: ui.ImageId
@@ -53,7 +54,7 @@ fn poster_viewport(mut cache: Posters, w: f32, h: f32, now: u64) {
 fn cover_aspect(size: ui.Size, path: str) -> u64 {
     if size.w <= 80.0 || size.h <= 0.0 || !(path.starts_with("hero|") || path.starts_with("info|")) { return 0 }
     let height = hero_frame_height(size.h, path.starts_with("info|"))
-    (std.num.clamp<f32>((size.w - 80.0) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
+    (std.num.clamp<f32>(hero_art_width(size.w) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
 }
 
 // Logos sit in the lower left of a fixed texture. The player scales them by
@@ -77,7 +78,13 @@ fn logo_size(cache: Posters, path: str) -> ui.Size {
     ui.Size { w: 672.0, h: 216.0 }
 }
 
-priv fn load_cover(mut window: ui.Window, path: str, aspect: u64, mut used: ui.Size) -> ui.ImageId needs { Platform, ui.WindowHost, MediaHost } {
+// Equal-aspect resizes can still cross the compact layout breakpoint.
+fn cover_viewport_width(size: ui.Size, aspect: u64) -> u64 {
+    if aspect == 0 { return 0 }
+    (std.num.min<f32>(size.w, 32768.0) + 0.5).to_u64()
+}
+
+priv fn load_cover(mut window: ui.Window, path: str, aspect: u64, viewport_width: u64, mut used: ui.Size) -> ui.ImageId needs { Platform, ui.WindowHost, MediaHost } {
     if path.starts_with("chan|") {
         provide { std.mem.Arena } {
             let pixels: [u8] = std.slice.new<u8>(128 * 128 * 4, 0u8)
@@ -92,9 +99,9 @@ priv fn load_cover(mut window: ui.Window, path: str, aspect: u64, mut used: ui.S
     let height: u64 = if mode == 5 { 216 } else if mode == 3 { 128 } else if mode == 4 { 600 } else if mode == 2 { 684 } else if mode == 1 { 270 } else { 480 }
     provide { std.mem.Arena } {
         let pixels: [u8] = std.slice.new<u8>(width * height * 4, 0u8)
-        // Low byte selects the texture. Upper bits carry the visible aspect
-        // ratio in thousandths, so the fixed-size upload can be pre-cropped.
-        if Platform.artwork(mode + aspect * 256, file, mut pixels) == 0 { return ui.ImageId.none() }
+        // Low byte selects the texture, followed by the 16-bit crop ratio
+        // in thousandths and the viewport width used for CSS pixel lengths.
+        if Platform.artwork(mode + aspect * 256 + (viewport_width << 24), file, mut pixels) == 0 { return ui.ImageId.none() }
         if mode == 5 { used = logo_extent(pixels, width, height) }
         window.upload_image(pixels, width, height)
     }
@@ -111,7 +118,8 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
         let keep = false
         for path in paths {
             if path == cache.entries[i].path {
-                keep = cache.entries[i].aspect == cover_aspect(cache.viewport, path)
+                let aspect = cover_aspect(cache.viewport, path)
+                keep = cache.entries[i].aspect == aspect && cache.entries[i].viewport_width == cover_viewport_width(cache.viewport, aspect)
                 break
             }
         }
@@ -131,8 +139,9 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
         if found { continue }
         let aspect = cover_aspect(cache.viewport, path)
         let used = ui.Size { w: 672.0, h: 216.0 }
-        let image = load_cover(mut window, path, aspect, mut used)
-        cache.entries.push(Cover { path: path.clone(), image, aspect, used })
+        let viewport_width = cover_viewport_width(cache.viewport, aspect)
+        let image = load_cover(mut window, path, aspect, viewport_width, mut used)
+        cache.entries.push(Cover { path: path.clone(), image, aspect, viewport_width, used })
         changed = true
         loaded += 1
         if loaded == 3 { break }
@@ -166,6 +175,7 @@ fn run_desktop(move s: State) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, Platform, Player, ServerHost, SettingsHost, MetadataHost, MediaHost, DetectionHost, WorkerHost, SubtitlePicker } {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     let tray_blurred = false
+    let sizing_panel = false
     s.posters.motion.reduced = Platform.reduced_motion() != 0
     runner.set_idle_wait_ms(12)
     defer runner.close()
@@ -243,7 +253,8 @@ fn run_desktop(move s: State) -> u8
         s.posters.motion.reduced = reduced
         let radius = if reduced { 0.0 } else { tray_blur_radius(s.player) }
         if radius > 0.0 || tray_blurred {
-            Player.tray_blur((tray_visible_width(s.player)*1000.0).to_u64(), (radius*1000.0).to_u64())
+            let width = if runner.window(ui.app.MAIN) is .Some(info) { info.w } else { s.posters.viewport.w }
+            Player.tray_blur((tray_visible_width(s.player, width)*1000.0).to_u64(), (radius*1000.0).to_u64())
             tray_blurred = radius > 0.0
         }
         let focused = if runner.window(ui.app.MAIN) is .Some(info) {
@@ -270,9 +281,11 @@ fn run_desktop(move s: State) -> u8
                 }
             }
         }
+        let resizing = false
         if s.player.running && s.player.embedded && s.player.loaded {
             if runner.find_slot(ui.app.MAIN) is .Some(ix) {
                 if runner.take_slot(ix) is .Some(slot) {
+                    resizing = player_resize_cursor(slot.session.scene)
                     let shapes = player_backdrops(s, slot.session.scene)
                     runner.restore_slot(ix, move slot)
                     send_backdrops(mut s.player, move shapes)
@@ -302,12 +315,16 @@ fn run_desktop(move s: State) -> u8
         if s.posters.motion.outgoing != "" { paths.push(s.posters.motion.outgoing.clone()) }
         let changed = false
         let _ = runner.with_window(ui.app.MAIN, |mut window| {
+            if sizing_panel != resizing {
+                let _ = window.set_cursor(if resizing { .ResizeEW } else { .Default })
+                sizing_panel = resizing
+            }
             if refresh {
                 for entry in s.posters.entries { window.release_image(entry.image) }
                 s.posters.entries.clear()
             }
             changed = sync_posters(mut s.posters, mut window, paths)
-            if sync_icons(mut s.posters.icons, s.prefs.layout.classic_home && s.prefs.layout.light_mode, mut window) { changed = true }
+            if sync_icons(mut s.posters.icons, s.player.embedded || (s.prefs.layout.classic_home && s.prefs.layout.light_mode), mut window) { changed = true }
             if s.prefs.classic_controls && sync_player_accent(mut s.posters.player_accent, s.prefs.accent_rgb, mut window) { changed = true }
             let label = current_heading(s)
             if sync_heading(mut s.posters.heading, mut window, label, s.prefs.accent_rgb) { changed = true }
@@ -317,7 +334,8 @@ fn run_desktop(move s: State) -> u8
         if routed || preference_changed || loading || moving || controls_changed || rotated || scanning || changed || server_changed || detection_changed || media_changed || jobs_changed { runner.invalidate(ui.app.MAIN) }
         let route_wait = route_wait_ms(s.posters.route, clock_ms)
         let wait = motion_wait_ms(s.posters.motion, clock_ms)
-        if player_motion_running(s.player) && (wait == 0 || wait > 12) { wait = 12 }
+        // Wake within one 120 Hz refresh while the controls are moving.
+        if player_motion_running(s.player) && (wait == 0 || wait > 8) { wait = 8 }
         if loading && (wait == 0 || wait > 32) { wait = 32 }
         if route_wait != 0 && (wait == 0 || route_wait < wait) { wait = route_wait }
         if s.posters.resize_after > clock_ms {

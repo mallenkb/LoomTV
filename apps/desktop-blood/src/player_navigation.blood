@@ -119,7 +119,7 @@ priv fn navigation_channel(s: State, i: u64, current: bool, mut v: ui.View<Msg>)
                     let track = v.style(ui.Style { bg: .Some(white_overlay(0.20)), radius: 2.0 })
                     let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
                     v.row("progress", ui.Box { style: track, h: .Fixed(3.0) }) { mut v =>
-                        v.rect("played", ui.Box { style: fill, h: .Fill, w: .Fixed(287.0 * channel_progress(airing, guide.now)) })
+                        v.rect("played", ui.Box { style: fill, h: .Fill, w: .Fixed(std.num.max<f32>(0.0, player_panel_width(s.player, v.width()) - 73.0) * channel_progress(airing, guide.now)) })
                     }
                 }
             } else if expanded { v.text_box("empty", "No program information", .Fill, .Fixed(16.0), note) }
@@ -136,12 +136,14 @@ priv fn navigation_channel(s: State, i: u64, current: bool, mut v: ui.View<Msg>)
 fn player_navigation(s: State, mut v: ui.View<Msg>) {
     let list = player_list(s)
     let section = s.player.section
-    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111111, 1.0)), clip_children: true })
-    let border = v.style(ui.Style { bg: .Some(white_overlay(0.10)) })
+    let phase = player_tray_phase(s)
+    let bg = player_tray_surface(mut v, phase)
+    let border = player_tray_border(mut v, phase)
     let text = type_style(mut v, 12.0, muted(), false)
-    v.row("navigation", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+    v.row("navigation", ui.Box { style: bg, w: .Fixed(player_panel_width(s.player, v.width())), h: .Fill }) { mut v =>
         v.rect("border", ui.Box { style: border, w: .Fixed(1.0), h: .Fill })
-        v.col("tray", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let content = v.style(ui.Style { opacity: player_fade_luma(phase) })
+        v.col("tray", ui.Box { w: .Fill, h: .Fill, style: content }) { mut v =>
             navigation_header(s, mut v)
             v.rect("divider", ui.Box { style: border, h: .Fixed(1.0) })
             v.scroll("list-$section-${list.page}", ui.Box { h: .Fill }) { mut v =>

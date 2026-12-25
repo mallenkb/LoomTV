@@ -29,7 +29,7 @@ priv fn subtitle_preview(s: State, mut v: ui.View<Msg>, style: SubtitleStyle) {
     })
     let box = v.style(ui.Style { radius: 4.0,
         bg: .Some(ui.Color.from_rgb(style.box_rgb, subtitle_opacity(style).to_f32() / 100.0)) })
-    let bottom: f32 = match subtitle_step(style.position, false) { 96 => 12.0, 92 => 28.0, _ => 44.0 }
+    let bottom: f32 = match subtitle_step(style.position, false) { 96 => 14.0, 92 => 30.0, _ => 46.0 }
     let sample = if size <= 15.0 { "This is how your subtitles will look." } else { "This is how your\nsubtitles will look." }
     v.stack("preview", ui.Box { h: .Fixed(112.0), w: .Fill, style: background }) { mut v =>
         if !image.is_none() {
@@ -40,11 +40,17 @@ priv fn subtitle_preview(s: State, mut v: ui.View<Msg>, style: SubtitleStyle) {
         if !boxed && style.border_width > 0 {
             let stroke = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(black()),
                 text_align: .Some(.Center) })
-            let radius = style.border_width.to_f32() * 14.0 / 32.0
-            for i in 0..9 {
-                if i == 4 { continue }
-                let edge = ui.Insets { bottom: bottom + ((i / 3).to_f32() - 1.0) * radius,
-                    left: if i % 3 == 0 { radius * 2.0 } else { 0.0 }, right: if i % 3 == 2 { radius * 2.0 } else { 0.0 } }
+            // StyledSubtitleText rounds the scaled shadow radius up, capped at four pixels.
+            let scaled = (style.border_width * 14 + 31) / 32
+            let radius = if scaled > 4 { 4u64 } else { scaled }
+            let diameter = radius * 2 + 1
+            for i in 0..(diameter * diameter) {
+                let dx = (i % diameter).to_f32() - radius.to_f32()
+                let dy = (i / diameter).to_f32() - radius.to_f32()
+                let distance = dx * dx + dy * dy
+                if distance == 0.0 || distance > (radius * radius + 1).to_f32() { continue }
+                let edge = ui.Insets { bottom: bottom + dy,
+                    left: if dx > 0.0 { dx * 2.0 } else { 0.0 }, right: if dx < 0.0 { -dx * 2.0 } else { 0.0 } }
                 v.row("outline-$i", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .Center, pad: edge }) { mut v =>
                     v.decorative()
                     v.text("sample", sample, stroke)
@@ -74,7 +80,7 @@ priv fn subtitle_preset(s: State, mut v: ui.View<Msg>, id: u64, name: str) {
         else { ui.Color.from_rgb(0, 1.0) }
     let badge = v.style(ui.Style { radius: 6.0, bg: .Some(swatch) })
     let sample = type_style(mut v, 16.0, ink(), true)
-    let caption = type_style(mut v, 13.0, if active { ink() } else { tile.mix_srgb(ink(), 0.8) }, false)
+    let caption = medium_text(mut v, 13.0, if active { ink() } else { tile.mix_srgb(ink(), 0.8) })
     v.col(key, ui.Box { w: .Fill, h: .Fixed(62.0), align: .Center, justify: .Center, gap: 4.0, style }) { mut v =>
         v.row("badge", ui.Box { w: .Fixed(31.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: badge }) { mut v =>
             v.text("sample", "Aa", sample)
@@ -88,13 +94,13 @@ priv fn subtitle_preset(s: State, mut v: ui.View<Msg>, id: u64, name: str) {
 priv fn subtitle_segment(mut v: ui.View<Msg>, label: str, selected: u64, value: u64, size: bool) {
     let active = value == selected
     let style = control_style(mut v, label, ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR), radius: 6.0, text_align: .Some(.Center),
-        color: .Some(if active { ink() } else { white_overlay(0.70) }),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), radius: 6.0, text_align: .Some(.Center),
+        color: .Some(if active { ink() } else { ui.Color.from_rgb(0x2d2d2d, 1.0).mix_srgb(ink(), 0.70) }),
         bg: .Some(if active { ui.Color.from_rgb(0x575757, 1.0) } else { ui.Color.clear() }),
         hover_bg: .Some(ui.Color.from_rgb(if active { 0x575757 } else { 0x3e3e3e }, 1.0))
     })
     let action: SubtitleEdit = if size { .Size(value) } else { .Position(value) }
-    v.button_box(label, label, .Fill, .Fixed(26.0), style, .Transport(.Appearance(action)))
+    v.button_box(label, label, .Fill, .Fixed(26.5), style, .Transport(.Appearance(action)))
     v.describe(if active { ui.SELECTED } else { 0u8 }, if size { "Subtitle size $label" } else { "Subtitle position $label" })
 }
 
@@ -105,7 +111,7 @@ priv fn subtitle_steps(mut v: ui.View<Msg>, value: u64, size: bool) {
     let selected = subtitle_step(value, size)
     v.row(title, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
         v.text_box("label", title, .Fill, .Fixed(20.0), label)
-        v.row("steps", ui.Box { style: track, gap: 2.0, pad: ui.Insets.all(2.0), w: .Fixed(192.0), h: .Fixed(30.0) }) { mut v =>
+        v.row("steps", ui.Box { style: track, gap: 2.0, pad: ui.Insets.all(2.0), w: .Fixed(192.0), h: .Fixed(30.5) }) { mut v =>
             if size {
                 subtitle_segment(mut v, "S", selected, 24, true)
                 subtitle_segment(mut v, "M", selected, 32, true)
@@ -126,7 +132,7 @@ fn player_subtitle_appearance(s: State, mut v: ui.View<Msg>) {
     v.col("appearance", ui.Box { gap: 8.0 }) { mut v =>
         v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             tray_heading(mut v, "Appearance")
-            let reset = control_style(mut v, "reset", ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+            let reset = control_style(mut v, "reset", ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
                 text_align: .Some(.Center), color: .Some(ink()), radius: 6.0, bg: .Some(ui.Color.from_rgb(0x292929, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x373737, 1.0)) })
             v.button_box("reset", "Reset", .Fixed(53.0), .Fixed(24.0), reset, .Transport(.Appearance(.Reset)))
             v.describe(0u8, "Reset subtitle appearance")
@@ -138,16 +144,21 @@ fn player_subtitle_appearance(s: State, mut v: ui.View<Msg>) {
                 subtitle_preset(s, mut v, SUB_SOFT, "Soft box")
                 subtitle_preset(s, mut v, SUB_SOLID, "Solid box")
             }
-            subtitle_steps(mut v, style.size, true)
-            subtitle_steps(mut v, style.position, false)
+            v.col("segments", ui.Box { gap: 10.0 }) { mut v =>
+                subtitle_steps(mut v, style.size, true)
+                subtitle_steps(mut v, style.position, false)
+            }
             let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x292929, 1.0)), radius: 8.0, clip_children: true })
             v.col("more", ui.Box { style: panel }) { mut v =>
                 let open = s.player.subtitle_options
                 let toggle = control_style(mut v, "toggle", ui.Style { hover_bg: .Some(white_overlay(0.06)) })
-                let label = type_style(mut v, 14.0, ink(), false)
+                let label = medium_text(mut v, 14.0, ink())
                 v.row("toggle", ui.Box { style: toggle, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                     v.text_box("label", "More options", .Fill, .Fixed(20.0), label)
-                    glyph(s, mut v, "arrow", if open { "chevron-up" } else { "chevron-down" }, 16.0)
+                    let chevron = v.style(ui.Style { opacity: 0.45 })
+                    v.row("arrow", ui.Box { style: chevron, w: .Fixed(16.0) }) { mut v =>
+                        glyph(s, mut v, "icon", if open { "chevron-up" } else { "chevron-down" }, 16.0)
+                    }
                 }
                 v.on_click(.Transport(.Appearance(.More)))
                 v.describe(if open { ui.SELECTED } else { 0u8 }, "More options")
@@ -155,7 +166,7 @@ fn player_subtitle_appearance(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    if !caption_browser_open(s) && !s.prefs.child && !s.locked {
+    if s.player.subtitle_options && !caption_browser_open(s) && !s.prefs.child && !s.locked {
         v.row("local", ui.Box { gap: 8.0 }) { mut v =>
             tray_action(mut v, "add", "Add subtitle file", .AddSubtitle)
             if can_find_captions(s) { tray_action(mut v, "find", "Find local files", .Captions(.Find)) }

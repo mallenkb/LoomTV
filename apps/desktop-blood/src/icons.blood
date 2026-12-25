@@ -23,41 +23,66 @@ fn glyph_pixels(mask: str, dark: bool, mut pixels: [u8]) -> bool {
     offset == pixels.len()
 }
 
-fn sync_icons(mut icons: Vec<ui.ImageId>, light: bool, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+// A bilinear sample averages four texels at 1x. Blood composites in linear
+// light, so unadjusted white edges look heavier than in the desktop SVG.
+// Approximate the sRGB blend over dark panels with a quadratic curve,
+// keeping the four relative coverages intact for high-resolution displays.
+priv fn white_glyph_edges(side: u64, mut pixels: [u8]) {
+    let opaque: u64 = 4 * 255
+    let scale = 8 * opaque
+    let stride = side * 4
+    for y in 0..side/2 {
+        for x in 0..side/2 {
+            let a = y * 2 * stride + x * 8 + 3
+            let b = a + stride
+            let sum = pixels[a].to_u64() + pixels[a+4].to_u64() + pixels[b].to_u64() + pixels[b+4].to_u64()
+            if sum == 0 || sum == opaque { continue }
+            // Scale by 1/8 + 7/8 of the mean coverage, rounded to one byte.
+            let factor = opaque + 7 * sum
+            for k in [a, a+4, b, b+4] {
+                pixels[k] = ((pixels[k].to_u64() * factor + scale/2) / scale).to_u8()
+            }
+        }
+    }
+}
+
+fn sync_icons(mut icons: Vec<ui.ImageId>, needs_dark: bool, mut window: ui.Window) -> bool needs { ui.WindowHost } {
     // Keep original glyphs available for dark overlays and the player. The
-    // second bank is uploaded only when a light Classic page is first shown.
-    let count = if light { ICON_COUNT * 2 } else { ICON_COUNT }
+    // dark bank is shared by light Classic pages and fading player controls.
+    let count = if needs_dark { ICON_COUNT * 2 } else { ICON_COUNT }
     if icons.len() >= count { return false }
     provide { std.mem.Arena } {
-        let pixels: [u8] = std.slice.new<u8>(48 * 48 * 4, 0u8)
         for index in icons.len()..count {
             let i = index % ICON_COUNT
             let dark = index >= ICON_COUNT || i == glyph_index("clapperboard-black") || i == glyph_index("play-black") ||
                 i == glyph_index("bookmark-fill-black") || i == glyph_index("folder-plus-black") || i == glyph_index("scan-search-black") ||
                 i == glyph_index("star-black") || i == glyph_index("skip-forward-black")
+            let side = glyph_side(i)
+            let pixels: [u8] = std.slice.new<u8>(side * side * 4, 0u8)
             let valid = glyph_pixels(glyph_mask(i), dark, mut pixels)
             if i == glyph_index("star") {
-                for j in 0..2304 {
+                for j in 0..side*side {
                     pixels[j*4] = 245u8
                     pixels[j*4+1] = 196u8
                     pixels[j*4+2] = 81u8
                 }
-            }
-            if i == glyph_index("radio-fill") || i == glyph_index("folder-plus") {
+            } else if i == glyph_index("radio-fill") || i == glyph_index("folder-plus") {
                 let live = i == glyph_index("radio-fill")
-                for j in 0..2304 {
+                for j in 0..side*side {
                     pixels[j*4] = if live { 255u8 } else { 252u8 }
                     pixels[j*4+1] = if live { 48u8 } else { 156u8 }
                     pixels[j*4+2] = if live { 55u8 } else { 3u8 }
                 }
-            }
-            if i == glyph_index("television-placeholder") {
-                for j in 0..2304 {
+            } else if i == glyph_index("television-placeholder") {
+                for j in 0..side*side {
                     pixels[j*4] = 222u8
                     pixels[j*4+1] = 232u8
                 }
+            } else if valid && !dark && i != glyph_index("play") && i != glyph_index("pause-fill") {
+                // Play and pause must retain the same coverage as their accent overlays.
+                white_glyph_edges(side, mut pixels)
             }
-            let id = if valid { window.upload_image(pixels, 48, 48) } else { ui.ImageId.none() }
+            let id = if valid { window.upload_image(pixels, side, side) } else { ui.ImageId.none() }
             icons.push(id)
         }
     }
