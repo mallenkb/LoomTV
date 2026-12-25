@@ -95,22 +95,24 @@ priv fn settings_disclosure(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
 }
 
 priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
-    let compact = v.width() < 1140.0
-    let small = v.width() < 1000.0
-    let pad = if small { 7.0 } else if compact { 11.0 } else if v.width() < 1210.0 { 13.0 } else { 15.94 }
+    let light = classic_light(s)
+    let effective = v.width() - sidebar_width(s) + 80.0
+    let compact = effective < 1140.0
+    let small = effective < 1000.0
+    let pad = if small { 7.0 } else if compact { 11.0 } else if effective < 1210.0 { 13.0 } else { 15.94 }
     let font = if small { 13.0 } else { 14.0 }
     let modern = !s.prefs.layout.classic_home
     // The modern strip has a solid backing. Metal's frost would add a
     // bright rim to it even though there is no artwork to blur.
     let glass = ui.Style {
         overlay: true, blocks_input: false, frost: if modern { 0.0 } else { 0.35 },
-        bg: .Some(if modern { ui.Color.from_rgb(0x0c0c11, 0.60) } else { ui.Color.from_rgb(0x09090b, 0.94) }),
+        bg: .Some(if light { ui.Color.from_rgb(0xffffff, 0.61) } else if modern { ui.Color.from_rgb(0x0c0c11, 0.60) } else { ui.Color.from_rgb(0x09090b, 0.94) }),
         radius: 23.0, pad: ui.Insets.all(5.0),
-        border: .Some(ui.Color.from_rgb(if modern { 0x151518 } else { 0x171719 }, 1.0)), border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(if light { 0xe2e2e2 } else if modern { 0x151518 } else { 0x171719 }, 1.0)), border_w: 1.0,
         shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if modern { 0.30 } else { 0.0 }
     }
     let bar = v.style(glass)
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     let header = v.style(ui.Style { bg: .Some(if modern { black() } else { ui.Color.clear() }) })
     v.row("tabs", ui.Box { h: .Fixed(70.0), gap: 8.0, align: .Center, style: header,
         pad: ui.Insets { left: inset, right: inset, top: 24.0 } }) { mut v =>
@@ -121,10 +123,16 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
                 let weight = v.spring("selected-$i", if selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
                 let hot = v.hover_within(v.scope_id().index(i))
                 let hover = v.spring("label-$i", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-                let text = medium_text(mut v, font, muted().mix_srgb(ink(), hover).mix_srgb(black(), weight))
-                let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(0x2c2c2c, 1.0), 18.0)
+                let color = if light { ui.Color.from_rgb(0x525252, 1.0).mix_srgb(black(), hover).mix_srgb(ink(), weight) }
+                    else { muted().mix_srgb(ink(), hover).mix_srgb(black(), weight) }
+                let text = medium_text(mut v, font, color)
+                let style = settings_indexed(mut v, i, ui.Color.from_rgb(0x2c2c2c, 0.0), ui.Color.from_rgb(if light { 0xe5e5e5 } else { 0x2c2c2c }, 1.0), 18.0)
                 v.stack_ix(i, ui.Box { w: .Hug, h: .Fixed(36.0), style }) { mut v =>
-                    if selected { selection_capsule(mut v, "settings-tab", 18.0) }
+                    if light && selected {
+                        let capsule = v.style(ui.Style { radius: 18.0, bg: .Some(ui.Color.from_rgb(0x171717, 1.0)), transition: .Curve(ui.motion.SETTLE.enter) })
+                        v.rect("selection", ui.Box { w: .Fill, h: .Fill, style: capsule })
+                        v.shared("settings-tab")
+                    } else if selected { selection_capsule(mut v, "settings-tab", 18.0) }
                     v.row("content", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(pad, 0.0), align: .Center }) { mut v =>
                         v.text("label", label, text)
                     }
@@ -138,10 +146,11 @@ priv fn settings_tabs(s: State, mut v: ui.View<Msg>) {
             }
         }
         let search = control_style(mut v, "search-settings", ui.Style {
-            hover_bg: .Some(ui.Color.from_rgb(0x242426, 0.94)), ..glass
+            hover_bg: .Some(ui.Color.from_rgb(if light { 0xe5e5e5 } else { 0x242426 }, 0.94)), ..glass
         })
         v.row("search-settings", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: search }) { mut v =>
-            settings_icon(s, mut v, "search", "search", 16.0)
+            if light { chrome_icon(s, mut v, "search", "search", 16.0, true) }
+            else { settings_icon(s, mut v, "search", "search", 16.0) }
         }
         v.on_click(.Settings(.OpenSearch))
         v.on_input(|move event| .Pass)
@@ -277,13 +286,13 @@ priv fn library_type_row(s: State, mut v: ui.View<Msg>, i: u64, row: LibrarySumm
     let folders = if count_roots == 1 { "1 folder" } else { "$count_roots folders" }
     let count = if i == 3 { "Mixed media" } else if row.count == 1 { "1 item" } else { "${row.count} items" }
     v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
-        v.row("heading", ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(13.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(64.0), pad: ui.Insets { left: 13.0, right: 15.0, top: 2.0 }, gap: 8.0, align: .Center }) { mut v =>
             let info_style = settings_disclosure(mut v, "info")
             v.row("info", ui.Box { style: info_style, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
                 v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: badge, align: .Center, justify: .Center }) { mut v =>
                     settings_icon(s, mut v, "type", symbol, 20.0)
                 }
-                v.col("labels", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                v.col("labels", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                     v.text("name", title, label)
                     v.text("count", "$folders · $count", note)
                 }
@@ -531,7 +540,7 @@ priv fn settings_library(s: State, mut v: ui.View<Msg>) {
             else {
                 let missing = rows[0].missing + rows[1].missing + rows[2].missing
                 let issues = missing + s.health.groups + s.health.episodes + s.health.silent.len() + s.organize.skipped.len()
-                health_section(s, mut v, UNMATCHED, "Not matched", "Loom couldn't match these titles. Open one and use Fix Match.", missing)
+                health_section(s, mut v, UNMATCHED, "Not matched", "LoomTV could not identify these titles. Open one and use Fix Match.", missing)
                 health_section(s, mut v, HEALTH_MISSING, "Not added yet", "Episodes that have aired in seasons you have.", s.health.episodes)
                 health_section(s, mut v, HEALTH_SPLIT, "Shows in more than one folder", "Open the files to compare their locations.", s.health.groups)
                 health_section(s, mut v, HEALTH_NO_CAPTIONS, "No subtitles", "Files without a subtitle track or a separate subtitle file.", s.health.silent.len())
@@ -633,7 +642,7 @@ priv fn settings_metadata(s: State, mut v: ui.View<Msg>) {
 
 fn settings_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked { return }
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if !s.prefs.child {
             settings_tabs(s, mut v)
@@ -679,7 +688,7 @@ priv fn health_section(s: State, mut v: ui.View<Msg>, kind: u64, name: str, hint
     let note = type_style(mut v, 12.0, muted(), false)
     let style = settings_disclosure(mut v, "issue$kind")
     v.row("issue$kind", ui.Box { style, h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
-        v.col("details", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        v.col("details", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets { left: 0.8 } }) { mut v =>
             v.text("title", name, label)
             v.text_box("hint", hint, .Fill, .Fixed(17.0), note)
         }

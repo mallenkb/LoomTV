@@ -1,11 +1,12 @@
 // The desktop library is a separate, opt-in source. Never run migrations,
 // initialize Electron, attach to a server, or take a writable SQLite handle.
-import { lstatSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { readSnapshot } from './import.mjs';
+import { rendererLayout } from './layout-reader.mjs';
 
 export function desktopFile(env = process.env, platform = process.platform, home = homedir()) {
   const configured = env.LOOMTV_DATA_DIR?.trim();
@@ -23,7 +24,7 @@ function fingerprint(file) {
   return [info.dev, info.ino, info.size, info.mtimeNs].join('-');
 }
 
-export function desktopLibrary(path = desktopFile()) {
+export function desktopLibrary(path = desktopFile(), layout = false) {
   if (!isAbsolute(path) || /^[\\/]{2}/.test(path)) return { issue: 'format' };
   let db;
   try {
@@ -39,7 +40,7 @@ export function desktopLibrary(path = desktopFile()) {
     if (!wal) url.searchParams.set('immutable', '1');
     db = new DatabaseSync(url.href, { readOnly: true, allowExtension: false });
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=750; BEGIN');
-    const data = readSnapshot(db, true);
+    const data = readSnapshot(db, true, layout ? owner => rendererLayout(path, owner) : undefined);
     db.exec('ROLLBACK');
     if (!wal && (before !== fingerprint(path) || fingerprint(path + '-wal') || fingerprint(path + '-journal'))) {
       return { issue: 'busy' };
@@ -54,6 +55,8 @@ export function desktopLibrary(path = desktopFile()) {
 }
 
 if (import.meta.main) {
-  const payload = JSON.stringify(desktopLibrary());
+  const request = JSON.parse(readFileSync(0, 'utf8') || '{}');
+  const data = desktopLibrary(desktopFile(), request.layout === true);
+  const payload = JSON.stringify(request.settingsOnly === true && !data.issue ? { settings: data.settings, skipped: data.skipped } : data);
   process.stdout.write(Buffer.byteLength(payload) <= 32 * 1024 * 1024 ? payload : '{"issue":"size"}');
 }

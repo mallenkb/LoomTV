@@ -91,7 +91,7 @@ test('profile preview retains explicit off and zero values and omits unsupported
   } };
   writeFileSync(path, JSON.stringify(bundle));
   assert.deepEqual(preview(path).settings, {
-    light_mode: true, classic_home: true, show_ratings: false, loader: 2,
+    light_mode: true, classic_home: true, show_ratings: false, loader: 2, hidden_sidebar: ['movies'],
     color: 'twitch', featured: false, autoplay: false,
     skip_back_seconds: 8, skip_forward_seconds: 17, rewind_seconds: 0,
   });
@@ -258,4 +258,31 @@ test('Live TV addresses require a separate backup import and an unlocked owner',
   const locked = new DatabaseSync(path);
   try { locked.exec('UPDATE profiles SET has_pin=1'); } finally { locked.close(); }
   assert.deepEqual(preview(path, true), { issue: 'owner' });
+});
+
+test('enriched profile layout resolves local pins, old section IDs and explicit shortcuts', () => {
+  const path = join(dir, 'extra-layout.json');
+  const bundle = { format: 'loomtv.profile.v1', profile: { type: 'owner' }, progress: {},
+    preferences: { sidebarNavOrder: ['movies','tv','anime','my-list','discover','divider','live:news','movies','home'],
+      hiddenSidebarItems: ['home','settings','tv','tv'] },
+    desktopLayout: { order: ['Movies','Continue Watching','TV Shows','Anime','My List'], hidden: ['Anime','TV Shows'],
+      pins: ['a','missing','a','b'], shortcuts: { k: 'x', '.': 'e' }, scale: 1.2, spacing: 0.5 },
+    mediaPaths: { a: movie, b: 'https://invalid.example/movie.mkv' } };
+  writeFileSync(path, JSON.stringify(bundle));
+  const result = preview(path);
+  assert.deepEqual(result.settings, {
+    home_order: [5,4,0,3,2,1], hidden_rows: 12, pins: [movie], keys: 'xjlfr,e', poster_scale: 120, grid_spacing: 50,
+    sidebar_order: ['movies','tv','anime','my-list','discover','divider','live:news'], hidden_sidebar: ['tv'],
+  });
+  assert.equal(result.skipped, 2);
+  bundle.desktopLayout.shortcuts = { k: 'j' };
+  bundle.desktopLayout.order[0] = 'Anime';
+  bundle.desktopLayout.hidden = [];
+  bundle.preferences.hiddenSidebarItems = [];
+  writeFileSync(path, JSON.stringify(bundle));
+  const invalid = preview(path).settings;
+  assert.equal(invalid.keys, undefined);
+  assert.equal(invalid.home_order, undefined);
+  assert.equal(invalid.hidden_rows, 0);
+  assert.deepEqual(invalid.hidden_sidebar, []);
 });

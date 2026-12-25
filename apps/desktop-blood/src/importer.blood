@@ -2,6 +2,14 @@ namespace loom
 
 @derive(std.Json)
 struct ElectronSettings {
+    sidebar_order: Option<Vec<str>> = .None
+    hidden_sidebar: Option<Vec<str>> = .None
+    home_order: Option<Vec<u64>> = .None
+    hidden_rows: Option<u64> = .None
+    poster_scale: Option<u64> = .None
+    grid_spacing: Option<u64> = .None
+    pins: Vec<str> = []
+    keys: str = ""
     audio_preference: Option<PlaybackPreference> = .None
     subtitle_preference: Option<PlaybackPreference> = .None
     color: str = ""
@@ -41,6 +49,7 @@ struct ImportSources { path: str, sourcesOnly: bool = true }
 struct Importer {
     path: str = ""
     sources_only: bool = false
+    settings_only: bool = false
     running: bool = false
     preview: Option<ElectronData> = .None
     selected: Vec<str> = []
@@ -50,7 +59,7 @@ struct Importer {
     notice: str = ""
 }
 
-enum ImportAction { Choose, Sources, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
+enum ImportAction { Choose, Connected, Sources, Previous, Next, Toggle, Appearance, Playback, Apply, Cancel }
 
 // Only import documented profile fields. Omitted settings keep their local value.
 priv fn electron_accent(value: str) -> u32 {
@@ -66,6 +75,11 @@ priv fn electron_accent(value: str) -> u32 {
 
 fn electron_appearance(settings: ElectronSettings) -> str {
     let fields = Vec.new<str>()
+    if settings.home_order is .Some(_) || settings.hidden_rows is .Some(_) { fields.push("Home shelves") }
+    if settings.pins.len() > 0 { fields.push(count_label(settings.pins.len(), "pinned title", "pinned titles")) }
+    if settings.sidebar_order is .Some(_) || settings.hidden_sidebar is .Some(_) { fields.push("Sidebar") }
+    if settings.poster_scale is .Some(n) && valid_poster_scale(n) { fields.push("Poster size $n%") }
+    if settings.grid_spacing is .Some(n) && valid_grid_spacing(n) { fields.push("Spacing $n%") }
     let color = match settings.color {
         "yellow" => "Sunbeam"
         "orange" => "Tide"
@@ -88,6 +102,7 @@ fn electron_appearance(settings: ElectronSettings) -> str {
 
 fn electron_playback(settings: ElectronSettings) -> str {
     let fields = Vec.new<str>()
+    if valid_player_keys(settings.keys) { fields.push("Player shortcuts") }
     if settings.autoplay is .Some(enabled) { fields.push(if enabled { "Autoplay on" } else { "Autoplay off" }) }
     if settings.skip_back_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Back ${n}s") }
     if settings.skip_forward_seconds is .Some(n) && n >= 1 && n <= 3600 { fields.push("Forward ${n}s") }
@@ -100,6 +115,13 @@ fn electron_playback(settings: ElectronSettings) -> str {
 fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appearance: bool, playback: bool) {
     if p.version != 1 || p.child { return }
     if appearance {
+        if settings.home_order is .Some(order) && valid_home_order(order) { p.layout.home_order = order.clone() }
+        if settings.hidden_rows is .Some(mask) && mask < (1u64 << HOME_ROWS) { p.layout.hidden_rows = mask }
+        if settings.poster_scale is .Some(n) && valid_poster_scale(n) { p.layout.poster_scale = n }
+        if settings.grid_spacing is .Some(n) && valid_grid_spacing(n) { p.layout.grid_spacing = n }
+        if settings.sidebar_order is .Some(order) && order.len() <= 256 { p.layout.sidebar_order = order.clone() }
+        if settings.hidden_sidebar is .Some(hidden) && hidden.len() <= 256 { p.layout.hidden_sidebar = hidden.clone() }
+        import_paths(mut p.layout.pins, settings.pins)
         let accent = electron_accent(settings.color)
         if accent != 0 { p.accent_rgb = accent }
         if settings.featured is .Some(enabled) { p.featured_mode = enabled }
@@ -110,6 +132,7 @@ fn merge_electron_settings(mut p: Preferences, settings: ElectronSettings, appea
         if settings.loader is .Some(loader) && loader <= 2 { p.layout.loader = loader }
     }
     if playback {
+        if valid_player_keys(settings.keys) { p.layout.keys = settings.keys.clone() }
         if settings.audio_preference is .Some(track) { p.audio_preference = .Some(track.clone()) }
         if settings.subtitle_preference is .Some(track) { p.subtitle_preference = .Some(track.clone()) }
         if settings.autoplay is .Some(enabled) { p.autoplay = enabled }
@@ -213,15 +236,17 @@ priv fn complete_import(mut saved: TitleInfo, incoming: TitleInfo) {
 
 priv fn apply_import(mut s: State) needs { SettingsHost, std.sys.Fs, std.sys.Env } {
     if s.importer.preview is .None || s.prefs.version != 1 { return }
+    if s.importer.settings_only && (!desktop_allowed(s) || (!s.importer.appearance && !s.importer.playback)) { return }
     if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
     let .Some(data) = s.importer.preview else { return }
     let count = s.importer.selected.len()
-    let note = "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Adult profiles share title details."
+    let note = if s.importer.settings_only { "Update preferences in ${s.prefs.profile}?" }
+        else { "Add missing entries to ${s.prefs.profile} and scan $count selected folders? Adult profiles share title details." }
     if s.importer.appearance { note.push("\nApply ${electron_appearance(data.settings)}.") }
     if s.importer.playback { note.push("\nApply ${electron_playback(data.settings)}.") }
     if SettingsHost.confirm("Import Electron library?", note) != 1 { return }
     let next = s.prefs.clone()
-    merge_electron(mut next, data, s.importer.selected)
+    if !s.importer.settings_only { merge_electron(mut next, data, s.importer.selected) }
     merge_electron_settings(mut next, data.settings, s.importer.appearance, s.importer.playback)
     if std.json.encode(next).len > 33554432 || !save_preferences(next) {
         s.importer.notice = "Could not save the merged profile. Check space and the 32 MB size limit."
@@ -256,6 +281,13 @@ fn import_action(mut s: State, move msg: ImportAction)
             s.importer = Importer { path: path.clone() }
             s.importer.running = WorkerHost.start(SLOT_IMPORT, "import", std.json.encode(path)) == 1i32
             if !s.importer.running { s.importer.notice = "Could not start the import preview." }
+        }
+        .Connected => {
+            if s.importer.running || !desktop_allowed(s) { return }
+            if has_guardian(s.prefs) && !authorize(mut s, 0) { return }
+            s.importer = Importer { settings_only: true }
+            s.importer.running = WorkerHost.start(SLOT_IMPORT, "desktop-library", "{\"layout\":true,\"settingsOnly\":true}") == 1i32
+            if !s.importer.running { s.importer.notice = "Could not preview connected desktop settings." }
         }
         .Sources => {
             if s.importer.running || s.importer.path == "" || s.prefs.version != 1 { return }
@@ -337,12 +369,14 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
         } else if s.importer.preview is .Some(data) {
             let n = data.history.len()
             let progress = if s.prefs.track_history { "$n history entries" } else { "History disabled" }
-            v.text("stats", "$progress    ${data.favorites.len()} favorites    ${data.watchlist.len()} watchlist    ${data.titles.len()} titles    ${data.skipped} skipped", label)
+            if !s.importer.settings_only {
+                v.text("stats", "$progress    ${data.favorites.len()} favorites    ${data.watchlist.len()} watchlist    ${data.titles.len()} titles    ${data.skipped} skipped", label)
+            }
             let appearance = electron_appearance(data.settings)
             let playback = electron_playback(data.settings)
             if appearance != "" || playback != "" {
                 v.text("options", "Choose which settings to replace in this profile.", label)
-            }
+            } else if s.importer.settings_only { v.text("empty", "No compatible settings found.", label) }
             if appearance != "" {
                 v.row("appearance", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text_box("values", appearance, .Fill, .Fixed(22.0), label)
@@ -380,12 +414,17 @@ fn import_panel(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                action(s, mut v, "apply", "Merge into this profile", true, .Import(.Apply))
+                if !s.importer.settings_only || s.importer.appearance || s.importer.playback {
+                    action(s, mut v, "apply", if s.importer.settings_only { "Apply selected settings" } else { "Merge into this profile" }, true, .Import(.Apply))
+                }
                 action(s, mut v, "cancel", "Cancel", false, .Import(.Cancel))
             }
         } else {
             v.text("source", "Preview an unlocked owner’s database backup or an adult profile export.", label)
             action(s, mut v, "choose", "Preview Electron backup", false, .Import(.Choose))
+            if desktop_allowed(s) {
+                action(s, mut v, "connected", "Preview connected desktop settings", false, .Import(.Connected))
+            }
         }
     }
 }

@@ -151,3 +151,21 @@ test('Blood verifies the reviewed manifest and never returns its configured URL 
   await desktopJob({ cmd: 'forget', dir, id: 'a1' }, net);
   assert.deepEqual(readdirSync(join(dir, 'addons')), []);
 });
+
+test('desktop torrent review keeps only the validated descriptor and never contacts the service', async t => {
+  const dir = temporary(t);
+  const infoHash = 'b'.repeat(40);
+  const net = web([['manifest.json', manifest()], ['stream/', { streams: [
+    { name: 'Example', infoHash, fileIdx: 2 }, { name: 'Invalid', infoHash: 'bad' },
+    { externalUrl: 'https://external.example/' }, { url: 'https://media.example/movie.mp4', name: 'Direct' },
+  ] }]]);
+  const result = await desktopJob({ cmd: 'sources', dir, kind: 'movie', video: 'tt1', id: 'a', url: 'https://a.example/manifest.json' }, net);
+  assert.equal(result.rows.length, process.platform === 'darwin' ? 2 : 1);
+  assert.equal(result.rows[0].url, 'https://media.example/movie.mp4');
+  if (process.platform === 'darwin') {
+    assert.equal(result.rows[1].hash, infoHash);
+    assert.equal(result.rows[1].file, 3);
+    assert.equal(result.rows[1].url, undefined);
+  }
+  assert.equal(net.seen.length, 2);
+});

@@ -17,10 +17,15 @@ fn desktop_allowed(s: State) -> bool {
     s.prefs.version == 1 && !s.locked && !s.prefs.child && s.prefs.desktop_library
 }
 
+priv fn seed_desktop_settings(p: Preferences) -> bool {
+    !p.desktop_seeded && p.roots.len() == 0 && p.history.len() == 0 && p.favorites.len() == 0
+}
+
 fn desktop_request(mut s: State) needs { WorkerHost } {
     if !desktop_allowed(s) || s.desktop.running { return }
     s.desktop.pending = false
-    s.desktop.running = WorkerHost.start(SLOT_DESKTOP, "desktop-library", "{}") == 1i32
+    let request = if seed_desktop_settings(s.prefs) { "{\"layout\":true}" } else { "{}" }
+    s.desktop.running = WorkerHost.start(SLOT_DESKTOP, "desktop-library", request) == 1i32
     s.desktop.notice = if s.desktop.running { "Reading the desktop library…" } else { "Could not start the desktop library reader." }
 }
 
@@ -69,7 +74,7 @@ fn desktop_update(mut s: State, move data: ElectronData) {
         // First connection seeds local progress once. Later refreshes must
         // not undo a local removal, a cleared history or a changed shortcut.
         let empty: Vec<str> = []
-        let fresh = s.prefs.roots.len() == 0 && s.prefs.history.len() == 0 && s.prefs.favorites.len() == 0
+        let fresh = seed_desktop_settings(s.prefs)
         merge_electron(mut s.prefs, data, empty)
         if fresh { merge_electron_settings(mut s.prefs, data.settings, true, true) }
         s.prefs.desktop_seeded = true

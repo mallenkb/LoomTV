@@ -16,6 +16,7 @@ struct Heading {
 }
 
 struct Posters {
+    rail: f32 = 80.0
     viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     pending_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     resize_after: u64 = 0
@@ -25,6 +26,7 @@ struct Posters {
     entries: Vec<Cover> = []
     previews: Vec<PreviewTile> = []
     icons: Vec<ui.ImageId> = []
+    brand: SidebarBrand = SidebarBrand {}
     player_accent: PlayerAccent = PlayerAccent {}
 }
 
@@ -51,10 +53,10 @@ fn poster_viewport(mut cache: Posters, w: f32, h: f32, now: u64) {
     cache.resize_after = 0
 }
 
-fn cover_aspect(size: ui.Size, path: str) -> u64 {
-    if size.w <= 80.0 || size.h <= 0.0 || !(path.starts_with("hero|") || path.starts_with("info|")) { return 0 }
+fn cover_aspect(size: ui.Size, path: str, rail: f32 = 80.0) -> u64 {
+    if size.w <= rail || size.h <= 0.0 || !(path.starts_with("hero|") || path.starts_with("info|")) { return 0 }
     let height = hero_frame_height(size.h, path.starts_with("info|"))
-    (std.num.clamp<f32>(hero_art_width(size.w) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
+    (std.num.clamp<f32>(hero_art_width(size.w, rail) / height, 0.5, 8.0) * 1000.0 + 0.5).to_u64()
 }
 
 // Logos sit in the lower left of a fixed texture. The player scales them by
@@ -118,7 +120,7 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
         let keep = false
         for path in paths {
             if path == cache.entries[i].path {
-                let aspect = cover_aspect(cache.viewport, path)
+                let aspect = cover_aspect(cache.viewport, path, cache.rail)
                 keep = cache.entries[i].aspect == aspect && cache.entries[i].viewport_width == cover_viewport_width(cache.viewport, aspect)
                 break
             }
@@ -137,7 +139,7 @@ priv fn sync_posters(mut cache: Posters, mut window: ui.Window, paths: Vec<str>)
             if entry.path == path { found = true; break }
         }
         if found { continue }
-        let aspect = cover_aspect(cache.viewport, path)
+        let aspect = cover_aspect(cache.viewport, path, cache.rail)
         let used = ui.Size { w: 672.0, h: 216.0 }
         let viewport_width = cover_viewport_width(cache.viewport, aspect)
         let image = load_cover(mut window, path, aspect, viewport_width, mut used)
@@ -323,8 +325,10 @@ fn run_desktop(move s: State) -> u8
                 for entry in s.posters.entries { window.release_image(entry.image) }
                 s.posters.entries.clear()
             }
+            s.posters.rail = sidebar_width(s)
             changed = sync_posters(mut s.posters, mut window, paths)
             if sync_icons(mut s.posters.icons, s.player.embedded || (s.prefs.layout.classic_home && s.prefs.layout.light_mode), mut window) { changed = true }
+            if s.prefs.layout.classic_home && sync_brand(mut s.posters.brand, s.prefs.accent_rgb, s.prefs.layout.light_mode, mut window) { changed = true }
             if s.prefs.classic_controls && sync_player_accent(mut s.posters.player_accent, s.prefs.accent_rgb, mut window) { changed = true }
             let label = current_heading(s)
             if sync_heading(mut s.posters.heading, mut window, label, s.prefs.accent_rgb) { changed = true }

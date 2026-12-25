@@ -343,7 +343,7 @@ priv fn search_grid(s: State, mut v: ui.View<Msg>, grid: PosterGrid, end: u64, h
     }
 }
 
-priv fn search_placeholder(page: Page) -> str {
+fn search_placeholder(page: Page) -> str {
     match page {
         .Movies => "Search movies"
         .Series => "Search TV shows"
@@ -364,7 +364,7 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
     // during its parent's entrance, even on the first transparent frame.
     let overlay = v.style(ui.Style {
         overlay: true, blocks_input: true, fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter)
-        bg: .Some(ui.Color.from_rgb(0, 0.955))
+        bg: .Some(ui.Color.from_rgb(0x040404, 0.962))
     })
     let surface = v.style(ui.Style {
         overlay: true, blocks_input: true, frost: 1.0, radius: 16.0, clip_children: true,
@@ -395,7 +395,7 @@ fn local_search_dialog(s: State, mut v: ui.View<Msg>) {
                 v.key(.Escape, ui.Mods {}, .LocalSearch(.Close))
                 v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .LocalSearch(.Focus(local_input_id())))
                 v.row("input", ui.Box { h: .Fixed(47.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 2.0 } }) { mut v =>
-                    let icon_style = v.style(ui.Style { opacity: 0.48 })
+                    let icon_style = v.style(ui.Style { opacity: 0.39 })
                     v.row("icon", ui.Box { style: icon_style, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
                         glyph(s, mut v, "search", "search", 16.0)
                     }

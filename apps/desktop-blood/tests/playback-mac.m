@@ -237,6 +237,24 @@ static void closeEngine(void) {
     tracks = 0;
 }
 
+static void checkServicePlayback(const char *path) {
+    LMEngine *core = openEngine(path);
+    serviceEngine = YES;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:@"sample.mkv" error:NULL];
+    NSString *file = [@"loomservice://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/7/" stringByAppendingString:[attrs[NSFileSize] stringValue]];
+    require(sendPlayer(@[@"loadfile", file]), "bind synthetic video to private callback");
+    until(^BOOL{return loaded && position > .35;}, "decoding through the range reader");
+    require([property(core, "path") isEqual:@"loomservice://selected"], "hide service file identifier");
+    uint64_t before = sampleFrame(core->view);
+    require(sendPlayer(@[@"seek", @5, @"absolute+exact"]), "seek in private stream");
+    until(^BOOL{return position > 4.9;}, "private stream seek completed");
+    require(sampleFrame(core->view) != before, "different private stream frame");
+    require(!sendPlayer(@[@"loadfile", file]), "refuse a second load on the same callback");
+    closeEngine();
+    serviceEngine = NO;
+    puts("Decoded and sought in a synthetic service stream through the packaged range reader.");
+}
+
 static void captionAppearance(LMEngine *core) {
     uint64_t before=sampleFrame(core->view);
     NSArray *settings = @[
@@ -294,7 +312,13 @@ static void streamFixture(const char *library, const char *url, const char *ca, 
     require([property(core, "options/tls-verify") boolValue], "TLS verification enabled");
     require(loom_player_url((const uint8_t *)url, strlen(url)), "HTTPS URL accepted");
     require([property(core, "options/access-references") boolValue] == NO, "ordinary references blocked");
-    require(sendPlayer(@[@"loadfile", @(url)]), "load HLS");
+    if (needsStreamProbe(@(url))) {
+        // The real public-address check rejects loopback. Supply only its
+        // classification here and exercise the actual TLS playback path.
+        NSDictionary *message = @{@"command": @[@"loadfile", @(url)]};
+        require(!finishStreamProbe(core, message, 20), "reject untrusted stream format");
+        require(finishStreamProbe(core, message, 10), "load extensionless HLS");
+    } else require(sendPlayer(@[@"loadfile", @(url)]), "load HLS");
     if (denied) {
         until(^BOOL{ return rejected || loaded; }, denied);
         require(rejected && !loaded && !tracks, denied);
@@ -386,6 +410,7 @@ int main(int argc,char **argv) {
         until(^BOOL{return [property(core,"sub-text") isEqual:@"Example dialogue number 1"];}, "aligned external cue");
         closeEngine();
         puts("Computed a 1.25 second offset with the packaged worker and verified the aligned cue in libmpv.");
+        checkServicePlayback(argv[1]);
         require(!isHTTPSPlaylist(@"https://127.0.0.1/clip.ts?name=x.m3u8") &&
                 !isHTTPSPlaylist(@"http://127.0.0.1/clip.m3u8") &&
                 isHTTPSPlaylist(@"https://127.0.0.1/clip.M3U8?test=1"), "HLS opt-in scope");
@@ -393,6 +418,10 @@ int main(int argc,char **argv) {
         NSString *file = [url stringByReplacingOccurrencesOfString:@"index.m3u8" withString:@"local.m3u8"];
         NSString *http = [url stringByReplacingOccurrencesOfString:@"index.m3u8" withString:@"cleartext.m3u8"];
         streamFixture(argv[1], argv[2], argv[3], NULL);
+        NSString *opaque = [url stringByReplacingOccurrencesOfString:@"index.m3u8" withString:@"stream?sample=1"];
+        require(needsStreamProbe(opaque) && !needsStreamProbe(@"https://tv.example/clip.mp4?format=m3u8") &&
+                !needsStreamProbe(@"relative.mkv"), "probe only unknown remote formats");
+        streamFixture(argv[1], opaque.UTF8String, argv[3], NULL);
         streamFixture(argv[1], argv[2], argv[4], "reject untrusted TLS certificate");
         streamFixture(argv[1], file.UTF8String, argv[3], "reject file references in HLS");
         streamFixture(argv[1], http.UTF8String, argv[3], "reject HTTP references in HLS");

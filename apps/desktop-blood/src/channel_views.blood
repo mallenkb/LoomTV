@@ -19,18 +19,19 @@ priv fn channel_program(s: State, airing: Airing, width: f32, mut v: ui.View<Msg
         if airing.following != "" { v.text_box("coming", "Next  ${airing.following}", .Fill, .Fixed(16.0), soft) }
         return
     }
-    let label = type_style(mut v, 12.0, ink(), false)
+    let label = medium_text(mut v, 12.0, ink())
     let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x202022, 1.0)), radius: 2.0 })
     let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 2.0 })
-    let elapsed = channel_progress(airing, s.hub.guide.now)
+    let ratio = channel_progress(airing, s.hub.guide.now)
+    let elapsed = (ratio * 100.0 + 0.5).to_u64().to_f32() / 100.0
     let time = "${guide_time(s.hub.guide, airing.start)} - ${guide_time(s.hub.guide, airing.stop)}"
     if airing.following != "" { time.push(" · Next: ${airing.following}") }
     v.col("programme", ui.Box { gap: 4.0 }) { mut v =>
-        v.text_box("current", airing.title, .Fill, .Fixed(16.0), label)
+        v.text_box("current", airing.title, .Fill, .Fixed(17.0), label)
         v.row("time", ui.Box { h: .Fixed(4.0), style: line }) { mut v =>
             v.rect("progress", ui.Box { w: .Fixed(width * elapsed), h: .Fill, style: fill })
         }
-        v.text_box("following", time, .Fill, .Fixed(17.0), soft)
+        v.text_box("following", time, .Fill, .Fixed(16.5), soft)
     }
 }
 
@@ -43,12 +44,12 @@ fn channel_card(s: State, i: u64, width: f32, starred: bool, mut v: ui.View<Msg>
     let heading = type_style(mut v, 14.0, ink(), true)
     let caption = type_style(mut v, 12.0, ui.Color.from_rgb(0x666666, 1.0), false)
     let card = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x0a0a0a, 1.0)), pad: ui.Insets.all(13.0), radius: 12.0,
+        bg: .Some(ui.Color.from_rgb(0x0a0a0a, 1.0)), pad: ui.Insets { top: 13.0, bottom: 13.5, left: 13.4, right: 12.6 }, radius: 12.0,
         border: .Some(ui.Color.from_rgb(0x222222, 1.0)), border_w: 1.0, clip_children: true,
         hover_bg: .Some(ui.Color.from_rgb(0x222223, 1.0))
     })
     let logo = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0b0c, 1.0)), radius: 8.0 })
-    v.col_ix(i, ui.Box { w: .Fixed(width), style: card, gap: 12.0 }) { mut v =>
+    v.col_ix(i, ui.Box { w: .Fixed(width), style: card, gap: 11.0 }) { mut v =>
         let scope = v.scope_id()
         let hover = v.hover_within(scope)
         v.row("station", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
@@ -118,7 +119,7 @@ fn match_channels(hub: MediaHub, prefs: Preferences) -> Vec<u64> {
     let result = Vec.new<u64>()
     for pos in 0..count {
         let i = if hub.guide.order.len() == count { hub.guide.order[pos] } else { pos }
-        let starred = hub.favorites && (stars.contains("station:${station_key(hub, prefs, i)}") || stars.contains(hub.channels[i].name))
+        let starred = hub.favorites && stars.contains("station:${station_key(hub, prefs, i)}")
         if station_matches(hub, prefs, query, i, starred) { result.push(i) }
     }
     if hub.guide.recent_only {
@@ -155,7 +156,10 @@ priv fn live_picker(s: State, mut v: ui.View<Msg>, key: str, menu: GuideMenu, wi
     let label = type_style(mut v, 14.0, ink(), false)
     v.row(key, ui.Box { style: frame, w: .Fixed(width), h: .Fixed(32.0), gap: 6.0, pad: ui.Insets.xy(13.0, 0.0), align: .Center }) { mut v =>
         v.text_box("choice", live_choice(s.hub, menu), .Fill, .Fixed(20.0), label)
-        glyph(s, mut v, "down", "chevron-down", 16.0)
+        let arrow = v.style(ui.Style { opacity: 0.36 })
+        v.row("indicator", ui.Box { w: .Fixed(16.0), style: arrow }) { mut v =>
+            glyph(s, mut v, "down", "chevron-down", 16.0)
+        }
     }
     v.on_click(.MediaOp(.Guide(.Menu(menu))))
     v.describe(0u8, key)
@@ -228,13 +232,13 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
             else if age < 3600 { note.push(" · Updated ${age / 60} min ago") }
             else if age < 86400 { note.push(" · Updated ${age / 3600} hr ago") }
             else { note.push(" · Updated ${age / 86400} d ago") }
-        }
-    }
+        } else if count > 0 && source.refreshed == 0 { note.push(" · Never refreshed") }
+    } else if count > 0 && !g.remote && s.prefs.playlist == "" { note.push(" · Never refreshed") }
     let header = v.style(ui.Style { bg: .Some(black()) })
     v.col("header", ui.Box { style: header, gap: 16.0, pad: ui.Insets { top: 12.0, bottom: 17.0 } }) { mut v =>
         v.row("channel-header", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
-            v.col("source", ui.Box { gap: 4.0 }) { mut v =>
-                v.text_box("name", name, .Fill, .Fixed(28.0), heading)
+            v.col("source", ui.Box { gap: 5.0 }) { mut v =>
+                v.text_box("name", name, .Fill, .Fixed(27.0), heading)
                 v.text_box("count", note, .Fill, .Fixed(20.0), soft)
             }
             v.on_click(.MediaOp(.Guide(.Manage)))
@@ -250,7 +254,10 @@ priv fn live_header(s: State, mut v: ui.View<Msg>, width: f32, total: u64) {
                 let w = std.num.min<f32>(352.0, width * 0.48)
                 v.row("search", ui.Box { style: field, w: .Fixed(w), h: .Fixed(40.0), gap: 12.0,
                     pad: ui.Insets.xy(17.0, 0.0), align: .Center }) { mut v =>
-                    glyph(s, mut v, "search-icon", "search", 16.0)
+                    let icon = v.style(ui.Style { opacity: 0.36 })
+                    v.row("icon", ui.Box { w: .Fixed(16.0), style: icon }) { mut v =>
+                        glyph(s, mut v, "search-icon", "search", 16.0)
+                    }
                     text_input(mut v, "query", "Search channels", s.hub.filter, .Fill, 36.0, .Plain,
                         |move q| .MediaOp(.Filter(move q)))
                     v.on_key(.Escape, ui.Mods {}, .MediaOp(.Filter("")))
@@ -329,7 +336,7 @@ priv fn live_grid(s: State, mut v: ui.View<Msg>, width: f32) {
 
 fn live_panel(s: State, mut v: ui.View<Msg>) {
     if s.locked || s.prefs.child { return }
-    let width = catalog_width(mut v)
+    let width = catalog_width(s, mut v)
     let count = s.hub.channels.len()
     let persistent = s.hub.live.source != ""
     let matches = if persistent { Vec.new<u64>() } else { matching_channels(s) }

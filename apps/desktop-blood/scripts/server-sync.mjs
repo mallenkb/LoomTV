@@ -53,7 +53,7 @@ export async function syncProfile(origin, op, request) {
   try {
     const { profile, scope, shared } = await selection();
     const prefix = 'profiles/' + encode(profile);
-    if (op && request.scope !== scope) fail(5);
+    if ((op || request?.scope) && request.scope !== scope) fail(5);
     if (shared && op && op !== 4) fail(4);
     const check = async () => {
       if ((await selection()).scope !== scope) fail(5);

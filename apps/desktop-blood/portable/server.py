@@ -220,14 +220,15 @@ class Session:
 
     def sync(self, op, req):
         if not self.cookies:
-            if op:
+            # A background refresh must never prompt for credentials.
+            if op or req.get("scope"):
                 raise PermissionError
             self.sign_in()
         profile = self.selection()
         prefix = "profiles/" + _segment(profile)
+        if (op or req.get("scope")) and req.get("scope") != self.scope:
+            raise SyncFailure(5)
         if op:
-            if req["scope"] != self.scope:
-                raise SyncFailure(5)
             item = _segment(req["id"])
             if op == 3 or (op == 5 and req.get("history")):
                 self.call(prefix + "/progress/" + item, "PUT", {

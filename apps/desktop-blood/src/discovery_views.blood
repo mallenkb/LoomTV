@@ -55,7 +55,7 @@ priv fn discover_tab(s: State, mut v: ui.View<Msg>, kind: str, name: str) {
         radius: 20.0, bg: if active { .Some(ink()) } else { .None },
         hover_bg: .Some(if active { ink() } else { white_overlay(0.10) })
     })
-    let text = type_style(mut v, 12.0, if active { black() } else { ui.Color.from_rgb(0xc3c3c5, 1.0) }, true)
+    let text = type_style(mut v, 12.0, if active { black() } else { ui.Color.from_rgb(0xa3a3a3, 1.0) }, true)
     v.row(kind, ui.Box { style, w: .Hug, h: .Fixed(38.0), pad: ui.Insets.xy(20.0, 0.0), align: .Center }) { mut v =>
         v.text("label", name, text)
     }
@@ -63,7 +63,11 @@ priv fn discover_tab(s: State, mut v: ui.View<Msg>, kind: str, name: str) {
 }
 
 fn discover_navigation(s: State, mut v: ui.View<Msg>) {
-    let frame = bar_surface(mut v, 24.0)
+    // There is no artwork under the tabs on the catalog page.
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x060607, 1.0)), radius: 24.0,
+        border_w: 1.0, border: .Some(white_overlay(0.10))
+    })
     let kind = s.hub.discover_kind
     v.row("categories", ui.Box { align: .Center, justify: .Center, gap: 12.0, h: .Fixed(48.0) }) { mut v =>
         v.row("tabs", ui.Box { w: .Hug, h: .Fill, style: frame, pad: ui.Insets.all(5.0), align: .Center }) { mut v =>
@@ -102,21 +106,27 @@ fn addon_manifest_button(s: State, mut v: ui.View<Msg>) {
 }
 
 fn discover_rank(s: State, mut v: ui.View<Msg>, i: u64, rank: u64, remote: bool, w: f32) {
-    let size: f32 = if w < 150.0 { 30.0 } else { 42.0 }
+    let size: f32 = if w < 150.0 { 30.0 } else { 43.2 }
     let shade = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_BOLD), color: .Some(ui.Color.from_rgb(0, 0.68)) })
     let label = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_BOLD), color: .Some(ink()) })
-    v.row("shadow", ui.Box { pad: ui.Insets { left: 13.0, top: 4.0 } }) { mut v =>
+    v.row("shadow", ui.Box { pad: ui.Insets { left: 13.5, top: 2.0 } }) { mut v =>
         v.text("rank", "$rank", shade)
     }
-    v.row("rank", ui.Box { pad: ui.Insets { left: 12.0, top: 2.0, right: 8.0 } }) { mut v =>
+    // The native type family tops out at Bold. A fractional second strike
+    // adds the weight of the desktop's 900 face without changing advance.
+    v.row("weight", ui.Box { pad: ui.Insets { left: 13.8 } }) { mut v =>
+        v.decorative()
+        v.text("rank", "$rank", label)
+    }
+    v.row("rank", ui.Box { pad: ui.Insets { left: 13.0, right: 8.0 } }) { mut v =>
         v.text("label", "$rank", label)
         let score = discover_rating(s, i, remote)
-        if score > 0 && w >= 140.0 {
+        if s.prefs.layout.show_ratings && score > 0 && w >= 140.0 {
             v.space()
             let yellow = ui.Color.from_rgb(0xf5c518, 1.0)
             let text = type_style(mut v, 11.0, yellow, true)
             let chip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.90)), radius: 14.0 })
-            v.col("score", ui.Box { w: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            v.col("score", ui.Box { w: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v =>
                 v.row("badge", ui.Box { style: chip, w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                     if remote {
                         let mark = v.style(ui.Style { bg: .Some(yellow), radius: 2.0 })
@@ -171,7 +181,7 @@ fn discover_tile(s: State, i: u64, slot: u64, rank: u64, w: f32, remote: bool, m
                 }
             }
         }
-        v.col("caption", ui.Box { gap: 6.0 }) { mut v =>
+        v.col("caption", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.8 } }) { mut v =>
             v.text_box("title", name, .Fill, .Fixed(18.0), title)
             v.text_box("year", discover_year(s, i, remote), .Fill, .Fixed(18.0), soft)
         }
@@ -184,7 +194,7 @@ fn discover_grid(s: State, mut v: ui.View<Msg>) {
     let visible = if remote { remote_indices(s) } else { discover_items(s) }
     let offset = if remote { s.hub.catalog_page } else { 0u64 }
     let end = media_end(offset, visible.len(), 20)
-    let width = catalog_width(mut v)
+    let width = catalog_width(s, mut v)
     let grid = poster_grid(width, poster_scale(s), grid_spacing(s))
     let columns = grid.columns
     let cell = grid.cell

@@ -7,6 +7,8 @@ const PLAYER_LETTERS: str = "abcdefghijklmnopqrstuvwxyz,."
 
 @derive(std.Json)
 struct DesktopLayout {
+    sidebar_order: Vec<str> = []
+    hidden_sidebar: Vec<str> = []
     home_order: Vec<u64> = [5, 0, 1, 2, 3, 4]
     pins: Vec<str> = []
     hidden_rows: u64 = 0
@@ -100,7 +102,35 @@ fn valid_desktop_layout(layout: DesktopLayout) -> bool {
 
 enum LayoutAction {
     Scale(u64), Spacing(u64), Toggle(u64), Move(u64, bool), Reset
+    ToggleSidebar(str), MoveSidebar(str, bool), ResetSidebar
     Listen(u64), Assign(u64), ResetKeys
+}
+
+priv fn move_sidebar(mut s: State, id: str, down: bool) -> bool {
+    let available = sidebar_items(s)
+    let index = available.len()
+    for i in 0..available.len() { if available[i] == id { index = i; break } }
+    if index == available.len() || (down && index + 1 == available.len()) || (!down && index == 0) { return false }
+    let other = if down { index + 1 } else { index - 1 }
+    // Keep the slots for disconnected sources so reordering a visible item
+    // does not silently discard a playlist's position.
+    let order = Vec.new<str>()
+    let at: u64 = 0
+    for saved in s.prefs.layout.sidebar_order {
+        if !available.contains(saved) { order.push(saved.clone()); continue }
+        if at < available.len() {
+            let next = if at == index { other } else if at == other { index } else { at }
+            order.push(available[next].clone())
+            at += 1
+        }
+    }
+    while at < available.len() {
+        let next = if at == index { other } else if at == other { index } else { at }
+        order.push(available[next].clone())
+        at += 1
+    }
+    s.prefs.layout.sidebar_order = move order
+    true
 }
 
 // Return true only when a persisted preference changed.
@@ -135,6 +165,17 @@ fn edit_layout(mut s: State, move change: LayoutAction) -> bool {
             s.prefs.layout.hidden_rows = 0
             s.prefs.layout.poster_scale = 100
             s.prefs.layout.grid_spacing = 100
+        }
+        .MoveSidebar(id, down) => if !move_sidebar(mut s, id, down) { return false }
+        .ToggleSidebar(id) => {
+            if !sidebar_items(s).contains(id) { return false }
+            if sidebar_hidden(s.prefs.layout, id) {
+                s.prefs.layout.hidden_sidebar.retain(|item: str| -> bool { item != id })
+            } else { s.prefs.layout.hidden_sidebar.push(move id) }
+        }
+        .ResetSidebar => {
+            s.prefs.layout.sidebar_order.clear()
+            s.prefs.layout.hidden_sidebar.clear()
         }
         .Listen(index) => {
             if index <= DEFAULT_PLAYER_KEYS.len() && index != binding { s.settings.binding = index }
@@ -205,6 +246,24 @@ fn settings_home_layout(s: State, mut v: ui.View<Msg>) {
                 action(s, mut v, "hide", if visible { "Hide" } else { "Show" }, false, .Settings(.Layout(.Toggle(id))))
                 if i > 0 { action(s, mut v, "up", "Move up", false, .Settings(.Layout(.Move(i, false)))) }
                 if i + 1 < order.len() { action(s, mut v, "down", "Move down", false, .Settings(.Layout(.Move(i, true)))) }
+            }
+        }
+        let items = sidebar_items(s)
+        v.col("sidebar", ui.Box { gap: 12.0 }) { mut v =>
+            v.row("heading", ui.Box { align: .Center }) { mut v =>
+                v.text("label", "Sidebar", heading)
+                v.space()
+                action(s, mut v, "reset", "Reset sidebar", false, .Settings(.Layout(.ResetSidebar)))
+            }
+            for i in 0..items.len() {
+                let id = items[i]
+                let hidden = sidebar_hidden(layout, id)
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("label", sidebar_title(s, id), .Fill, .Fixed(20.0), if hidden { note } else { text })
+                    action(s, mut v, "hide", if hidden { "Show" } else { "Hide" }, false, .Settings(.Layout(.ToggleSidebar(id.clone()))))
+                    if i > 0 { action(s, mut v, "up", "Move up", false, .Settings(.Layout(.MoveSidebar(id.clone(), false)))) }
+                    if i + 1 < items.len() { action(s, mut v, "down", "Move down", false, .Settings(.Layout(.MoveSidebar(id.clone(), true)))) }
+                }
             }
         }
         v.row("keys", ui.Box { gap: 8.0, align: .Center }) { mut v =>

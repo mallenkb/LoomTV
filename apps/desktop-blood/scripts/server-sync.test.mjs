@@ -65,6 +65,16 @@ test('a stale server selection cannot change another profile', async () => {
   assert.equal(browser.calls() - before, 2);
 });
 
+test('background refresh is bound to the original selection', async () => {
+  const browser = viewer();
+  const { scope } = await browser.sync();
+  assert.equal((await browser.sync(0, { scope })).scope, scope);
+  const before = browser.calls();
+  browser.selection.selectionRevision += 1;
+  assert.equal((await browser.sync(0, { scope })).issue, 5);
+  assert.equal(browser.calls() - before, 2);
+});
+
 test('invitation sessions see only the permitted catalog and never request profile resources', async () => {
   const browser = viewer();
   browser.data['auth/me'].invitation = { profileId: 'shared' };

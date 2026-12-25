@@ -15,10 +15,21 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include "player-service.h"
 
 static void *embedded;
 static NSView *surface;
 static NSTask *child;
+static BOOL serviceEngine;
+static NSTask *streamProbe;
+static NSDictionary *pendingStream;
+static double probeDeadline;
+
+static void cancelStreamProbe(void) {
+    if (streamProbe.running) [streamProbe terminate];
+    streamProbe = nil;
+    pendingStream = nil;
+}
 static int channel = -1;
 static char input[65536];
 static size_t used;
@@ -154,6 +165,8 @@ static void endMediaSession(void) {
 static void restoreVideoWindow(void);
 
 void loom_player_close(void) {
+    serviceEngine = NO;
+    cancelStreamProbe();
     loomSetTrayBlur(nil, 0, 0);
     endMediaSession();
     restoreVideoWindow();
@@ -463,13 +476,20 @@ static BOOL setBackdrops(LMEngine *core, NSArray *shapes) {
 uint64_t loom_player_url(const uint8_t *bytes, size_t size) {
     if (!size || size > 8192 || memchr(bytes, 0, size)) return 0;
     NSString *text = [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding];
-    if (!text || [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return 0;
+    if (!text || [text containsString:@"\\"] || [text containsString:@"#"] ||
+        [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
+        [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return 0;
     NSURLComponents *url = [NSURLComponents componentsWithString:text];
     return [url.scheme.lowercaseString isEqual:@"https"] && url.host.length && !url.user && !url.password && url.URL != nil;
 }
 
 uint64_t loom_player_open(uint64_t network) {
     loom_player_close();
+    if (network == 2) {
+        if (attachVideo(YES)) { serviceEngine = YES; return 3; }
+        loom_player_close();
+        return 2;
+    }
     if (!NSProcessInfo.processInfo.environment[@"LOOMTV_MPV_PATH"].length && attachVideo(network != 0)) return 3;
     NSString *path = mpvPath();
     if (!path) return 1;
@@ -526,6 +546,56 @@ static BOOL configureHLSPlayback(LMEngine *core) {
     return YES;
 }
 
+// Only probe an explicit loadfile with an ambiguous format. Node runs the
+// same pinned HTTPS fetch used by playlist imports, without a local server.
+static BOOL needsStreamProbe(NSString *source) {
+    if (![source isKindOfClass:NSString.class] || ![source.lowercaseString hasPrefix:@"https://"]) return NO;
+    NSString *ext = [NSURLComponents componentsWithString:source].path.pathExtension.lowercaseString;
+    return ![@[@"m3u8", @"mp4", @"m4v", @"mkv", @"webm", @"ts", @"m2ts", @"mov", @"avi",
+               @"mpeg", @"mpg", @"mp3", @"m4a", @"aac", @"flac", @"ogg", @"wav"] containsObject:ext ?: @""];
+}
+
+static BOOL startStreamProbe(NSDictionary *message) {
+    NSString *source = message[@"command"][1];
+    NSData *bytes = [source dataUsingEncoding:NSUTF8StringEncoding];
+    if (!loom_player_url(bytes.bytes, bytes.length)) return NO;
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSURL *worker = [bundle.resourceURL URLByAppendingPathComponent:@"Server/workers/stream-format.mjs"];
+    if (![NSFileManager.defaultManager isReadableFileAtPath:worker.path]) return NO;
+    NSTask *task = [NSTask new];
+    task.executableURL = [bundle.bundleURL URLByAppendingPathComponent:@"Contents/Helpers/loom-node"];
+    task.arguments = @[@"--no-warnings", worker.path];
+    task.environment = @{@"PATH": @"/usr/bin:/bin"};
+    task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    NSPipe *input = [NSPipe pipe];
+    task.standardInput = input;
+    if (![task launchAndReturnError:NULL]) return NO;
+    streamProbe = task;
+    pendingStream = message;
+    probeDeadline = NSProcessInfo.processInfo.systemUptime + 5.0;
+    NSFileHandle *pipe = input.fileHandleForWriting;
+    fcntl(pipe.fileDescriptor, F_SETNOSIGPIPE, 1);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [pipe writeData:bytes error:NULL];
+        [pipe closeAndReturnError:NULL];
+    });
+    return YES;
+}
+
+static BOOL forwardPlayerCommand(NSDictionary *message) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:message[@"command"] options:0 error:NULL];
+    NSString *cmd = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return cmd && loom_mpv_command(embedded, [message[@"request_id"] unsignedLongLongValue],
+                                   cmd.UTF8String, NULL, 0) >= 0;
+}
+
+static BOOL finishStreamProbe(LMEngine *core, NSDictionary *message, int result) {
+    // Only explicit results from stream-format.mjs authorize the load.
+    if (result != 11 && result != 10) return NO;
+    if (result == 10 && !configureHLSPlayback(core)) return NO;
+    return forwardPlayerCommand(message);
+}
+
 // Both transports accept the same newline-delimited JSON messages from Blood.
 static BOOL embeddedCommand(NSDictionary *message) {
     LMEngine *core = (__bridge LMEngine *)embedded;
@@ -536,9 +606,17 @@ static BOOL embeddedCommand(NSDictionary *message) {
         ((LoomMovieSurface *)surface).classicControls = YES;
         return YES;
     }
-    if (args.count >= 2 && [args[0] isEqual:@"loadfile"] && isHTTPSPlaylist(args[1])) {
-        if (!configureHLSPlayback(core)) return NO;
+    if (args.count >= 2 && [args[0] isEqual:@"loadfile"]) {
+        cancelStreamProbe();
+        if (serviceEngine) {
+            if (![args[1] isKindOfClass:NSString.class] || !setupServicePlayback(core, args[1])) return NO;
+            return forwardPlayerCommand(@{@"command": @[@"loadfile", @"loomservice://selected"],
+                                          @"request_id": message[@"request_id"] ?: @0});
+        }
+        if (needsStreamProbe(args[1])) return startStreamProbe(message);
+        if (isHTTPSPlaylist(args[1]) && !configureHLSPlayback(core)) return NO;
     }
+    if ([args[0] isEqual:@"stop"]) cancelStreamProbe();
     // The shared bridge accepts a restricted set of commands. Forward only
     // the two argument-free mpv frame gestures from the desktop controls.
     if (args.count == 1 && ([args[0] isEqual:@"frame-step"] || [args[0] isEqual:@"frame-back-step"])) {
@@ -579,10 +657,7 @@ static BOOL embeddedCommand(NSDictionary *message) {
         const char *cmd[] = { "cycle", [args[1] UTF8String], NULL };
         return core->api.mpv_command_async(core->player, 0, cmd) >= 0;
     }
-    NSData *data = [NSJSONSerialization dataWithJSONObject:args options:0 error:NULL];
-    NSString *cmd = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    return cmd && loom_mpv_command(embedded, [message[@"request_id"] unsignedLongLongValue],
-                                   cmd.UTF8String, NULL, 0) >= 0;
+    return forwardPlayerCommand(message);
 }
 
 uint64_t loom_player_write(const uint8_t *bytes, size_t count) {
@@ -612,6 +687,17 @@ int64_t loom_player_read(uint8_t *out, size_t capacity) {
     if (embedded) {
         @autoreleasepool {
             LMEngine *core = (__bridge LMEngine *)embedded;
+            if (streamProbe) {
+                if (!streamProbe.running) {
+                    int result = streamProbe.terminationReason == NSTaskTerminationReasonExit ? streamProbe.terminationStatus : -1;
+                    NSDictionary *message = pendingStream;
+                    cancelStreamProbe();
+                    if (!finishStreamProbe(core, message, result)) return -2;
+                } else if (NSProcessInfo.processInfo.systemUptime >= probeDeadline) {
+                    cancelStreamProbe();
+                    return -2;
+                }
+            }
             if (core->view && atomic_exchange(&core->view->renderError, 0) < 0) return -2;
             for (int i = 0; i < 128; ++i) {
                 mpv_event *event = core->api.mpv_wait_event(core->player, 0);

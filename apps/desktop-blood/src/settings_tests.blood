@@ -387,7 +387,7 @@ test "Classic light theme preserves the sample player, swatches and Modern dark 
         assert v.decl.style_of(dot.to_u64()).bg == .Some(ui.Color.from_rgb(0x0367fc, 1.0))
         assert v.decl.style_of(player.to_u64()).bg == .Some(ui.Color.from_rgb(0, 1.0))
         if classic {
-            assert v.decl.style_of(root.to_u64()).bg == .Some(ui.Color.from_rgb(0xf4f5f7, 1.0))
+            assert v.decl.style_of(root.to_u64()).bg == .Some(ui.Color.from_rgb(0xf5f5f5, 1.0))
             assert surface.g > 0.8 && text.g < 0.05
         } else { assert surface.g < 0.05 && text.g > 0.8 }
     }

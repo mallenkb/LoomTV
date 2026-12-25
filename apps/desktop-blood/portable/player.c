@@ -232,6 +232,7 @@ void loom_player_close(void) {
 }
 
 uint64_t loom_player_open(uint64_t network) {
+    if (network > 1) return 2; /* Embedded-only service callbacks. */
     loom_player_close();
     uint64_t result = spawn_player(network);
     if (result) loom_player_close();

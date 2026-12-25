@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { desktopFile, desktopLibrary } from './desktop-library.mjs';
@@ -110,4 +111,108 @@ test('a series saved by parent id opens its earliest indexed episode', t => {
   insert.run('a', join(dir,'a.mkv'));
   db.close();
   assert.deepEqual(desktopLibrary(path).watchlist, [join(dir,'a.mkv')]);
+});
+
+// Minimal synthetic LevelDB bytes. No desktop process or real app data.
+const bytes = (...items) => Buffer.concat(items.map(v => Buffer.isBuffer(v) ? v : Buffer.from(v)));
+function fixed(n, width = 4) {
+  const b = Buffer.alloc(width);
+  if (width === 8) b.writeBigUInt64LE(BigInt(n));
+  else b.writeUIntLE(n, 0, width);
+  return b;
+}
+function vint(n) { return Buffer.from(n < 128 ? [n] : [128 | (n & 127), ...vint(n >>> 7)]); }
+function field(v) { return bytes(vint(v.length), v); }
+function checksum(data) {
+  let n = -1;
+  for (const b of data) {
+    n ^= b;
+    for (let i = 0; i < 8; i++) n = n & 1 ? 0x82f63b78 ^ (n >>> 1) : n >>> 1;
+  }
+  n = ~n;
+  return fixed(((n >>> 15 | n << 17) + 0xa282ead8) >>> 0);
+}
+function record(data, kind = 1) {
+  const payload = bytes([kind], data);
+  return bytes(checksum(payload), fixed(data.length, 2), payload);
+}
+const rendererKey = name => Buffer.from('_loomtv://app\0\x01' + name);
+const key = rendererKey('loom:layout:1:p');
+const rendererValue = layout => bytes([1], JSON.stringify(layout));
+const layout = { order: ['Movies','Pinned','My List','Continue Watching','TV Shows','Anime'],
+  hidden: ['TV Shows'], pins: ['film','offline'], shortcuts: { j:'x' }, scale: 0.8, spacing: 1.5 };
+function batch(seq, entries) {
+  return bytes(fixed(seq,8), fixed(entries.length), ...entries.map(([id, value]) =>
+    value ? bytes([1], field(id), field(value)) : bytes([0], field(id))));
+}
+function store(dir, edit = []) {
+  const root = join(dir, 'Local Storage', 'leveldb');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'CURRENT'), 'MANIFEST-000001\n');
+  writeFileSync(join(root, 'MANIFEST-000001'), record(bytes([2, 3], edit)));
+  return root;
+}
+
+test('only an explicit layout request reads the unlocked LoomTV owner in the canonical store', t => {
+  const { path, db, dir } = fixture(t);
+  db.close();
+  const root = store(dir);
+  const log = join(root, '000003.log');
+  const other = rendererKey('loom:layout:1:q');
+  const hidden = rendererKey('loomtv:sidebar-visibility:v1:["local","p"]');
+  const data = batch(1, [[other, rendererValue({ ...layout, scale: 1 })], [key, rendererValue(layout)],
+    [hidden, bytes([0], Buffer.from('["movies","home"]','utf16le'))]]);
+  const original = bytes(record(data.subarray(0,40), 2), record(data.subarray(40), 4));
+  writeFileSync(log, original);
+  assert.equal(desktopLibrary(path).settings.pins, undefined);
+  const settings = desktopLibrary(path, true).settings;
+  assert.deepEqual(settings.pins, [join(dir, 'fixture.mkv')]);
+  assert.equal(settings.keys, 'kxlfr,.');
+  assert.deepEqual(settings.home_order, [4,5,1,0,3,2]);
+  assert.deepEqual(settings.hidden_sidebar, ['movies']);
+  assert.equal(settings.hidden_rows, 8);
+  assert.equal(settings.grid_spacing, 150);
+  assert.equal(settings.poster_scale, 80);
+  assert.deepEqual(readFileSync(log), original);
+  const preview = JSON.parse(execFileSync(process.execPath, [join(import.meta.dirname,'desktop-library.mjs')], {
+    env: { LOOMTV_DATA_DIR: dir, HOME: dir },
+    input: JSON.stringify({ layout: true, settingsOnly: true }),
+  }));
+  assert.deepEqual(preview.settings, settings);
+  assert.deepEqual(Object.keys(preview).sort(), ['settings','skipped']);
+  writeFileSync(log, bytes(original, record(batch(10, [[key]]))));
+  assert.equal(desktopLibrary(path, true).settings.pins, undefined);
+  writeFileSync(log, original.subarray(0, -3));
+  assert.equal(desktopLibrary(path, true).settings.pins, undefined);
+  assert.equal(desktopLibrary(path, true).catalog[0].title, 'Beacon');
+  rmSync(log);
+  writeFileSync(join(dir, 'redirect'), original);
+  symlinkSync(join(dir, 'redirect'), log);
+  assert.equal(desktopLibrary(path, true).settings.pins, undefined);
+});
+
+function block(k, v, compressed = false) {
+  const payload = bytes([0], vint(k.length), vint(v.length), k, v, fixed(0), fixed(1));
+  const encoded = compressed ? bytes(vint(payload.length), [244], fixed(payload.length - 1, 2), payload) : payload;
+  const raw = bytes(encoded, [compressed ? 1 : 0]);
+  return bytes(raw, checksum(raw));
+}
+
+test('an active compressed table is superseded by newer writes and tombstones', t => {
+  const { path, db, dir } = fixture(t);
+  db.close();
+  const internal = bytes(key, fixed(2 * 256 + 1, 8));
+  const data = block(internal, rendererValue(layout), true);
+  const index = block(internal, bytes([0], vint(data.length - 5)));
+  const footer = Buffer.alloc(48);
+  bytes([0,0], vint(data.length), vint(index.length - 5)).copy(footer);
+  footer.writeBigUInt64LE(0xdb4775248b80fb57n, 40);
+  const table = bytes(data, index, footer);
+  const root = store(dir, bytes([7,0,2], vint(table.length), field(internal), field(internal)));
+  writeFileSync(join(root,'000002.ldb'), table);
+  assert.equal(desktopLibrary(path, true).settings.keys, 'kxlfr,.');
+  writeFileSync(join(root,'000003.log'), record(batch(7, [[key, rendererValue({ ...layout, shortcuts:{} })]])));
+  assert.equal(desktopLibrary(path, true).settings.keys, 'kjlfr,.');
+  writeFileSync(join(root,'000003.log'), record(batch(8, [[key]])));
+  assert.equal(desktopLibrary(path, true).settings.keys, undefined);
 });

@@ -22,11 +22,65 @@ function snapshot() {
   return { roots: [], root_kinds: [], favorites: [], watchlist: [], history: [], titles: [], settings: {}, skipped: 0 };
 }
 
-// Read only fields stored by Electron's profile export or profile_preferences.
-// Layout, pins and keyboard mappings live in renderer localStorage, not in either export.
+const sidebar = ['anime', 'tv', 'movies', 'discover', 'my-list', 'divider'];
+function sidebarIds(values, hidden) {
+  if (!Array.isArray(values) || values.length > 256 || values.some(v => typeof v !== 'string')) return;
+  const ids = [...new Set(values.map(v => v.trim()).filter(id => {
+    if (!id || id.length > 8192 || /\p{Cc}/u.test(id)) return false;
+    return sidebar.includes(id) || ['others','live','downloads','history'].includes(id)
+      || /^(?:group|folder|live|stremio):.+/.test(id)
+      || (hidden && ['photos','music','audiobooks','books','comics'].includes(id));
+  }))];
+  if (!hidden) {
+    // Match normalizeSidebarNavOrder when a built-in was added after export.
+    for (const [index, id] of sidebar.entries()) {
+      if (ids.includes(id)) continue;
+      const next = sidebar.slice(index + 1).find(other => ids.includes(other));
+      ids.splice(next ? ids.indexOf(next) : ids.length, 0, id);
+    }
+  }
+  return ids;
+}
+
+// The renderer stores title IDs. Resolve them against this owner's catalog
+// only, after series IDs have been associated with playable episodes.
+function desktopLayout(result, layout, resolvePin) {
+  if (!layout || ![layout.order, layout.hidden, layout.pins].every(values =>
+    Array.isArray(values) && values.length <= maxRows && values.every(id => typeof id === 'string'))) return;
+  const sections = ['Continue Watching', 'My List', 'Anime', 'TV Shows', 'Movies', 'Pinned'];
+  const order = layout.order.map(name => sections.indexOf(name));
+  if (order.length === 5 && !order.includes(5)) order.unshift(5);
+  const settings = result.settings;
+  if (order.length === 6 && new Set(order).size === 6 && !order.includes(-1)) settings.home_order = order;
+  if (layout.hidden.every(name => sections.includes(name))) {
+    settings.hidden_rows = layout.hidden.reduce((mask, name) => mask | (1 << sections.indexOf(name)), 0);
+  }
+  if ([0.8, 1, 1.2].includes(layout.scale)) settings.poster_scale = Math.round(layout.scale * 100);
+  if ([0.5, 1, 1.5].includes(layout.spacing)) settings.grid_spacing = Math.round(layout.spacing * 100);
+  const defaults = [...'kjlfr,.'];
+  const map = layout.shortcuts;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    const keys = defaults.map(key => Object.hasOwn(map, key) ? map[key] : key);
+    if (keys.every(k => typeof k === 'string' && /^[a-z.,]$/.test(k) && !'msa'.includes(k))
+      && new Set(keys).size === defaults.length) settings.keys = keys.join('');
+    else result.skipped++;
+  }
+  const pins = new Set();
+  for (const id of layout.pins) {
+    const path = resolvePin(id);
+    if (path) pins.add(path);
+    else result.skipped++;
+  }
+  if (pins.size) settings.pins = [...pins];
+}
+
+// Standard exports omit the renderer's per-profile layout.
 function profileSettings(result, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const settings = result.settings;
+  const order = sidebarIds(value.sidebarNavOrder, false), hidden = sidebarIds(value.hiddenSidebarItems, true);
+  if (order) settings.sidebar_order = order;
+  if (hidden) settings.hidden_sidebar = hidden;
   if (['yellow', 'red', 'blue', 'orange', 'twitch'].includes(value.appThemeColor)) {
     settings.color = value.appThemeColor;
   }
@@ -91,6 +145,8 @@ function profile(bundle) {
   }
   const result = snapshot();
   profileSettings(result, bundle.preferences);
+  desktopLayout(result, bundle.desktopLayout ?? bundle.preferences?.desktopLayout ?? bundle.preferences?.layout,
+    id => local(Object.hasOwn(bundle.mediaPaths ?? {}, id) ? bundle.mediaPaths[id] : id));
   playbackDefaults(result, bundle.trackPreferences?.['player:defaults']);
   const rows = Object.entries(bundle.progress);
   if (rows.length > maxRows) return { issue: 'size' };
@@ -345,7 +401,7 @@ function unlockedOwner(db) {
 
 // The desktop connection supplies a read-only transaction. An exported
 // backup instead uses the immutable connection above.
-export function readSnapshot(db, live = false) {
+export function readSnapshot(db, live = false, lookupLayout) {
   db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY');
   const rows = (query, ...values) => {
     const data = db.prepare(query + ' LIMIT ' + (maxRows + 1)).all(...values);
@@ -374,6 +430,7 @@ export function readSnapshot(db, live = false) {
       if (table === 'profile_preferences' && field === 'payload_json') {
         profileSettings(result, {
           appThemeColor: value?.themeColor, autoplayNextEnabled: value?.autoplayNextEnabled,
+          sidebarNavOrder: value?.sidebarNavOrder, hiddenSidebarItems: value?.hiddenSidebarItems,
           playbackSkipBackSeconds: value?.skipBackSeconds, playbackSkipForwardSeconds: value?.skipForwardSeconds,
           playbackRewindOnResumeSeconds: value?.rewindOnResumeSeconds,
         });
@@ -415,6 +472,13 @@ export function readSnapshot(db, live = false) {
     if (file && (!live || underRoot(result.roots, file)) && !files.has(source.media_id)) files.set(source.media_id, file);
   }
   readCatalog(db, sourceRows, result, live, files);
+  if (live && lookupLayout) {
+    const stored = lookupLayout(owner.id);
+    if (stored) {
+      desktopLayout(result, stored.layout, id => files.get(id));
+      if (!result.settings.hidden_sidebar) profileSettings(result, { hiddenSidebarItems: stored.hiddenSidebarItems });
+    }
+  }
   const watched = new Map();
   for (const row of rows(`SELECT p.media_id, l.locator, p.position_seconds AS position, p.duration_seconds AS duration,
     p.watched FROM watch_progress p LEFT JOIN native_progress_locators l ON p.media_id=l.media_id AND p.profile_id=l.profile_id

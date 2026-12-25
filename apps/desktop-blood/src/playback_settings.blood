@@ -184,7 +184,7 @@ priv fn coverage_progress(s: State, mut v: ui.View<Msg>) {
     let done = std.num.min<u64>(scan.completed, scan.total)
     let ratio = done.to_f32() / scan.total.to_f32()
     let percent = std.f32.round(ratio * 100.0).to_u64()
-    let width = std.num.max<f32>(0.0, v.width() - sidebar_width(mut v) - 2.0 * frame_inset(mut v) - 32.0)
+    let width = std.num.max<f32>(0.0, v.width() - sidebar_width(s) - 2.0 * frame_inset(s, mut v) - 32.0)
     let rail = v.style(ui.Style { bg: .Some(white_overlay(0.12)), radius: 3.0 })
     let fill = v.style(ui.Style { bg: .Some(accent(s)), radius: 3.0 })
     let heading = if scan.paused { "Paused" } else if scan.automatic { "Automatic analysis running…" } else { "Analyzing library…" }

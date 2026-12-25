@@ -15,6 +15,7 @@ pub struct Addon {
 }
 
 struct ProviderSession {
+    service: ServiceChoice = ServiceChoice {}
     job: str = ""
     local: bool = false
     online: bool = false
@@ -49,7 +50,7 @@ struct ProviderSession {
 enum ProviderOp {
     Manage, Library, Install, Toggle(u64), Remove(u64), Open(u64)
     Search(u64), More, Earlier, Details(u64), Back
-    Episodes(u64), Episode(u64), Provider(u64), Quality
+    Episodes(u64), Episode(u64), Provider(u64), Quality, Review(u64), Prepare(u64), Decline
 }
 
 fn public_endpoint(endpoint: str) -> bool {
@@ -140,6 +141,7 @@ fn open_manifest(mut s: State, input: str) needs { MediaHost, WorkerHost, std.sy
 }
 
 fn reset_selection(mut s: State) {
+    s.hub.provider.service = ServiceChoice {}
     s.hub.provider.imdb = ""
     s.hub.provider.title = ""
     s.hub.provider.details = ""
@@ -282,12 +284,20 @@ fn provider_action(mut s: State, move op: ProviderOp) needs { std.sys.Env, std.s
             discover_cancel(mut s)
             s.hub.provider.video = s.hub.provider.episodes[i].id.clone()
             s.hub.provider.episode = s.hub.provider.episodes[i].name.clone()
+            s.hub.provider.service = ServiceChoice {}
             s.hub.streams.clear()
             s.hub.provider.provider = ""
         }
         .Provider(i) => if i < s.prefs.addons.len() {
             let addon = s.prefs.addons[i].clone()
             select_provider(mut s, addon)
+        }
+        .Review(i) => service_review(mut s, i)
+        .Prepare(i) => if service_request(s, i) is .Some(req) { discover_start(mut s, move req) }
+        .Decline => {
+            if s.hub.provider.job == "service" { discover_cancel(mut s) }
+            s.hub.provider.service = ServiceChoice {}
+            s.hub.stream_page = 0
         }
         .Quality => {
             s.hub.provider.resolution = (s.hub.provider.resolution + 1) % 4

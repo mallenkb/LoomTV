@@ -56,8 +56,9 @@ priv fn server_folder() -> str needs { ServerHost } {
     }
 }
 
-fn server_poll(mut s: State) -> bool needs { ServerHost, std.sys.Fs, std.sys.Env } {
+fn server_poll(mut s: State) -> bool needs { ServerHost, Platform, std.sys.Fs, std.sys.Env } {
     let changed = receive_catalog(mut s)
+    if s.server_catalog.links.len() != 0 && poll_link_sync(mut s, Platform.monotonic_ms()) { changed = true }
     let code = ServerHost.poll()
     if code == s.server_code && s.server_root != "" { return changed }
     s.server_root = server_folder()

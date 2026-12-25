@@ -44,7 +44,7 @@ fn toggle_artwork_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
 
 fn detail_toolbar(s: State, i: u64, mut v: ui.View<Msg>) {
     if i >= s.items.len() || s.locked { return }
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     let back_text = !s.detail_scrolled && !compact_detail(mut v)
     let expanded = !s.detail_scrolled && v.width() > 1180.0
     let amount = v.spring("detail-label", if expanded { 1.0 } else { 0.0 }, ui.motion.SWIFT)
@@ -113,7 +113,7 @@ fn detail_toolbar(s: State, i: u64, mut v: ui.View<Msg>) {
 fn artwork_menu(s: State, mut v: ui.View<Msg>) {
     let .Some(i) = s.detail else { return }
     if !s.hero_more || i >= s.items.len() || s.locked || s.prefs.child || details_modal_open(s) { return }
-    let right = frame_inset(mut v)
+    let right = frame_inset(s, mut v)
     let reveal = if std.os.target() is .MacOs { "Reveal in Finder" } else if std.os.target() is .Windows { "Show in Explorer" } else { "Show in File Manager" }
     let names = ["Update Metadata", "Update description", "Choose poster image", "Choose background image", "Choose logo image", if updating_title(s, i) { "Refreshing missing…" } else { "Refresh Missing" }, reveal]
     let icons = ["refresh-cw", "file-text", "image", "panels-top-left", "type", "refresh-cw", "folder-open"]

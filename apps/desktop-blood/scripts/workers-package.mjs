@@ -39,6 +39,7 @@ export const shared = [
   ...['anilist', 'cinemeta', 'fanart', 'jikan', 'omdb', 'providerRatings', 'tmdb', 'tvdb', 'tvmaze']
     .map(name => `main/metadata/${name}.ts`),
   // Live TV and Discover
+  'main/stremioServiceClient.ts',
   'main/safeFetch.ts', 'main/observability.ts', 'main/ffmpegGovernor.ts', 'main/scanning/scanMetrics.ts',
   'main/iptv/m3uPlaylist.ts', 'main/iptv/xmltvGuide.ts', 'main/iptv/iptvStreamHealth.ts',
   'shared/iptvSearch.ts', 'shared/iptvLogoUrl.ts', 'shared/iptvChannelName.ts',

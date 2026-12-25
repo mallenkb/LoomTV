@@ -72,6 +72,7 @@ test "local M3U groups, favorites and failed imports preserve the previous list"
     assert s.hub.guide.groups.len() == 2
     assert s.hub.guide.groups[0] == "Audio"
     s.prefs.channel_favorites.push("Music")
+    assert migrate_channel_marks(mut s)
     assert channel_favorite(s, 1)
     import_channels(mut s, "not a playlist")
     assert s.hub.channels.len() == 2 && s.status != ""

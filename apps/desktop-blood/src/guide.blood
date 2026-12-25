@@ -8,6 +8,7 @@ struct Guide {
     group_page: u64 = 0
     showing: bool = false
     remote: bool = false
+    remote_key: u64 = 0
     sort: u64 = 0
     order: Vec<u64> = []
     lineup: Vec<u64> = []
@@ -46,29 +47,84 @@ const CHANNEL_HISTORY_LIMIT: u64 = 100
 // identifier survives renames and rotating stream tokens. Some feeds omit it.
 fn channel_key(s: State, i: u64) -> u64 { station_key(s.hub, s.prefs, i) }
 
-fn station_key(hub: MediaHub, prefs: Preferences, i: u64) -> u64 {
-    let entry = hub.channels[i]
-    let source = if hub.guide.remote { 1u64 } else { std.hash.wyhash(prefs.playlist, 2) }
-    if live_index(prefs, hub.live.source) is .Some(index) {
-        let saved = prefs.live_sources[index]
-        source = if saved.path != "" { std.hash.wyhash(saved.path, 2) } else { std.hash.wyhash(saved.id, 3) }
-        // A guide key can cover several regional stations. Keep the original
-        // playlist identity for old file favorites and the worker key for URLs.
-        if saved.path != "" && entry.station != "" { return std.hash.wyhash(entry.station, source) }
-        if saved.path == "" && entry.key != "" { return std.hash.wyhash(entry.key, source) }
-    }
+priv fn station_identity(entry: HubEntry, source: u64) -> u64 {
+    if entry.station != "" { return std.hash.wyhash(entry.station, source) }
     if entry.id != "" { return std.hash.wyhash(entry.id, source) }
     std.hash.wyhash(std.text.lower(entry.name.trim()), std.hash.wyhash(entry.info, source))
+}
+
+fn station_key(hub: MediaHub, prefs: Preferences, i: u64) -> u64 {
+    let entry = hub.channels[i]
+    if hub.guide.remote { return station_identity(entry, hub.guide.remote_key) }
+    if hub.live.source != "" {
+        // Both URL and file sources have permanent IDs. The worker key
+        // distinguishes duplicate TVG IDs and stations sharing a guide.
+        let source = std.hash.wyhash(hub.live.source, 3)
+        if entry.key != "" { return std.hash.wyhash(entry.key, source) }
+        return station_identity(entry, source)
+    }
+    station_identity(entry, std.hash.wyhash(prefs.playlist, 2))
+}
+
+// Transfer a legacy mark once, to the first loaded list with one unambiguous
+// match. Older imports stored bare names, a file path hash, or a shared URL
+// scope. Never treat a display name as a station key in the current list.
+fn migrate_channel_marks(mut s: State) -> bool {
+    if s.prefs.channel_favorites.len() == 0 && s.prefs.recent_channels.len() == 0 { return false }
+    let old: Option<u64> = if s.hub.guide.remote { .Some(1u64) }
+        else if live_index(s.prefs, s.hub.live.source) is .Some(index) && s.prefs.live_sources[index].path != "" {
+            .Some(std.hash.wyhash(s.prefs.live_sources[index].path, 2))
+        } else { .None }
+    let bare = false
+    for mark in s.prefs.channel_favorites {
+        if !mark.starts_with("station:") { bare = true; break }
+    }
+    if !bare && old is .None { return false }
+    let names = Map.new<str, u64>()
+    let keys = Map.new<u64, u64>()
+    let count = s.hub.channels.len()
+    for i in 0..count {
+        let entry = s.hub.channels[i]
+        if bare && !entry.name.starts_with("station:") {
+            let ambiguous = names.contains(entry.name)
+            names.insert(entry.name.clone(), if ambiguous { count } else { i })
+        }
+        if old is .Some(seed) {
+            let key = station_identity(entry, seed)
+            let ambiguous = keys.contains(key)
+            keys.insert(key, if ambiguous { count } else { i })
+        }
+    }
+    let changed = false
+    for pos in 0..s.prefs.channel_favorites.len() {
+        let mark = s.prefs.channel_favorites[pos].clone()
+        let i = if mark.starts_with("station:") {
+            let key = std.num.parse_u64(mark[8..]) ?? 0
+            if mark == "station:$key" { keys.get_cloned(key) ?? count } else { count }
+        } else { names.get_cloned(mark) ?? count }
+        if i < count {
+            let scoped = channel_star(s, i)
+            s.prefs.channel_favorites[pos] = move scoped
+            changed = true
+        }
+    }
+    for pos in 0..s.prefs.recent_channels.len() {
+        let i = keys.get_cloned(s.prefs.recent_channels[pos]) ?? count
+        if i < count {
+            let scoped = channel_key(s, i)
+            s.prefs.recent_channels[pos] = scoped
+            changed = true
+        }
+    }
+    changed
 }
 
 fn channel_star(s: State, i: u64) -> str { "station:${channel_key(s, i)}" }
 
 fn toggle_channel_star(mut s: State, i: u64) {
     let key = channel_star(s, i)
-    let name = s.hub.channels[i].name
     let before = s.prefs.channel_favorites.len()
-    // Existing profiles stored display names. Remove that old mark on toggle.
-    s.prefs.channel_favorites.retain(|x: str| -> bool { x != key && x != name })
+    s.prefs.channel_favorites.retain(|x: str| -> bool { x != key })
     if s.prefs.channel_favorites.len() == before { s.prefs.channel_favorites.push(move key) }
     if s.hub.favorites && s.hub.channel_page >= 20 {
         let remaining = matching_channels(s)
@@ -278,7 +334,7 @@ fn guide_action(mut s: State, move op: GuideOp) needs { std.sys.Fs, std.sys.Env,
             let path = s.prefs.playlists[i].clone()
             let text = media_text(2, path)
             import_channels(mut s, text)
-            if s.status == "" { s.prefs.playlist = move path; persist(mut s) }
+            if s.status == "" { s.prefs.playlist = move path; let _ = migrate_channel_marks(mut s); persist(mut s) }
         }
         .Remove(i) => if i < s.prefs.playlists.len() {
             if s.prefs.playlists[i] == s.prefs.playlist {

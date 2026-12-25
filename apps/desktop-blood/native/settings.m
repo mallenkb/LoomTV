@@ -3,17 +3,10 @@
 #import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 
+#import "updates.h"
+
 void loom_settings_updates(void) {
-    @autoreleasepool {
-        if (!LoomCanPresentForm()) return;
-        NSURL *releases = [NSURL URLWithString:@"https://github.com/mallenkb/LoomTV/releases"];
-        if (![NSWorkspace.sharedWorkspace openURL:releases]) {
-            NSAlert *alert = [NSAlert new];
-            alert.messageText = @"Could not open LoomTV releases in your browser.";
-            alert.informativeText = releases.absoluteString;
-            [alert runModal];
-        }
-    }
+    @autoreleasepool { LoomCheckForUpdates(); }
 }
 
 // Keep native entry and file panels on the window's event thread. Blood owns

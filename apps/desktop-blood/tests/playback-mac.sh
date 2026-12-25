@@ -49,9 +49,22 @@ CFG
 /usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -config "$tmp/tls.cnf" \
   -keyout "$tmp/other-key.pem" -out "$tmp/other.pem" 2>>"$tmp/openssl.log"
 
+# Exercise the bundled range reader and the real libmpv callback. The only
+# available bytes are the generated video. No Stremio process or peers.
+xcrun clang -fobjc-arc -framework Foundation tests/player-service.m -o "$tmp/reader"
+"$tmp/reader"
+probe="$tmp/Probe.app/Contents"
+worker="$probe/Resources/Server/workers"
+mkdir -p "$probe/MacOS" "$probe/Helpers" "$worker"
+ln -s "$app/Helpers/loom-node" "$probe/Helpers/loom-node"
+ln -s "$app/Resources/Server/workers/stremio-file.mjs" "$worker/range.mjs"
+cp tests/service-fixture.mjs "$worker/stremio-file.mjs"
+plutil -create xml1 "$probe/Info.plist"
+plutil -insert CFBundleExecutable -string probe "$probe/Info.plist"
+plutil -insert CFBundlePackageType -string APPL "$probe/Info.plist"
 xcrun clang -std=c17 -fobjc-arc -Wno-deprecated-declarations -I native/mpv-headers -framework AppKit \
   -framework CoreImage -framework QuartzCore -framework OpenGL -framework IOKit -framework MediaPlayer -framework CoreMedia \
-  -framework AVFoundation tests/playback-mac.m -o "$tmp/probe"
+  -framework AVFoundation tests/playback-mac.m -o "$probe/MacOS/probe"
 cd "$tmp"
 # Use the kernel's ephemeral port allocation. The handler can serve only the
 # fixture assets, never directory listings, test binaries or private keys.
@@ -88,6 +101,7 @@ if answer != {'matched': True, 'ms': 1250}:
     raise SystemExit('Packaged subtitle worker did not detect the synthetic offset')
 
 files = {'/index.m3u8': (Path('index.m3u8').read_bytes(), 'application/vnd.apple.mpegurl')}
+files['/stream?sample=1'] = files['/index.m3u8']
 for clip in Path('.').glob('clip-*.ts'):
     files['/' + clip.name] = (clip.read_bytes(), 'video/mp2t')
 requested = set()
@@ -144,7 +158,7 @@ with loopback() as server, loopback() as trap, loopback() as other:
         worker.start()
     try:
         url = f'https://127.0.0.1:{server.server_port}/index.m3u8'
-        result = subprocess.run(['./probe', sys.argv[1], url, str(Path('fixture.pem').resolve()),
+        result = subprocess.run(['./Probe.app/Contents/MacOS/probe', sys.argv[1], url, str(Path('fixture.pem').resolve()),
                                  str(Path('other.pem').resolve()), str(answer['ms'])], timeout=45)
         if result.returncode:
             raise SystemExit(1)
@@ -152,7 +166,7 @@ with loopback() as server, loopback() as trap, loopback() as other:
             raise SystemExit('Unexpected request to untrusted server')
         if plaintext:
             raise SystemExit('Unexpected HTTP request')
-        if not {'/index.m3u8', '/clip-00.ts', '/clip-01.ts', '/local.m3u8', '/cleartext.m3u8',
+        if not {'/index.m3u8', '/stream?sample=1', '/clip-00.ts', '/clip-01.ts', '/local.m3u8', '/cleartext.m3u8',
                 '/downgrade.m3u8', '/redirect.ts', '/untrusted.m3u8'} <= requested:
             raise SystemExit('Incomplete HLS fixture requests')
     finally:

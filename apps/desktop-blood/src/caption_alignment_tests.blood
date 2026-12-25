@@ -107,3 +107,51 @@ test "auto-sync is clickable and disappears without a reference" {
     assert scene.rect_of(key) is .None
     assert scene.rect_of(controls.child("Timing").child("slider").child("action")) is .Some(_)
 }
+
+test "alignment prefers embedded text then an eligible loaded sibling then selected audio" {
+    let s = alignment_fixture()
+    let folder = std.path.parent(s.playing) ?? ""
+    let sibling = std.path.join(folder, "episode.en.srt")
+    s.player.audio[0].selected = true
+    s.player.subtitles.push(PlaybackTrack { id: 110, name: "Reference", file: sibling.clone(), external: true, selected: false })
+    let .Some(embedded) = alignment_request(s) else { assert false; return }
+    assert embedded.kind == "embedded" && embedded.reference == 5
+    s.player.subtitles[6].forced = true
+    let .Some(text) = alignment_request(s) else { assert false; return }
+    assert text.kind == "sidecar" && text.reference_file == sibling && text.reference_id == 110
+    s.player.alignment.request = .Some(move text)
+    s.player.alignment.generation = s.generation
+    s.player.alignment.track = 5
+    assert current_alignment(s)
+    s.player.subtitles[7].file = s.player.subtitles[1].file.clone()
+    assert !current_alignment(s)
+    let .Some(audio) = alignment_request(s) else { assert false; return }
+    assert audio.kind == "audio" && audio.reference == 0 && audio.reference_id == 1
+    s.player.alignment.request = .Some(move audio)
+    assert current_alignment(s)
+    s.player.audio_delay = 250
+    assert !current_alignment(s)
+    s.player.audio_delay = 0
+    s.prefs.child = true
+    assert !current_alignment(s) && alignment_request(s) is .None
+    s.prefs.child = false
+    s.player.audio[0].selected = false
+    assert !current_alignment(s) && alignment_request(s) is .None
+}
+
+test "audio alignment counts embedded audio tracks only and refuses unsafe sources" {
+    let s = alignment_fixture()
+    s.player.subtitles[6].forced = true
+    s.player.audio.push(PlaybackTrack { id: 8, name: "External", selected: false, external: true })
+    s.player.audio.push(PlaybackTrack { id: 14, name: "Audio", selected: true })
+    let .Some(audio) = alignment_request(s) else { assert false; return }
+    assert audio.kind == "audio" && audio.reference == 1 && audio.reference_id == 14
+    s.player.audio[2].title = "Director commentary"
+    assert alignment_request(s) is .None
+    s.player.audio[2].title = ""
+    s.player.audio[2].external = true
+    assert alignment_request(s) is .None
+    s.player.audio[2].external = false
+    s.player.subtitles[1].file = "https://example.invalid/remote.srt"
+    assert alignment_request(s) is .None
+}

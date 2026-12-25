@@ -75,7 +75,11 @@ async function mask(name, index) {
   const pixels = name === 'television-placeholder'
     ? await scaled.flatten({ background: '#000' }).extractChannel('blue').linear(0.8).raw().toBuffer()
     : await scaled.ensureAlpha().extractChannel('alpha').raw().toBuffer();
-  const alpha = pixels.map(a => Math.round(a / 17));
+  // The TV stores luminance in the alpha mask. Convert its grey levels
+  // to linear coverage before the GPU blends the mask over the dark tile.
+  const alpha = name === 'television-placeholder'
+    ? pixels.map(a => Math.round(15 * Math.pow((a / 255 + 0.055) / 1.055, 2.4)))
+    : pixels.map(a => Math.round(a / 17));
   if (alpha.length !== side * side || !alpha.some(Boolean)) throw new Error('Empty icon ' + name);
   let runs = '';
   for (let i = 0; i < alpha.length;) {

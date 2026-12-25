@@ -90,7 +90,7 @@ fn photos_panel(s: State, mut v: ui.View<Msg>) {
     }
     let hint = type_style(mut v, 13.0, muted(), false)
     v.text("hint", "Select a photo to preview it.", hint)
-    let size = catalog_width(mut v)
+    let size = catalog_width(s, mut v)
     let cols: u64 = if size >= 820.0 { 6 } else { 3 }
     let width = (size - (cols - 1).to_f32() * 10.0) / cols.to_f32()
     for start in offset..end {
@@ -160,6 +160,7 @@ fn discover_panel(s: State, mut v: ui.View<Msg>) {
     if discover_busy(s) {
         let label = if s.hub.provider.job == "review" { "Checking add-on…" }
             else if s.hub.provider.job == "install" { "Installing add-on…" }
+            else if s.hub.provider.job == "service" { "Looking for video files…" }
             else if s.hub.provider.job == "sources" { "Finding streams…" }
             else if s.hub.provider.job == "detail" { "Loading details…" }
             else { "Loading titles…" }

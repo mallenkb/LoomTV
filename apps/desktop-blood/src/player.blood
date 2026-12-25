@@ -143,11 +143,17 @@ pub fn player_stream(mut p: PlayerState, url: str, prefs: Preferences) -> str ne
     launch_player(mut p, url, 0, 1, prefs)
 }
 
+fn player_service(mut p: PlayerState, uri: str, prefs: Preferences) -> str needs { Player } {
+    if prefs.child || !uri.starts_with("loomservice://") { return "Choose a Stremio Service file." }
+    launch_player(mut p, uri, 0, 2, prefs)
+}
+
 priv fn launch_player(mut p: PlayerState, path: str, resume_ms: u64, network: u64, prefs: Preferences) -> str needs { Player } {
     player_stop(mut p)
     p = new_player()
     let status = Player.open(network)
     p.embedded = status == 3
+    if network == 2 && !p.embedded { Player.close(); return "Stremio Service requires the embedded player." }
     if status == 1 { return "Install mpv to play local videos." }
     if status != 0 && !p.embedded { return "Could not start mpv." }
 

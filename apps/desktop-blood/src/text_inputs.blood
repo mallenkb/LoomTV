@@ -14,7 +14,7 @@ fn text_input(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.S
     let style = v.style(ui.Style {
         bg: .Some(bg), hover_bg: .Some(if plain { bg } else { ui.Color.from_rgb(0x171719, 1.0) }),
         pressed_bg: .Some(bg), color: .Some(if value != "" { ink() } else if plain && height >= 42.0 { ui.Color.from_rgb(0x747476, 1.0) } else { muted() }),
-        font: ui.Font.sized(if height >= 42.0 || plain { 15.0 } else { 14.0 }, ui.FACE_REGULAR),
+        font: ui.Font.sized(if height >= 42.0 { 15.0 } else { 14.0 }, ui.FACE_REGULAR),
         pad: ui.Insets.xy(inset, (height - 20.0) / 2.0), radius,
         border: if plain { .None } else { .Some(ui.Color.from_rgb(0x2c2c2e, 1.0)) },
         border_w: if plain { 0.0 } else { 1.0 }, focus_for: v.scope_id().child(key)

@@ -98,8 +98,8 @@ fn record_season(mut counts: Map<str, u64>, mut seen: Map<str, bool>, item: Medi
     counts.insert(move series, count + 1)
 }
 
-fn catalog_width(mut v: ui.View<Msg>) -> f32 {
-    let w = v.width() - sidebar_width(mut v) - 2.0 * frame_inset(mut v)
+fn catalog_width(s: State, mut v: ui.View<Msg>) -> f32 {
+    let w = v.width() - sidebar_width(s) - 2.0 * frame_inset(s, mut v)
     if w < 104.0 { 104.0 } else { w }
 }
 
@@ -324,7 +324,7 @@ priv fn rail_arrow(s: State, page: Page, right: bool, enabled: bool, offset: u64
 
 fn shelf(s: State, title: str, items: Vec<u64>, destination: Page, skip: u64, mut v: ui.View<Msg>) {
     if items.len() <= skip { return }
-    let w = catalog_width(mut v)
+    let w = catalog_width(s, mut v)
     let card: f32 = (if destination == .History { 280.0 } else { 200.0 }) * poster_scale(s)
     let gap = rail_gap(s)
     let count = items.len() - skip
@@ -378,7 +378,7 @@ fn home_shelves(s: State, mut v: ui.View<Msg>) {
     if s.results.len() == 0 { empty_library(s, mut v); return }
     let classic = s.prefs.layout.classic_home
     if !classic && s.browse.featured is .Some(i) { feature(s, i, false, mut v) }
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     let spacing: f32 = if classic { 32.0 } else { 40.0 }
     let top: f32 = if classic { 96.0 } else { 28.0 }
     v.col("rails", ui.Box { gap: spacing * grid_spacing(s), pad: ui.Insets { top, left: inset, right: inset, bottom: 40.0 } }) { mut v =>
@@ -399,7 +399,7 @@ fn home_shelves(s: State, mut v: ui.View<Msg>) {
 
 fn library_grid(s: State, mut v: ui.View<Msg>) {
     if s.results.len() == 0 { empty_library(s, mut v); return }
-    let w = catalog_width(mut v)
+    let w = catalog_width(s, mut v)
     let grid = poster_grid(w, poster_scale(s), grid_spacing(s))
     let cols = grid.columns
     let width = grid.cell

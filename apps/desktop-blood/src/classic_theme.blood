@@ -1,8 +1,21 @@
 namespace loom
 
-// The desktop keeps its dark navigation rail, player, art overlays and dialogs.
+// The Classic rail styles itself. Preserve the player, artwork and dialogs.
 // Re-intern each changed style for its node, since other subtrees can share
 // exactly the same white text slot as a heading on the light surface.
+fn classic_light(s: State) -> bool {
+    s.prefs.layout.classic_home && s.prefs.layout.light_mode && s.playing == ""
+}
+
+// Floating controls are outside the body palette pass. Pick the dark
+// version directly so the icon is legible over the light panel.
+fn chrome_icon(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32, light: bool) {
+    let i = ICON_COUNT + glyph_index(name)
+    if light && i < s.posters.icons.len() && !s.posters.icons[i].is_none() {
+        v.image(key, ui.Size { w: size, h: size }, s.posters.icons[i])
+    } else { glyph(s, mut v, key, name, size) }
+}
+
 priv fn neutral_tone(c: ui.Color) -> bool {
     let high = std.num.max<f32>(c.r, std.num.max<f32>(c.g, c.b))
     let low = std.num.min<f32>(c.r, std.num.min<f32>(c.g, c.b))
@@ -12,14 +25,14 @@ priv fn neutral_tone(c: ui.Color) -> bool {
 priv fn classic_ink(color: Option<ui.Color>) -> Option<ui.Color> {
     let .Some(c) = color else { return .None }
     if !neutral_tone(c) || c.a == 0.0 { return color }
-    if c.a < 0.8 || (c.g > 0.12 && c.g < 0.75) { return .Some(ui.Color.from_rgb(0x505660, 1.0)) }
-    .Some(ui.Color.from_rgb(0x191b20, 1.0))
+    if c.a < 0.8 || (c.g > 0.12 && c.g < 0.75) { return .Some(ui.Color.from_rgb(0x525252, 1.0)) }
+    .Some(ui.Color.from_rgb(0x171717, 1.0))
 }
 
 priv fn classic_fill(color: Option<ui.Color>, edge: bool) -> Option<ui.Color> {
     let .Some(c) = color else { return .None }
     if !neutral_tone(c) || c.a == 0.0 { return color }
-    if edge { return .Some(ui.Color.from_rgb(0xd5d8de, 1.0)) }
+    if edge { return .Some(ui.Color.from_rgb(0xe5e5e5, 1.0)) }
     if c.a < 0.75 { return .Some(ui.Color.from_rgb(0x182030, 0.10)) }
     if c.g > 0.75 { return .Some(ui.Color.from_rgb(0xcbd2dd, 1.0)) }
     if c.g < 0.004 { return .Some(ui.Color.from_rgb(0xe9ecf1, 1.0)) }
@@ -36,7 +49,7 @@ priv fn classic_keep(d: ui.engine.Decl, i: u64, style: ui.Style) -> bool {
 }
 
 fn apply_classic_theme(s: State, mut v: ui.View<Msg>) {
-    if !s.prefs.layout.classic_home || !s.prefs.layout.light_mode || s.playing != "" { return }
+    if !classic_light(s) { return }
     let body = ui.key("loom").child("stage").child("desktop").child("body")
     let .Some(node) = v.decl.find(body) else { return }
     let start = node.to_u64()
@@ -59,7 +72,7 @@ fn apply_classic_theme(s: State, mut v: ui.View<Msg>) {
         }
         if i != start && v.decl.style[i] == 0 { continue }
         let style = ui.Style {
-            bg: if i == start { .Some(ui.Color.from_rgb(0xf4f5f7, 1.0)) }
+            bg: if i == start { .Some(ui.Color.from_rgb(0xf5f5f5, 1.0)) }
                 else { classic_fill(original.bg, false) },
             hover_bg: classic_fill(original.hover_bg, false), pressed_bg: classic_fill(original.pressed_bg, false),
             border: classic_fill(original.border, true), hover_border: classic_fill(original.hover_border, true),

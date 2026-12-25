@@ -178,3 +178,76 @@ test('alignment rejects URLs, relative paths, symlinked tracks and invalid strea
     assert.equal(result.stderr, '');
   }
 });
+
+test('auto-sync uses a second local subtitle or selected audio with no embedded text', async () => {
+  const ffmpeg = process.env.FFMPEG_PATH || (process.platform === 'darwin'
+    ? join(import.meta.dirname, '../../out/LoomTV Blood.app/Contents/Resources/ffmpeg/mac/ffmpeg') : 'ffmpeg');
+  const dir = join(root, 'local-alignment');
+  mkdirSync(dir);
+  const source = join(dir, 'episode.srt');
+  const other = join(dir, 'episode.en.vtt');
+  const video = join(dir, 'episode.mkv');
+  const pcm = join(dir, 'test.pcm');
+  const starts = [12.7, 16.4, 21.2, 32.4, 35.3, 42.8, 51.0, 55.9, 62.7, 74.8, 81.5, 93.1];
+  const wave = times => {
+    const samples = Buffer.alloc(100 * 8000 * 2);
+    for (const time of times) {
+      for (let i = 0; i < 8000; i++) {
+        const level = (i % 1500 < 1100) ? 9000 : 3500;
+        const value = Math.sin(i * 0.19) + 0.4 * Math.sin(i * 0.39);
+        samples.writeInt16LE(Math.round(level * value), 2 * (Math.round(time * 8000) + i));
+      }
+    }
+    return samples;
+  };
+  const stamp = t => new Date(Math.round(t * 1000)).toISOString().slice(11, 23);
+  const lines = (times, delta = 0) => times.map((start, i) =>
+    `${i + 1}\n${stamp(start + delta)} --> ${stamp(start + delta + 1.3)}\nUnique spoken line ${i}.\n`).join('\n');
+  const writeSource = delta => writeFileSync(source, lines(starts, delta).replace(/\./g, ','));
+  writeFileSync(other, 'WEBVTT\n\n' + lines(starts));
+  writeFileSync(pcm, wave(starts));
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=16x16:r=1:d=100',
+    '-f', 'lavfi', '-i', 'anullsrc=r=8000:cl=mono:d=100', '-f', 's16le', '-ar', '8000', '-ac', '1', '-i', pcm,
+    '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', video],
+    { windowsHide: true, timeout: 15000 });
+  function request(kind, reference, reference_file = '', audio_delay = 0) {
+    const input = JSON.stringify({ operation: 'align', video, source, kind, reference, reference_file, audio_delay });
+    const result = spawnSync(process.execPath, [worker], {
+      env: { ...process.env, FFMPEG_PATH: ffmpeg }, input, windowsHide: true, timeout: 15000, encoding: 'utf8',
+    });
+    assert.equal(result.stderr, '');
+    if (result.status === 1 && result.stdout === '') return null;
+    assert.equal(result.status, 0);
+    return JSON.parse(result.stdout);
+  }
+  writeSource(-1.25);
+  assert.deepEqual(request('sidecar', 0, other), { matched: true, ms: 1250 });
+  assert.deepEqual(request('audio', 1), { matched: true, ms: 1250 });
+  assert.deepEqual(request('audio', 1, '', 250), { matched: true, ms: 1500 });
+  assert.equal(request('audio', 1, '', 5010), null);
+  assert.deepEqual(request('audio', 0), { matched: false, ms: 0 });
+  writeSource(0.73);
+  assert.deepEqual(request('audio', 1), { matched: true, ms: -730 });
+  writeSource(0);
+  assert.deepEqual(request('audio', 1), { matched: true, ms: 0 });
+  writeSource(-10.3);
+  assert.deepEqual(request('audio', 1), { matched: false, ms: 0 });
+  assert.equal(request('sidecar', 0, source), null);
+  assert.equal(request('sidecar', 0, 'https://example.invalid/track.srt'), null);
+  assert.equal(request('local', 0), null);
+  const outside = join(root, 'outside.srt');
+  writeFileSync(outside, lines(starts));
+  assert.equal(request('sidecar', 0, outside), null);
+  if (process.platform !== 'win32') {
+    const linked = join(dir, 'link.vtt');
+    symlinkSync(other, linked);
+    assert.equal(request('sidecar', 0, linked), null);
+  }
+  // Repeated rhythms yield competing offsets. Do not guess a delay.
+  const { audioDelay } = await import('./captions-audio.mjs');
+  const periodic = starts.map((_, i) => i * 7 + 10);
+  const cues = times => times.map(start => ({ start, end: start + 1.3, text: 'Dialogue' }));
+  assert.equal(audioDelay(cues(periodic), wave(periodic)), null);
+  assert.equal(audioDelay(cues(starts.slice(0, 8)), wave(starts)), null);
+  assert.equal(audioDelay(cues(starts), wave(starts.map((t, i) => t + (i % 2) * 0.65))), null);
+});

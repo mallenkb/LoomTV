@@ -17,6 +17,9 @@ pub extern service MediaHost {
 }
 
 struct HubEntry {
+    hash: str = ""
+    file: u64 = 0
+    size: u64 = 0
     station: str = ""
     key: str = ""
     text: str = ""
@@ -82,7 +85,7 @@ enum MediaOp {
     Addon(ProviderOp), Guide(GuideOp)
     Photos, ClearPhotos, Show(u64), PhotoPage(u64)
     Local, Remote, Direct, Channel(u64), Star(u64), Favorites, Channels(u64), Filter(str)
-    Catalog(str), Search(str), Manifest, Browse(u64), Results(u64), Select(u64), Stream(u64)
+    Catalog(str), Search(str), Manifest, Browse(u64), Results(u64), Select(u64), Stream(u64), ServiceFile(u64)
     StreamPage(u64), CatalogPage(u64), DownloadPage(u64)
     Download, Save(u64), Cancel, File(u64), Reveal(u64), Forget(u64), CancelFeed
 }
@@ -178,7 +181,8 @@ fn import_channel_list(mut s: State, text: str, source: str) {
     }
     if channels.len() == 0 { s.status = "No HTTPS channels found in the playlist."; return }
     s.status = ""
-    s.hub.guide = Guide { remote: source != "" }
+    s.hub.live.source = ""
+    s.hub.guide = Guide { remote: source != "", remote_key: std.hash.wyhash(source, 4) }
     s.hub.channels = move channels
     index_channels(mut s.hub)
     s.hub.filter = ""
@@ -318,6 +322,7 @@ fn media_poll(mut s: State) -> bool needs { MediaHost, std.sys.Env, std.sys.Fs }
                 let text = media_text(0, "")
                 if purpose == 1 {
                     import_channel_list(mut s, text, source)
+                    if s.status == "" && migrate_channel_marks(mut s) { persist(mut s) }
                 }
                 else if purpose == 6 { import_schedule(mut s, text) }
                 else if purpose == 7 || purpose == 8 { archive_response(mut s, text, purpose) }
@@ -360,6 +365,10 @@ fn launch_provider_stream(mut s: State, url: str, label: str, video: str, mut cm
     if !media_https(url) { s.status = "Choose a direct HTTPS stream."; return }
     finish(mut s)
     s.status = player_stream(mut s.player, url, s.prefs)
+    stream_ready(mut s, label, video, mut cmds)
+}
+
+priv fn stream_ready(mut s: State, label: str, video: str, mut cmds: ui.Cmds<Msg>) needs { Player, std.sys.Fs, std.sys.Env } {
     if s.status != "" { return }
     s.playing = "stream"
     if valid_subtitle_target(video) { s.player.subtitle_video = video.clone() }
@@ -522,7 +531,18 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
                 show_provider_title(mut s, i)
             }
         }
-        .Stream(i) => if i < s.hub.streams.len() {
+        .ServiceFile(i) => {
+            let uri = service_selection(s, i)
+            if uri == "" { return }
+            let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
+            let video = s.hub.provider.video.clone()
+            s.hub.provider.service = ServiceChoice {}
+            s.hub.stream_page = 0
+            finish(mut s)
+            s.status = player_service(mut s.player, uri, s.prefs)
+            stream_ready(mut s, label, video, mut cmds)
+        }
+        .Stream(i) => if i < s.hub.streams.len() && s.hub.streams[i].hash == "" {
             let url = s.hub.streams[i].url.clone()
             let label = "${s.hub.provider.title} ${s.hub.provider.episode}"
             let video = s.hub.provider.video.clone()
@@ -532,7 +552,7 @@ fn media_action(mut s: State, move op: MediaOp, mut cmds: ui.Cmds<Msg>)
             let url = media_input(3)
             start_transfer(mut s, url)
         }
-        .Save(i) => if i < s.hub.streams.len() {
+        .Save(i) => if i < s.hub.streams.len() && s.hub.streams[i].hash == "" {
             let url = s.hub.streams[i].url.clone()
             start_transfer(mut s, url)
         }
@@ -552,7 +572,7 @@ fn channel_favorite(s: State, i: u64) -> bool {
     if i >= s.hub.channels.len() { return false }
     let key = channel_star(s, i)
     for name in s.prefs.channel_favorites {
-        if name == key || name == s.hub.channels[i].name { return true }
+        if name == key { return true }
     }
     false
 }

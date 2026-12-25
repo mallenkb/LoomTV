@@ -215,7 +215,7 @@ priv fn ask(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env } {
     true
 }
 
-priv fn poll_answers(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env } {
+priv fn poll_answers(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sys.Env, std.sys.Fs } {
     if s.hub.live.asking == .Nothing { return ask(mut s) }
     let text = match worker_poll(SLOT_LIVE) { .Running => return false, .Failed => "", .Done(text) => move text }
     let asking = s.hub.live.asking
@@ -233,6 +233,7 @@ priv fn poll_answers(mut s: State) -> bool needs { WorkerHost, MediaHost, std.sy
             }
             let now = live_clock()
             apply_channels(mut s, move reply)
+            if migrate_channel_marks(mut s) { refresh_matches(mut s.hub, s.prefs); persist(mut s) }
             s.hub.live.loaded = move id
             s.hub.guide.now = now
             s.hub.live.want_states = true

@@ -1,10 +1,36 @@
 namespace loom
 
-// Modern desktop rail. The active item keeps its shape and contrast while
-// hovering another link. A single tab stop owns each icon and its label.
-fn sidebar_width(mut _v: ui.View<Msg>) -> f32 { 80.0 }
+priv fn classic_link(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selected: bool, move command: Msg) {
+    let light = s.prefs.layout.light_mode
+    let active = ui.Color.from_rgb(if light { 0x171717 } else { 0xfafafa }, 1.0)
+    let muted = ui.Color.from_rgb(if light { 0x525252 } else { 0xa3a3a3 }, 1.0)
+    let veil = if light { ui.Color.from_rgb(0x191716, 0.18) } else { white_overlay(0.10) }
+    let hot = v.hover_within(v.scope_id().child(label))
+    let phase = v.spring("ink-$label", if hot || selected { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let style = control_style(mut v, label, ui.Style {
+        radius: 8.0, bg: .Some(if selected { veil } else { ui.Color.clear() }),
+        hover_bg: .Some(veil), pressed_bg: .Some(veil), clip_children: true
+    })
+    let text = medium_text(mut v, 14.0, muted.mix_srgb(active, phase))
+    let size: f32 = if symbol == "search" || symbol == "refresh-cw" { 20.0 } else { 24.0 }
+    let index = glyph_index(symbol) + (if light { ICON_COUNT } else { 0u64 })
+    let tint = v.style(ui.Style { opacity: 0.65 + 0.35 * phase })
+    v.row(label, ui.Box { w: .Fixed(168.0), h: .Fixed(40.0), style, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if index < s.posters.icons.len() && !s.posters.icons[index].is_none() {
+            v.image_styled("icon", ui.Size { w: size, h: size }, s.posters.icons[index], tint)
+        } else { v.spacer("icon", .Fixed(size), .Fixed(size)) }
+        v.text_box("label", label, .Fill, .Fixed(20.0), text)
+    }
+    v.on_click(move command)
+    if label == "Search library" { v.on_input(|move _| .Pass) }
+    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
+}
 
 priv fn nav_button(s: State, mut v: ui.View<Msg>, label: str, symbol: str, selected: bool, move command: Msg) {
+    if s.prefs.layout.classic_home {
+        classic_link(s, mut v, label, symbol, selected, move command)
+        return
+    }
     let fill = white_overlay(0.10)
     let st = control_style(mut v, label, ui.Style {
         hover_bg: .Some(if selected { white_overlay(0.0) } else { fill }),
@@ -47,55 +73,80 @@ fn visible_category(s: State, page: Page) -> bool {
 }
 
 fn navigate(s: State, mut v: ui.View<Msg>) {
-    let width = sidebar_width(mut v)
-    let inset = ui.Insets { top: 44.0, bottom: 20.0 }
+    let width = sidebar_width(s)
+    let classic = s.prefs.layout.classic_home
+    let light = classic && s.prefs.layout.light_mode
     let child = s.prefs.child
-    v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, pad: inset, align: .Center, gap: 12.0 }) { mut v =>
+    let gap: f32 = if classic { 4.0 } else { 12.0 }
+    let top: f32 = if classic && !(std.os.target() is .MacOs) { 16.0 } else { 44.0 }
+    let inset = ui.Insets { top, bottom: if classic { 12.0 } else { 20.0 } }
+    let rail = v.style(ui.Style { bg: if !classic { .None } else { .Some(ui.Color.from_rgb(if light { 0xf5f5f5 } else { 0x050608 }, 1.0)) } })
+    v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, style: rail, pad: inset, align: .Center, gap }) { mut v =>
+        if classic {
+            let brand = s.posters.brand.image
+            v.row("brand", ui.Box { w: .Fixed(160.0), h: .Fixed(52.0), align: .Center, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+                if !brand.is_none() { v.image("logo", ui.Size { w: 115.0, h: 32.0 }, brand) }
+                else {
+                    let text = type_style(mut v, 22.0, if light { black() } else { ink() }, true)
+                    v.text("name", "LoomTV", text)
+                }
+            }
+            v.on_click(.Go(.Home))
+            v.describe(0u8, "LoomTV Home")
+        }
         v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
-            v.col("links", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                nav_button(s, mut v, "Search library", "search", false, .Commands(.Find))
+            v.col("links", ui.Box { align: .Center, gap }) { mut v =>
+                if !classic { nav_button(s, mut v, "Search library", "search", false, .Commands(.Find)) }
                 nav_link(s, .Home, "house", mut v)
-                if visible_category(s, .Anime) {
-                    nav_link(s, .Anime, "anime", mut v)
-                }
-                if visible_category(s, .Series) { nav_link(s, .Series, "series", mut v) }
-                if visible_category(s, .Movies) { nav_link(s, .Movies, "movie", mut v) }
-                if !child { nav_link(s, .Discover, "discover", mut v) }
-                nav_link(s, .Favorites, "bookmark", mut v)
-                let rule = v.style(ui.Style { bg: .Some(white_overlay(0.22)) })
-                v.row("divider", ui.Box { w: .Fixed(32.0), h: .Fixed(9.0), align: .Center }) { mut v =>
-                    v.rect("rule", ui.Box { style: rule, h: .Fixed(1.0) })
-                }
-                if child {
-                    nav_link(s, .History, "history", mut v)
-                } else {
-                    if s.prefs.live_sources.len() > 0 {
+                for id in sidebar_items(s) {
+                    if sidebar_hidden(s.prefs.layout, id) { continue }
+                    if id == "anime" { nav_link(s, .Anime, "anime", mut v) }
+                    else if id == "tv" { nav_link(s, .Series, "series", mut v) }
+                    else if id == "movies" { nav_link(s, .Movies, "movie", mut v) }
+                    else if id == "discover" { nav_link(s, .Discover, "discover", mut v) }
+                    else if id == "my-list" { nav_link(s, .Favorites, "bookmark", mut v) }
+                    else if id == "divider" {
+                        let rule = v.style(ui.Style { bg: .Some(if light { ui.Color.from_rgb(0xe1e1e1, 1.0) } else { white_overlay(0.22) }) })
+                        v.row("divider", ui.Box { w: .Fixed(if classic { 168.0 } else { 32.0 }), h: .Fixed(9.0), align: .Center }) { mut v =>
+                            v.rect("rule", ui.Box { style: rule, w: .Fill, h: .Fixed(1.0) })
+                        }
+                    } else if id == "history" { nav_link(s, .History, "history", mut v) }
+                    else if id == "photos" { nav_link(s, .Photos, "photos", mut v) }
+                    else if id == "downloads" { nav_link(s, .Downloads, "download", mut v) }
+                    else if id == "live" { nav_link(s, .Live, "radio", mut v) }
+                    else if id.starts_with("live:") {
                         for source in s.prefs.live_sources {
+                            if id != "live:${source.id}" { continue }
                             let active = s.page == .Live && s.hub.live.source == source.id
-                            v.col("source-${source.id}", ui.Box { w: .Fixed(48.0) }) { mut v =>
+                            v.col("source-${source.id}", ui.Box { w: .Fixed(if classic { 168.0 } else { 48.0 }) }) { mut v =>
                                 nav_button(s, mut v, live_name(source), live_source_glyph(source.icon), active,
                                     .MediaOp(.Live(.Open(source.id.clone()))))
                             }
                         }
-                    } else if s.page == .Live || s.hub.channels.len() > 0 || s.prefs.playlist != "" || s.prefs.playlists.len() > 0 {
-                        nav_link(s, .Live, "radio", mut v)
                     }
-                    if s.prefs.photo_root != "" || s.page == .Photos { nav_link(s, .Photos, "photos", mut v) }
-                    if s.prefs.downloads.len() > 0 || s.page == .Downloads { nav_link(s, .Downloads, "download", mut v) }
+                }
+                if classic {
+                    nav_button(s, mut v, "Search library", "search", false, .Commands(.Find))
+                    if !child { nav_link(s, .Settings, "settings", mut v) }
                 }
             }
         }
         if !child && s.scan.active {
             nav_button(s, mut v, "Refreshing library", "refresh-cw", false, .Refresh)
         }
-        let profile = control_style(mut v, "profile", ui.Style { radius: 24.0, hover_bg: .Some(white_overlay(0.08)) })
+        let profile = control_style(mut v, "profile", ui.Style { radius: if classic { 8.0 } else { 24.0 },
+            hover_bg: .Some(if light { ui.Color.from_rgb(0xe5e5e5, 1.0) } else { white_overlay(0.08) }) })
         let avatar = v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(if child { 0x207ce5 } else { 0xf97316 }, 1.0)), radius: 18.0,
             border: .Some(white_overlay(0.20)), border_w: 1.0
         })
-        v.row("profile", ui.Box { style: profile, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
+        v.row("profile", ui.Box { style: profile, w: .Fixed(if classic { 168.0 } else { 48.0 }), h: .Fixed(48.0), pad: ui.Insets.xy(if classic { 8.0 } else { 0.0 }, 0.0), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
             v.row("avatar", ui.Box { style: avatar, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
                 glyph(s, mut v, "smile", "smile", 24.0)
+            }
+            if classic {
+                let name = medium_text(mut v, 14.0, if light { black() } else { ink() })
+                v.text_box("name", s.prefs.profile, .Fill, .Fixed(20.0), name)
             }
         }
         v.on_click(.ProfileMenu)

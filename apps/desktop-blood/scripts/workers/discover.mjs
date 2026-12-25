@@ -1,3 +1,4 @@
+import { prepareFile } from './stremio-file.mjs';
 // Discover and Stremio add-ons. One command per run, see the switch at the end.
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -254,7 +255,8 @@ function describe(stream, addon) {
   const unit = { t: 1048576, g: 1024, m: 1 }[size?.[2][0].toLowerCase()] || 0;
   return {
     name: text(stream.name, 200) || 'Source', about: String(stream.description || '').split('\n').map(line => text(line, 200)).filter(Boolean).slice(0, 4),
-    kind: blocked ? 'blocked' : direct ? 'play' : stream.sourceKind === 'youtube' ? 'web' : stream.sourceKind === 'external' ? 'web' : 'blocked',
+    ...(stream.torrent ? { hash: stream.torrent.infoHash, file: (stream.torrent.fileIdx ?? -1) + 1 } : {}),
+    kind: blocked ? 'blocked' : stream.torrent ? 'service' : direct ? 'play' : stream.sourceKind === 'youtube' ? 'web' : stream.sourceKind === 'external' ? 'web' : 'blocked',
     url: blocked ? '' : stream.url || stream.externalUrl || (stream.ytId ? `https://www.youtube.com/watch?v=${stream.ytId}` : ''),
     host: stream.externalUrl ? new URL(stream.externalUrl).hostname : stream.ytId ? 'www.youtube.com' : '',
     headers: Object.entries(stream.requestHeaders || {}).map(([name, value]) => `${name}: ${value}`),
@@ -278,8 +280,8 @@ async function sources(input, deps) {
       const record = only(registry);
       if (!supports(record.manifest, 'stream', type, id)) { settled.set(addon.id, { id: addon.id, state: 'skip', sources: [] }); return; }
       const reply = await registry.fetchStreams(record.addonId, { type, videoId: id });
-      // Torrent sources are left out: this app has no torrent engine.
-      const streams = reply.sources.filter(stream => stream.sourceKind !== 'torrent' && stream.sourceKind !== 'peer-to-peer');
+      const streams = reply.sources.filter(stream => stream.sourceKind !== 'peer-to-peer' &&
+        (stream.sourceKind !== 'torrent' || (input.localService && stream.torrent)));
       settled.set(addon.id, { id: addon.id, state: 'ready', sources: streams.map(stream => describe(stream, addon)) });
     } catch (error) {
       settled.set(addon.id, { id: addon.id, state: 'error', offline: isOffline(error), sources: [] });
@@ -335,12 +337,13 @@ export async function handle(input, deps = {}) {
 // private manifest URLs and stream headers out of the returned profile data.
 export async function desktopJob(input, deps = {}) {
   const { cmd, kind, id, url } = input;
+  if (cmd === 'service') return prepareFile(input, deps.service);
   const type = kind === 'series' && cmd !== 'catalog' ? 'tv' : kind;
   // Public add-ons installed before profile IDs were added still work.
   const addon = url && cmd !== 'review' ? { id: id || digest(url).slice(0, 24), url, private: configured(url) } : undefined;
   const item = { type, id: input.title_id, title: input.title, imdb: input.imdb || undefined };
   const result = await handle({
-    ...input, do: cmd, type, item, addon, addons: addon ? [addon] : [], patient: true,
+    ...input, localService: process.platform === 'darwin', do: cmd, type, item, addon, addons: addon ? [addon] : [], patient: true,
     genres: input.genre ? [input.genre] : [],
   }, deps);
   if (result.error) return result;
@@ -372,9 +375,10 @@ export async function desktopJob(input, deps = {}) {
   if (cmd === 'sources') {
     const group = result.groups[0];
     if (!group || group.state === 'error') return { error: group?.offline ? 'offline' : 'This provider did not respond. Try again.' };
-    const rows = group.sources.filter(row => row.kind === 'play' && !row.headers.length)
+    const rows = group.sources.filter(row => ['play', 'service'].includes(row.kind) && !row.headers.length)
       .sort((a, b) => a.rank - b.rank || b.size - a.size)
-      .map(row => ({ name: row.name, info: row.about.join(' · '), url: row.url, kind: row.quality }));
+      .map(row => ({ name: row.name, info: row.about.join(' · '), kind: row.quality,
+        ...(row.kind === 'service' ? { hash: row.hash, file: row.file } : { url: row.url }) }));
     return { rows };
   }
   return result;

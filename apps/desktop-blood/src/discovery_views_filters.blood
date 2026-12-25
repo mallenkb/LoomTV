@@ -154,7 +154,7 @@ fn discover_cover_toggle(s: State, mut v: ui.View<Msg>) {
 }
 
 fn discover_filters(s: State, mut v: ui.View<Msg>) {
-    let width = catalog_width(mut v)
+    let width = catalog_width(s, mut v)
     let w = std.num.min<f32>(160.0, (width - 24.0) / 3.0)
     let menu = s.hub.discover_menu
     let kind = s.hub.discover_kind

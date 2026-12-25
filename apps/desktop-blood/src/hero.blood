@@ -7,8 +7,8 @@ fn hero_frame_height(viewport: f32, detail: bool) -> f32 {
 }
 
 // The desktop allows 10% of the 1440px content frame on either side.
-fn hero_art_width(viewport: f32) -> f32 {
-    std.num.min<f32>(1728.0, viewport - 80.0)
+fn hero_art_width(viewport: f32, rail: f32 = 80.0) -> f32 {
+    std.num.min<f32>(1728.0, viewport - rail)
 }
 
 fn hero_height(mut v: ui.View<Msg>) -> f32 { hero_frame_height(v.height(), false) }
@@ -320,7 +320,7 @@ priv fn hero_play(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     let small = hero_text(mut v, 11.0, ui.FACE_MEDIUM, fg.mix_srgb(bg, 0.26))
     let compact = detail && compact_detail(mut v)
     let width: f32 = if compact {
-        v.width() - sidebar_width(mut v) - 2.0*(frame_inset(mut v) + 24.0) - 64.0
+        v.width() - sidebar_width(s) - 2.0*(frame_inset(s, mut v) + 24.0) - 64.0
     } else if detail { 200.0 } else { 128.0 }
     let duration: u64 = 0
     if detail && resume > 0 {
@@ -370,7 +370,7 @@ fn current_heading(s: State) -> str {
 }
 
 priv fn home_copy(s: State, i: u64, inset: f32, reveal: f32, exiting: bool, mut v: ui.View<Msg>) {
-    let width = v.width() - 80.0 - 2.0 * inset
+    let width = v.width() - sidebar_width(s) - 2.0 * inset
     let title_size = std.num.clamp<f32>(v.width() * 0.042, 36.0, 60.0)
     let summary_size = std.num.clamp<f32>(v.width() * 0.0135, 16.0, 24.8)
     let heading = hero_text(mut v, title_size, ui.FACE_BOLD, accent(s))
@@ -433,7 +433,7 @@ fn title_actions_menu(s: State, mut v: ui.View<Msg>) {
     let .Some(i) = s.detail else { return }
     if !compact_detail(mut v) || s.hero_more || details_modal_open(s) { return }
     if s.locked || i >= s.items.len() || (s.prefs.child && !child_item(s, i)) { return }
-    let left = sidebar_width(mut v) + frame_inset(mut v) + 24.0
+    let left = sidebar_width(s) + frame_inset(s, mut v) + 24.0
     // The scrolled trigger sits 24 px above the hero bottom. Flip the menu
     // below the button when the rows would overlap the fixed toolbar.
     let trigger = hero_frame_height(v.height(), true) - 80.0 - s.detail_offset
@@ -512,9 +512,9 @@ priv fn detail_copy(s: State, i: u64, inset: f32, mut v: ui.View<Msg>) {
 
 fn feature(s: State, i: u64, detail: bool, mut v: ui.View<Msg>) {
     if i >= s.items.len() || s.locked || (s.prefs.child && !child_item(s, i)) { return }
-    let width = hero_art_width(v.width())
+    let width = hero_art_width(v.width(), sidebar_width(s))
     let height = hero_frame_height(v.height(), detail)
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     let image = hero_image(s)
     let ground = v.style(ui.Style {
         clip_children: true

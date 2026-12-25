@@ -305,9 +305,8 @@ void loom_worker_wait(uint64_t slot){if(connected)SIMPLE(38,(uint32_t)slot);}
 void loom_worker_cancel(uint64_t slot){if(connected)SIMPLE(35,(uint32_t)slot);}
 void loom_worker_open(LOOM_INPUT){rpc(36,0,a,n,NULL,0,NULL,0);}
 
-#ifndef _WIN32
-#include <time.h>
-#endif
+uint64_t loom_worker_now(void) { return (uint64_t)time(NULL); }
+
 uint64_t loom_monotonic_ms(void) {
 #ifdef _WIN32
     return GetTickCount64();

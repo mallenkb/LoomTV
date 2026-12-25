@@ -102,7 +102,7 @@ fn onboarding(s: State, mut v: ui.View<Msg>) {
     let tile = v.style(ui.Style {
         bg: .Some(panel()), radius: 24.0, border_w: 1.0, border: .Some(white_overlay(0.1))
     })
-    v.col("welcome", ui.Box { h: .Fixed(448.0), align: .Center, justify: .Center, pad: ui.Insets { top: 96.0, right: sidebar_width(mut v) }, gap: 24.0 }) { mut v =>
+    v.col("welcome", ui.Box { h: .Fixed(448.0), align: .Center, justify: .Center, pad: ui.Insets { top: 96.0, right: sidebar_width(s) }, gap: 24.0 }) { mut v =>
         v.col("icon", ui.Box { w: .Fixed(80.0), h: .Fixed(80.0), style: tile, align: .Center, justify: .Center }) { mut v =>
             glyph(s, mut v, "add", "folder-plus", 36.0)
         }
@@ -176,12 +176,12 @@ fn folders(s: State, mut v: ui.View<Msg>) {
     if s.prefs.desktop_library { desktop_source_row(s, mut v) }
 }
 
-// The shared desktop frame has two insets after the fixed 80 pt rail.
+// The shared desktop frame has two insets after the navigation rail.
 // The inner one belongs to the copy, while hero art extends under both.
-fn frame_inset(mut v: ui.View<Msg>) -> f32 {
+fn frame_inset(s: State, mut v: ui.View<Msg>) -> f32 {
     let w = v.width()
     let inset = std.num.clamp<f32>(0.026 * w, 32.0, 56.0)
-    std.num.max<f32>(2.0 * inset, (w - sidebar_width(mut v) - 1440.0) / 2.0)
+    std.num.max<f32>(2.0 * inset, (w - sidebar_width(s) - 1440.0) / 2.0)
 }
 
 fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
@@ -196,6 +196,11 @@ fn bar_surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
 // Frost adds a bright rim on Metal. A solid canvas needs only the panel
 // tint and hairline, while artwork underneath the header needs the blur.
 priv fn category_surface(s: State) -> ui.Style {
+    if classic_light(s) && s.detail is .None {
+        return ui.Style { overlay: true, blocks_input: false, frost: 0.35, radius: 24.0,
+            bg: .Some(ui.Color.from_rgb(0xffffff, 0.61)), border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(0xe2e2e2, 1.0)), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.13 }
+    }
     let art = !hero_image(s).is_none()
     ui.Style {
         overlay: true, blocks_input: false, frost: if art { 0.55 } else { 0.0 },
@@ -241,21 +246,22 @@ fn category_link(s: State, mut v: ui.View<Msg>, page: Page) {
 }
 
 fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: Msg) {
-    let filter = icon == "funnel"
+    let light = classic_light(s) && s.detail is .None
+    let filter = icon == "funnel" && !light
     let surface = if filter {
         ui.Style { frost: 0.0, bg: .Some(ui.Color.from_rgb(0, 0.61)), border: .Some(white_overlay(0.12)), ..category_surface(s) }
     } else { category_surface(s) }
     let style = control_style(mut v, key, ui.Style {
-        hover_bg: .Some(ui.Color.from_rgb(0x2b2b2e, 0.84)),
-        shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.51, ..surface
+        hover_bg: .Some(if light { ui.Color.from_rgb(0xededed, 1.0) } else { ui.Color.from_rgb(0x2b2b2e, 0.84) }),
+        shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: if light { 0.13 } else { 0.51 }, ..surface
     })
     let hot = v.hover_within(v.scope_id().child(key))
     let amount = v.spring("label-$key", if hot { 1.0 } else { 0.0 }, ui.motion.SWIFT)
-    let tint = v.style(ui.Style { opacity: 0.36 + 0.64*amount })
+    let tint = v.style(ui.Style { opacity: if light { 0.78 + 0.22*amount } else { 0.36 + 0.64*amount } })
     let size: f32 = 16.0
     v.col(key, ui.Box { style, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
         v.row("symbol", ui.Box { w: .Fixed(size), h: .Fixed(size), style: tint }) { mut v =>
-            glyph(s, mut v, "icon", icon, size)
+            chrome_icon(s, mut v, "icon", icon, size, light)
         }
     }
     v.on_click(move msg)
@@ -263,20 +269,21 @@ fn header_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, move msg: M
 }
 
 fn library_header(s: State, mut v: ui.View<Msg>) {
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     let style = v.style(category_surface(s))
     let filtering = has_catalog(s.page) && s.detail is .None && !s.searching
-    let classic = s.prefs.layout.classic_home && s.page == .Home && s.detail is .None
+    let classic = s.prefs.layout.classic_home && s.detail is .None
     if classic {
         let width = std.num.min<f32>(768.0, v.width() - 224.0)
-        let label = type_style(mut v, 14.0, muted(), false)
+        let light = classic_light(s)
+        let label = type_style(mut v, 14.0, if light { ui.Color.from_rgb(0x525252, 1.0) } else { muted() }, false)
         let field = control_style(mut v, "Search library", ui.Style { hover_bg: .Some(white_overlay(0.10)), ..category_surface(s) })
         // Keep the same trigger ID as Modern so Escape can restore focus.
         let right = (v.width() - 192.0 - width) / 2.0
-        v.row("header", ui.Box { pad: ui.Insets { top: 16.0, left: right + 112.0, right }, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("header", ui.Box { pad: ui.Insets { top: 16.0, left: right, right }, align: .Center, gap: 8.0 }) { mut v =>
             v.row("Search library", ui.Box { style: field, w: .Fill, h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-                glyph(s, mut v, "search", "search", 16.0)
-                v.text_box("placeholder", if s.query == "" { "Search all libraries" } else { s.query }, .Fill, .Hug, label)
+                chrome_icon(s, mut v, "search", "search", 16.0, light)
+                v.text_box("placeholder", if s.query != "" { s.query } else if s.page == .Home { "Search all libraries" } else { search_placeholder(s.page) }, .Fill, .Hug, label)
             }
             v.on_click(.Commands(.FindHeader))
             v.on_input(|move _| .Pass)
@@ -331,7 +338,7 @@ fn library_header(s: State, mut v: ui.View<Msg>) {
 }
 
 fn page_body(s: State, mut v: ui.View<Msg>) {
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     if s.detail is .Some(i) {
         if !s.hero_more && !(s.title_actions && compact_detail(mut v)) && !s.profile_menu && !details_modal_open(s) { v.key(.Escape, ui.Mods {}, .Back) }
         v.scroll("detail$i", ui.Box { h: .Fill }) { mut v =>

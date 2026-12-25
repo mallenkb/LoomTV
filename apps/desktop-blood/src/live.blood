@@ -393,7 +393,7 @@ fn live_on_screen(s: State) -> Vec<u64> {
 // The runner calls this with the page's scroll offset and the window size.
 fn live_viewport(mut s: State, scroll: f32, w: f32, h: f32) -> bool {
     if s.page != .Live || w <= 0.0 { return false }
-    let columns = live_columns(std.num.max<f32>(104.0, w - 80.0 - 2.0 * live_frame_inset(w)))
+    let columns = live_columns(std.num.max<f32>(104.0, w - sidebar_width(s) - 2.0 * live_frame_inset(s, w)))
     let moved = scroll - s.hub.live.scroll
     if columns == s.hub.live.columns && h == s.hub.live.height && moved < 200.0 && moved > -200.0 { return false }
     s.hub.live.scroll = scroll
@@ -406,9 +406,9 @@ fn live_viewport(mut s: State, scroll: f32, w: f32, h: f32) -> bool {
     true
 }
 
-priv fn live_frame_inset(w: f32) -> f32 {
+priv fn live_frame_inset(s: State, w: f32) -> f32 {
     let inset = std.num.clamp<f32>(0.026 * w, 32.0, 56.0)
-    std.num.max<f32>(2.0 * inset, (w - 80.0 - 1440.0) / 2.0)
+    std.num.max<f32>(2.0 * inset, (w - sidebar_width(s) - 1440.0) / 2.0)
 }
 
 fn player_channel_rows(s: State) -> Vec<u64> {

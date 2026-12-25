@@ -157,6 +157,7 @@ test "favorite channel keys distinguish station IDs, scopes and old name entries
     toggle_channel_star(mut s, 0)
     assert !channel_favorite(s, 0)
     s.prefs.channel_favorites.push("City")
+    assert migrate_channel_marks(mut s)
     assert channel_favorite(s, 1)
     toggle_channel_star(mut s, 1)
     assert !channel_favorite(s, 1)

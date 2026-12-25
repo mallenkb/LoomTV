@@ -65,7 +65,7 @@ fn stream_picker(s: State, mut v: ui.View<Msg>) {
     let count: u64 = 0
     v.col("streams", ui.Box { gap: 12.0 }) { mut v =>
         v.row("heading", ui.Box { align: .Center }) { mut v =>
-            media_caption(mut v, s.hub.provider.provider, "Direct HTTPS streams")
+            media_caption(mut v, s.hub.provider.provider, "Available streams")
             action(s, mut v, "quality", label, false, .MediaOp(.Addon(.Quality)))
         }
         for i in 0..s.hub.streams.len() {
@@ -75,8 +75,12 @@ fn stream_picker(s: State, mut v: ui.View<Msg>) {
             if count <= start || count > start + 20 { continue }
             v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 media_caption(mut v, entry.name, entry.info)
-                if !s.hub.downloading { action(s, mut v, "save", "Save", false, .MediaOp(.Save(i))) }
-                action(s, mut v, "play", "Play", true, .MediaOp(.Stream(i)))
+                if entry.hash != "" {
+                    action(s, mut v, "review", "Review torrent", false, .MediaOp(.Addon(.Review(i))))
+                } else {
+                    if !s.hub.downloading { action(s, mut v, "save", "Save", false, .MediaOp(.Save(i))) }
+                    action(s, mut v, "play", "Play", true, .MediaOp(.Stream(i)))
+                }
             }
         }
         if count == 0 { v.text("none", "No streams match this quality.", type_style(mut v, 13.0, muted(), false)) }
@@ -90,7 +94,12 @@ fn provider_details(s: State, mut v: ui.View<Msg>) {
         media_caption(mut v, session.title, session.details)
         action(s, mut v, "back", "Back to results", false, .MediaOp(.Addon(.Back)))
     }
+    if session.job == "service" {
+        action(s, mut v, "cancel", "Cancel file search", false, .MediaOp(.Addon(.Decline)))
+        return
+    }
     if s.hub.pending != 0 || discover_busy(s) { return }
+    if session.service.row is .Some(i) { service_picker(s, i, mut v); return }
     if s.hub.streams.len() > 0 { stream_picker(s, mut v) }
     if session.episodes.len() == 0 || session.video != "" {
         v.col("providers", ui.Box { gap: 10.0 }) { mut v =>

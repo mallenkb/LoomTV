@@ -82,7 +82,7 @@ test "movie tab, summary and cast align with the Modern desktop below the hero" 
     })
     index_titles(mut s.titles)
     let v = ui.View.new<Msg>(512, 1280.0, 900.0)
-    let inset = frame_inset(mut v)
+    let inset = frame_inset(s, mut v)
     v.col("below", ui.Box { gap: 20.0, pad: ui.Insets { top: 628.0, left: 80.0 + inset, right: inset } }) { mut v =>
         details_panel(s, mut v)
     }

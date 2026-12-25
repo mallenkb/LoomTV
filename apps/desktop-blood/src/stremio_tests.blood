@@ -1,0 +1,35 @@
+namespace loom
+
+test "service playback requires a reviewed stream and a prepared video file" {
+    let s = addon_fixture()
+    let hash = "abcde01234abcde01234abcde01234abcde01234"
+    let reply = DiscoverReply { rows: [
+        DiscoverRow { hash: hash.clone(), file: 8, name: "Source" },
+        DiscoverRow { hash: hash.clone(), url: "https://media.example/foreign" },
+        DiscoverRow { hash: "bad" }, DiscoverRow { url: "http://127.0.0.1:11470/" }
+    ] }
+    discover_content(mut s, "sources", reply)
+    assert s.hub.streams.len() == 1
+    assert service_request(s, 0) is .None && service_selection(s, 0) == ""
+    service_review(mut s, 0)
+    let .Some(request) = service_request(s, 0) else { assert false; return }
+    assert request.consent && request.id == hash && request.file == 8 && request.url == ""
+    assert service_selection(s, 0) == ""
+    discover_content(mut s, "service", DiscoverReply { rows: [
+        DiscoverRow { name: "Example.mkv", file: 8, size: 100 },
+        DiscoverRow { name: "Invalid", file: 0, size: 10 },
+        DiscoverRow { name: "Foreign", file: 1, size: 20, url: "https://media.example" }
+    ] })
+    assert service_selection(s, 0) == "loomservice://$hash/7/100" && service_selection(s, 1) == ""
+    assert !std.json.encode(s.prefs).contains(hash)
+    s.prefs.child = true
+    assert service_selection(s, 0) == ""
+    s.prefs.child = false
+    s.locked = true
+    assert service_selection(s, 0) == ""
+    s.locked = false
+    s.hub.streams[0].hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert service_selection(s, 0) == ""
+    reset_selection(mut s)
+    assert s.hub.provider.service.row is .None
+}

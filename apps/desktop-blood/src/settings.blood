@@ -606,7 +606,9 @@ fn settings_about(s: State, mut v: ui.View<Msg>) {
     let soft = type_style(mut v, 13.0, muted(), false)
     let card = settings_card(mut v, 16.0)
     v.row("updates", ui.Box { style: card, gap: 12.0, align: .Center }) { mut v =>
-        v.text_box("hint", "View LoomTV releases on GitHub in your browser.", .Fill, .Fixed(24.0), soft)
+        let hint = if std.os.target() is .MacOs { "Signed releases can download and install updates here." }
+            else { "View LoomTV releases on GitHub in your browser." }
+        v.text_box("hint", hint, .Fill, .Fixed(24.0), soft)
         action(s, mut v, "releases", "Check for updates", false, .Settings(.CheckUpdates))
     }
 }

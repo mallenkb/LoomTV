@@ -7,6 +7,17 @@ if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
   exit 1
 fi
 
+case "${1:-}" in
+  --distribution)
+    : "${LOOMTV_BLOOD_BUILD:?Set the release build number}"
+    [[ "$LOOMTV_BLOOD_BUILD" =~ ^[1-9][0-9]{0,8}$ && ! -e "out/release-$LOOMTV_BLOOD_BUILD" ]] || {
+      echo "Use a new numeric build number." >&2; exit 1;
+    }
+    ;;
+  --archive|"") ;;
+  *) echo "Usage: bash build.sh [--archive|--distribution]" >&2; exit 1 ;;
+esac
+
 version=0.0.22
 sdk="$PWD/out/blood-$version"
 mkdir -p out
@@ -41,6 +52,12 @@ node scripts/server-package.mjs "$app"
 node scripts/detection-package.mjs "$app"
 node scripts/workers-package.mjs "$app"
 bash scripts/package-media.sh "$app"
+if [[ "${1:-}" == --distribution ]]; then
+  bash scripts/distribute-mac.sh "$app" "$stage"
+  mv "$stage/release" "out/release-$LOOMTV_BLOOD_BUILD"
+  printf 'Verified release files in out/release-%s\n' "$LOOMTV_BLOOD_BUILD"
+  exit 0
+fi
 codesign --force --sign - "$app"
 codesign --verify --strict --deep "$app"
 if [[ "${1:-}" == "--archive" ]]; then

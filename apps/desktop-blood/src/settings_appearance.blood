@@ -100,7 +100,7 @@ fn control_sample_state(s: State, width: f32) -> State {
 }
 
 priv fn preview_controls(s: State, mut v: ui.View<Msg>) {
-    let width = v.width() - sidebar_width(mut v) - frame_inset(mut v) * 2.0 - 32.0
+    let width = v.width() - sidebar_width(s) - frame_inset(s, mut v) * 2.0 - 32.0
     if width <= 0.0 { return }
     let key = preview_backdrop_key(s)
     let image = poster_id(s.posters, key)

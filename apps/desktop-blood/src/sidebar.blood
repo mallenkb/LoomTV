@@ -1,0 +1,118 @@
+namespace loom
+
+fn sidebar_width(s: State) -> f32 {
+    if s.prefs.layout.classic_home { 192.0 } else { 80.0 }
+}
+
+fn sidebar_hidden(layout: DesktopLayout, id: str) -> bool {
+    if id == "home" || id == "settings" { return false }
+    for item in layout.hidden_sidebar { if item == id { return true } }
+    false
+}
+
+fn sidebar_title(s: State, id: str) -> str {
+    for item in s.prefs.live_sources {
+        if id == "live:${item.id}" { return live_name(item) }
+    }
+    match id {
+        "anime" => "Anime"
+        "tv" => "TV Shows"
+        "movies" => "Movies"
+        "discover" => "Discover"
+        "my-list" => "My List"
+        "divider" => "Library divider"
+        "live" => "Live TV"
+        "photos" => "Photos"
+        "downloads" => "Downloads"
+        "history" => "History"
+        _ => "Library"
+    }
+}
+
+// Normalize only the visible set. Stored IDs survive a disconnected playlist
+// or a temporary library change. Home and Settings stay reachable.
+fn sidebar_items(s: State) -> Vec<str> {
+    let available = Vec.new<str>()
+    if visible_category(s, .Anime) { available.push("anime") }
+    if visible_category(s, .Series) { available.push("tv") }
+    if visible_category(s, .Movies) { available.push("movies") }
+    if !s.prefs.child { available.push("discover") }
+    available.push("my-list")
+    available.push("divider")
+    let fixed = available.len()
+    if s.prefs.child { available.push("history") }
+    else {
+        if s.prefs.live_sources.len() > 0 {
+            for source in s.prefs.live_sources { available.push("live:${source.id}") }
+        } else if s.page == .Live || s.hub.channels.len() > 0 || s.prefs.playlist != "" || s.prefs.playlists.len() > 0 {
+            available.push("live")
+        }
+        if s.prefs.photo_root != "" || s.page == .Photos { available.push("photos") }
+        if s.prefs.downloads.len() > 0 || s.page == .Downloads { available.push("downloads") }
+    }
+    let saved = s.prefs.layout.sidebar_order
+    if saved.len() == 0 { return move available }
+    let order = Vec.new<u64>()
+    let seen = Map.new<str, bool>()
+    for id in saved {
+        if seen.contains(id) { continue }
+        for i in 0..available.len() {
+            if available[i] == id {
+                seen.insert(id.clone(), true)
+                order.push(i)
+                break
+            }
+        }
+    }
+    for i in 0..available.len() {
+        if seen.contains(available[i]) { continue }
+        let at = order.len()
+        if i < fixed {
+            for j in i+1..fixed {
+                for k in 0..order.len() {
+                    if order[k] == j { at = k; break }
+                }
+                if at < order.len() { break }
+            }
+        }
+        order.push(i)
+        let k = order.len() - 1
+        while k > at { order[k] = order[k-1]; k -= 1 }
+        order[at] = i
+    }
+    let items = Vec.new<str>()
+    for index in order { items.push(available[index].clone()) }
+    move items
+}
+
+struct SidebarBrand {
+    accent: u32 = 0
+    light: bool = false
+    image: ui.ImageId = ui.ImageId.none()
+}
+
+fn brand_pixels(accent_rgb: u32, light: bool, mut pixels: [u8]) -> bool {
+    if !glyph_pixels(brand_mask(), false, mut pixels) { return false }
+    let rgb = ui.rgb_bytes(accent_rgb)
+    let word: u8 = if light { 23u8 } else { 250u8 }
+    for i in 0..14720u64 {
+        let mark = i % 230 < 64
+        for channel in 0..3 {
+            pixels[i*4 + channel] = if mark { rgb[channel] } else { word }
+        }
+    }
+    true
+}
+
+fn sync_brand(mut logo: SidebarBrand, accent_rgb: u32, light: bool, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    if !logo.image.is_none() && logo.accent == accent_rgb && logo.light == light { return false }
+    provide { std.mem.Arena } {
+        let pixels: [u8] = std.slice.new<u8>(230*64*4, 0u8)
+        if !brand_pixels(accent_rgb, light, mut pixels) { return false }
+        let image = window.upload_image(pixels, 230, 64)
+        if image.is_none() { return false }
+        if !logo.image.is_none() { window.release_image(logo.image) }
+        logo = SidebarBrand { accent: accent_rgb, light, image }
+    }
+    true
+}
